@@ -94,6 +94,7 @@ export interface LandingMessages {
     };
     footer: {
         backToTop: string;
+        contactAria: string;
     };
 }
 
@@ -281,6 +282,7 @@ export const MESSAGES: Record<Locale, LandingMessages> = {
         },
         footer: {
             backToTop: 'Về đầu trang',
+            contactAria: 'Thông tin liên hệ',
         },
     },
     en: {
@@ -466,6 +468,7 @@ export const MESSAGES: Record<Locale, LandingMessages> = {
         },
         footer: {
             backToTop: 'Top',
+            contactAria: 'Contact information',
         },
     },
 };

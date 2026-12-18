@@ -81,12 +81,24 @@
 
 .app-shell[data-intro-phase='playing'] .topbar {
     opacity: 0;
+    transform: translateY(-12px);
     pointer-events: none;
 }
 
 .app-shell[data-intro-phase='revealing'] .topbar {
     opacity: 1;
-    transition: opacity 440ms cubic-bezier(0.22, 1, 0.36, 1) 40ms;
+    transform: none;
+    transition:
+        opacity 720ms cubic-bezier(0.37, 0, 0.63, 1) 240ms,
+        transform 780ms cubic-bezier(0.22, 1, 0.36, 1) 240ms;
+}
+
+.app-shell[data-intro-phase='done'] .topbar {
+    opacity: 1;
+    transform: none;
+    transition:
+        opacity 520ms cubic-bezier(0.37, 0, 0.63, 1),
+        transform 560ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .app-shell[data-intro-phase='playing'] .hero-binary-backdrop {
@@ -257,6 +269,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+    .app-shell[data-intro-phase='revealing'] .topbar,
+    .app-shell[data-intro-phase='done'] .topbar {
+        transition: none;
+    }
+
     .hero-scene-track {
         min-height: 100svh;
     }

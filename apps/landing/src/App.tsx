@@ -78,7 +78,6 @@ export function App() {
                 locale={locale}
                 messages={messages.nav}
                 isDark={isDark}
-                scrolled={scrolled}
                 onLocaleChange={setLocale}
                 onToggleTheme={toggleTheme}
                 onBackToTop={handleBackToTop}

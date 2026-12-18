@@ -5,6 +5,7 @@
     right: 0;
     z-index: 60;
     isolation: isolate;
+    --topbar-frost: 0;
 }
 
 .topbar::before {
@@ -14,9 +15,11 @@
     z-index: -1;
     border-bottom: 1px solid var(--border-hairline);
     background: rgba(249, 247, 245, 0.76);
-    opacity: 0;
+    -webkit-backdrop-filter: blur(calc(var(--topbar-frost) * 18px)) saturate(calc(1 + var(--topbar-frost) * 0.7));
+    backdrop-filter: blur(calc(var(--topbar-frost) * 18px)) saturate(calc(1 + var(--topbar-frost) * 0.7));
+    opacity: var(--topbar-frost);
+    visibility: hidden;
     pointer-events: none;
-    transition: opacity 240ms var(--ease-out-gentle);
 }
 
 :root[data-theme='dark'] .topbar::before {
@@ -24,9 +27,7 @@
 }
 
 .topbar--scrolled::before {
-    -webkit-backdrop-filter: blur(18px) saturate(170%);
-    backdrop-filter: blur(18px) saturate(170%);
-    opacity: 1;
+    visibility: visible;
 }
 
 .topbar-inner {
@@ -148,8 +149,7 @@
 
 @media (prefers-reduced-transparency: reduce) {
     .topbar::before,
-    :root[data-theme='dark'] .topbar::before,
-    .topbar--scrolled::before {
+    :root[data-theme='dark'] .topbar::before {
         background: var(--bg-canvas);
         -webkit-backdrop-filter: none;
         backdrop-filter: none;

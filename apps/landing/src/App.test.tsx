@@ -148,6 +148,15 @@ describe('Kề Bên Landing Page', () => {
         expect(wordmarkBtn).toHaveAttribute('aria-pressed', 'true');
         expect(container.querySelector('.footer-binary-echo--visible')).toBeInTheDocument();
 
+        const facebookLink = screen.getByRole('link', { name: 'Facebook' });
+        expect(facebookLink).toHaveAttribute('href', 'https://www.facebook.com/keben.dl/');
+        expect(facebookLink).toHaveAttribute('rel', 'noopener noreferrer');
+        expect(screen.getByRole('link', { name: 'keben.dl.2026@gmail.com' })).toHaveAttribute(
+            'href',
+            'mailto:keben.dl.2026@gmail.com',
+        );
+        expect(screen.getByRole('link', { name: '0866044623' })).toHaveAttribute('href', 'tel:0866044623');
+
         const links = screen.queryAllByRole('link');
         for (const link of links) {
             const href = link.getAttribute('href') ?? '';
@@ -165,6 +174,54 @@ describe('Kề Bên Landing Page', () => {
         expect(screen.getByRole('button', { name: 'Chuyển sang giao diện sáng' })).toBeInTheDocument();
 
         unmount();
+    });
+
+    it('materializes topbar frost progressively across scroll instead of snapping at 48px', () => {
+        const rafCallbacks: FrameRequestCallback[] = [];
+        vi.stubGlobal(
+            'requestAnimationFrame',
+            vi.fn((callback: FrameRequestCallback) => {
+                rafCallbacks.push(callback);
+                return rafCallbacks.length;
+            }),
+        );
+        vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+        const setScrollY = (value: number) => {
+            Object.defineProperty(window, 'scrollY', { configurable: true, value });
+            window.dispatchEvent(new Event('scroll'));
+            while (rafCallbacks.length > 0) {
+                const next = rafCallbacks.shift();
+                next?.(performance.now());
+            }
+        };
+
+        try {
+            Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 });
+            const { container } = render(<App />);
+            const topbar = container.querySelector<HTMLElement>('.topbar');
+            expect(topbar).not.toBeNull();
+            expect(topbar!.style.getPropertyValue('--topbar-frost')).toBe('0');
+            expect(topbar).not.toHaveClass('topbar--scrolled');
+
+            setScrollY(56);
+            expect(topbar!.style.getPropertyValue('--topbar-frost')).toBe('0');
+            expect(topbar).not.toHaveClass('topbar--scrolled');
+
+            setScrollY(156);
+            expect(topbar!.style.getPropertyValue('--topbar-frost')).toBe('0.5');
+            expect(topbar).toHaveClass('topbar--scrolled');
+
+            setScrollY(256);
+            expect(topbar!.style.getPropertyValue('--topbar-frost')).toBe('1');
+            expect(topbar).toHaveClass('topbar--scrolled');
+
+            setScrollY(0);
+            expect(topbar!.style.getPropertyValue('--topbar-frost')).toBe('0');
+            expect(topbar).not.toHaveClass('topbar--scrolled');
+        } finally {
+            Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 });
+        }
     });
 
     it('keeps at most one active video decoder and releases on hidden tab', () => {

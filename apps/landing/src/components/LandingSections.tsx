@@ -11,6 +11,12 @@ import './LandingSections.css';
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 
+const CONTACT_INFO = {
+    facebookUrl: 'https://www.facebook.com/keben.dl/',
+    email: 'keben.dl.2026@gmail.com',
+    phone: '0866044623',
+} as const;
+
 function PlatformMark({ id }: { id: PlatformId }) {
     if (id === 'ios') {
         return (
@@ -565,6 +571,30 @@ export const LandingSections = memo(function LandingSections({
                     <footer className="landing-footer">
                         <div className="footer-bar">
                             <p className="footer-meta">{downloadCopy.footerMeta}</p>
+
+                            <address className="footer-contact" aria-label={messages.footer.contactAria}>
+                                <a
+                                    href={CONTACT_INFO.facebookUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="footer-contact-link"
+                                >
+                                    Facebook
+                                </a>
+                                <span className="footer-contact-sep" aria-hidden="true">
+                                    ·
+                                </span>
+                                <a href={`mailto:${CONTACT_INFO.email}`} className="footer-contact-link">
+                                    {CONTACT_INFO.email}
+                                </a>
+                                <span className="footer-contact-sep" aria-hidden="true">
+                                    ·
+                                </span>
+                                <a href={`tel:${CONTACT_INFO.phone}`} className="footer-contact-link font-tabular">
+                                    {CONTACT_INFO.phone}
+                                </a>
+                            </address>
+
                             <button type="button" className="footer-top-btn" onClick={onBackToTop}>
                                 <ArrowUpIcon size={14} />
                                 <span>{messages.footer.backToTop}</span>

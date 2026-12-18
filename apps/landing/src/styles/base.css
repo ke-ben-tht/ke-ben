@@ -42,9 +42,23 @@ body {
 }
 
 body {
+    position: relative;
     font-size: var(--text-md);
     overflow-x: clip;
     transition: background-color 260ms ease, color 260ms ease;
+}
+
+body::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    pointer-events: none;
+    contain: layout paint style;
+    background-image: var(--grain-image);
+    background-repeat: repeat;
+    background-size: 180px 180px;
+    opacity: var(--grain-opacity);
 }
 
 ::selection {
@@ -128,5 +142,11 @@ a {
 @media (prefers-reduced-motion: reduce) {
     body {
         transition: none;
+    }
+}
+
+@media print {
+    body::after {
+        display: none;
     }
 }
