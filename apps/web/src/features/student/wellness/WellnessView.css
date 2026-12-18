@@ -1,0 +1,502 @@
+.st-well {
+    max-width: 800px;
+}
+
+.st-well-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-7);
+}
+
+.st-well-journal {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+}
+
+.st-well-journal-list {
+    padding-top: var(--space-2);
+}
+
+.st-well-list-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+}
+
+.st-well-lock-btn {
+    padding: 6px 12px;
+    font-size: var(--text-sm);
+}
+
+.st-well-history-locked {
+    padding-top: 0;
+}
+
+.st-well-history-lock-btn {
+    width: calc(100% + var(--space-4));
+    min-height: 44px;
+    margin: 0 calc(var(--space-2) * -1);
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-2);
+    border-radius: 14px;
+    border: 0;
+    background: none;
+    color: var(--ink-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: transform 100ms ease-out, background-color 140ms ease-out;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-well-history-lock-btn:active {
+    transform: scale(0.985);
+}
+
+@media (hover: hover) {
+    .st-well-history-lock-btn:hover {
+        background: var(--surface-hover);
+    }
+}
+
+.st-well-history-lock-icon {
+    flex-shrink: 0;
+    display: inline-grid;
+    place-items: center;
+    color: var(--accent-ink);
+}
+
+.st-well-history-lock-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.st-well-history-lock-title {
+    font-weight: 600;
+    font-size: var(--text-md);
+    line-height: var(--leading-snug);
+    color: var(--ink-primary);
+}
+
+.st-well-empty {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-2) 0;
+    text-align: left;
+}
+
+.st-well-checkin {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+}
+
+.st-well-fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+}
+
+.st-well-question {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    margin-bottom: var(--space-2);
+}
+
+.st-well-question .shield-artwork {
+    pointer-events: none;
+}
+
+.st-well-question .st-page-title {
+    font-size: clamp(var(--text-xl), 4vw, var(--text-2xl));
+}
+
+.st-well-feedback:empty {
+    display: none;
+}
+
+.st-well-moods {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: var(--space-2);
+    padding-top: 6px;
+}
+
+.st-well-mood {
+    position: relative;
+    z-index: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    width: 100%;
+    min-height: 92px;
+    padding: var(--space-3) var(--space-1);
+    border: 1.5px solid transparent;
+    border-radius: 16px;
+    background: transparent;
+    color: var(--ink-secondary);
+    text-align: center;
+    cursor: pointer;
+    transform-origin: center bottom;
+    transition: background-color 160ms ease-out, border-color 160ms ease-out, color 160ms ease-out,
+        transform 180ms var(--st-ease-out, ease-out);
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-well-moods.is-magnifying .st-well-mood {
+    transition: background-color 160ms ease-out, border-color 160ms ease-out, color 160ms ease-out;
+}
+
+@media (max-width: 440px) {
+    .st-well-moods {
+        gap: 6px;
+    }
+
+    .st-well-mood {
+        min-height: 86px;
+        padding: var(--space-2) 2px;
+    }
+}
+
+.st-well-mood:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+.st-well-mood svg {
+    color: var(--tone);
+    transform-origin: center bottom;
+    transition: transform 200ms var(--st-ease-out, ease-out);
+}
+
+.st-well-moods.is-magnifying .st-well-mood svg {
+    transition: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .st-well-mood:hover:not(:disabled):not(.is-selected) {
+        border-color: var(--tone-border);
+        background: color-mix(in srgb, var(--tone) 8%, transparent);
+        color: var(--tone-ink);
+    }
+
+    .st-well-moods:not(.is-magnifying) .st-well-mood:hover:not(:disabled) {
+        z-index: 2;
+        transform: translate3d(0, -4px, 0) scale(1.08);
+    }
+
+    .st-well-moods:not(.is-magnifying) .st-well-mood:hover:not(:disabled) svg {
+        transform: translate3d(0, -2px, 0) scale(1.26);
+    }
+}
+
+.st-well-mood.is-selected {
+    border-color: var(--tone);
+    background: var(--tone-bg);
+    color: var(--tone-ink);
+}
+
+.st-well-mood.is-selected svg {
+    transform: scale(1.12);
+}
+
+.st-well-mood:active:not(:disabled) {
+    transform: scale(0.96);
+    transition: transform 90ms ease-out;
+}
+
+.st-well-mood:active:not(:disabled) svg {
+    transform: scale(0.96);
+    transition: transform 90ms ease-out;
+}
+
+.st-well-mood:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--focus-ring);
+}
+
+.st-well-mood-label {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    line-height: 1.25;
+}
+
+.st-well-scale-hint {
+    text-align: center;
+}
+
+.st-well-details {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    animation: gentle-fade-up var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out) both;
+}
+
+.st-well-tags {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+}
+
+@media (min-width: 560px) {
+    .st-well-tags {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+}
+
+.st-well-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    min-height: 44px;
+    padding: 0 var(--space-3);
+    border: 1px solid transparent;
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    color: var(--ink-primary);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out,
+        transform 100ms ease-out;
+}
+
+.st-well-tag svg {
+    color: var(--ink-muted);
+    transition: transform 180ms var(--st-ease-out, ease-out), color 140ms ease-out;
+}
+
+@media (hover: hover) {
+    .st-well-tag:hover:not(:disabled):not(.is-selected) {
+        border-color: var(--border-strong);
+        background: color-mix(in srgb, var(--bg-subtle) 70%, var(--accent-soft));
+    }
+
+    .st-well-tag:hover:not(:disabled):not(.is-selected) svg {
+        color: var(--accent-ink);
+    }
+}
+
+.st-well-tag:active:not(:disabled) {
+    transform: scale(0.97);
+}
+
+.st-well-tag:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.st-well-tag:active svg {
+    transform: scale(0.95);
+}
+
+.st-well-tag.is-selected {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+}
+
+.st-well-tag.is-selected svg {
+    color: var(--accent-ink);
+}
+
+.st-well-result {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    animation: gentle-fade-up var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out) both;
+}
+
+.st-well-result p {
+    margin: 0;
+}
+
+.st-well-result-title {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-weight: 600;
+}
+
+.st-well-strip {
+    display: grid;
+    grid-template-columns: repeat(14, minmax(0, 1fr));
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+@media (max-width: 480px) {
+    .st-well-strip {
+        gap: 3px;
+    }
+}
+
+.st-well-strip-day {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.st-well-strip-icon {
+    display: grid;
+    place-items: center;
+    height: 16px;
+    color: var(--tone, var(--ink-muted));
+}
+
+.st-well-strip-track {
+    position: relative;
+    display: block;
+    width: 100%;
+    max-width: 28px;
+    height: 76px;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+    overflow: hidden;
+}
+
+.st-well-strip-day:not(.is-filled) .st-well-strip-track {
+    opacity: 0.52;
+}
+
+.st-well-strip-bar {
+    position: absolute;
+    inset: 0;
+    border-radius: 7px;
+    background: var(--tone, transparent);
+    transform: scaleY(0);
+    transform-origin: center bottom;
+    transition: transform 320ms var(--st-ease-out, ease-out);
+}
+
+.st-well-strip-day-label {
+    color: var(--ink-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    text-align: center;
+}
+
+.st-well-strip-day:last-child .st-well-strip-day-label {
+    color: var(--accent-ink);
+}
+
+.st-well-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+}
+
+.st-well-group .st-label {
+    margin: 0;
+}
+
+.st-well-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.st-well-row {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-2) 0;
+    contain: layout style;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
+}
+
+.st-well-row-icon {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--tone);
+}
+
+.st-well-row-body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+}
+
+.st-well-row-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 var(--space-2);
+}
+
+.st-well-row-time {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+}
+
+.st-well-row-note {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.st-well-mini {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+}
+
+.st-well-mini-track {
+    position: relative;
+    flex: 1;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    overflow: hidden;
+}
+
+.st-well-mini-fill {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--tone);
+    transform-origin: left center;
+}
+
+.st-well-mini strong {
+    color: var(--tone-ink);
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .st-well-mood,
+    .st-well-mood svg,
+    .st-well-mood.is-selected svg,
+    .st-well-mood:active:not(:disabled),
+    .st-well-mood:active:not(:disabled) svg,
+    .st-well-tag:active svg {
+        transform: none;
+    }
+}

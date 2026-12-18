@@ -1,0 +1,133 @@
+.shield-pose {
+    display: inline-grid;
+    flex: none;
+    pointer-events: none;
+    color: var(--shield-mark);
+    contain: layout style;
+}
+
+.shield-pose-hands,
+.shield-pose::before,
+.shield-pose::after {
+    content: "";
+    grid-area: 1 / 1;
+    background: currentColor;
+    -webkit-mask: var(--pose-base) center / contain no-repeat;
+    mask: var(--pose-base) center / contain no-repeat;
+}
+
+.shield-pose::after {
+    -webkit-mask-image: var(--pose-detail);
+    mask-image: var(--pose-detail);
+}
+
+.shield-pose--hug {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldHug.imageset/ShieldHug.svg?inline');
+    --pose-detail: url('../../../../../resources/ShieldPoses.xcassets/ShieldHugDetail.imageset/ShieldHugDetail.svg?inline');
+}
+
+.shield-pose--rest {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldRest.imageset/ShieldRest.svg?inline');
+    --pose-detail: url('../../../../../resources/ShieldPoses.xcassets/ShieldRestDetail.imageset/ShieldRestDetail.svg?inline');
+}
+
+.shield-pose--wave {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldWave.imageset/ShieldWave.svg?inline');
+    --pose-detail: url('../../../../../resources/ShieldPoses.xcassets/ShieldWaveDetail.imageset/ShieldWaveDetail.svg?inline');
+}
+
+.shield-pose--privacy {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldPrivacy.imageset/ShieldPrivacy.svg?inline');
+    --pose-detail: url('../../../../../resources/ShieldPoses.xcassets/ShieldPrivacyDetail.imageset/ShieldPrivacyDetail.svg?inline');
+}
+
+.shield-pose--umbrella {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldUmbrella.imageset/ShieldUmbrella.svg?inline');
+    --pose-detail: url('../../../../../resources/ShieldPoses.xcassets/ShieldUmbrellaDetail.imageset/ShieldUmbrellaDetail.svg?inline');
+}
+
+.shield-pose--listen {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldListen.imageset/ShieldListen.svg?inline');
+    --pose-detail: url('../../../../../resources/ShieldPoses.xcassets/ShieldListenDetail.imageset/ShieldListenDetail.svg?inline');
+}
+
+.shield-pose-hands {
+    --pose-base: url('../../../../../resources/ShieldPoses.xcassets/ShieldHugArms.imageset/ShieldHugArms.svg?inline');
+    z-index: 1;
+}
+
+.shield-pose--hug::after {
+    background: var(--lane-red);
+    transform-origin: 50% 71%;
+    animation: shield-hug 600ms ease-in-out 2;
+}
+
+.shield-pose--rest::after {
+    transform-origin: 50% 60%;
+    animation: shield-dangle 1.6s ease-in-out 2;
+}
+
+.shield-pose--wave::after {
+    transform-origin: 82.5% 44.167%;
+    animation: shield-swing 520ms ease-in-out 3;
+}
+
+.shield-pose--privacy::after {
+    transform-origin: 50% 62.5%;
+    animation: shield-cover 360ms cubic-bezier(0.2, 0.8, 0.3, 1.25);
+}
+
+.shield-pose--umbrella::after {
+    background: var(--accent);
+    animation: shield-rain 820ms ease-in 3;
+}
+
+.shield-pose--listen {
+    animation: shield-listen 1.6s ease-in-out;
+}
+
+.shield-pose--listen::after {
+    transform-origin: 50% 46%;
+    animation: shield-listen-blink 1.6s ease-in-out;
+}
+
+@keyframes shield-hug {
+    50% { transform: scale(1.06); }
+}
+
+@keyframes shield-dangle {
+    25% { transform: skewX(-11deg); }
+    75% { transform: skewX(11deg); }
+}
+
+@keyframes shield-swing {
+    25% { transform: rotate(10deg); }
+    75% { transform: rotate(-10deg); }
+}
+
+@keyframes shield-cover {
+    from { transform: scaleY(0.84); }
+}
+
+@keyframes shield-rain {
+    from { transform: translateY(-12%); opacity: 0; }
+    35%, 65% { opacity: 1; }
+    to { transform: translateY(12%); opacity: 0; }
+}
+
+@keyframes shield-listen {
+    45% { transform: rotate(-7deg); }
+}
+
+@keyframes shield-listen-blink {
+    39%, 53% { transform: scaleY(1); }
+    45%, 47% { transform: scaleY(0.18); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .shield-pose,
+    .shield-pose::before,
+    .shield-pose::after {
+        animation: none;
+    }
+}

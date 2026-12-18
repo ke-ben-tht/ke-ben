@@ -1,0 +1,157 @@
+.shield-runner {
+    --stride: 640ms;
+    --step: calc(var(--stride) / 2);
+    display: inline-flex;
+    flex-shrink: 0;
+    color: var(--shield-mark);
+    user-select: none;
+    contain: strict;
+}
+
+.shield-runner-far {
+    --phase: calc(-1 * var(--step));
+    opacity: 0.64;
+}
+
+.shield-runner-shadow {
+    transform-origin: 512px 925px;
+    opacity: 0.1;
+    animation: shield-runner-shadow var(--step) ease-in-out infinite;
+}
+
+.shield-runner-body {
+    transform: translateY(-48px);
+    animation: shield-runner-body var(--step) ease-in-out infinite;
+}
+
+.shield-runner-shell {
+    transform-origin: 512px 520px;
+    transform: rotate(6deg);
+    animation: shield-runner-lean var(--step) ease-in-out infinite;
+}
+
+.shield-runner-eyes-open {
+    transform-origin: 512px 466px;
+    animation: shield-runner-blink calc(4 * var(--stride)) ease-in-out infinite;
+}
+
+.shield-runner-eyes-closed {
+    opacity: 0;
+    animation: shield-runner-squint calc(4 * var(--stride)) ease-in-out infinite;
+}
+
+.shield-runner-wind {
+    opacity: 0.32;
+    animation: shield-runner-wind var(--step) ease-out infinite;
+}
+
+.shield-runner-arm-left {
+    transform: rotate(24deg);
+    animation: shield-runner-arm-left var(--stride) ease-in-out infinite;
+}
+
+.shield-runner-arm-right {
+    transform: rotate(-18deg);
+    animation: shield-runner-arm-right var(--stride) ease-in-out infinite;
+}
+
+.shield-runner-hip {
+    transform: rotate(-53deg);
+    animation: shield-runner-hip var(--stride) linear var(--phase, 0s) infinite;
+}
+
+.shield-runner-knee {
+    transform: rotate(25deg);
+    animation: shield-runner-knee var(--stride) linear var(--phase, 0s) infinite;
+}
+
+.shield-runner-foot {
+    transform: rotate(14deg);
+    animation: shield-runner-foot var(--stride) linear var(--phase, 0s) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .shield-runner,
+    .shield-runner * {
+        animation: none;
+    }
+
+    .shield-runner-far .shield-runner-hip {
+        transform: rotate(34deg);
+    }
+
+    .shield-runner-far .shield-runner-knee {
+        transform: rotate(52deg);
+    }
+
+    .shield-runner-far .shield-runner-foot {
+        transform: rotate(-14deg);
+    }
+}
+
+@keyframes shield-runner-shadow {
+    0%, 100% { transform: scaleX(0.72); }
+    50% { transform: scaleX(1); opacity: 0.19; }
+}
+
+@keyframes shield-runner-body {
+    50% { transform: translateY(0); }
+}
+
+@keyframes shield-runner-lean {
+    50% { transform: rotate(9deg); }
+}
+
+@keyframes shield-runner-blink {
+    86%, 94% { transform: scaleY(1); opacity: 1; }
+    89%, 91% { transform: scaleY(0.08); opacity: 0; }
+}
+
+@keyframes shield-runner-squint {
+    87%, 93% { opacity: 0; }
+    89%, 91% { opacity: 1; }
+}
+
+@keyframes shield-runner-wind {
+    from { transform: translateX(16px); opacity: 0; }
+    35% { opacity: 0.42; }
+    to { transform: translateX(-46px); opacity: 0; }
+}
+
+@keyframes shield-runner-arm-left {
+    50% { transform: rotate(-22deg); }
+}
+
+@keyframes shield-runner-arm-right {
+    50% { transform: rotate(52deg); }
+}
+
+@keyframes shield-runner-hip {
+    12.5% { transform: rotate(-26deg); }
+    25% { transform: rotate(-16deg); }
+    37.5% { transform: rotate(12deg); }
+    50% { transform: rotate(34deg); }
+    62.5% { transform: rotate(17deg); }
+    75% { transform: rotate(0deg); }
+    87.5% { transform: rotate(-48deg); }
+}
+
+@keyframes shield-runner-knee {
+    12.5% { transform: rotate(11deg); }
+    25% { transform: rotate(37deg); }
+    37.5% { transform: rotate(15deg); }
+    50% { transform: rotate(52deg); }
+    62.5% { transform: rotate(91deg); }
+    75% { transform: rotate(108deg); }
+    87.5% { transform: rotate(112deg); }
+}
+
+@keyframes shield-runner-foot {
+    12.5% { transform: rotate(12deg); }
+    25% { transform: rotate(-22deg); }
+    37.5% { transform: rotate(-3deg); }
+    50% { transform: rotate(-14deg); }
+    62.5% { transform: rotate(-30deg); }
+    75% { transform: rotate(-36deg); }
+    87.5% { transform: rotate(-20deg); }
+}

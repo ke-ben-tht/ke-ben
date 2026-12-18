@@ -1,0 +1,28 @@
+.st-ai-avatar {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    background: color-mix(in srgb, var(--accent-ink) 9%, transparent);
+    color: var(--accent-ink);
+}
+
+.st-ai-avatar.is-hidden {
+    visibility: hidden;
+}
+
+.st-ai-avatar-mark {
+    display: block;
+    flex-shrink: 0;
+}
+
+.st-ai-avatar-dot {
+    position: absolute;
+    box-sizing: border-box;
+    border-style: solid;
+    border-color: var(--st-avatar-dot-border, var(--bg-canvas));
+    border-radius: 50%;
+    background: var(--lane-green);
+}

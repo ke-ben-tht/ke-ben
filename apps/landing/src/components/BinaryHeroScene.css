@@ -1,0 +1,271 @@
+.hero-scene-track {
+    position: relative;
+    min-height: 126svh;
+    z-index: 1;
+}
+
+.hero-scene-stage {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    height: 100svh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 88px clamp(20px, 4vw, 48px) 84px;
+    overflow: hidden;
+}
+
+.hero-binary-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    contain: strict;
+    pointer-events: none;
+    transform-origin: center center;
+}
+
+.hero-binary-backdrop:has(> .gradient-ascii-container[data-fallback='true']) {
+    background-image: var(--backdrop-aurora), var(--backdrop-base);
+}
+
+.hero-backdrop-vignette {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+        radial-gradient(
+            ellipse 540px 420px at 50% 45%,
+            rgba(249, 247, 245, 0.74) 0%,
+            rgba(249, 247, 245, 0.34) 54%,
+            rgba(249, 247, 245, 0) 100%
+        ),
+        linear-gradient(
+            180deg,
+            rgba(249, 247, 245, 0.24) 0%,
+            rgba(249, 247, 245, 0) 24%,
+            rgba(249, 247, 245, 0) 76%,
+            var(--bg-canvas) 100%
+        );
+}
+
+:root[data-theme='dark'] .hero-backdrop-vignette {
+    background:
+        radial-gradient(
+            ellipse 560px 420px at 50% 45%,
+            rgba(12, 16, 28, 0.72) 0%,
+            rgba(12, 16, 28, 0.34) 54%,
+            rgba(12, 16, 28, 0) 100%
+        ),
+        linear-gradient(
+            180deg,
+            rgba(18, 19, 24, 0.24) 0%,
+            rgba(18, 19, 24, 0) 24%,
+            rgba(18, 19, 24, 0) 76%,
+            var(--bg-canvas) 100%
+        );
+}
+
+.hero-content {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    max-width: 780px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    transform-origin: center center;
+}
+
+.app-shell[data-intro-phase='playing'] .topbar {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.app-shell[data-intro-phase='revealing'] .topbar {
+    opacity: 1;
+    transition: opacity 440ms cubic-bezier(0.22, 1, 0.36, 1) 40ms;
+}
+
+.app-shell[data-intro-phase='playing'] .hero-binary-backdrop {
+    opacity: 0;
+}
+
+.app-shell[data-intro-phase='revealing'] .hero-binary-backdrop {
+    opacity: 1;
+    transition: opacity 540ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-shell[data-intro-phase='playing'] [data-hero-reveal] {
+    opacity: 0;
+    transform: translateY(18px);
+}
+
+.app-shell[data-intro-phase='revealing'] .hero-title {
+    opacity: 1;
+    transform: none;
+    transition:
+        opacity 420ms cubic-bezier(0.22, 1, 0.36, 1) 40ms,
+        transform 460ms cubic-bezier(0.22, 1, 0.36, 1) 40ms;
+}
+
+.app-shell[data-intro-phase='revealing'] .hero-subtitle {
+    opacity: 1;
+    transform: none;
+    transition:
+        opacity 420ms cubic-bezier(0.22, 1, 0.36, 1) 105ms,
+        transform 460ms cubic-bezier(0.22, 1, 0.36, 1) 105ms;
+}
+
+.app-shell[data-intro-phase='playing'] .hero-scroll-cue {
+    opacity: 0;
+    transform: translateX(-50%) translateY(14px);
+    pointer-events: none;
+}
+
+.app-shell[data-intro-phase='revealing'] .hero-scroll-cue {
+    opacity: 1;
+    transform: translateX(-50%);
+    transition:
+        opacity 420ms cubic-bezier(0.22, 1, 0.36, 1) 170ms,
+        transform 460ms cubic-bezier(0.22, 1, 0.36, 1) 170ms;
+}
+
+.app-shell[data-intro-phase='playing'] .landing-flow {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.app-shell[data-intro-phase='revealing'] .landing-flow {
+    opacity: 1;
+    transition: opacity 460ms cubic-bezier(0.22, 1, 0.36, 1) 100ms;
+}
+
+.hero-shield-trigger {
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    margin-bottom: var(--space-6);
+    border: 0;
+    border-radius: 26px;
+    background: transparent;
+    color: var(--shield-mark);
+    transition: transform 140ms ease-out;
+}
+
+.hero-shield-trigger:active {
+    transform: scale(0.95);
+}
+
+.hero-shield-art {
+    color: var(--shield-mark);
+}
+
+.hero-title {
+    margin: 0 0 var(--space-4);
+    font-family: var(--font-display);
+    font-size: clamp(2.4rem, 6vw, 4.6rem);
+    font-weight: 700;
+    line-height: 1.05;
+    letter-spacing: -0.032em;
+    text-wrap: balance;
+    color: var(--ink-primary);
+    text-shadow: 0 2px 24px rgba(249, 247, 245, 0.8);
+}
+
+:root[data-theme='dark'] .hero-title {
+    text-shadow: 0 2px 24px rgba(8, 12, 24, 0.76);
+}
+
+.hero-subtitle {
+    margin: 0;
+    max-width: 560px;
+    font-size: clamp(0.975rem, 1.35vw, 1.125rem);
+    font-weight: 400;
+    line-height: 1.55;
+    text-wrap: pretty;
+    color: var(--ink-secondary);
+    text-shadow: 0 1px 16px rgba(249, 247, 245, 0.78);
+}
+
+:root[data-theme='dark'] .hero-subtitle {
+    text-shadow: 0 1px 16px rgba(8, 12, 24, 0.74);
+}
+
+.hero-scroll-cue {
+    position: absolute;
+    bottom: clamp(20px, 4vh, 36px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    transition:
+        color 160ms ease,
+        transform 100ms ease-out;
+}
+
+.hero-scroll-cue:active {
+    transform: translateX(-50%) scale(0.96);
+}
+
+@media (hover: hover) {
+    .hero-scroll-cue:hover {
+        color: var(--ink-primary);
+    }
+}
+
+.hero-scroll-icon {
+    display: inline-grid;
+    place-items: center;
+    animation: hero-cue-bob 2s ease-in-out infinite;
+}
+
+.hero-scroll-icon--paused {
+    animation: none;
+}
+
+@keyframes hero-cue-bob {
+    0%,
+    100% {
+        transform: translateY(0);
+    }
+    50% {
+        transform: translateY(3px);
+    }
+}
+
+@media (max-width: 640px) {
+    .hero-scene-track {
+        min-height: 112svh;
+    }
+
+    .hero-shield-art {
+        transform: scale(0.88);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hero-scene-track {
+        min-height: 100svh;
+    }
+
+    .hero-scene-stage {
+        position: relative;
+    }
+
+    .hero-scroll-icon {
+        animation: none;
+    }
+}

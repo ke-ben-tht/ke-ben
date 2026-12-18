@@ -1,0 +1,76 @@
+.st-settings {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+}
+
+.st-settings-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+}
+
+.st-settings-heading {
+    margin: 0;
+    color: var(--ink-primary);
+    font-family: var(--font-display);
+    font-size: var(--text-base);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+}
+
+.st-settings-rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+}
+
+.st-settings-row {
+    padding: var(--space-1) 0;
+}
+
+.st-settings-facts {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin: 0;
+}
+
+.st-settings-facts > div {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    min-width: 0;
+    min-height: 36px;
+}
+
+.st-settings-facts dt {
+    flex-shrink: 0;
+    color: var(--ink-muted);
+    font-size: var(--text-sm);
+}
+
+.st-settings-facts dd {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+    margin: 0;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    text-align: right;
+}
+
+.st-settings-inline-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+.st-check-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}

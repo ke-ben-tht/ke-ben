@@ -1,0 +1,161 @@
+.arc-confirm-morph {
+    display: inline-flex;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.arc-confirm-morph--full {
+    display: flex;
+    width: 100%;
+}
+
+.arc-confirm-morph-surface {
+    position: relative;
+    display: flex;
+    width: 100%;
+    min-height: 44px;
+    align-items: center;
+    overflow: hidden;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-pill);
+    background: var(--bg-elevated);
+    transition:
+        background-color var(--duration-fast) var(--ease-out-gentle),
+        border-color var(--duration-fast) var(--ease-out-gentle);
+}
+
+.arc-confirm-morph.is-confirming .arc-confirm-morph-surface {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+}
+
+.arc-confirm-morph-trigger {
+    display: inline-flex;
+    width: 100%;
+    min-height: 42px;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    padding: 0 var(--space-4);
+    border: 0;
+    border-radius: inherit;
+    background: transparent;
+    color: var(--status-danger-ink);
+    font: inherit;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color var(--duration-fast) var(--ease-out-gentle), transform 100ms ease-out;
+}
+
+@media (hover: hover) {
+    .arc-confirm-morph-trigger:hover:not(:disabled) {
+        background: var(--status-danger-bg);
+    }
+}
+
+.arc-confirm-morph-trigger:active:not(:disabled) {
+    transform: scale(0.985);
+}
+
+.arc-confirm-morph-trigger:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.arc-confirm-morph-bar {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2) var(--space-3);
+    padding: 5px 5px 5px var(--space-4);
+}
+
+.arc-confirm-morph-prompt {
+    color: var(--status-danger-ink);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: 1.35;
+}
+
+.arc-confirm-morph-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+}
+
+.arc-confirm-morph-cancel,
+.arc-confirm-morph-danger {
+    display: inline-flex;
+    min-height: 34px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0 var(--space-3);
+    border: 0;
+    border-radius: var(--radius-pill);
+    font: inherit;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color var(--duration-fast) var(--ease-out-gentle), transform 100ms ease-out;
+}
+
+.arc-confirm-morph-cancel {
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+}
+
+.arc-confirm-morph-danger {
+    background: var(--status-danger-solid);
+    color: var(--ink-on-accent);
+}
+
+@media (hover: hover) {
+    .arc-confirm-morph-cancel:hover:not(:disabled) {
+        background: var(--bg-elevated);
+    }
+
+    .arc-confirm-morph-danger:hover:not(:disabled) {
+        filter: brightness(0.92);
+    }
+}
+
+.arc-confirm-morph-cancel:active:not(:disabled),
+.arc-confirm-morph-danger:active:not(:disabled) {
+    transform: scale(0.97);
+}
+
+.arc-confirm-morph-cancel:disabled,
+.arc-confirm-morph-danger:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+@media (max-width: 960px) {
+    .arc-confirm-morph-cancel,
+    .arc-confirm-morph-danger {
+        min-height: 40px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .arc-confirm-morph-surface,
+    .arc-confirm-morph-trigger,
+    .arc-confirm-morph-cancel,
+    .arc-confirm-morph-danger {
+        transition: none;
+    }
+
+    .arc-confirm-morph-trigger:active:not(:disabled),
+    .arc-confirm-morph-cancel:active:not(:disabled),
+    .arc-confirm-morph-danger:active:not(:disabled) {
+        transform: none;
+    }
+}

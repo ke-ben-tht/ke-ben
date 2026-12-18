@@ -1,0 +1,233 @@
+@media print {
+    :root,
+    :root[data-theme='dark'] {
+        color-scheme: light;
+        --bg-canvas: #ffffff;
+        --bg-surface: #ffffff;
+        --bg-elevated: #f5f5f5;
+        --bg-subtle: #eeeeee;
+        --surface-hover: transparent;
+        --ink-primary: #000000;
+        --ink-secondary: #222222;
+        --ink-muted: #444444;
+        --ink-placeholder: #555555;
+        --ink-on-accent: #ffffff;
+        --shield-mark: #0f4cd6;
+        --login-link-ink: #0a3ca8;
+        --accent: #0f6bf5;
+        --accent-hover: #0b57cc;
+        --accent-soft: #eef4ff;
+        --accent-border: #b8d3fc;
+        --accent-ink: #0b48bd;
+        --border-hairline: #d4d4d4;
+        --border-strong: #999999;
+        --lane-red: #c62828;
+        --lane-red-bg: #fdecec;
+        --lane-red-ink: #8e1515;
+        --lane-red-border: #e5a3a3;
+        --lane-orange: #d45b00;
+        --lane-orange-bg: #fff3e6;
+        --lane-orange-ink: #8a3800;
+        --lane-orange-border: #e8be94;
+        --lane-yellow: #9e6b00;
+        --lane-yellow-bg: #fdf6e3;
+        --lane-yellow-ink: #664400;
+        --lane-yellow-border: #dec47a;
+        --lane-green: #187a46;
+        --lane-green-bg: #eaf7ef;
+        --lane-green-ink: #0f522e;
+        --lane-green-border: #9fd4b5;
+        --status-ok-bg: #eaf7ef;
+        --status-ok-ink: #0f522e;
+        --status-ok-border: #9fd4b5;
+        --status-warn-bg: #fdf6e3;
+        --status-warn-ink: #664400;
+        --status-warn-border: #dec47a;
+        --status-danger-bg: #fdecec;
+        --status-danger-ink: #8e1515;
+        --status-danger-border: #e5a3a3;
+    }
+
+    html {
+        background: #ffffff !important;
+        color: #000000 !important;
+    }
+
+    :root[data-theme='dark'] .st-app {
+        --st-prominent-fill: var(--accent) !important;
+        --st-prominent-fill-hover: var(--accent-hover) !important;
+        --st-prominent-red: #cf2630 !important;
+        --st-prominent-red-hover: #b51d27 !important;
+        --st-urgent-surface: var(--lane-red-bg) !important;
+        background: #ffffff !important;
+        color: #000000 !important;
+    }
+
+    :root[data-theme='dark'] [class*='st-tone-'] {
+        --tone-on: #ffffff !important;
+    }
+
+    :root[data-theme='dark'] .login-input {
+        background-color: #ffffff !important;
+        color: #000000 !important;
+    }
+
+    body::before,
+    body::after,
+    .intro-backdrop,
+    .topbar,
+    .sidebar,
+    .sidebar-backdrop,
+    .btn,
+    .skip-link,
+    .live-red-banner,
+    .live-alert-banner,
+    .analytics-controls,
+    .privacy-gate-actions,
+    .analytics-school-select,
+    .triage-toolbar,
+    .case-detail-topbar,
+    .case-detail-jumpbar,
+    .chat-composer,
+    .chat-jump-btn,
+    .case-queue-rail,
+    .admin-directory-toolbar,
+    .admin-row-actions,
+    .triage-form-actions,
+    .mood-daily-toggle,
+    .arc-copy-btn,
+    .st-sidebar,
+    .st-topbar,
+    .st-tabbar,
+    .st-mobile-friend-bar,
+    .st-btn,
+    .st-icon-btn,
+    .st-case-nav,
+    .st-case-mobile-tabs,
+    .st-case-composer,
+    .st-friends-list-pane,
+    .st-friends-composer,
+    .st-ai-composer,
+    .st-friends-jump,
+    .st-friends-react-trigger {
+        display: none !important;
+    }
+
+    .st-case--mobile-chat .st-case-details-rail,
+    .st-case--mobile-info .st-case-chat,
+    .st-friends-chat-pane {
+        display: flex !important;
+    }
+
+    body,
+    .workbench,
+    .login-page,
+    .main-workspace,
+    .st-shell,
+    .st-main {
+        background: #ffffff !important;
+        background-image: none !important;
+        color: #000000 !important;
+        padding: 0 !important;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+    }
+
+    .workbench-body,
+    .workbench-split,
+    .case-detail-grid,
+    .st-case-split,
+    .st-friends-workspace {
+        display: block !important;
+    }
+
+    .main-workspace--workbench,
+    .workspace-page-stage--workbench,
+    .case-workbench-root,
+    .workbench-split,
+    .case-detail-grid,
+    .case-detail-panel,
+    .case-detail-transition,
+    .case-detail-sections,
+    .case-detail-column,
+    .case-detail-primary-col,
+    .case-detail-chat-col,
+    .chat-panel,
+    .chat-timeline,
+    .case-rail-list,
+    .admin-school-checkboxes,
+    .st-shell--fullbleed,
+    .st-shell--fullbleed .st-column,
+    .st-main--fullbleed,
+    .st-main--fullbleed > [data-page-enter],
+    .st-case,
+    .st-case-split,
+    .st-case-details-rail,
+    .st-case-chat,
+    .st-case-timeline,
+    .st-friends,
+    .st-friends-workspace,
+    .st-friends-chat-pane,
+    .st-friends-stage,
+    .st-friends-transcript-wrap,
+    .st-friends-timeline,
+    .st-ai--embedded,
+    .st-ai--embedded .st-ai-stage,
+    .st-ai--embedded .st-ai-transcript {
+        position: static !important;
+        max-height: none !important;
+        height: auto !important;
+        overflow: visible !important;
+        border-left: 0 !important;
+        border-right: 0 !important;
+        padding-left: 0 !important;
+        padding-right: 0 !important;
+    }
+
+    .print-only-header {
+        display: block !important;
+        margin-bottom: 16px;
+        padding-bottom: 10px;
+        border-bottom: 1px solid #999999;
+        font-size: 12px;
+        color: #222222;
+    }
+
+    .print-only-header strong {
+        display: block;
+        font-size: 16px;
+        color: #000000;
+        margin-bottom: 2px;
+    }
+
+    .panel {
+        box-shadow: none !important;
+        border: 1px solid #cccccc !important;
+    }
+
+    .mood-daily-bar-fill,
+    .heatmap-bar-fill,
+    .restorative-progress-fill,
+    .lane-badge,
+    .sla-pill,
+    .status-pill,
+    .alert,
+    .mood-trend-svg {
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+    }
+
+    .analytics-stat,
+    .heatmap-dimension,
+    .mood-trend-svg,
+    .mood-daily-list > li,
+    .privacy-gate,
+    .evidence-row,
+    .chat-bubble,
+    .restorative-step,
+    .admin-school-card,
+    .admin-user-row {
+        break-inside: avoid;
+        page-break-inside: avoid;
+    }
+}

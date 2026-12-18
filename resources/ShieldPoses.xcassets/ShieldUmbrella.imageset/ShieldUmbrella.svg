@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120" fill="none" stroke="#000" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(68 34) rotate(-18)" stroke-width="3.5">
+        <path d="M-44 0 C-41 -32 41 -32 44 0 Q33 -7.5 22 0 Q11 -7.5 0 0 Q-11 -7.5 -22 0 Q-33 -7.5 -44 0 Z M0 -24 V-29 M-22 0 Q-20 -17.5 0 -24 Q20 -17.5 22 0"/>
+        <path d="M0 0 V56 C0 66 10 66 10 55"/>
+    </g>
+    <g transform="translate(7 42) scale(.67)">
+        <g transform="translate(60 14) scale(.115) translate(-512 -188)" stroke-width="39">
+            <path d="M512 188 Q581 293 650 286 Q730 293 799 234 C799 339 793 417 776 496 C742 653 615 771 512 850 C409 771 282 653 248 496 C231 417 225 339 225 234 Q294 293 374 286 Q443 293 512 188 Z"/>
+            <rect x="369" y="398" width="86" height="136" rx="43"/>
+            <path d="M567 431 L608 398 L608 534"/>
+            <path d="M394 609 Q512 727 630 609"/>
+        </g>
+        <path d="M49 81 L44 102 H36 M71 81 L76 102 H84"/>
+    </g>
+    <path d="M26.6 75.2 Q16 77.5 19 89 M67.8 75.2 Q75.2 83.3 82.6 78.8" stroke-width="3.5"/>
+    <circle cx="19" cy="89" r="3" fill="#000" stroke="none"/>
+    <circle cx="82.6" cy="78.8" r="3.6" fill="#000" stroke="none"/>
+</svg>

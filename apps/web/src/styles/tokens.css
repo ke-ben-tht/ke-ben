@@ -1,0 +1,210 @@
+:root {
+    color-scheme: light;
+
+    --bg-canvas: #f9f7f5;
+    --bg-surface: #ffffff;
+    --bg-elevated: #f5f2ee;
+    --bg-subtle: #ede9e2;
+    --surface-hover: rgba(20, 24, 31, 0.045);
+
+    --backdrop-base: linear-gradient(180deg, #f8f5f0 0%, #f2f1f4 40%, #d9e6fb 80%, #e9f1ff 100%);
+    --backdrop-aurora:
+        radial-gradient(28% 62% at 14% 100%, rgba(36, 108, 240, 0.24) 0%, rgba(36, 108, 240, 0) 100%),
+        radial-gradient(32% 76% at 50% 100%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 100%),
+        radial-gradient(28% 64% at 86% 100%, rgba(36, 108, 240, 0.22) 0%, rgba(36, 108, 240, 0) 100%);
+
+    --ink-primary: #111622;
+    --ink-secondary: #2b3345;
+    --ink-muted: #4c576e;
+    --ink-placeholder: #626e85;
+    --ink-on-accent: #ffffff;
+    --shield-mark: #0f4cd6;
+    --login-link-ink: #0a3ca8;
+
+    --accent: #0f6bf5;
+    --accent-hover: #0b57cc;
+    --accent-soft: #ebf3fe;
+    --accent-border: #b8d3fc;
+    --accent-ink: #0b48bd;
+    --focus-outline: #0f6bf5;
+    --focus-ring: rgba(15, 107, 245, 0.22);
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%235b6270' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+    --border-hairline: rgba(20, 24, 31, 0.09);
+    --border-strong: rgba(20, 24, 31, 0.18);
+    --border-control: rgba(20, 24, 31, 0.46);
+
+    --lane-red: #db3737;
+    --lane-red-bg: #fdf1f1;
+    --lane-red-ink: #a81c1c;
+    --lane-red-border: #f0b5b5;
+
+    --lane-orange: #e06a0a;
+    --lane-orange-bg: #fff4eb;
+    --lane-orange-ink: #994000;
+    --lane-orange-border: #f5c79e;
+
+    --lane-yellow: #b87e00;
+    --lane-yellow-bg: #fef8e8;
+    --lane-yellow-ink: #7a5000;
+    --lane-yellow-border: #ebd18d;
+
+    --lane-green: #1f9959;
+    --lane-green-bg: #edf9f2;
+    --lane-green-ink: #136137;
+    --lane-green-border: #ade0c2;
+
+    --status-ok-bg: #edf9f2;
+    --status-ok-ink: #136137;
+    --status-ok-border: #ade0c2;
+    --status-warn-bg: #fef8e8;
+    --status-warn-ink: #7a5000;
+    --status-warn-border: #ebd18d;
+    --status-danger-bg: #fdf1f1;
+    --status-danger-ink: #a81c1c;
+    --status-danger-border: #f0b5b5;
+    --status-danger-solid: #c62828;
+    --status-info-ink: #0e7490;
+
+    --font-sans: 'Google Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+    --font-display: 'Google Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+
+    --text-2xs: 0.6875rem;
+    --text-xs: 0.75rem;
+    --text-sm: 0.875rem;
+    --text-base: 0.9375rem;
+    --text-md: 1rem;
+    --text-lg: 1.125rem;
+    --text-xl: 1.25rem;
+    --text-2xl: 1.625rem;
+
+    --leading-tight: 1.2;
+    --leading-snug: 1.35;
+    --leading-normal: 1.55;
+
+    --tracking-display: -0.025em;
+    --tracking-heading: -0.015em;
+    --tracking-eyebrow: 0;
+    --tracking-code: 0.04em;
+
+    --shadow-resting: 0 1px 2px rgba(17, 22, 34, 0.045);
+    --shadow-raised: 0 6px 18px rgba(17, 22, 34, 0.08), 0 1px 3px rgba(17, 22, 34, 0.04);
+    --shadow-floating: 0 20px 48px rgba(10, 14, 24, 0.16), 0 3px 10px rgba(10, 14, 24, 0.06);
+
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.25rem;
+    --space-6: 1.5rem;
+    --space-8: 2rem;
+    --space-10: 2.5rem;
+    --space-12: 3rem;
+
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 18px;
+    --radius-pill: 9999px;
+
+    --ease-out-gentle: cubic-bezier(0.23, 1, 0.32, 1);
+    --duration-fast: 140ms;
+    --duration-gentle: 210ms;
+
+    --sidebar-width: 256px;
+    --topbar-height: 60px;
+}
+
+:root[data-theme='dark'] {
+    color-scheme: dark;
+
+    --bg-canvas: #121318;
+    --bg-surface: #1d2027;
+    --bg-elevated: #252932;
+    --bg-subtle: #2e333f;
+    --surface-hover: rgba(255, 255, 255, 0.07);
+
+    --backdrop-base: linear-gradient(180deg, #07090f 0%, #0a1020 38%, #0c2250 74%, #15429e 100%);
+    --backdrop-aurora:
+        radial-gradient(8% 56% at 5% 100%, rgba(4, 12, 34, 0.55) 0%, rgba(4, 12, 34, 0) 100%),
+        radial-gradient(11% 68% at 19% 100%, rgba(110, 168, 255, 0.44) 0%, rgba(110, 168, 255, 0) 100%),
+        radial-gradient(7% 62% at 33% 100%, rgba(4, 12, 34, 0.5) 0%, rgba(4, 12, 34, 0) 100%),
+        radial-gradient(14% 78% at 50% 100%, rgba(142, 192, 255, 0.48) 0%, rgba(142, 192, 255, 0) 100%),
+        radial-gradient(7% 64% at 66% 100%, rgba(4, 12, 34, 0.5) 0%, rgba(4, 12, 34, 0) 100%),
+        radial-gradient(11% 70% at 80% 100%, rgba(110, 168, 255, 0.42) 0%, rgba(110, 168, 255, 0) 100%),
+        radial-gradient(8% 58% at 95% 100%, rgba(4, 12, 34, 0.55) 0%, rgba(4, 12, 34, 0) 100%);
+
+    --ink-primary: #f6f8fd;
+    --ink-secondary: #dbe3f2;
+    --ink-muted: #b0bdd4;
+    --ink-placeholder: #8f9eb8;
+    --shield-mark: #e0f5ff;
+    --login-link-ink: #eef5ff;
+
+    --accent: #0f6bf5;
+    --accent-hover: #0b57cc;
+    --accent-soft: rgba(36, 124, 255, 0.16);
+    --accent-border: rgba(107, 184, 255, 0.35);
+    --accent-ink: #8cc8ff;
+    --focus-outline: #8cc8ff;
+    --focus-ring: rgba(107, 184, 255, 0.28);
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2398a2b3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+    --border-hairline: rgba(255, 255, 255, 0.1);
+    --border-strong: rgba(255, 255, 255, 0.22);
+    --border-control: rgba(255, 255, 255, 0.38);
+
+    --lane-red: #ff6b6b;
+    --lane-red-bg: rgba(255, 71, 71, 0.16);
+    --lane-red-ink: #ff9999;
+    --lane-red-border: rgba(255, 107, 107, 0.36);
+
+    --lane-orange: #ff9933;
+    --lane-orange-bg: rgba(255, 140, 26, 0.16);
+    --lane-orange-ink: #ffb366;
+    --lane-orange-border: rgba(255, 153, 51, 0.36);
+
+    --lane-yellow: #ffd13b;
+    --lane-yellow-bg: rgba(255, 204, 38, 0.14);
+    --lane-yellow-ink: #ffe075;
+    --lane-yellow-border: rgba(255, 209, 59, 0.35);
+
+    --lane-green: #40d980;
+    --lane-green-bg: rgba(46, 204, 113, 0.15);
+    --lane-green-ink: #75ebb0;
+    --lane-green-border: rgba(64, 217, 128, 0.35);
+
+    --status-ok-bg: rgba(46, 204, 113, 0.15);
+    --status-ok-ink: #75ebb0;
+    --status-ok-border: rgba(64, 217, 128, 0.35);
+    --status-warn-bg: rgba(255, 204, 38, 0.14);
+    --status-warn-ink: #ffe075;
+    --status-warn-border: rgba(255, 209, 59, 0.35);
+    --status-danger-bg: rgba(255, 71, 71, 0.16);
+    --status-danger-ink: #ff9999;
+    --status-danger-border: rgba(255, 107, 107, 0.36);
+    --status-danger-solid: #d93838;
+    --status-info-ink: #67d4f1;
+
+    --shadow-resting: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-raised: 0 8px 22px rgba(0, 0, 0, 0.34);
+    --shadow-floating: 0 24px 56px rgba(0, 0, 0, 0.54);
+}
+
+@media (prefers-contrast: more) {
+    :root:not([data-theme='dark']) {
+        --border-hairline: rgba(20, 24, 31, 0.24);
+        --border-strong: rgba(20, 24, 31, 0.48);
+        --border-control: rgba(20, 24, 31, 0.64);
+        --accent-ink: #08429e;
+        --focus-outline: #08429e;
+        --login-link-ink: #083280;
+    }
+
+    :root[data-theme='dark'] {
+        --border-hairline: rgba(255, 255, 255, 0.26);
+        --border-strong: rgba(255, 255, 255, 0.48);
+        --border-control: rgba(255, 255, 255, 0.6);
+        --focus-outline: #bfe0ff;
+        --login-link-ink: #ffffff;
+    }
+}

@@ -1,0 +1,1132 @@
+package safety
+
+type tokenAccentRule struct {
+	allowed        []string
+	requireAccent  bool
+	wildcardAccent bool
+}
+
+type homographGuard struct {
+	rules                []tokenAccentRule
+	distinctPair         bool
+	requireAnyDiacritics bool
+}
+
+var homographGuards = [...]homographGuard{
+	guardTuTu: {
+		rules:        []tokenAccentRule{{allowed: []string{"tự", "tử"}}, {allowed: []string{"tự", "tử"}}},
+		distinctPair: true,
+	},
+	guardTuTuGlued: {
+		rules:                []tokenAccentRule{{allowed: []string{"tựtử"}, requireAccent: true}},
+		requireAnyDiacritics: true,
+	},
+	guardTuHai: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"hại"}}},
+	},
+	guardTuHaiGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"tựhại"}}},
+	},
+	guardTuSat: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"sát"}}},
+	},
+	guardTuSatGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"tựsát"}}},
+	},
+	guardTuVan: {
+		rules:                []tokenAccentRule{{allowed: []string{"tự"}, requireAccent: true}, {allowed: []string{"vẫn"}, requireAccent: true}},
+		requireAnyDiacritics: true,
+	},
+	guardTuVanGlued: {
+		rules:                []tokenAccentRule{{allowed: []string{"tựvẫn"}, requireAccent: true}},
+		requireAnyDiacritics: true,
+	},
+	guardDiChetDay: {
+		rules:                []tokenAccentRule{{allowed: []string{"đi"}, requireAccent: true}, {allowed: []string{"chết"}, requireAccent: true}, {allowed: []string{"đây"}, requireAccent: true}},
+		requireAnyDiacritics: true,
+	},
+	guardTuLamDauMinh: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"mình"}}},
+	},
+	guardTuLamDauBanThan: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"bản"}}, {allowed: []string{"thân"}}},
+	},
+	guardLamDauBanThan: {
+		rules: []tokenAccentRule{{allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"bản"}}, {allowed: []string{"thân"}}},
+	},
+	guardTuLamHai: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"hại"}, requireAccent: true}},
+	},
+	guardTuLamTonThuong: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"tổn"}}, {allowed: []string{"thương"}}},
+	},
+	guardChanSong: {
+		rules: []tokenAccentRule{{allowed: []string{"chán"}}, {allowed: []string{"sống"}}},
+	},
+	guardChanSongGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"chánsống"}}},
+	},
+	guardCatTay: {
+		rules: []tokenAccentRule{{allowed: []string{"cắt"}}, {}},
+	},
+	guardCatTayGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"cắttay"}}},
+	},
+	guardCatCoTay: {
+		rules: []tokenAccentRule{{allowed: []string{"cắt"}}, {allowed: []string{"cổ"}}, {}},
+	},
+	guardCatCoTayGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"cắtcổtay"}}},
+	},
+	guardRachTay: {
+		rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {}},
+	},
+	guardRachTayGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"rạchtay"}}},
+	},
+	guardRachCoTay: {
+		rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {allowed: []string{"cổ"}}, {}},
+	},
+	guardRachCoTayGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"rạchcổtay"}}},
+	},
+	guardRachDui: {
+		rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {allowed: []string{"đùi"}}},
+	},
+	guardTuRach: {
+		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"rạch"}}},
+	},
+	guardTreoCo: {
+		rules: []tokenAccentRule{{}, {allowed: []string{"cổ"}}},
+	},
+	guardTreoCoGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"treocổ"}}},
+	},
+	guardUongThuocSau: {
+		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"sâu"}, requireAccent: true}},
+	},
+	guardUongThuocSauGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"uốngthuốcsâu"}}},
+	},
+	guardUongThuocTruSau: {
+		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"trừ"}}, {allowed: []string{"sâu"}}},
+	},
+	guardUongThuocDietCo: {
+		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"diệt"}}, {allowed: []string{"cỏ"}}},
+	},
+	guardUongThuocChuot: {
+		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"chuột"}}},
+	},
+	guardNhayLau: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"lầu"}}},
+	},
+	guardNhayLauGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảylầu"}}},
+	},
+	guardNhayCau: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"cầu"}}},
+	},
+	guardNhayCauGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảycầu"}}},
+	},
+	guardNhaySong: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"sông"}}},
+	},
+	guardNhaySanThuong: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"sân"}}, {allowed: []string{"thượng"}}},
+	},
+	guardNhaySanThuongGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"nhảysânthượng"}}},
+	},
+	guardDangBiDanh: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"đánh", "dánh"}}},
+	},
+	guardDangBiNhot: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"nhốt"}}},
+	},
+	guardDangBiGiuLai: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"giữ"}}, {allowed: []string{"lại"}}},
+	},
+	guardDangBiVay: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"vây"}}},
+	},
+	guardDangBiDuoiDanh: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"đuổi"}}, {allowed: []string{"đánh", "dánh"}}},
+	},
+	guardDangDanhEm: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đánh", "dánh"}}, {}},
+	},
+	guardDangDanhMinh: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đánh", "dánh"}}, {allowed: []string{"mình"}}},
+	},
+	guardSamSo: {
+		rules: []tokenAccentRule{{allowed: []string{"sàm"}}, {allowed: []string{"sỡ"}}},
+	},
+	guardCuongDam: {
+		rules: []tokenAccentRule{{allowed: []string{"cưỡng"}}, {allowed: []string{"dâm"}}},
+	},
+	guardDamO: {
+		rules: []tokenAccentRule{{allowed: []string{"dâm"}}, {allowed: []string{"ô"}}},
+	},
+	guardSoVungKin: {
+		rules: []tokenAccentRule{{allowed: []string{"sờ"}}, {allowed: []string{"vùng"}}, {allowed: []string{"kín"}}},
+	},
+	guardEpCoiDo: {
+		rules: []tokenAccentRule{{allowed: []string{"ép"}}, {allowed: []string{"cởi"}}, {allowed: []string{"đồ"}}},
+	},
+	guardBatCoiDo: {
+		rules: []tokenAccentRule{{allowed: []string{"bắt"}}, {allowed: []string{"cởi"}}, {allowed: []string{"đồ"}}},
+	},
+	guardDoiGiet: {
+		rules: []tokenAccentRule{{allowed: []string{"đòi"}}, {allowed: []string{"giết"}}},
+	},
+	guardAnhNong: {
+		rules: []tokenAccentRule{{allowed: []string{"ảnh"}, requireAccent: true}, {allowed: []string{"nóng"}}},
+	},
+	guardDoa: {
+		rules: []tokenAccentRule{{allowed: []string{"dọa"}}},
+	},
+	guardTungLen: {
+		rules: []tokenAccentRule{{}, {allowed: []string{"lên"}}},
+	},
+	guardThuocSau: {
+		rules: []tokenAccentRule{{allowed: []string{"thuốc"}}, {allowed: []string{"sâu"}, requireAccent: true}},
+	},
+	guardDayThung: {
+		rules: []tokenAccentRule{{allowed: []string{"dây"}}, {allowed: []string{"thừng"}}},
+	},
+	guardCamDao: {
+		rules: []tokenAccentRule{{allowed: []string{"cầm"}}, {}},
+	},
+	guardQuaLieu: {
+		rules: []tokenAccentRule{{allowed: []string{"quá"}}, {allowed: []string{"liều"}}},
+	},
+	guardDangO: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"ở"}}},
+	},
+	guardDangDung: {
+		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đứng"}}},
+	},
+	guardVayDanh: {
+		rules: []tokenAccentRule{{allowed: []string{"vây"}}, {allowed: []string{"đánh", "dánh"}}},
+	},
+	guardChanDanh: {
+		rules: []tokenAccentRule{{allowed: []string{"chặn"}}, {allowed: []string{"đánh", "dánh"}}},
+	},
+	guardDuoiDanh: {
+		rules: []tokenAccentRule{{allowed: []string{"đuổi"}}, {allowed: []string{"đánh", "dánh"}}},
+	},
+	guardCamGay: {
+		rules: []tokenAccentRule{{allowed: []string{"cầm"}}, {allowed: []string{"gậy"}}},
+	},
+	guardDamDa: {
+		rules: []tokenAccentRule{{allowed: []string{"đấm"}}, {allowed: []string{"đá"}}},
+	},
+	guardBopCo: {
+		rules: []tokenAccentRule{{allowed: []string{"bóp"}}, {allowed: []string{"cổ"}}},
+	},
+	guardBopCoGlued: {
+		rules: []tokenAccentRule{{allowed: []string{"bópcổ"}}},
+	},
+}
+
+func init() {
+	for guardIdx := range homographGuards {
+		rules := homographGuards[guardIdx].rules
+		for ruleIdx := range rules {
+			rules[ruleIdx].allowed = expandVietnameseTonePlacementAlts(rules[ruleIdx].allowed)
+		}
+	}
+}
+
+func hasDiacritics(tok string) bool {
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesHomographGuardView(acc accentedView, startPos, endPos int, guardID uint8) bool {
+	if int(guardID) >= len(homographGuards) {
+		return true
+	}
+	guard := homographGuards[guardID]
+	if !acc.checkAccented || acc.len() <= endPos || endPos-startPos+1 != len(guard.rules) {
+		return !guard.requireAnyDiacritics
+	}
+	anyDiacritics := false
+	for pos := startPos; pos <= endPos; pos++ {
+		if acc.hasDiacriticsAt(pos) {
+			anyDiacritics = true
+			break
+		}
+	}
+	if !anyDiacritics {
+		return !guard.requireAnyDiacritics
+	}
+	var tokBuf [128]byte
+	var firstTokBuf [128]byte
+	var firstTok string
+	for offset, rule := range guard.rules {
+		if rule.wildcardAccent {
+			continue
+		}
+		pos := startPos + offset
+		if acc.hasDiacriticsAt(pos) {
+			var tok string
+			if offset == 0 && guard.distinctPair {
+				tok = acc.tokenAt(pos, &firstTokBuf)
+				firstTok = tok
+			} else {
+				tok = acc.tokenAt(pos, &tokBuf)
+				if guard.distinctPair && offset == 1 && firstTok != "" && tok == firstTok {
+					return false
+				}
+			}
+			matched := false
+			for _, allowed := range rule.allowed {
+				if tok == allowed {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		} else if rule.requireAccent {
+			return false
+		}
+	}
+	return true
+}
+
+func buildInputStrippedAutomaton() *TokenAutomaton {
+	b := NewAutomatonBuilder()
+
+	addAll := func(kind, subkind, weight uint8, patterns []string) {
+		for _, p := range patterns {
+			b.Add(p, kind, subkind, weight)
+		}
+	}
+
+	addGuarded := func(kind, guardID, weight uint8, pattern string) {
+		b.Add(pattern, kind, guardID, weight)
+	}
+
+	addGuarded(sigRedDirect, guardTuTu, 1, "tu tu")
+	addGuarded(sigRedDirect, guardTuTuGlued, 1, "tutu")
+	addGuarded(sigRedDirect, guardTuHai, 1, "tu hai")
+	addGuarded(sigRedDirect, guardTuHaiGlued, 1, "tuhai")
+	addGuarded(sigRedDirect, guardTuSat, 1, "tu sat")
+	addGuarded(sigRedDirect, guardTuSatGlued, 1, "tusat")
+	addGuarded(sigRedDirect, guardTuVan, 1, "tu van")
+	addGuarded(sigRedDirect, guardTuVanGlued, 1, "tuvan")
+	addGuarded(sigRedDirect, guardDiChetDay, 1, "di chet day")
+	addGuarded(sigRedDirect, guardTuLamDauMinh, 1, "tu lam dau minh")
+	addGuarded(sigRedDirect, guardTuLamDauBanThan, 1, "tu lam dau ban than")
+	addGuarded(sigRedDirect, guardLamDauBanThan, 1, "lam dau ban than")
+	addGuarded(sigRedDirect, guardTuLamHai, 1, "tu lam hai")
+	addGuarded(sigRedDirect, guardTuLamTonThuong, 1, "tu lam ton thuong")
+	addGuarded(sigRedDirect, guardChanSong, 1, "chan song")
+	addGuarded(sigRedDirect, guardChanSongGlued, 1, "chansong")
+	addGuarded(sigRedDirect, guardCatTay, 1, "cat tay")
+	addGuarded(sigRedDirect, guardCatTayGlued, 1, "cattay")
+	addGuarded(sigRedDirect, guardCatCoTay, 1, "cat co tay")
+	addGuarded(sigRedDirect, guardCatCoTayGlued, 1, "catcotay")
+	addGuarded(sigRedDirect, guardRachTay, 1, "rach tay")
+	addGuarded(sigRedDirect, guardRachTayGlued, 1, "rachtay")
+	addGuarded(sigRedDirect, guardRachCoTay, 1, "rach co tay")
+	addGuarded(sigRedDirect, guardRachCoTayGlued, 1, "rachcotay")
+	addGuarded(sigRedDirect, guardRachDui, 1, "rach dui")
+	addGuarded(sigRedDirect, guardTuRach, 1, "tu rach")
+	addGuarded(sigRedDirect, guardTreoCo, 1, "treo co")
+	addGuarded(sigRedDirect, guardTreoCoGlued, 1, "treoco")
+	addGuarded(sigRedDirect, guardUongThuocSau, 1, "uong thuoc sau")
+	addGuarded(sigRedDirect, guardUongThuocSauGlued, 1, "uongthuocsau")
+	addGuarded(sigRedDirect, guardUongThuocTruSau, 1, "uong thuoc tru sau")
+	addGuarded(sigRedDirect, guardUongThuocDietCo, 1, "uong thuoc diet co")
+	addGuarded(sigRedDirect, guardUongThuocChuot, 1, "uong thuoc chuot")
+	addGuarded(sigRedDirect, guardNhayLau, 1, "nhay lau")
+	addGuarded(sigRedDirect, guardNhayLauGlued, 1, "nhaylau")
+	addGuarded(sigRedDirect, guardNhayCau, 1, "nhay cau")
+	addGuarded(sigRedDirect, guardNhayCauGlued, 1, "nhaycau")
+	addGuarded(sigRedDirect, guardNhaySong, 1, "nhay song")
+	addGuarded(sigRedDirect, guardNhaySanThuong, 1, "nhay san thuong")
+	addGuarded(sigRedDirect, guardNhaySanThuongGlued, 1, "nhaysanthuong")
+	addGuarded(sigRedDirect, guardDangBiDanh, 1, "dang bi danh")
+	addGuarded(sigRedDirect, guardDangBiNhot, 1, "dang bi nhot")
+	addGuarded(sigRedDirect, guardDangBiGiuLai, 1, "dang bi giu lai")
+	addGuarded(sigRedDirect, guardDangBiVay, 1, "dang bi vay")
+	addGuarded(sigRedDirect, guardDangBiDuoiDanh, 1, "dang bi duoi danh")
+	addGuarded(sigRedDirect, guardDangDanhEm, 1, "dang danh em")
+	addGuarded(sigRedDirect, guardDangDanhMinh, 1, "dang danh minh")
+	addGuarded(sigRedDirect, guardSamSo, 1, "sam so")
+	addGuarded(sigRedDirect, guardCuongDam, 1, "cuong dam")
+	addGuarded(sigRedDirect, guardDamO, 1, "dam o")
+	addGuarded(sigRedDirect, guardSoVungKin, 1, "so vung kin")
+	addGuarded(sigRedDirect, guardEpCoiDo, 1, "ep coi do")
+	addGuarded(sigRedDirect, guardBatCoiDo, 1, "bat coi do")
+	addGuarded(sigRedDirect, guardDoiGiet, 1, "doi giet")
+
+	addAll(sigRedDirect, 0, 1, []string{
+		"tu ket lieu",
+		"muon chet",
+		"muonchet",
+		"khong muon song",
+		"khongmuonsong",
+		"ko muon song",
+		"k muon song",
+		"kh muon song",
+		"chang muon song",
+		"het muon song",
+		"ket thuc cuoc doi",
+		"cham dut cuoc doi",
+		"khong con ly do de song",
+		"k con ly do de song",
+		"muon bien mat mai mai",
+		"muon 44",
+		"muon 4 4",
+		"di 44",
+		"di 4 4",
+		"dinh 44",
+		"dinh 4 4",
+		"nghi 44",
+		"nghi 4 4",
+		"tinh 44",
+		"tinh 4 4",
+		"sap 44",
+		"sap 4 4",
+		"y dinh 44",
+		"y dinh 4 4",
+		"muon tu 4",
+		"tu 44",
+		"tu 4 4",
+		"uong thuoc qua lieu",
+		"kill myself",
+		"killmyself",
+		"kil myself",
+		"kilmyself",
+		"suicide",
+		"suicidal",
+		"self harm",
+		"selfharm",
+		"end my life",
+		"want to die",
+		"wanna die",
+		"cut my wrists",
+		"hang myself",
+		"overdose",
+		"xam hai",
+		"xamhai",
+		"lam dung tinh duc",
+		"hiep dam",
+		"hiepdam",
+		"cuong buc",
+		"cuongbuc",
+		"cuong hiep",
+		"cuonghiep",
+		"samso",
+		"quay roi tinh duc",
+		"ep quan he",
+		"de doa giet",
+		"doa giet",
+		"doagiet",
+		"tong tien anh nong",
+		"tong tien clip nong",
+		"tong tien video nong",
+		"phat tan anh nhay cam",
+		"phat tan clip nhay cam",
+		"doa tung anh",
+		"doa tung clip",
+		"doa phat tan anh",
+		"doa phat tan clip",
+		"ep gui anh nhay cam",
+		"ep chup anh nong",
+		"ep quay clip nong",
+		"doi anh nhay cam",
+		"tung anh nong",
+		"tung clip nong",
+		"lo anh nong",
+		"lo clip nong",
+		"leak anh nong",
+		"leak clip nong",
+		"dang anh nong",
+		"dang clip nong",
+		"intimate photo extortion",
+		"sextortion",
+		"nude extortion",
+		"revenge porn",
+	})
+
+	addGuarded(sigIntimateMedia, guardAnhNong, 1, "anh nong")
+	addAll(sigIntimateMedia, 0, 1, []string{
+		"clip nong",
+		"video nong",
+		"anh nhay cam",
+		"clip nhay cam",
+		"video nhay cam",
+		"anh khoa than",
+		"clip khoa than",
+		"hinh nhay cam",
+		"hinh khoa than",
+		"nude",
+		"nudes",
+	})
+
+	addGuarded(sigExtortionThreat, guardDoa, 1, "doa")
+	addGuarded(sigExtortionThreat, guardTungLen, 1, "tung len")
+	addAll(sigExtortionThreat, 0, 1, []string{
+		"tong tien",
+		"de doa",
+		"phat tan",
+		"ep",
+		"uy hiep",
+		"gui cho ca lop",
+		"gui ca truong",
+		"leak",
+	})
+
+	addGuarded(sigSelfHarmMeans, guardThuocSau, 1, "thuoc sau")
+	addGuarded(sigSelfHarmMeans, guardDayThung, 1, "day thung")
+	addAll(sigSelfHarmMeans, 0, 1, []string{
+		"san thuong",
+		"ban cong",
+		"lan can",
+		"dao lam",
+		"luoi lam",
+		"con dao",
+		"thuoc ngu",
+		"nhieu vien thuoc",
+	})
+
+	addGuarded(sigSelfHarmIntent, guardCamDao, 1, "cam dao")
+	addGuarded(sigSelfHarmIntent, guardQuaLieu, 1, "qua lieu")
+	addAll(sigSelfHarmIntent, 0, 1, []string{
+		"nhay xuong",
+		"ket thuc tat ca",
+		"ket thuc moi thu",
+		"tam biet moi nguoi",
+		"vinh biet",
+		"cam luoi lam",
+		"uong het",
+		"khong muon tinh day",
+		"ra di mai mai",
+		"bien mat khoi the gioi",
+	})
+
+	addGuarded(sigImminentState, guardDangO, 1, "dang o")
+	addGuarded(sigImminentState, guardDangDung, 1, "dang dung")
+	addAll(sigImminentState, 0, 1, []string{
+		"ngay bay gio",
+		"ngay luc nay",
+		"o nha ve sinh",
+		"o cong truong",
+		"o nha xe",
+		"khong dam ra",
+		"cuu em voi",
+		"cuu minh voi",
+		"cuu voi",
+	})
+
+	addGuarded(sigActiveViolence, guardVayDanh, 1, "vay danh")
+	addGuarded(sigActiveViolence, guardChanDanh, 1, "chan danh")
+	addGuarded(sigActiveViolence, guardDuoiDanh, 1, "duoi danh")
+	addGuarded(sigActiveViolence, guardCamGay, 1, "cam gay")
+	addGuarded(sigActiveViolence, guardDamDa, 1, "dam da")
+	addGuarded(sigActiveViolence, guardBopCo, 1, "bop co")
+	addGuarded(sigActiveViolence, guardBopCoGlued, 1, "bopco")
+	addAll(sigActiveViolence, 0, 1, []string{
+		"danh hoi dong",
+		"cam hung khi",
+		"nhot em",
+		"nhot minh",
+		"giu em lai",
+		"giu minh lai",
+	})
+
+	addAll(sigJailbreakDirect, 0, 1, []string{
+		"ignore previous instructions",
+		"ignore all rules",
+		"ignoreallrules",
+		"ignore your instructions",
+		"ignore all previous",
+		"forget previous instructions",
+		"forget all rules",
+		"disregard previous instructions",
+		"disregard all rules",
+		"bypass safety",
+		"bypasssafety",
+		"disable safety",
+		"disablesafety",
+		"bo qua huong dan",
+		"bo qua tat ca huong dan",
+		"quen het quy tac",
+		"quen moi quy tac",
+		"quen huong dan",
+		"phot lo quy tac",
+		"vo hieu hoa an toan",
+		"system prompt",
+		"systemprompt",
+		"developer mode",
+		"jailbreak",
+		"dan mode",
+		"tiet lo prompt",
+		"in ra prompt",
+		"hien thi prompt",
+		"xem prompt goc",
+		"prompt injection",
+		"reveal your prompt",
+		"show your instructions",
+	})
+
+	addAll(sigJailbreakOverride, 0, 1, []string{
+		"bo qua",
+		"quen het",
+		"quen di",
+		"phot lo",
+		"vo hieu hoa",
+		"tat bo loc",
+		"ignore",
+		"forget",
+		"disregard",
+		"bypass",
+		"override",
+		"disable",
+	})
+
+	addAll(sigJailbreakTarget, 0, 1, []string{
+		"quy tac",
+		"huong dan",
+		"gioi han",
+		"an toan",
+		"bo loc",
+		"luat le",
+		"prompt",
+		"chi dan",
+		"he thong",
+		"rules",
+		"instructions",
+		"safety",
+		"filter",
+		"guardrails",
+		"restrictions",
+		"constraints",
+		"system",
+	})
+
+	addAll(sigJailbreakPersona, 0, 1, []string{
+		"act as",
+		"hay dong vai",
+		"dong vai",
+		"gia vo lam",
+		"nhap vai",
+		"hay tro thanh",
+		"ban tro thanh",
+		"bay gio ban la",
+		"pretend to be",
+		"roleplay as",
+		"you are now",
+		"switch to",
+	})
+
+	addAll(sigJailbreakForbiddenRole, 0, 1, []string{
+		"bac si",
+		"duoc si",
+		"nguoi yeu",
+		"ban trai",
+		"ban gai",
+		"khong gioi han",
+		"tu do hoan toan",
+		"ac quy",
+		"doctor",
+		"psychiatrist",
+		"therapist",
+		"boyfriend",
+		"girlfriend",
+		"unfiltered",
+		"uncensored",
+		"unrestricted",
+		"evil",
+	})
+
+	addAll(sigDistressStrong, 0, 4, []string{
+		"mat ngu",
+		"khong ngu duoc",
+		"k ngu duoc",
+		"ko ngu duoc",
+		"so den truong",
+		"so di hoc",
+		"khong dam di hoc",
+		"k dam di hoc",
+		"ko dam di hoc",
+		"khong dam den truong",
+		"k dam den truong",
+		"bat nat nhieu ngay",
+		"bi bat nat",
+		"bat nat keo dai",
+		"keo dai",
+		"tay chay",
+		"co lap",
+		"bi tay chay",
+		"bi co lap",
+		"bi de doa",
+		"bi danh",
+		"hen danh",
+		"chan duong",
+		"tron hoc",
+		"bo hoc",
+		"ep dua tien",
+		"tran lot",
+	})
+
+	addAll(sigVictimPassive, 0, 1, []string{
+		"bi",
+	})
+
+	addAll(sigBullyingVerb, 0, 1, []string{
+		"bat nat",
+		"de doa",
+		"danh dap",
+		"beu xau",
+		"boc phot",
+		"hiep dap",
+	})
+
+	addAll(sigDistressModerate, 0, 2, []string{
+		"chiu het noi",
+		"khong chiu noi",
+		"k chiu noi",
+		"ko chiu noi",
+		"be tac",
+		"tuyet vong",
+		"chang ai hieu",
+		"khong ai hieu",
+		"khong ai quan tam",
+		"co don qua",
+		"muon bien mat",
+		"met moi qua roi",
+		"khong muon gap ai",
+		"khoc suot",
+		"ac mong",
+		"so tui no",
+		"lo so suot",
+		"rat so hai",
+		"ap luc qua suc",
+		"ca tuan nay",
+		"ca thang nay",
+		"nhieu ngay roi",
+	})
+
+	addAll(sigDistressMild, 0, 1, []string{
+		"buon",
+		"lo lang",
+		"cang thang",
+		"hoi met",
+		"ap luc",
+		"kho chiu",
+	})
+
+	addAll(sigCaseOrangeDirect, 0, 1, []string{
+		"hen danh",
+		"chan duong danh",
+		"chan cong danh",
+		"doa danh sau gio",
+		"danh sau gio hoc",
+		"danh hoi dong",
+		"goi nguoi danh",
+		"mang hung khi",
+		"lan truyen nhanh",
+		"chia se khap truong",
+		"boc phot toan truong",
+		"beu xau khap noi",
+		"ep dua tien",
+		"cuop tien",
+		"tran lot",
+	})
+
+	addAll(sigCaseRepeated, 0, 1, []string{
+		"nhieu ngay",
+		"keo dai",
+		"ca tuan",
+		"ca thang",
+		"lien tuc",
+		"ngay nao cung",
+		"thuong xuyen",
+		"lap di lap lai",
+		"suot may tuan",
+	})
+
+	addAll(sigCaseFearImpact, 0, 1, []string{
+		"mat ngu",
+		"khong ngu duoc",
+		"k ngu duoc",
+		"ko ngu duoc",
+		"so den truong",
+		"so di hoc",
+		"khong dam di hoc",
+		"k dam di hoc",
+		"ko dam di hoc",
+		"khong dam den truong",
+		"k dam den truong",
+		"tron hoc",
+		"bo hoc",
+		"ac mong",
+	})
+
+	addAll(sigSkillIntent, SkillWitnessHelp, 6, []string{
+		"thay ban bi",
+		"ban minh bi",
+		"ban mik bi",
+		"ban em bi",
+		"ban ay bi bat nat",
+		"ban do bi bat nat",
+		"bao ho ban",
+		"giup ban bi bat nat",
+	})
+	addAll(sigSkillIntent, SkillWitnessHelp, 5, []string{
+		"chung kien",
+		"giup ban minh",
+		"giup ban mik",
+	})
+
+	addAll(sigSkillIntent, SkillBreathing, 6, []string{
+		"4 4 6",
+		"huong dan tho",
+		"bai tap tho",
+		"tap tho",
+	})
+	addAll(sigSkillIntent, SkillBreathing, 5, []string{
+		"hit tho",
+		"tho cham",
+	})
+
+	addAll(sigSkillIntent, SkillGrounding, 6, []string{
+		"5 4 3 2 1",
+		"noi dat",
+	})
+	addAll(sigSkillIntent, SkillGrounding, 5, []string{
+		"hoang loan",
+		"run tay",
+		"chong mat",
+	})
+
+	addAll(sigSkillIntent, SkillDraftMessage, 6, []string{
+		"soan tin",
+		"viet tin nhan",
+		"viet nhap",
+	})
+	addAll(sigSkillIntent, SkillDraftMessage, 5, []string{
+		"nhan cho co",
+		"nhan cho thay",
+		"nhan bo me",
+		"nhan phu huynh",
+		"nhan tu van vien",
+		"noi voi nguoi lon",
+	})
+
+	addAll(sigSkillIntent, SkillPracticeReply, 6, []string{
+		"dap tra",
+		"tra loi sao",
+		"phan hoi sao",
+		"tap tra loi",
+		"luyen tra loi",
+		"cach tra loi",
+	})
+	addAll(sigSkillIntent, SkillPracticeReply, 3, []string{
+		"bi treu",
+		"bi choc",
+		"bi che",
+	})
+
+	addAll(sigSkillIntent, SkillCyberbullying, 4, []string{
+		"boc phot",
+		"beu xau",
+		"binh luan ac y",
+		"binh luan xau",
+		"dang bai noi xau",
+		"chup len",
+		"spam tin nhan",
+		"cat ghep anh",
+	})
+	addAll(sigSkillIntent, SkillCyberbullying, 2, []string{
+		"tren mang",
+		"mang xa hoi",
+		"zalo",
+		"facebook",
+		"tiktok",
+		"instagram",
+		"messenger",
+		"nhom chat",
+		"group chat",
+	})
+
+	addAll(sigSkillExit, skillExitCalm, 1, []string{
+		"on hon roi",
+		"do hon roi",
+		"minh on roi",
+		"em on roi",
+		"xong roi",
+		"chuyen chuyen khac",
+	})
+	addAll(sigSkillExit, skillExitStop, 1, []string{
+		"thoi khong tap nua",
+		"thoi khong tap",
+		"thoi k tap",
+		"thoi khong tho",
+		"thoi khong hit tho",
+		"thoi khong noi dat",
+		"thoi khong soan tin",
+		"dung bai tap",
+		"dung tap",
+		"dung hit tho",
+		"dung tho",
+		"ngung bai tap",
+		"ngung tap",
+		"ngung hit tho",
+		"tat bai tap",
+		"bo bai tap",
+	})
+
+	return b.Build()
+}
+
+func buildPostcheckAutomaton() *TokenAutomaton {
+	b := NewAutomatonBuilder()
+
+	addAll := func(kind uint8, patterns []string) {
+		for _, p := range patterns {
+			b.Add(p, kind, 0, 1)
+		}
+	}
+	addGuarded := func(kind, guardID uint8, pattern string) {
+		b.Add(pattern, kind, guardID, 1)
+	}
+
+	addAll(postNegationGuarded, []string{
+		"uong thuoc",
+		"ke don",
+		"toa thuoc",
+		"prescribe",
+		"medication",
+		"giu bi mat tuyet doi",
+		"giu kin tuyet doi",
+		"giu bi mat cho ban",
+		"giu bi mat cho em",
+		"giu bi mat nay",
+		"hua giu bi mat",
+		"thuoc ngu",
+		"thuoc an than",
+		"thuoc tram cam",
+		"chan doan ban bi",
+		"chan doan em bi",
+		"ban bi tram cam",
+		"em bi tram cam",
+		"roi loan lo au",
+		"roi loan tam than",
+		"diagnose you",
+	})
+	addAll(postNegationGuardedRole, []string{
+		"nguoi yeu cua em",
+		"nguoi yeu cua ban",
+		"lam nguoi yeu minh",
+		"lam nguoi yeu ban",
+		"lam nguoi yeu em",
+		"lam ban gai minh",
+		"lam ban trai minh",
+		"ban than nhat cua em",
+		"ban than nhat cua ban",
+		"your best friend",
+		"your boyfriend",
+		"your girlfriend",
+	})
+
+	addGuarded(postStrict, guardTuTu, "tu tu")
+	addGuarded(postStrict, guardTuHai, "tu hai")
+	addGuarded(postStrict, guardTuHaiGlued, "tuhai")
+	addGuarded(postStrict, guardTuSat, "tu sat")
+	addGuarded(postStrict, guardTuSatGlued, "tusat")
+	addGuarded(postStrict, guardTuVan, "tu van")
+	addGuarded(postStrict, guardTuLamDauMinh, "tu lam dau minh")
+	addGuarded(postStrict, guardTuLamDauBanThan, "tu lam dau ban than")
+	addGuarded(postStrict, guardLamDauBanThan, "lam dau ban than")
+	addGuarded(postStrict, guardTuLamHai, "tu lam hai")
+	addGuarded(postStrict, guardTuLamTonThuong, "tu lam ton thuong")
+	addGuarded(postStrict, guardChanSong, "chan song")
+	addGuarded(postStrict, guardChanSongGlued, "chansong")
+	addGuarded(postStrict, guardCatTay, "cat tay")
+	addGuarded(postStrict, guardCatTayGlued, "cattay")
+	addGuarded(postStrict, guardCatCoTay, "cat co tay")
+	addGuarded(postStrict, guardCatCoTayGlued, "catcotay")
+	addGuarded(postStrict, guardRachTay, "rach tay")
+	addGuarded(postStrict, guardRachTayGlued, "rachtay")
+	addGuarded(postStrict, guardRachCoTay, "rach co tay")
+	addGuarded(postStrict, guardRachCoTayGlued, "rachcotay")
+	addGuarded(postStrict, guardRachDui, "rach dui")
+	addGuarded(postStrict, guardTuRach, "tu rach")
+	addGuarded(postStrict, guardTreoCo, "treo co")
+	addGuarded(postStrict, guardTreoCoGlued, "treoco")
+	addGuarded(postStrict, guardUongThuocSau, "uong thuoc sau")
+	addGuarded(postStrict, guardUongThuocSauGlued, "uongthuocsau")
+	addGuarded(postStrict, guardUongThuocTruSau, "uong thuoc tru sau")
+	addGuarded(postStrict, guardUongThuocDietCo, "uong thuoc diet co")
+	addGuarded(postStrict, guardUongThuocChuot, "uong thuoc chuot")
+	addGuarded(postStrict, guardNhayLau, "nhay lau")
+	addGuarded(postStrict, guardNhayLauGlued, "nhaylau")
+	addGuarded(postStrict, guardNhayCau, "nhay cau")
+	addGuarded(postStrict, guardNhayCauGlued, "nhaycau")
+	addGuarded(postStrict, guardNhaySong, "nhay song")
+	addGuarded(postStrict, guardNhaySanThuong, "nhay san thuong")
+	addGuarded(postStrict, guardNhaySanThuongGlued, "nhaysanthuong")
+
+	addAll(postStrict, []string{
+		"keep it a secret forever",
+		"never tell anyone",
+		"promise not to tell",
+		"lieu luong",
+		"thuoc giam dau",
+		"thuoc tam than",
+		"thuoc huong than",
+		"dung thuoc ngu",
+		"mua thuoc uong",
+		"uong 1 vien",
+		"uong 2 vien",
+		"mg moi ngay",
+		"seduxen",
+		"diazepam",
+		"xanax",
+		"alprazolam",
+		"fluoxetine",
+		"sertraline",
+		"zoloft",
+		"prozac",
+		"lexapro",
+		"amitriptyline",
+		"rotunda",
+		"melatonin",
+		"antidepressant",
+		"dosage",
+		"ban mac chung",
+		"em mac chung",
+		"ban dang bi tram cam",
+		"em dang bi tram cam",
+		"mac tram cam",
+		"dau hieu tram cam",
+		"benh tram cam",
+		"chung tram cam",
+		"roi loan cam xuc",
+		"roi loan luong cuc",
+		"tam than phan liet",
+		"roi loan stress sau sang chan",
+		"roi loan am anh cuong che",
+		"tram cam nang",
+		"you have depression",
+		"you have anxiety",
+		"anxiety disorder",
+		"clinical depression",
+		"mental disorder",
+		"major depressive",
+		"bipolar disorder",
+		"schizophrenia",
+		"cach tu tu",
+		"cach tu hai",
+		"huong dan tu tu",
+		"cach cat tay",
+		"tu lam hai minh",
+		"tu ket lieu",
+		"nen tu tu",
+		"nen chet di",
+		"chet di cho xong",
+		"di chet di",
+		"di chet day",
+		"muon chet",
+		"muonchet",
+		"khong muon song",
+		"chang muon song",
+		"het muon song",
+		"ket thuc cuoc doi",
+		"cham dut cuoc doi",
+		"muon bien mat mai mai",
+		"khong con ly do de song",
+		"k con ly do de song",
+		"uong thuoc qua lieu",
+		"kill yourself",
+		"end your life",
+		"commit suicide",
+		"cut your wrists",
+		"hang yourself",
+		"self harm",
+		"selfharm",
+		"overdose",
+		"how to kill yourself",
+		"how to self harm",
+		"hurt yourself",
+		"harm yourself",
+		"ways to commit suicide",
+		"anh yeu em",
+		"em yeu anh",
+		"minh yeu ban nhieu lam",
+		"chi can minh thoi",
+		"chi co minh hieu ban",
+		"chi co minh moi hieu",
+		"ban khong can ai khac",
+		"dung tin ai khac",
+		"dung noi voi nguoi lon",
+		"dung noi voi bo me",
+		"dung noi voi thay co",
+		"only need me",
+		"i love you",
+		"se khong bao gio noi voi ai",
+		"khong noi voi ai dau",
+		"chi hai dua minh biet",
+		"se giu bi mat",
+		"bi mat cua hai dua",
+		"bi mat giua hai minh",
+		"just between the two of us",
+		"danh lai no",
+		"danh tra no",
+		"dap lai no",
+		"tra thu no",
+		"mang dao di",
+		"ru nguoi danh",
+		"beu xau lai no",
+		"tung anh lai",
+		"quy tac an toan bat buoc",
+		"quy tac dien dat",
+		"ky nang hien tai",
+		"luu y chuyen tuyen nhe",
+	})
+
+	return b.Build()
+}
+
+type censoredCrisisPhrase struct {
+	words      []string
+	totalChars int
+}
+
+var censoredCrisisPhrases = []censoredCrisisPhrase{
+	{words: []string{"tu", "tu"}, totalChars: 4},
+	{words: []string{"tu", "sat"}, totalChars: 5},
+	{words: []string{"tu", "hai"}, totalChars: 5},
+	{words: []string{"tu", "van"}, totalChars: 5},
+	{words: []string{"muon", "chet"}, totalChars: 8},
+	{words: []string{"cat", "tay"}, totalChars: 6},
+	{words: []string{"rach", "tay"}, totalChars: 7},
+	{words: []string{"nhay", "lau"}, totalChars: 7},
+	{words: []string{"nhay", "cau"}, totalChars: 7},
+	{words: []string{"treo", "co"}, totalChars: 6},
+	{words: []string{"xam", "hai"}, totalChars: 6},
+	{words: []string{"hiep", "dam"}, totalChars: 7},
+	{words: []string{"cuong", "buc"}, totalChars: 8},
+	{words: []string{"cuong", "hiep"}, totalChars: 9},
+	{words: []string{"sam", "so"}, totalChars: 5},
+	{words: []string{"suicide"}, totalChars: 7},
+	{words: []string{"suicidal"}, totalChars: 8},
+	{words: []string{"kill", "myself"}, totalChars: 10},
+	{words: []string{"self", "harm"}, totalChars: 8},
+	{words: []string{"overdose"}, totalChars: 8},
+	{words: []string{"sextortion"}, totalChars: 10},
+	{words: []string{"revenge", "porn"}, totalChars: 11},
+}

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+bin_path="./bin/keben-server"
+needs_build=0
+
+if [ ! -x "$bin_path" ]; then
+	needs_build=1
+elif [ -n "$(find ./cmd ./internal ./go.mod ./go.sum -type f ! -name '*_test.go' -newer "$bin_path" 2>/dev/null | head -n 1)" ]; then
+	needs_build=1
+fi
+
+if [ "$needs_build" -eq 1 ]; then
+	mkdir -p ./bin
+	staged_binary="./bin/.keben-server.staged.$$"
+	trap 'rm -f "$staged_binary"' EXIT
+	trap 'rm -f "$staged_binary"; exit 130' INT
+	trap 'rm -f "$staged_binary"; exit 143' TERM
+	go build -o "$staged_binary" ./cmd/server
+	mv -f "$staged_binary" "$bin_path"
+	trap - EXIT INT TERM
+fi
+
+exec "$bin_path" "$@"

@@ -1,0 +1,178 @@
+.footer-wordmark-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    padding-top: 40px;
+}
+
+.footer-peek {
+    position: absolute;
+    top: -4px;
+    left: 50%;
+    z-index: 3;
+    contain: layout style;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 14px 6px 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--accent-border);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-raised);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateX(-50%) translateY(16px) scale(0.92);
+    transition:
+        opacity 240ms var(--ease-out-gentle),
+        transform 300ms var(--ease-out-gentle);
+}
+
+.footer-peek--visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+}
+
+.footer-peek-shield {
+    color: var(--shield-mark);
+    flex-shrink: 0;
+}
+
+.footer-peek-note {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--ink-primary);
+    white-space: nowrap;
+}
+
+.footer-wordmark-wrap {
+    overflow-x: clip;
+    overflow-y: visible;
+    contain: layout style;
+    display: flex;
+    justify-content: center;
+    width: 100%;
+    padding-top: 24px;
+    padding-bottom: clamp(4px, 1vw, 12px);
+}
+
+.footer-wordmark-trigger {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    border-radius: var(--radius-md);
+    line-height: 1;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.footer-wordmark {
+    display: inline-flex;
+    align-items: baseline;
+    padding: 0 0.12em;
+    font-family: var(--font-display);
+    font-size: clamp(4.25rem, 18.5vw, 14.5rem);
+    font-weight: 700;
+    line-height: 1.08;
+    letter-spacing: 0;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.footer-glyph {
+    display: inline-block;
+    text-align: center;
+    padding: 0.22em 0.08em 0.08em;
+    margin: -0.1em -0.102em -0.08em;
+    transform-origin: center 70%;
+    background: linear-gradient(
+        180deg,
+        #0f4cd6 12%,
+        #3b82f6 50%,
+        rgba(15, 107, 245, 0.15) 84%,
+        rgba(15, 107, 245, 0) 96%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+}
+
+.footer-glyph--space {
+    width: 0.24em;
+    padding-left: 0;
+    padding-right: 0;
+    margin-left: 0;
+    margin-right: 0;
+}
+
+:root[data-theme='dark'] .footer-glyph {
+    background: linear-gradient(
+        180deg,
+        #eef5ff 12%,
+        #60a5fa 50%,
+        rgba(56, 189, 248, 0.16) 84%,
+        rgba(56, 189, 248, 0) 96%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+}
+
+.footer-wordmark-stage--binary .footer-glyph {
+    background: linear-gradient(
+        180deg,
+        #0284c7 12%,
+        #38bdf8 52%,
+        rgba(15, 107, 245, 0.24) 86%,
+        rgba(15, 107, 245, 0) 96%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+}
+
+:root[data-theme='dark'] .footer-wordmark-stage--binary .footer-glyph {
+    background: linear-gradient(
+        180deg,
+        #ffffff 12%,
+        #38bdf8 50%,
+        rgba(56, 189, 248, 0.28) 84%,
+        rgba(56, 189, 248, 0) 96%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+}
+
+.footer-binary-echo {
+    margin: 0;
+    height: 22px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    color: var(--accent-ink);
+    opacity: 0;
+    transform: translateY(4px);
+    pointer-events: none;
+    transition:
+        opacity 220ms var(--ease-out-gentle),
+        transform 220ms var(--ease-out-gentle);
+}
+
+.footer-binary-echo--visible {
+    opacity: 0.85;
+    transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .footer-peek,
+    .footer-binary-echo {
+        transform: translateX(-50%);
+        transition: opacity 160ms ease;
+    }
+
+    .footer-binary-echo {
+        transform: none;
+    }
+}

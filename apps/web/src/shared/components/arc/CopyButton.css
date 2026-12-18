@@ -1,0 +1,175 @@
+.arc-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    max-width: 100%;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--ink-primary);
+    font: inherit;
+    font-weight: 500;
+    line-height: 1.25;
+    cursor: pointer;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+        background-color var(--duration-fast) var(--ease-out-gentle),
+        border-color var(--duration-fast) var(--ease-out-gentle),
+        color var(--duration-fast) var(--ease-out-gentle),
+        transform 100ms ease-out;
+}
+
+.arc-copy-btn--xs {
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: var(--text-xs);
+}
+
+.arc-copy-btn--sm {
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: var(--text-xs);
+}
+
+.arc-copy-btn--md {
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-sm);
+}
+
+.arc-copy-btn--block {
+    width: 100%;
+}
+
+.arc-copy-btn--plain {
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+}
+
+.arc-copy-btn--tinted {
+    border-color: transparent;
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+}
+
+.arc-copy-btn.is-copied {
+    border-color: var(--status-ok-border);
+    background: var(--status-ok-bg);
+    color: var(--status-ok-ink);
+}
+
+.arc-copy-btn.is-error {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+    color: var(--status-danger-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .arc-copy-btn--outline:hover:not(:disabled):not(.is-copied):not(.is-error) {
+        background: var(--bg-elevated);
+        border-color: var(--ink-muted);
+    }
+
+    .arc-copy-btn--plain:hover:not(:disabled):not(.is-copied):not(.is-error) {
+        background: var(--surface-hover);
+        color: var(--ink-primary);
+    }
+
+    .arc-copy-btn--tinted:hover:not(:disabled):not(.is-copied):not(.is-error) {
+        background: var(--accent-border);
+    }
+}
+
+.arc-copy-btn:active:not(:disabled) {
+    transform: scale(0.975);
+}
+
+.arc-copy-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.arc-copy-glyph {
+    position: relative;
+    display: grid;
+    flex: none;
+    place-items: center;
+    color: inherit;
+    transition: color var(--duration-fast) var(--ease-out-gentle);
+}
+
+.arc-copy-glyph[data-state='copied'] {
+    color: var(--lane-green);
+}
+
+.arc-copy-glyph[data-state='error'] {
+    color: var(--lane-red);
+}
+
+.arc-copy-glyph-layer {
+    display: grid;
+    grid-area: 1 / 1;
+    place-items: center;
+}
+
+.arc-copy-glyph-layer svg {
+    display: block;
+    overflow: visible;
+}
+
+.arc-copy-label {
+    display: inline-grid;
+    min-width: 0;
+    align-items: center;
+    justify-items: center;
+    white-space: nowrap;
+}
+
+.arc-copy-label::before,
+.arc-copy-label::after {
+    grid-area: 1 / 1;
+    visibility: hidden;
+    pointer-events: none;
+    user-select: none;
+    height: 0;
+    overflow: hidden;
+    white-space: nowrap;
+}
+
+.arc-copy-label::before {
+    content: attr(data-label-idle);
+}
+
+.arc-copy-label::after {
+    content: attr(data-label-copied);
+}
+
+.arc-copy-word {
+    grid-area: 1 / 1;
+    display: block;
+    white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+    .arc-copy-btn--xs,
+    .arc-copy-btn--sm,
+    .arc-copy-btn--md {
+        min-height: 44px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .arc-copy-btn,
+    .arc-copy-glyph {
+        transition: none;
+    }
+
+    .arc-copy-btn:active:not(:disabled) {
+        transform: none;
+    }
+}

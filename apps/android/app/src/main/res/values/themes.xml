@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KeBen" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F7F5F2</item>
+    </style>
+
+    <style name="Theme.KeBen.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#F7F5F2</item>
+        <item name="postSplashScreenTheme">@style/Theme.KeBen</item>
+    </style>
+</resources>

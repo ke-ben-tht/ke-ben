@@ -1,0 +1,207 @@
+name: CI
+
+on:
+    pull_request:
+    push:
+        branches:
+            - main
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    go-server:
+        name: Go Server
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Go
+              uses: actions/setup-go@v7
+              with:
+                  go-version-file: go.mod
+                  cache: true
+
+            - name: Check Go formatting
+              run: |
+                  unformatted=$(gofmt -l cmd internal)
+                  if [ -n "${unformatted}" ]; then
+                      printf '%s\n' "${unformatted}"
+                      exit 1
+                  fi
+
+            - name: Vet and build server
+              run: |
+                  go vet ./...
+                  go build -race ./...
+
+            - name: Run server tests
+              run: go test -race ./...
+
+    go-e2e:
+        name: Go E2E
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        defaults:
+            run:
+                working-directory: tests/e2e
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Go
+              uses: actions/setup-go@v7
+              with:
+                  go-version-file: tests/e2e/go.mod
+                  cache: true
+                  cache-dependency-path: go.sum
+
+            - name: Vet and run E2E tests
+              run: |
+                  go vet ./...
+                  go test -race -count=1 ./...
+
+    web:
+        name: Web App
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        defaults:
+            run:
+                working-directory: apps/web
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
+                  cache-dependency-path: apps/web/package-lock.json
+
+            - name: Install dependencies
+              run: npm ci
+
+            - name: Typecheck, build, and test
+              run: |
+                  npm run typecheck
+                  npm run build
+                  npx vitest run
+
+    landing:
+        name: Landing Page
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        defaults:
+            run:
+                working-directory: apps/landing
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
+                  cache-dependency-path: apps/landing/package-lock.json
+
+            - name: Install dependencies
+              run: npm ci
+
+            - name: Typecheck, build, and test
+              run: |
+                  npm run typecheck
+                  npm run build
+                  npx vitest run
+
+    android:
+        name: Android App
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up JDK 21
+              uses: actions/setup-java@v6
+              with:
+                  distribution: temurin
+                  java-version: 21
+
+            - name: Install Android SDK components
+              run: |
+                  set +o pipefail
+                  yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+                  set -o pipefail
+                  "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;36.0.0"
+
+            - name: Set up Gradle
+              uses: gradle/actions/setup-gradle@v6
+
+            - name: Run unit tests, lint, and debug build
+              working-directory: apps/android
+              run: |
+                  chmod +x gradlew
+                  ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+
+    ios:
+        name: iOS App
+        runs-on: macos-26
+        timeout-minutes: 30
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Print Xcode version
+              run: xcodebuild -version
+
+            - name: Build iOS app
+              run: |
+                  xcodebuild \
+                      -project apps/ios/KeBen.xcodeproj \
+                      -scheme KeBen \
+                      -configuration Debug \
+                      -sdk iphoneos \
+                      -destination "generic/platform=iOS" \
+                      CODE_SIGNING_ALLOWED=NO \
+                      CODE_SIGNING_REQUIRED=NO \
+                      CODE_SIGN_IDENTITY="" \
+                      build
+
+            - name: Run iOS unit tests
+              run: |
+                  simulator_id=$(xcrun simctl list devices available -j | python3 -c '
+                  import json, sys
+                  devices_by_runtime = json.load(sys.stdin).get("devices", {})
+                  candidates = []
+                  for runtime, devices in devices_by_runtime.items():
+                      if "SimRuntime.iOS-" not in runtime:
+                          continue
+                      version = tuple(int(part) for part in runtime.split("SimRuntime.iOS-")[1].split("-"))
+                      for device in devices:
+                          if device.get("isAvailable") and "iPhone" in device.get("name", ""):
+                              candidates.append((version, device["name"], device["udid"]))
+                  if not candidates:
+                      sys.exit("No available iPhone simulator found")
+                  candidates.sort(reverse=True)
+                  print(candidates[0][2])
+                  ')
+                  xcodebuild \
+                      -project apps/ios/KeBen.xcodeproj \
+                      -scheme KeBen \
+                      -configuration Debug \
+                      -sdk iphonesimulator \
+                      -destination "id=${simulator_id}" \
+                      CODE_SIGNING_ALLOWED=YES \
+                      CODE_SIGNING_REQUIRED=NO \
+                      CODE_SIGN_IDENTITY="-" \
+                      CODE_SIGN_ENTITLEMENTS="" \
+                      test

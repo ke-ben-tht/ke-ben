@@ -1,0 +1,5361 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gabriel-vasile/mimetype"
+
+	"keben/internal/safety"
+)
+
+const (
+	CategoryPhysicalAssault = "physical_assault"
+	CategoryCyberbullying   = "cyberbullying"
+	CategorySensitiveMedia  = "sensitive_media"
+	CategoryIsolation       = "isolation"
+	CategoryWitness         = "witness"
+	CategorySelfHarm        = "self_harm"
+	CategoryOther           = "other"
+
+	MaxAttachmentBytes      = 5 << 20
+	MaxAttachmentsPerCase   = 20
+	HeatmapMinReporters     = 10
+	HeatmapMinBucketSize    = 3
+	HeatmapDefaultDays      = 30
+	defaultCaseListLimit    = 200
+	maxCaseListLimit        = 500
+	maxCaseListOffset       = 10000
+	maxCaseMessagesLimit    = 1000
+	maxCaseAttachmentsLimit = 100
+
+	caseRateWindow              = 10 * time.Minute
+	caseRateLimit               = 5
+	redCaseRateLimit            = 10
+	caseMsgCrisisLookback       = 3
+	redSLAMinutes               = 15
+	caseCodeSuffixLength        = 6
+	maxDescriptionRunes         = 8000
+	maxLocationRunes            = 500
+	maxOccurredAtRunes          = 128
+	maxMessageRunes             = 4000
+	maxResolutionRunes          = 4000
+	maxMetadataNoteRunes        = 1000
+	maxMimeTypeRunes            = 128
+	defaultSensitiveNote        = "under-18 sensitive media blocked from disk storage"
+	defaultStudentCloseNote     = "Học sinh đã đóng hồ sơ."
+	defaultStudentReopenMessage = "Chuyện vẫn tiếp diễn."
+)
+
+var validCaseCategories = map[string]bool{
+	CategoryPhysicalAssault: true,
+	CategoryCyberbullying:   true,
+	CategorySensitiveMedia:  true,
+	CategoryIsolation:       true,
+	CategoryWitness:         true,
+	CategorySelfHarm:        true,
+	CategoryOther:           true,
+}
+
+var validCaseLanes = map[string]bool{
+	LaneRed:    true,
+	LaneOrange: true,
+	LaneYellow: true,
+	LaneGreen:  true,
+}
+
+var allowedCaseTransitions = map[string]map[string]bool{
+	CaseStatusNew: {
+		CaseStatusAccepted:   true,
+		CaseStatusInProgress: true,
+		CaseStatusClosed:     true,
+	},
+	CaseStatusAccepted: {
+		CaseStatusInProgress:          true,
+		CaseStatusPendingVerification: true,
+		CaseStatusClosed:              true,
+	},
+	CaseStatusInProgress: {
+		CaseStatusPendingVerification: true,
+		CaseStatusClosed:              true,
+	},
+	CaseStatusPendingVerification: {
+		CaseStatusInProgress: true,
+		CaseStatusClosed:     true,
+	},
+	CaseStatusClosed: {},
+}
+
+type CreateCaseInput struct {
+	IsWitness         bool   `json:"is_witness"`
+	Category          string `json:"category"`
+	ImminentDanger    bool   `json:"imminent_danger"`
+	Repeated          bool   `json:"repeated"`
+	SleepOrSchoolFear bool   `json:"sleep_or_school_fear"`
+	SaveOnly          bool   `json:"save_only"`
+	Description       string `json:"description"`
+	IncidentLocation  string `json:"incident_location"`
+	OccurredAt        string `json:"occurred_at"`
+}
+
+type ReopenCaseInput struct {
+	Note           string `json:"note"`
+	ImminentDanger bool   `json:"imminent_danger"`
+}
+
+type ReopenCaseResult struct {
+	Detail  CaseDetail
+	Message CaseMessage
+}
+
+type CaseDetail struct {
+	Case        Case             `json:"case"`
+	Messages    []CaseMessage    `json:"messages"`
+	Attachments []CaseAttachment `json:"attachments"`
+}
+
+type StreamedAttachmentContent struct {
+	Size       int64
+	SHA256Hash string
+	SniffHead  []byte
+	TempPath   string
+	Inline     []byte
+}
+
+func (c *StreamedAttachmentContent) Cleanup() {
+	if c == nil || c.TempPath == "" {
+		return
+	}
+	_ = os.Remove(c.TempPath)
+	c.TempPath = ""
+}
+
+type StudentAttachmentPreflight struct {
+	Case              Case
+	Count             int
+	RecentMsgLatent   safety.LatentCrisisFlags
+	HasSensitiveMedia bool
+}
+
+type AddAttachmentInput struct {
+	MimeType         string                     `json:"mime_type"`
+	MetadataNote     string                     `json:"metadata_note"`
+	SHA256Hash       string                     `json:"sha256_hash"`
+	Content          []byte                     `json:"-"`
+	SensitiveUnder18 bool                       `json:"sensitive_under_18"`
+	Streamed         *StreamedAttachmentContent `json:"-"`
+}
+
+type CounselorCaseFilter struct {
+	SchoolID string
+	Lane     string
+	Status   string
+	Limit    int
+	Offset   int
+	AfterID  string
+}
+
+type CounselorCaseUpdateResult struct {
+	Case              Case
+	PreviousLane      string
+	PreviousStatus    string
+	PreviousEscalated bool
+	EscalatedToRed    bool
+	LaneChanged       bool
+	StatusChanged     bool
+	EscalatedChanged  bool
+	Changed           bool
+}
+
+type CounselorCasePatch struct {
+	Status            *string `json:"status,omitempty"`
+	Lane              *string `json:"lane,omitempty"`
+	LaneReason        string  `json:"lane_reason,omitempty"`
+	AssignedTo        *string `json:"assigned_to,omitempty"`
+	ResolutionNote    *string `json:"resolution_note,omitempty"`
+	FlaggedUnreliable *bool   `json:"flagged_unreliable,omitempty"`
+	EscalatedToSchool *bool   `json:"escalated_to_school,omitempty"`
+}
+
+type HeatmapBucket struct {
+	Key   string `json:"key"`
+	Count int    `json:"count"`
+}
+
+type SchoolHeatmap struct {
+	SchoolID          string          `json:"school_id"`
+	Days              int             `json:"days"`
+	MinReporters      int             `json:"min_reporters"`
+	SufficientSample  bool            `json:"sufficient_sample"`
+	DistinctReporters int             `json:"distinct_reporters"`
+	TotalCases        int             `json:"total_cases"`
+	ByLocation        []HeatmapBucket `json:"by_location"`
+	ByTimeBucket      []HeatmapBucket `json:"by_time_bucket"`
+	ByCategory        []HeatmapBucket `json:"by_category"`
+}
+
+func ClassifyLane(in CreateCaseInput) string {
+	ctxAssess := safety.AnalyzeCaseContextDetailed(in.Description, in.IncidentLocation, in.OccurredAt)
+	return classifyLaneWithAssessment(in, ctxAssess)
+}
+
+func classifyLaneWithAssessment(in CreateCaseInput, ctxAssess safety.CaseContextAssessment) string {
+	category := strings.TrimSpace(in.Category)
+	effectiveRepeated := in.Repeated || ctxAssess.HasRepeated
+	effectiveFear := in.SleepOrSchoolFear || ctxAssess.HasFearImpact
+	if in.ImminentDanger || category == CategorySelfHarm || category == CategorySensitiveMedia || ctxAssess.Risk == safety.CaseRiskRed {
+		return LaneRed
+	}
+	if category == CategoryPhysicalAssault || (effectiveRepeated && effectiveFear) || ctxAssess.Risk == safety.CaseRiskOrange {
+		return LaneOrange
+	}
+	if in.SaveOnly {
+		return LaneGreen
+	}
+	if effectiveRepeated || effectiveFear || in.IsWitness ||
+		category == CategoryCyberbullying || category == CategoryIsolation || category == CategoryWitness ||
+		ctxAssess.Risk == safety.CaseRiskYellow {
+		return LaneYellow
+	}
+	return LaneGreen
+}
+
+func (s *Store) CreateCase(ctx context.Context, student User, in CreateCaseInput) (Case, error) {
+	if student.Role != RoleStudent {
+		return Case{}, ErrForbidden
+	}
+	studentID := strings.TrimSpace(student.ID)
+	schoolID := strings.TrimSpace(student.SchoolID)
+	if studentID == "" || schoolID == "" {
+		return Case{}, ErrValidation
+	}
+
+	category := strings.TrimSpace(in.Category)
+	if !validCaseCategories[category] {
+		return Case{}, ErrValidation
+	}
+
+	description := strings.TrimSpace(in.Description)
+	incidentLocation := strings.TrimSpace(in.IncidentLocation)
+	occurredAt := strings.TrimSpace(in.OccurredAt)
+	if utf8.RuneCountInString(description) > maxDescriptionRunes ||
+		utf8.RuneCountInString(incidentLocation) > maxLocationRunes ||
+		utf8.RuneCountInString(occurredAt) > maxOccurredAtRunes {
+		return Case{}, ErrValidation
+	}
+
+	caseID, err := NewID("cas")
+	if err != nil {
+		return Case{}, err
+	}
+
+	in.Category = category
+	ctxAssess := safety.AnalyzeCaseContextDetailed(description, incidentLocation, occurredAt)
+	lane := classifyLaneWithAssessment(in, ctxAssess)
+	hasSensitiveMedia := category == CategorySensitiveMedia || (ctxAssess.LatentFlags&safety.FlagIntimateMedia != 0)
+	effectiveRateLimit := caseRateLimit
+	if lane == LaneRed {
+		effectiveRateLimit = redCaseRateLimit
+	}
+	inFlightDomains := domCase | domHeatmap
+	needAuthEvict := strings.TrimSpace(student.AnonCode) == ""
+	if needAuthEvict {
+		inFlightDomains |= domAuth
+	}
+	var created Case
+	err = s.withWriteConnDomains(ctx, inFlightDomains, domCase|domHeatmap, func(ctx context.Context, conn *sql.Conn) error {
+		wallNow := time.Now().UTC()
+		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindStudentCase, studentID, wallNow, func() (string, error) {
+			var latestCreatedAt string
+			if err := s.stmts.latestStudentCaseCreatedAtTx.QueryRowContext(
+				ctx,
+				studentID,
+			).Scan(&latestCreatedAt); err != nil {
+				return "", err
+			}
+			return latestCreatedAt, nil
+		})
+		if floorErr != nil {
+			return floorErr
+		}
+		nowStr := FormatTime(now)
+		rateCutoff := FormatTime(wallNow.Add(-caseRateWindow))
+
+		var recentCount int
+		if err := s.stmts.caseRateCount.QueryRowContext(
+			ctx,
+			studentID,
+			rateCutoff,
+			effectiveRateLimit,
+		).Scan(&recentCount); err != nil {
+			return err
+		}
+		if recentCount >= effectiveRateLimit {
+			return ErrRateLimited
+		}
+
+		slaOrangeMins, slaYellowMins, err := s.loadSchoolSLAConn(ctx, schoolID)
+		if err != nil {
+			return err
+		}
+
+		anonCode, err := s.ensureUserAnonCodeConn(ctx, conn, studentID, student.AnonCode)
+		if err != nil {
+			return err
+		}
+
+		caseCode, err := s.generateUniqueCaseCodeConn(ctx)
+		if err != nil {
+			return err
+		}
+
+		slaDueAt := computeSLADueAt(now, lane, slaOrangeMins, slaYellowMins)
+
+		created = Case{
+			ID:                caseID,
+			CaseCode:          caseCode,
+			SchoolID:          schoolID,
+			ReporterID:        studentID,
+			ReporterAnonCode:  anonCode,
+			IsWitness:         in.IsWitness,
+			Category:          category,
+			ImminentDanger:    in.ImminentDanger,
+			Repeated:          in.Repeated,
+			SleepOrSchoolFear: in.SleepOrSchoolFear,
+			Lane:              lane,
+			Status:            CaseStatusNew,
+			Description:       description,
+			IncidentLocation:  incidentLocation,
+			OccurredAt:        occurredAt,
+			SLADueAt:          slaDueAt,
+			HasSensitiveMedia: hasSensitiveMedia,
+			CreatedAt:         nowStr,
+			UpdatedAt:         nowStr,
+		}
+
+		if s.stmts.rawInsertCase != nil {
+			raw := s.stmts.rawInsertCase
+			raw.args[0].Value = created.ID
+			raw.args[1].Value = created.CaseCode
+			raw.args[2].Value = created.SchoolID
+			raw.args[3].Value = created.ReporterID
+			raw.args[4].Value = created.ReporterAnonCode
+			raw.args[5].Value = int64(boolToInt(created.IsWitness))
+			raw.args[6].Value = created.Category
+			raw.args[7].Value = int64(boolToInt(created.ImminentDanger))
+			raw.args[8].Value = int64(boolToInt(created.Repeated))
+			raw.args[9].Value = int64(boolToInt(created.SleepOrSchoolFear))
+			raw.args[10].Value = created.Lane
+			raw.args[11].Value = created.Status
+			raw.args[12].Value = created.Description
+			raw.args[13].Value = created.IncidentLocation
+			raw.args[14].Value = created.OccurredAt
+			raw.args[15].Value = created.SLADueAt
+			raw.args[16].Value = int64(boolToInt(created.HasSensitiveMedia))
+			raw.args[17].Value = created.CreatedAt
+			raw.args[18].Value = created.UpdatedAt
+			if err := raw.execArgs(ctx, 19); err != nil {
+				return err
+			}
+		} else if _, err := s.stmts.insertCase.ExecContext(
+			ctx,
+			created.ID,
+			created.CaseCode,
+			created.SchoolID,
+			created.ReporterID,
+			created.ReporterAnonCode,
+			boolToInt(created.IsWitness),
+			created.Category,
+			boolToInt(created.ImminentDanger),
+			boolToInt(created.Repeated),
+			boolToInt(created.SleepOrSchoolFear),
+			created.Lane,
+			created.Status,
+			created.Description,
+			created.IncidentLocation,
+			created.OccurredAt,
+			created.SLADueAt,
+			boolToInt(created.HasSensitiveMedia),
+			created.CreatedAt,
+			created.UpdatedAt,
+		); err != nil {
+			return err
+		}
+
+		var detailBuf [224]byte
+		detailRaw := detailBuf[:0]
+		detailRaw = append(detailRaw, `{"case_code":`...)
+		detailRaw = appendJSONString(detailRaw, created.CaseCode)
+		detailRaw = append(detailRaw, `,"category":`...)
+		detailRaw = appendJSONString(detailRaw, created.Category)
+		detailRaw = append(detailRaw, `,"is_witness":`...)
+		detailRaw = strconv.AppendBool(detailRaw, created.IsWitness)
+		detailRaw = append(detailRaw, `,"lane":`...)
+		detailRaw = appendJSONString(detailRaw, created.Lane)
+		detailRaw = append(detailRaw, `,"school_id":`...)
+		detailRaw = appendJSONString(detailRaw, created.SchoolID)
+		detailRaw = append(detailRaw, '}')
+
+		if err := s.insertAuditLogConnRawAt(
+			ctx,
+			studentID,
+			RoleStudent,
+			"case_created",
+			"case",
+			created.ID,
+			string(detailRaw),
+			nowStr,
+		); err != nil {
+			return err
+		}
+		s.recordTxCaseOverlay(created)
+		return nil
+	}, func() {
+		if needAuthEvict {
+			s.authMutationSeq.Add(1)
+			s.readCache.evictAuthUser(studentID)
+		}
+		if s.readCache != nil {
+			s.readCache.schoolHeatmapVer.bump(created.SchoolID)
+		}
+	})
+	if err != nil {
+		return Case{}, err
+	}
+	return created, nil
+}
+
+func (s *Store) ListStudentCases(ctx context.Context, studentID string) ([]Case, error) {
+	return s.listStudentCases(ctx, studentID, false)
+}
+
+func (s *Store) ListStudentCasesView(ctx context.Context, studentID string) ([]Case, error) {
+	return s.listStudentCases(ctx, studentID, true)
+}
+
+func (s *Store) listStudentCases(ctx context.Context, studentID string, readOnlyView bool) ([]Case, error) {
+	studentID = strings.TrimSpace(studentID)
+	if studentID == "" {
+		return nil, ErrValidation
+	}
+
+	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	var snapCaseEpoch uint64
+	var snapStudentVer uint64
+	if cacheAllowed {
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		snapStudentVer = s.readCache.studentCaseVer.get(studentID)
+		var cached []Case
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getStudentCasesView(studentID, extGen, snapCaseEpoch, snapStudentVer)
+		} else {
+			cached, ok = s.readCache.getStudentCases(studentID, extGen, snapCaseEpoch, snapStudentVer)
+		}
+		if ok {
+			return cached, nil
+		}
+	}
+
+	rows, err := s.stmts.studentCases.QueryContext(
+		ctx,
+		studentID,
+		maxCaseListLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cases, err := scanCases(rows)
+	if err != nil {
+		return nil, err
+	}
+	if cacheAllowed {
+		s.readCache.putStudentCases(studentID, extGen, snapCaseEpoch, snapStudentVer, cases, func() bool {
+			return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, studentID, &s.readCache.studentCaseVer, snapStudentVer)
+		})
+	}
+	return cases, nil
+}
+
+func (s *Store) GetStudentCaseDetail(ctx context.Context, studentID, caseID string) (CaseDetail, error) {
+	return s.getStudentCaseDetail(ctx, studentID, caseID, false)
+}
+
+func (s *Store) GetStudentCaseDetailView(ctx context.Context, studentID, caseID string) (CaseDetail, error) {
+	return s.getStudentCaseDetail(ctx, studentID, caseID, true)
+}
+
+func (s *Store) getStudentCaseDetail(ctx context.Context, studentID, caseID string, readOnlyView bool) (CaseDetail, error) {
+	studentID = strings.TrimSpace(studentID)
+	caseID = strings.TrimSpace(caseID)
+	if studentID == "" || caseID == "" {
+		return CaseDetail{}, ErrValidation
+	}
+
+	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	var snapCaseEpoch uint64
+	var snapCaseVer uint64
+	cacheKey := studentCaseDetailCacheKey{studentID: studentID, caseID: caseID}
+	if cacheAllowed {
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		snapCaseVer = s.readCache.caseDetailVer.get(caseID)
+		var cached CaseDetail
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getStudentCaseDetailView(cacheKey, extGen, snapCaseEpoch, snapCaseVer)
+		} else {
+			cached, ok = s.readCache.getStudentCaseDetail(cacheKey, extGen, snapCaseEpoch, snapCaseVer)
+		}
+		if ok {
+			return cached, nil
+		}
+	}
+
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	foundCase, err := s.loadCaseByIDReadTx(ctx, readTx, caseID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	if foundCase.ReporterID != studentID {
+		return CaseDetail{}, ErrForbidden
+	}
+
+	messages, err := s.loadCaseMessagesReadTx(ctx, readTx, caseID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	attachments, err := s.loadCaseAttachmentsReadTx(ctx, readTx, caseID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+
+	detail := CaseDetail{
+		Case:        foundCase,
+		Messages:    messages,
+		Attachments: attachments,
+	}
+	if cacheAllowed {
+		s.readCache.putStudentCaseDetail(cacheKey, cachedStudentCaseDetailEntry{
+			extGen:    extGen,
+			caseEpoch: snapCaseEpoch,
+			caseVer:   snapCaseVer,
+			detail:    detail,
+		}, func() bool {
+			return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer)
+		})
+	}
+	return detail, nil
+}
+
+func (s *Store) CloseStudentCase(ctx context.Context, student User, caseID, note string) (Case, error) {
+	if student.Role != RoleStudent {
+		return Case{}, ErrForbidden
+	}
+	studentID := strings.TrimSpace(student.ID)
+	caseID = strings.TrimSpace(caseID)
+	if studentID == "" || caseID == "" {
+		return Case{}, ErrValidation
+	}
+	trimmedNote := strings.TrimSpace(note)
+	if utf8.RuneCountInString(trimmedNote) > maxResolutionRunes {
+		return Case{}, ErrValidation
+	}
+
+	var updatedCase Case
+
+	err := s.withWriteConn(ctx, domCase, func(ctx context.Context, _ *sql.Conn) error {
+		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
+		if err != nil {
+			return err
+		}
+		if foundCase.ReporterID != studentID {
+			return ErrForbidden
+		}
+		if foundCase.Status == CaseStatusClosed {
+			return ErrInvalidTransition
+		}
+
+		now := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
+		now = clampMonotonicTime(now, foundCase.CreatedAt)
+		nowStr := FormatTime(now)
+
+		prevStatus := foundCase.Status
+		if trimmedNote != "" {
+			foundCase.ResolutionNote = trimmedNote
+		} else if strings.TrimSpace(foundCase.ResolutionNote) == "" {
+			foundCase.ResolutionNote = defaultStudentCloseNote
+		}
+		foundCase.Status = CaseStatusClosed
+		foundCase.SLADueAt = ""
+		foundCase.UpdatedAt = nowStr
+		foundCase.ClosedAt = nowStr
+
+		if _, execErr := s.stmts.closeStudentCaseTx.ExecContext(
+			ctx,
+			foundCase.Status,
+			foundCase.ResolutionNote,
+			foundCase.UpdatedAt,
+			foundCase.ClosedAt,
+			foundCase.ID,
+		); execErr != nil {
+			return execErr
+		}
+
+		if err := s.insertAuditLogConn(
+			ctx,
+			studentID,
+			RoleStudent,
+			"case_closed_by_student",
+			"case",
+			foundCase.ID,
+			map[string]any{
+				"case_code":   foundCase.CaseCode,
+				"prev_status": prevStatus,
+				"status":      foundCase.Status,
+				"lane":        foundCase.Lane,
+			},
+		); err != nil {
+			return err
+		}
+
+		updatedCase = foundCase
+		s.recordTxCaseOverlay(foundCase)
+		return nil
+	})
+	if err != nil {
+		return Case{}, err
+	}
+	return updatedCase, nil
+}
+
+func higherPriorityLane(currentLane, candidateLane string) string {
+	if lanePriorityRank(candidateLane) < lanePriorityRank(currentLane) {
+		return candidateLane
+	}
+	return currentLane
+}
+
+func (s *Store) ReopenStudentCase(ctx context.Context, student User, caseID string, in ReopenCaseInput) (ReopenCaseResult, error) {
+	if student.Role != RoleStudent {
+		return ReopenCaseResult{}, ErrForbidden
+	}
+	studentID := strings.TrimSpace(student.ID)
+	caseID = strings.TrimSpace(caseID)
+	if studentID == "" || caseID == "" {
+		return ReopenCaseResult{}, ErrValidation
+	}
+	trimmedNote := strings.TrimSpace(in.Note)
+	if utf8.RuneCountInString(trimmedNote) > maxMessageRunes {
+		return ReopenCaseResult{}, ErrValidation
+	}
+	msgBody := trimmedNote
+	if msgBody == "" {
+		msgBody = defaultStudentReopenMessage
+	}
+
+	var noteAssess safety.CaseContextAssessment
+	if trimmedNote != "" {
+		noteAssess = safety.AnalyzeCaseMessageText(trimmedNote)
+	}
+
+	msgID, err := NewID("msg")
+	if err != nil {
+		return ReopenCaseResult{}, err
+	}
+
+	var createdMsg CaseMessage
+
+	err = s.withWriteConn(ctx, domCase, func(ctx context.Context, conn *sql.Conn) error {
+		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
+		if err != nil {
+			return err
+		}
+		if foundCase.ReporterID != studentID {
+			return ErrForbidden
+		}
+		if foundCase.Status != CaseStatusClosed {
+			return fmt.Errorf("%w: only closed cases can be reopened", ErrInvalidTransition)
+		}
+
+		baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
+		baseWall = clampMonotonicTime(baseWall, foundCase.CreatedAt)
+		baseWall = clampMonotonicTime(baseWall, foundCase.ClosedAt)
+		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindCaseMsg, foundCase.ID, baseWall, func() (string, error) {
+			var latestMsgCreatedAt string
+			if err := s.stmts.latestCaseMessageCreatedAtTx.QueryRowContext(
+				ctx,
+				foundCase.ID,
+			).Scan(&latestMsgCreatedAt); err != nil {
+				return "", err
+			}
+			return latestMsgCreatedAt, nil
+		})
+		if floorErr != nil {
+			return floorErr
+		}
+		nowStr := FormatTime(now)
+
+		isRed := in.ImminentDanger || foundCase.ImminentDanger
+		if !isRed && trimmedNote != "" {
+			if noteAssess.Risk == safety.CaseRiskRed {
+				isRed = true
+			} else if noteAssess.LatentFlags != 0 {
+				crossTurnCrisis, crossErr := s.hasCrossTurnCrisisConn(ctx, foundCase, noteAssess.LatentFlags)
+				if crossErr != nil {
+					return crossErr
+				}
+				isRed = crossTurnCrisis
+			}
+		}
+
+		targetLane := LaneYellow
+		if isRed {
+			targetLane = LaneRed
+		} else if foundCase.SleepOrSchoolFear ||
+			foundCase.Category == CategoryPhysicalAssault ||
+			noteAssess.Risk == safety.CaseRiskOrange ||
+			noteAssess.HasFearImpact {
+			targetLane = LaneOrange
+		}
+		nextLane := higherPriorityLane(foundCase.Lane, targetLane)
+
+		nextAssignedTo := strings.TrimSpace(foundCase.AssignedTo)
+		nextStatus := CaseStatusNew
+		if nextAssignedTo != "" {
+			_, validAssignee, assignErr := resolveSchoolCounselorTx(ctx, conn, nextAssignedTo, foundCase.SchoolID)
+			if assignErr != nil {
+				return assignErr
+			}
+			if validAssignee {
+				nextStatus = CaseStatusInProgress
+			} else {
+				nextAssignedTo = ""
+			}
+		}
+
+		slaOrangeMins, slaYellowMins, slaErr := s.loadSchoolSLAConn(ctx, foundCase.SchoolID)
+		if slaErr != nil {
+			return slaErr
+		}
+		nextSLADueAt := computeSLADueAt(now, nextLane, slaOrangeMins, slaYellowMins)
+
+		prevStatus := foundCase.Status
+		prevLane := foundCase.Lane
+		prevClosedAt := foundCase.ClosedAt
+		prevResolutionNote := foundCase.ResolutionNote
+		prevAssignedTo := foundCase.AssignedTo
+
+		if noteAssess.LatentFlags&safety.FlagIntimateMedia != 0 {
+			foundCase.HasSensitiveMedia = true
+		}
+		foundCase.Status = nextStatus
+		foundCase.Lane = nextLane
+		foundCase.ImminentDanger = foundCase.ImminentDanger || in.ImminentDanger
+		foundCase.Repeated = true
+		foundCase.SLADueAt = nextSLADueAt
+		foundCase.AssignedTo = nextAssignedTo
+		foundCase.AssignedToName = ""
+		foundCase.ResolutionNote = ""
+		foundCase.UpdatedAt = nowStr
+		foundCase.ClosedAt = ""
+
+		var assignedToNull sql.NullString
+		if foundCase.AssignedTo != "" {
+			assignedToNull = sql.NullString{String: foundCase.AssignedTo, Valid: true}
+		}
+
+		if _, execErr := s.stmts.reopenStudentCaseTx.ExecContext(
+			ctx,
+			foundCase.Status,
+			foundCase.Lane,
+			boolToInt(foundCase.ImminentDanger),
+			foundCase.SLADueAt,
+			assignedToNull,
+			foundCase.UpdatedAt,
+			boolToInt(foundCase.HasSensitiveMedia),
+			foundCase.ID,
+		); execErr != nil {
+			return execErr
+		}
+
+		createdMsg = CaseMessage{
+			ID:         msgID,
+			CaseID:     foundCase.ID,
+			SenderID:   studentID,
+			SenderRole: RoleStudent,
+			Body:       msgBody,
+			CreatedAt:  nowStr,
+		}
+		if insertErr := s.insertCaseMessageConn(ctx, createdMsg); insertErr != nil {
+			return insertErr
+		}
+
+		if auditErr := s.insertAuditLogConn(
+			ctx,
+			studentID,
+			RoleStudent,
+			"case_reopened_by_student",
+			"case",
+			foundCase.ID,
+			map[string]any{
+				"case_code":            foundCase.CaseCode,
+				"prev_status":          prevStatus,
+				"prev_lane":            prevLane,
+				"prev_closed_at":       prevClosedAt,
+				"prev_resolution_note": prevResolutionNote,
+				"prev_assigned_to":     prevAssignedTo,
+				"status":               foundCase.Status,
+				"lane":                 foundCase.Lane,
+				"assigned_to":          foundCase.AssignedTo,
+				"imminent_danger":      foundCase.ImminentDanger,
+				"message_id":           createdMsg.ID,
+			},
+		); auditErr != nil {
+			return auditErr
+		}
+
+		s.recordTxCaseOverlay(foundCase)
+		return nil
+	})
+	if err != nil {
+		return ReopenCaseResult{}, err
+	}
+
+	detail, err := s.GetStudentCaseDetail(ctx, studentID, caseID)
+	if err != nil {
+		return ReopenCaseResult{}, err
+	}
+	return ReopenCaseResult{
+		Detail:  detail,
+		Message: createdMsg,
+	}, nil
+}
+
+func (s *Store) DeleteStudentCase(ctx context.Context, student User, caseID, confirmCaseCode string) (Case, error) {
+	if student.Role != RoleStudent {
+		return Case{}, ErrForbidden
+	}
+	studentID := strings.TrimSpace(student.ID)
+	caseID = strings.TrimSpace(caseID)
+	if studentID == "" || caseID == "" {
+		return Case{}, ErrValidation
+	}
+
+	var deletedCase Case
+	var storedAttachmentIDs []string
+
+	err := s.withWriteConnPostCommit(ctx, domCase|domHeatmap, func(ctx context.Context, _ *sql.Conn) error {
+		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
+		if err != nil {
+			return err
+		}
+		if foundCase.ReporterID != studentID {
+			return ErrForbidden
+		}
+		if foundCase.Status != CaseStatusClosed {
+			return fmt.Errorf("%w: only closed cases can be deleted", ErrInvalidTransition)
+		}
+
+		trimmedConfirm := strings.TrimSpace(confirmCaseCode)
+		expectedCode := strings.TrimSpace(foundCase.CaseCode)
+		if trimmedConfirm == "" || expectedCode == "" || !strings.EqualFold(trimmedConfirm, expectedCode) {
+			return fmt.Errorf("%w: confirm_case_code does not match", ErrValidation)
+		}
+
+		rows, err := s.stmts.listCaseStoredAttachmentIDsTx.QueryContext(ctx, foundCase.ID)
+		if err != nil {
+			return err
+		}
+		attachmentIDs := make([]string, 0)
+		for rows.Next() {
+			var attachmentID string
+			if scanErr := rows.Scan(&attachmentID); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			attachmentIDs = append(attachmentIDs, attachmentID)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return rowsErr
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return closeErr
+		}
+
+		if _, err := s.stmts.deleteCaseMessagesByCaseTx.ExecContext(ctx, foundCase.ID); err != nil {
+			return err
+		}
+		if _, err := s.stmts.deleteCaseAttachmentsByCaseTx.ExecContext(ctx, foundCase.ID); err != nil {
+			return err
+		}
+		res, err := s.stmts.deleteCaseByIDTx.ExecContext(ctx, foundCase.ID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrNotFound
+		}
+
+		if err := s.insertAuditLogConn(
+			ctx,
+			studentID,
+			RoleStudent,
+			"case_deleted_by_student",
+			"case",
+			foundCase.ID,
+			map[string]any{
+				"case_code":           foundCase.CaseCode,
+				"lane":                foundCase.Lane,
+				"status":              foundCase.Status,
+				"deleted_attachments": len(attachmentIDs),
+			},
+		); err != nil {
+			return err
+		}
+
+		deletedCase = foundCase
+		storedAttachmentIDs = attachmentIDs
+		s.recordTxCaseDeleted(foundCase)
+		return nil
+	}, func() {
+		s.deleteTimeFloor(floorKindCaseMsg, deletedCase.ID)
+		s.deleteTimeFloor(floorKindCaseAtt, deletedCase.ID)
+		if s.readCache != nil && deletedCase.SchoolID != "" {
+			s.readCache.schoolHeatmapVer.bump(deletedCase.SchoolID)
+		}
+	})
+	if err != nil {
+		return Case{}, err
+	}
+
+	removeCaseEvidenceFiles(s.resolvedDataDir(), deletedCase.ID, storedAttachmentIDs)
+	return deletedCase, nil
+}
+
+func (s *Store) AddCaseMessage(ctx context.Context, actor User, caseID, body string) (CaseMessage, Case, error) {
+	msg, updatedCase, _, err := s.AddCaseMessageWithEscalation(ctx, actor, caseID, body)
+	return msg, updatedCase, err
+}
+
+func (s *Store) AddCaseMessageWithEscalation(ctx context.Context, actor User, caseID, body string) (CaseMessage, Case, bool, error) {
+	return s.AddCaseMessageWithAnalysis(ctx, actor, caseID, body, nil)
+}
+
+func ValidateCaseMessageBody(body string) error {
+	trimmedBody := strings.TrimSpace(body)
+	if trimmedBody == "" || utf8.RuneCountInString(trimmedBody) > maxMessageRunes {
+		return ErrValidation
+	}
+	return nil
+}
+
+func (s *Store) AddCaseMessageWithAnalysis(ctx context.Context, actor User, caseID, body string, precomputed *safety.CaseContextAssessment) (CaseMessage, Case, bool, error) {
+	trimmedBody := strings.TrimSpace(body)
+	if err := ValidateCaseMessageBody(trimmedBody); err != nil {
+		return CaseMessage{}, Case{}, false, err
+	}
+	if actor.Role != RoleStudent && actor.Role != RoleCounselor && actor.Role != RoleSchoolStaff {
+		return CaseMessage{}, Case{}, false, ErrForbidden
+	}
+	actorID := strings.TrimSpace(actor.ID)
+	caseID = strings.TrimSpace(caseID)
+	if actorID == "" || caseID == "" {
+		return CaseMessage{}, Case{}, false, ErrValidation
+	}
+	actor.ID = actorID
+
+	msgID, err := NewID("msg")
+	if err != nil {
+		return CaseMessage{}, Case{}, false, err
+	}
+
+	var createdMsg CaseMessage
+	var updatedCase Case
+	escalatedToRed := false
+	escalatedToOrange := false
+	var msgAssess safety.CaseContextAssessment
+	var preCase Case
+	var precomputedCaseLatent safety.LatentCrisisFlags
+	var precomputedPriorLatent safety.LatentCrisisFlags
+	precomputedCaseCrisis := false
+	precomputedReady := false
+	seenMsgCount := 0
+	var seenMaxRowID int64
+
+	if actor.Role == RoleStudent {
+		if precomputed != nil {
+			msgAssess = *precomputed
+		} else {
+			msgAssess = safety.AnalyzeCaseMessageText(trimmedBody)
+		}
+		if msgAssess.Risk != safety.CaseRiskRed && msgAssess.LatentFlags != 0 {
+			if loadedCase, loadErr := s.loadCaseByIDRead(ctx, caseID); loadErr == nil &&
+				loadedCase.ReporterID == actorID &&
+				loadedCase.Status != CaseStatusClosed &&
+				loadedCase.Lane != LaneRed {
+				preCase = loadedCase
+				precomputedCaseLatent = safety.AnalyzeCaseContextDetailed(
+					loadedCase.Description,
+					loadedCase.IncidentLocation,
+					loadedCase.OccurredAt,
+				).LatentFlags
+				precomputedPriorLatent = precomputedCaseLatent
+				if safety.HasCrossTurnCrisis(precomputedCaseLatent, msgAssess.LatentFlags) {
+					precomputedCaseCrisis = true
+					precomputedReady = true
+				} else if count, maxRowID, recentLatent, recentErr := s.analyzeRecentStudentMessagesRead(
+					ctx,
+					loadedCase.ID,
+					caseMsgCrisisLookback,
+					precomputedCaseLatent,
+					msgAssess.LatentFlags,
+				); recentErr == nil {
+					seenMsgCount = count
+					seenMaxRowID = maxRowID
+					precomputedPriorLatent = recentLatent
+					precomputedReady = true
+				}
+			}
+		}
+	}
+
+	err = s.withWriteConn(ctx, domCase, func(ctx context.Context, _ *sql.Conn) error {
+		escalatedToRed = false
+		escalatedToOrange = false
+		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
+		if err != nil {
+			return err
+		}
+		if err := s.authorizeCaseActorConn(ctx, actor, foundCase); err != nil {
+			return err
+		}
+		if foundCase.Status == CaseStatusClosed {
+			return ErrInvalidTransition
+		}
+
+		baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
+		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindCaseMsg, foundCase.ID, baseWall, func() (string, error) {
+			var latestMsgCreatedAt string
+			if err := s.stmts.latestCaseMessageCreatedAtTx.QueryRowContext(
+				ctx,
+				foundCase.ID,
+			).Scan(&latestMsgCreatedAt); err != nil {
+				return "", err
+			}
+			return latestMsgCreatedAt, nil
+		})
+		if floorErr != nil {
+			return floorErr
+		}
+		nowStr := FormatTime(now)
+
+		if actor.Role == RoleStudent && foundCase.Lane != LaneRed {
+			if msgAssess.Risk == safety.CaseRiskRed {
+				escalatedToRed = true
+			} else if msgAssess.LatentFlags != 0 {
+				canReusePrecomputed := precomputedReady &&
+					preCase.ID == foundCase.ID &&
+					preCase.Description == foundCase.Description &&
+					preCase.IncidentLocation == foundCase.IncidentLocation &&
+					preCase.OccurredAt == foundCase.OccurredAt
+				if canReusePrecomputed {
+					if precomputedCaseCrisis {
+						escalatedToRed = true
+					} else {
+						curCount, curMaxRowID, snapErr := s.loadStudentMessageSnapshotConn(ctx, foundCase.ID)
+						if snapErr != nil {
+							return snapErr
+						}
+						if curCount == seenMsgCount && curMaxRowID == seenMaxRowID {
+							escalatedToRed = safety.HasCrossTurnCrisis(precomputedPriorLatent, msgAssess.LatentFlags)
+						} else {
+							priorLatent := precomputedCaseLatent
+							priorMsgs, err := s.loadRecentStudentMessageBodiesConn(ctx, foundCase.ID, caseMsgCrisisLookback)
+							if err != nil {
+								return err
+							}
+							for _, priorBody := range priorMsgs {
+								priorLatent |= safety.AnalyzeCaseMessageText(priorBody).LatentFlags
+								if safety.HasCrossTurnCrisis(priorLatent, msgAssess.LatentFlags) {
+									escalatedToRed = true
+									break
+								}
+							}
+						}
+					}
+				} else {
+					crossTurnCrisis, crossErr := s.hasCrossTurnCrisisConn(ctx, foundCase, msgAssess.LatentFlags)
+					if crossErr != nil {
+						return crossErr
+					}
+					escalatedToRed = crossTurnCrisis
+				}
+			}
+
+			if !escalatedToRed && (foundCase.Lane == LaneGreen || foundCase.Lane == LaneYellow) {
+				if msgAssess.Risk == safety.CaseRiskOrange ||
+					(foundCase.Repeated && msgAssess.HasFearImpact) ||
+					(foundCase.SleepOrSchoolFear && msgAssess.HasRepeated) {
+					escalatedToOrange = true
+				}
+			}
+		}
+
+		markSensitiveMedia := actor.Role == RoleStudent && (msgAssess.LatentFlags&safety.FlagIntimateMedia != 0)
+		if markSensitiveMedia {
+			foundCase.HasSensitiveMedia = true
+		}
+
+		createdMsg = CaseMessage{
+			ID:         msgID,
+			CaseID:     foundCase.ID,
+			SenderID:   actor.ID,
+			SenderRole: actor.Role,
+			Body:       trimmedBody,
+			CreatedAt:  nowStr,
+		}
+
+		if err := s.insertCaseMessageConn(ctx, createdMsg); err != nil {
+			return err
+		}
+
+		if escalatedToRed {
+			foundCase.Lane = LaneRed
+			foundCase.SLADueAt = FormatTime(now.Add(redSLAMinutes * time.Minute))
+			foundCase.UpdatedAt = nowStr
+			if s.stmts.rawEscalateCaseLaneTx != nil {
+				rawEsc := s.stmts.rawEscalateCaseLaneTx
+				rawEsc.args[0].Value = foundCase.Lane
+				rawEsc.args[1].Value = foundCase.SLADueAt
+				rawEsc.args[2].Value = foundCase.UpdatedAt
+				rawEsc.args[3].Value = int64(boolToInt(foundCase.HasSensitiveMedia))
+				rawEsc.args[4].Value = foundCase.ID
+				if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
+					return execErr
+				}
+			} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
+				ctx,
+				foundCase.Lane,
+				foundCase.SLADueAt,
+				foundCase.UpdatedAt,
+				boolToInt(foundCase.HasSensitiveMedia),
+				foundCase.ID,
+			); execErr != nil {
+				return execErr
+			}
+		} else if escalatedToOrange {
+			slaOrangeMins, slaYellowMins, err := s.loadSchoolSLAConn(ctx, foundCase.SchoolID)
+			if err != nil {
+				return err
+			}
+			foundCase.Lane = LaneOrange
+			foundCase.SLADueAt = computeSLADueAt(now, LaneOrange, slaOrangeMins, slaYellowMins)
+			foundCase.UpdatedAt = nowStr
+			if s.stmts.rawEscalateCaseLaneTx != nil {
+				rawEsc := s.stmts.rawEscalateCaseLaneTx
+				rawEsc.args[0].Value = foundCase.Lane
+				rawEsc.args[1].Value = foundCase.SLADueAt
+				rawEsc.args[2].Value = foundCase.UpdatedAt
+				rawEsc.args[3].Value = int64(boolToInt(foundCase.HasSensitiveMedia))
+				rawEsc.args[4].Value = foundCase.ID
+				if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
+					return execErr
+				}
+			} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
+				ctx,
+				foundCase.Lane,
+				foundCase.SLADueAt,
+				foundCase.UpdatedAt,
+				boolToInt(foundCase.HasSensitiveMedia),
+				foundCase.ID,
+			); execErr != nil {
+				return execErr
+			}
+		} else if markSensitiveMedia {
+			if _, err := s.stmts.touchCaseSensitiveMediaTx.ExecContext(
+				ctx,
+				nowStr,
+				foundCase.ID,
+			); err != nil {
+				return err
+			}
+			foundCase.UpdatedAt = nowStr
+		} else {
+			if s.stmts.rawTouchCaseUpdatedAt != nil {
+				rawTouch := s.stmts.rawTouchCaseUpdatedAt
+				rawTouch.args[0].Value = nowStr
+				rawTouch.args[1].Value = foundCase.ID
+				if err := rawTouch.execArgs(ctx, 2); err != nil {
+					return err
+				}
+			} else if _, err := s.stmts.touchCaseUpdatedAt.ExecContext(
+				ctx,
+				nowStr,
+				foundCase.ID,
+			); err != nil {
+				return err
+			}
+			foundCase.UpdatedAt = nowStr
+		}
+
+		updatedCase = foundCase
+		s.recordTxCaseOverlay(foundCase)
+
+		var detailBuf [160]byte
+		detailRaw := detailBuf[:0]
+		detailRaw = append(detailRaw, '{')
+		if escalatedToRed {
+			detailRaw = append(detailRaw, `"escalated_to_red":true,`...)
+		} else if escalatedToOrange {
+			detailRaw = append(detailRaw, `"escalated_to_orange":true,`...)
+		}
+		detailRaw = append(detailRaw, `"message_id":`...)
+		detailRaw = appendJSONString(detailRaw, createdMsg.ID)
+		detailRaw = append(detailRaw, `,"sender_role":`...)
+		detailRaw = appendJSONString(detailRaw, actor.Role)
+		detailRaw = append(detailRaw, '}')
+
+		return s.insertAuditLogConnRawAt(
+			ctx,
+			actor.ID,
+			actor.Role,
+			"case_message_sent",
+			"case",
+			foundCase.ID,
+			string(detailRaw),
+			nowStr,
+		)
+	})
+	if err != nil {
+		return CaseMessage{}, Case{}, false, err
+	}
+	return createdMsg, updatedCase, escalatedToRed, nil
+}
+
+func (s *Store) hasCrossTurnCrisisConn(ctx context.Context, foundCase Case, msgLatent safety.LatentCrisisFlags) (bool, error) {
+	if msgLatent == 0 {
+		return false, nil
+	}
+	priorLatent := safety.AnalyzeCaseContextDetailed(
+		foundCase.Description,
+		foundCase.IncidentLocation,
+		foundCase.OccurredAt,
+	).LatentFlags
+	if safety.HasCrossTurnCrisis(priorLatent, msgLatent) {
+		return true, nil
+	}
+	priorMsgs, err := s.loadRecentStudentMessageBodiesConn(ctx, foundCase.ID, caseMsgCrisisLookback)
+	if err != nil {
+		return false, err
+	}
+	for _, priorBody := range priorMsgs {
+		priorLatent |= safety.AnalyzeCaseMessageText(priorBody).LatentFlags
+		if safety.HasCrossTurnCrisis(priorLatent, msgLatent) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) insertCaseMessageConn(ctx context.Context, msg CaseMessage) error {
+	if s.stmts.rawInsertCaseMessage != nil {
+		rawMsg := s.stmts.rawInsertCaseMessage
+		rawMsg.args[0].Value = msg.ID
+		rawMsg.args[1].Value = msg.CaseID
+		rawMsg.args[2].Value = msg.SenderID
+		rawMsg.args[3].Value = msg.SenderRole
+		rawMsg.args[4].Value = msg.Body
+		rawMsg.args[5].Value = msg.CreatedAt
+		return rawMsg.execArgs(ctx, 6)
+	}
+	_, err := s.stmts.insertCaseMessage.ExecContext(
+		ctx,
+		msg.ID,
+		msg.CaseID,
+		msg.SenderID,
+		msg.SenderRole,
+		msg.Body,
+		msg.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) analyzeRecentStudentMessagesRead(
+	ctx context.Context,
+	caseID string,
+	limit int,
+	baseLatent safety.LatentCrisisFlags,
+	currentLatent safety.LatentCrisisFlags,
+) (int, int64, safety.LatentCrisisFlags, error) {
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	snapStmt := readTx.StmtContext(ctx, s.stmts.studentCaseMsgSnapshotRead)
+	defer snapStmt.Close()
+	var msgCount int
+	var maxRowID int64
+	if err := snapStmt.QueryRowContext(ctx, caseID).Scan(&msgCount, &maxRowID); err != nil {
+		return 0, 0, 0, err
+	}
+
+	msgsStmt := readTx.StmtContext(ctx, s.stmts.recentStudentCaseMsgsRead)
+	defer msgsStmt.Close()
+	rows, err := msgsStmt.QueryContext(ctx, caseID, limit)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer rows.Close()
+
+	priorLatent := baseLatent
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return 0, 0, 0, err
+		}
+		priorLatent |= safety.AnalyzeCaseMessageText(body).LatentFlags
+		if safety.HasCrossTurnCrisis(priorLatent, currentLatent) {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	return msgCount, maxRowID, priorLatent, nil
+}
+
+func (s *Store) loadStudentMessageSnapshotConn(ctx context.Context, caseID string) (int, int64, error) {
+	var msgCount int
+	var maxRowID int64
+	if err := s.stmts.studentCaseMsgSnapshotTx.QueryRowContext(ctx, caseID).Scan(&msgCount, &maxRowID); err != nil {
+		return 0, 0, err
+	}
+	return msgCount, maxRowID, nil
+}
+
+func (s *Store) loadRecentStudentMessageBodiesConn(ctx context.Context, caseID string, limit int) ([]string, error) {
+	rows, err := s.stmts.recentStudentCaseMsgs.QueryContext(ctx, caseID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	bodies := make([]string, 0, limit)
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		bodies = append(bodies, body)
+	}
+	return bodies, rows.Err()
+}
+
+func (s *Store) PreflightStudentCaseAttachment(ctx context.Context, student User, caseID string) (StudentAttachmentPreflight, error) {
+	if student.Role != RoleStudent {
+		return StudentAttachmentPreflight{}, ErrForbidden
+	}
+	studentID := strings.TrimSpace(student.ID)
+	caseID = strings.TrimSpace(caseID)
+	if studentID == "" || caseID == "" {
+		return StudentAttachmentPreflight{}, ErrValidation
+	}
+	foundCase, err := s.loadCaseByIDRead(ctx, caseID)
+	if err != nil {
+		return StudentAttachmentPreflight{}, err
+	}
+	if foundCase.ReporterID != studentID {
+		return StudentAttachmentPreflight{}, ErrForbidden
+	}
+	if foundCase.Status == CaseStatusClosed {
+		return StudentAttachmentPreflight{}, ErrInvalidTransition
+	}
+	count, err := s.countCaseAttachmentsRead(ctx, foundCase.ID)
+	if err != nil {
+		return StudentAttachmentPreflight{}, err
+	}
+	if count >= MaxAttachmentsPerCase {
+		return StudentAttachmentPreflight{}, fmt.Errorf("%w: maximum attachments per case reached", ErrValidation)
+	}
+	var recentLatent safety.LatentCrisisFlags
+	msgRows, err := s.stmts.recentStudentCaseMsgsRead.QueryContext(ctx, foundCase.ID, caseMsgCrisisLookback)
+	if err != nil {
+		return StudentAttachmentPreflight{}, err
+	}
+	for msgRows.Next() {
+		var body string
+		if scanErr := msgRows.Scan(&body); scanErr != nil {
+			_ = msgRows.Close()
+			return StudentAttachmentPreflight{}, scanErr
+		}
+		recentLatent |= safety.AnalyzeCaseMessageText(body).LatentFlags
+	}
+	if rowsErr := msgRows.Err(); rowsErr != nil {
+		_ = msgRows.Close()
+		return StudentAttachmentPreflight{}, rowsErr
+	}
+	_ = msgRows.Close()
+	hasSensitiveMedia := foundCase.HasSensitiveMedia ||
+		foundCase.Category == CategorySensitiveMedia ||
+		(recentLatent&safety.FlagIntimateMedia != 0)
+	if !hasSensitiveMedia {
+		caseLatent := safety.AnalyzeCaseContextDetailed(
+			foundCase.Description,
+			foundCase.IncidentLocation,
+			foundCase.OccurredAt,
+		).LatentFlags
+		if caseLatent&safety.FlagIntimateMedia != 0 {
+			hasSensitiveMedia = true
+		}
+	}
+	return StudentAttachmentPreflight{
+		Case:              foundCase,
+		Count:             count,
+		RecentMsgLatent:   recentLatent,
+		HasSensitiveMedia: hasSensitiveMedia,
+	}, nil
+}
+
+func (s *Store) CheckStudentCaseAttachmentAccess(ctx context.Context, student User, caseID string) error {
+	_, err := s.PreflightStudentCaseAttachment(ctx, student, caseID)
+	return err
+}
+
+func (s *Store) AddCaseAttachment(ctx context.Context, student User, caseID string, in AddAttachmentInput) (CaseAttachment, Case, error) {
+	att, updatedCase, _, err := s.addCaseAttachment(ctx, student, caseID, in, nil)
+	return att, updatedCase, err
+}
+
+func (s *Store) AddCaseAttachmentWithEscalation(ctx context.Context, student User, caseID string, in AddAttachmentInput) (CaseAttachment, Case, bool, error) {
+	return s.addCaseAttachment(ctx, student, caseID, in, nil)
+}
+
+func (s *Store) AddCaseAttachmentWithPreflight(ctx context.Context, student User, caseID string, in AddAttachmentInput, preflight *StudentAttachmentPreflight) (CaseAttachment, Case, bool, error) {
+	return s.addCaseAttachment(ctx, student, caseID, in, preflight)
+}
+
+func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID string, in AddAttachmentInput, preflight *StudentAttachmentPreflight) (CaseAttachment, Case, bool, error) {
+	if in.Streamed != nil {
+		defer in.Streamed.Cleanup()
+	}
+	if student.Role != RoleStudent {
+		return CaseAttachment{}, Case{}, false, ErrForbidden
+	}
+	studentID := strings.TrimSpace(student.ID)
+	caseID = strings.TrimSpace(caseID)
+	if studentID == "" || caseID == "" {
+		return CaseAttachment{}, Case{}, false, ErrValidation
+	}
+	student.ID = studentID
+	hasStreamed := in.Streamed != nil && in.Streamed.Size > 0
+	if hasStreamed {
+		if in.Streamed.Size > MaxAttachmentBytes {
+			return CaseAttachment{}, Case{}, false, ErrValidation
+		}
+	} else if len(in.Content) > MaxAttachmentBytes {
+		return CaseAttachment{}, Case{}, false, ErrValidation
+	}
+
+	mimeType, mimeErr := normalizeAndValidateAttachmentMIME(in.MimeType)
+	if mimeErr != nil {
+		return CaseAttachment{}, Case{}, false, mimeErr
+	}
+	metadataNote := strings.TrimSpace(in.MetadataNote)
+	if utf8.RuneCountInString(metadataNote) > maxMetadataNoteRunes {
+		return CaseAttachment{}, Case{}, false, ErrValidation
+	}
+
+	providedHash := strings.ToLower(strings.TrimSpace(in.SHA256Hash))
+	var sha256Hash string
+	if hasStreamed {
+		computedHash := strings.ToLower(strings.TrimSpace(in.Streamed.SHA256Hash))
+		if !isValidSHA256Hex(computedHash) {
+			return CaseAttachment{}, Case{}, false, ErrValidation
+		}
+		if providedHash != "" && providedHash != computedHash {
+			return CaseAttachment{}, Case{}, false, ErrValidation
+		}
+		sha256Hash = computedHash
+	} else if len(in.Content) > 0 {
+		sum := sha256.Sum256(in.Content)
+		computedHash := hex.EncodeToString(sum[:])
+		if providedHash != "" && providedHash != computedHash {
+			return CaseAttachment{}, Case{}, false, ErrValidation
+		}
+		sha256Hash = computedHash
+	} else {
+		if !isValidSHA256Hex(providedHash) {
+			return CaseAttachment{}, Case{}, false, ErrValidation
+		}
+		sha256Hash = providedHash
+	}
+
+	var preCase Case
+	if preflight != nil && preflight.Case.ID == caseID && preflight.Case.ReporterID == student.ID {
+		preCase = preflight.Case
+	} else {
+		var err error
+		preCase, err = s.loadCaseByIDRead(ctx, caseID)
+		if err != nil {
+			return CaseAttachment{}, Case{}, false, err
+		}
+		if preCase.ReporterID != student.ID {
+			return CaseAttachment{}, Case{}, false, ErrForbidden
+		}
+		if preCase.Status == CaseStatusClosed {
+			return CaseAttachment{}, Case{}, false, ErrInvalidTransition
+		}
+		preCount, err := s.countCaseAttachmentsRead(ctx, preCase.ID)
+		if err != nil {
+			return CaseAttachment{}, Case{}, false, err
+		}
+		if preCount >= MaxAttachmentsPerCase {
+			return CaseAttachment{}, Case{}, false, fmt.Errorf("%w: maximum attachments per case reached", ErrValidation)
+		}
+	}
+
+	attID, err := NewID("att")
+	if err != nil {
+		return CaseAttachment{}, Case{}, false, err
+	}
+
+	var noteAssess safety.CaseContextAssessment
+	if metadataNote != "" {
+		noteAssess = safety.AnalyzeCaseMessageText(metadataNote)
+	}
+	noteDirectSensitiveOrRed := noteAssess.Risk == safety.CaseRiskRed || (noteAssess.LatentFlags&safety.FlagIntimateMedia != 0)
+	preNoteSensitiveOrRed := noteDirectSensitiveOrRed
+	var preCaseLatent safety.LatentCrisisFlags
+	var prePriorLatent safety.LatentCrisisFlags
+	preCaseLatentComputed := false
+	preCrossTurnCaseCrisis := false
+	preCrossTurnReady := false
+	seenMsgCount := 0
+	var seenMaxRowID int64
+
+	preCaseSensitive := preCase.Category == CategorySensitiveMedia || preCase.HasSensitiveMedia
+	if preflight != nil && preflight.Case.ID == caseID && preflight.Case.ReporterID == student.ID {
+		if preflight.HasSensitiveMedia || (preflight.RecentMsgLatent&safety.FlagIntimateMedia != 0) {
+			preCaseSensitive = true
+		}
+	}
+	if !preCaseSensitive && !in.SensitiveUnder18 && !preNoteSensitiveOrRed {
+		preCaseLatent = safety.AnalyzeCaseContextDetailed(
+			preCase.Description,
+			preCase.IncidentLocation,
+			preCase.OccurredAt,
+		).LatentFlags
+		preCaseLatentComputed = true
+		if preCaseLatent&safety.FlagIntimateMedia != 0 {
+			preCaseSensitive = true
+		} else if noteAssess.LatentFlags != 0 {
+			prePriorLatent = preCaseLatent
+			if safety.HasCrossTurnCrisis(preCaseLatent, noteAssess.LatentFlags) {
+				preCrossTurnCaseCrisis = true
+				preCrossTurnReady = true
+				preNoteSensitiveOrRed = true
+			} else if count, maxRowID, recentLatent, recentErr := s.analyzeRecentStudentMessagesRead(
+				ctx,
+				preCase.ID,
+				caseMsgCrisisLookback,
+				preCaseLatent,
+				noteAssess.LatentFlags,
+			); recentErr == nil {
+				seenMsgCount = count
+				seenMaxRowID = maxRowID
+				prePriorLatent = recentLatent
+				preCrossTurnReady = true
+				if (recentLatent&safety.FlagIntimateMedia != 0) || safety.HasCrossTurnCrisis(recentLatent, noteAssess.LatentFlags) {
+					preNoteSensitiveOrRed = true
+				}
+			}
+		}
+	}
+
+	preSensitive := preCaseSensitive || in.SensitiveUnder18 || preNoteSensitiveOrRed
+	if preSensitive && in.Streamed != nil {
+		in.Streamed.Cleanup()
+	}
+	mimeValidated := false
+	if !preSensitive && noteAssess.LatentFlags == 0 && (hasStreamed || len(in.Content) > 0) {
+		sniffBytes := in.Content
+		if hasStreamed {
+			sniffBytes = in.Streamed.SniffHead
+		}
+		detectedMIME, detectErr := validateAttachmentContentMIME(sniffBytes)
+		if detectErr != nil {
+			if in.Streamed != nil {
+				in.Streamed.Cleanup()
+			}
+			return CaseAttachment{}, Case{}, false, detectErr
+		}
+		if !isCompatibleAttachmentMIME(mimeType, detectedMIME) {
+			if in.Streamed != nil {
+				in.Streamed.Cleanup()
+			}
+			return CaseAttachment{}, Case{}, false, fmt.Errorf("%w: attachment mime_type does not match content", ErrValidation)
+		}
+		mimeType = detectedMIME
+		mimeValidated = true
+	}
+
+	var inlinePayload []byte
+	if hasStreamed && in.Streamed.TempPath == "" && len(in.Streamed.Inline) > 0 {
+		inlinePayload = in.Streamed.Inline
+	} else if !hasStreamed && len(in.Content) > 0 {
+		inlinePayload = in.Content
+	}
+
+	var stagedFilePath string
+	var stagedRelPath string
+	var stagedCaseID string
+	var createdAtt CaseAttachment
+	var updatedCase Case
+	var escalatedToRed bool
+
+	err = s.withWriteConn(ctx, domCase, func(ctx context.Context, _ *sql.Conn) error {
+		escalatedToRed = false
+		stagedFilePath = ""
+		stagedRelPath = ""
+		stagedCaseID = ""
+		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
+		if err != nil {
+			return err
+		}
+		if foundCase.ReporterID != student.ID {
+			return ErrForbidden
+		}
+		if foundCase.Status == CaseStatusClosed {
+			return ErrInvalidTransition
+		}
+		attCount, err := s.countCaseAttachmentsConn(ctx, foundCase.ID)
+		if err != nil {
+			return err
+		}
+		if attCount >= MaxAttachmentsPerCase {
+			return fmt.Errorf("%w: maximum attachments per case reached", ErrValidation)
+		}
+
+		baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
+		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindCaseAtt, foundCase.ID, baseWall, func() (string, error) {
+			var latestAttCreatedAt string
+			if err := s.stmts.latestCaseAttachmentCreatedAtTx.QueryRowContext(
+				ctx,
+				foundCase.ID,
+			).Scan(&latestAttCreatedAt); err != nil {
+				return "", err
+			}
+			return latestAttCreatedAt, nil
+		})
+		if floorErr != nil {
+			return floorErr
+		}
+		nowStr := FormatTime(now)
+
+		caseHasSensitiveMedia := foundCase.Category == CategorySensitiveMedia || foundCase.HasSensitiveMedia
+		caseFieldsMatchPre := preCaseLatentComputed &&
+			preCase.ID == foundCase.ID &&
+			preCase.Description == foundCase.Description &&
+			preCase.IncidentLocation == foundCase.IncidentLocation &&
+			preCase.OccurredAt == foundCase.OccurredAt
+		if !caseHasSensitiveMedia && !preSensitive && !in.SensitiveUnder18 && !noteDirectSensitiveOrRed {
+			if caseFieldsMatchPre {
+				if preCaseLatent&safety.FlagIntimateMedia != 0 {
+					caseHasSensitiveMedia = true
+				}
+			} else {
+				foundCaseLatent := safety.AnalyzeCaseContextDetailed(
+					foundCase.Description,
+					foundCase.IncidentLocation,
+					foundCase.OccurredAt,
+				).LatentFlags
+				if foundCaseLatent&safety.FlagIntimateMedia != 0 {
+					caseHasSensitiveMedia = true
+				}
+			}
+		}
+
+		noteSensitiveOrRed := noteDirectSensitiveOrRed
+		if !preSensitive && !caseHasSensitiveMedia && !in.SensitiveUnder18 && !noteSensitiveOrRed && noteAssess.LatentFlags != 0 {
+			canReusePre := preCrossTurnReady && caseFieldsMatchPre
+			if canReusePre {
+				if preCrossTurnCaseCrisis {
+					noteSensitiveOrRed = true
+				} else {
+					curCount, curMaxRowID, snapErr := s.loadStudentMessageSnapshotConn(ctx, foundCase.ID)
+					if snapErr != nil {
+						return snapErr
+					}
+					if curCount == seenMsgCount && curMaxRowID == seenMaxRowID {
+						noteSensitiveOrRed = (prePriorLatent&safety.FlagIntimateMedia != 0) ||
+							safety.HasCrossTurnCrisis(prePriorLatent, noteAssess.LatentFlags)
+					} else {
+						priorLatent := preCaseLatent
+						priorMsgs, msgsErr := s.loadRecentStudentMessageBodiesConn(ctx, foundCase.ID, caseMsgCrisisLookback)
+						if msgsErr != nil {
+							return msgsErr
+						}
+						for _, priorBody := range priorMsgs {
+							priorLatent |= safety.AnalyzeCaseMessageText(priorBody).LatentFlags
+							if (priorLatent&safety.FlagIntimateMedia != 0) ||
+								safety.HasCrossTurnCrisis(priorLatent, noteAssess.LatentFlags) {
+								noteSensitiveOrRed = true
+								break
+							}
+						}
+					}
+				}
+			} else {
+				priorLatent := safety.AnalyzeCaseContextDetailed(
+					foundCase.Description,
+					foundCase.IncidentLocation,
+					foundCase.OccurredAt,
+				).LatentFlags
+				if (priorLatent&safety.FlagIntimateMedia != 0) ||
+					safety.HasCrossTurnCrisis(priorLatent, noteAssess.LatentFlags) {
+					noteSensitiveOrRed = true
+				} else {
+					priorMsgs, msgsErr := s.loadRecentStudentMessageBodiesConn(ctx, foundCase.ID, caseMsgCrisisLookback)
+					if msgsErr != nil {
+						return msgsErr
+					}
+					for _, priorBody := range priorMsgs {
+						priorLatent |= safety.AnalyzeCaseMessageText(priorBody).LatentFlags
+						if (priorLatent&safety.FlagIntimateMedia != 0) ||
+							safety.HasCrossTurnCrisis(priorLatent, noteAssess.LatentFlags) {
+							noteSensitiveOrRed = true
+							break
+						}
+					}
+				}
+			}
+		}
+
+		sensitiveBlocked := preSensitive || caseHasSensitiveMedia || in.SensitiveUnder18 || noteSensitiveOrRed
+		var nullablePath sql.NullString
+		filePath := ""
+		storedMetadataNote := metadataNote
+		effectiveMIME := mimeType
+
+		if sensitiveBlocked {
+			if in.Streamed != nil {
+				in.Streamed.Cleanup()
+			}
+			if storedMetadataNote == "" {
+				storedMetadataNote = defaultSensitiveNote
+			}
+
+			escalatedToRed = foundCase.Lane != LaneRed
+			if escalatedToRed {
+				foundCase.Lane = LaneRed
+				foundCase.SLADueAt = FormatTime(now.Add(redSLAMinutes * time.Minute))
+			}
+			foundCase.HasSensitiveMedia = true
+			foundCase.UpdatedAt = nowStr
+
+			if s.stmts.rawEscalateCaseLaneTx != nil {
+				rawEsc := s.stmts.rawEscalateCaseLaneTx
+				rawEsc.args[0].Value = foundCase.Lane
+				rawEsc.args[1].Value = foundCase.SLADueAt
+				rawEsc.args[2].Value = foundCase.UpdatedAt
+				rawEsc.args[3].Value = int64(1)
+				rawEsc.args[4].Value = foundCase.ID
+				if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
+					return execErr
+				}
+			} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
+				ctx,
+				foundCase.Lane,
+				foundCase.SLADueAt,
+				foundCase.UpdatedAt,
+				1,
+				foundCase.ID,
+			); execErr != nil {
+				return execErr
+			}
+
+			if err := s.insertAuditLogConn(
+				ctx,
+				student.ID,
+				RoleStudent,
+				"attachment_sensitive_blocked",
+				"case",
+				foundCase.ID,
+				map[string]any{
+					"attachment_id":    attID,
+					"sha256_hash":      sha256Hash,
+					"escalated_to_red": escalatedToRed,
+				},
+			); err != nil {
+				return err
+			}
+		} else {
+			if !mimeValidated && (hasStreamed || len(in.Content) > 0) {
+				sniffBytes := in.Content
+				if hasStreamed {
+					sniffBytes = in.Streamed.SniffHead
+				}
+				detectedMIME, detectErr := validateAttachmentContentMIME(sniffBytes)
+				if detectErr != nil {
+					return detectErr
+				}
+				if !isCompatibleAttachmentMIME(effectiveMIME, detectedMIME) {
+					return fmt.Errorf("%w: attachment mime_type does not match content", ErrValidation)
+				}
+				effectiveMIME = detectedMIME
+			}
+
+			if s.dataDir != "" {
+				if hasStreamed && in.Streamed.TempPath != "" {
+					var stageErr error
+					stagedFilePath, stagedRelPath, stageErr = stageEvidenceFileFromPath(s.resolvedDataDir(), foundCase.ID, attID, in.Streamed.TempPath)
+					in.Streamed.Cleanup()
+					if stageErr != nil {
+						return stageErr
+					}
+					stagedCaseID = foundCase.ID
+				} else if len(inlinePayload) > 0 {
+					var stageErr error
+					stagedFilePath, stagedRelPath, stageErr = stageEvidenceFile(s.resolvedDataDir(), foundCase.ID, attID, inlinePayload)
+					if stageErr != nil {
+						return stageErr
+					}
+					stagedCaseID = foundCase.ID
+				}
+			}
+
+			if stagedRelPath != "" {
+				filePath = stagedRelPath
+				nullablePath = sql.NullString{String: filePath, Valid: true}
+			}
+
+			foundCase.UpdatedAt = nowStr
+			if s.stmts.rawTouchCaseUpdatedAt != nil {
+				rawTouch := s.stmts.rawTouchCaseUpdatedAt
+				rawTouch.args[0].Value = foundCase.UpdatedAt
+				rawTouch.args[1].Value = foundCase.ID
+				if err := rawTouch.execArgs(ctx, 2); err != nil {
+					return err
+				}
+			} else if _, err := s.stmts.touchCaseUpdatedAt.ExecContext(
+				ctx,
+				foundCase.UpdatedAt,
+				foundCase.ID,
+			); err != nil {
+				return err
+			}
+
+			if err := s.insertAuditLogConn(
+				ctx,
+				student.ID,
+				RoleStudent,
+				"attachment_added",
+				"case",
+				foundCase.ID,
+				map[string]any{
+					"attachment_id": attID,
+					"sha256_hash":   sha256Hash,
+					"has_file":      filePath != "",
+				},
+			); err != nil {
+				return err
+			}
+		}
+
+		if _, execErr := s.stmts.insertCaseAttachmentTx.ExecContext(
+			ctx,
+			attID,
+			foundCase.ID,
+			sha256Hash,
+			nullablePath,
+			effectiveMIME,
+			storedMetadataNote,
+			boolToInt(sensitiveBlocked),
+			nowStr,
+		); execErr != nil {
+			return execErr
+		}
+
+		createdAtt = CaseAttachment{
+			ID:               attID,
+			CaseID:           foundCase.ID,
+			SHA256Hash:       sha256Hash,
+			FilePath:         filePath,
+			MimeType:         effectiveMIME,
+			MetadataNote:     storedMetadataNote,
+			SensitiveUnder18: sensitiveBlocked,
+			CreatedAt:        nowStr,
+		}
+		updatedCase = foundCase
+		s.recordTxCaseOverlay(foundCase)
+		return nil
+	})
+	if stagedFilePath != "" && err != nil {
+		removeStagedEvidenceFile(s.resolvedDataDir(), stagedCaseID, attID)
+	}
+	if err != nil {
+		return CaseAttachment{}, Case{}, false, err
+	}
+	return createdAtt, updatedCase, escalatedToRed, nil
+}
+
+func (s *Store) CounselorSchoolIDs(ctx context.Context, counselorID string) ([]string, error) {
+	return s.counselorSchoolIDs(ctx, counselorID, false)
+}
+
+func (s *Store) CounselorSchoolIDsView(ctx context.Context, counselorID string) ([]string, error) {
+	return s.counselorSchoolIDs(ctx, counselorID, true)
+}
+
+func (s *Store) counselorSchoolIDs(ctx context.Context, counselorID string, readOnlyView bool) ([]string, error) {
+	counselorID = strings.TrimSpace(counselorID)
+	if counselorID == "" {
+		return nil, ErrValidation
+	}
+
+	extGen, cacheAllowed := s.syncExternalStamp(domCounselorAssign)
+	var snapAssignEpoch uint64
+	var snapAssignScoped uint64
+	var snapAssignVer uint64
+	if cacheAllowed {
+		snapAssignEpoch = s.globalAssignEpoch.Load()
+		snapAssignScoped = s.readCache.counselorAssign.get(counselorID)
+		snapAssignVer = snapAssignEpoch + snapAssignScoped
+		var cached []string
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getCounselorSchoolsView(counselorID, extGen, snapAssignVer)
+		} else {
+			cached, ok = s.readCache.getCounselorSchools(counselorID, extGen, snapAssignVer)
+		}
+		if ok {
+			return cached, nil
+		}
+	}
+
+	rows, err := s.stmts.counselorSchools.QueryContext(
+		ctx,
+		counselorID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	schools := make([]string, 0)
+	for rows.Next() {
+		var schoolID string
+		if err := rows.Scan(&schoolID); err != nil {
+			return nil, err
+		}
+		schools = append(schools, schoolID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if cacheAllowed {
+		s.readCache.putCounselorSchools(counselorID, cachedCounselorSchoolsEntry{
+			extGen:    extGen,
+			assignVer: snapAssignVer,
+			schoolIDs: schools,
+		}, func() bool {
+			return s.canCommitScopedWrite(domCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
+		})
+	}
+	return schools, nil
+}
+
+func (s *Store) ListCounselorSchools(ctx context.Context, counselorID string) ([]School, error) {
+	return s.listCounselorSchools(ctx, counselorID, false)
+}
+
+func (s *Store) ListCounselorSchoolsView(ctx context.Context, counselorID string) ([]School, error) {
+	return s.listCounselorSchools(ctx, counselorID, true)
+}
+
+func (s *Store) listCounselorSchools(ctx context.Context, counselorID string, readOnlyView bool) ([]School, error) {
+	counselorID = strings.TrimSpace(counselorID)
+	if counselorID == "" {
+		return nil, ErrValidation
+	}
+
+	extGen, cacheAllowed := s.syncExternalStamp(domSchool | domCounselorAssign)
+	var snapSchoolGen uint64
+	var snapAssignEpoch uint64
+	var snapAssignScoped uint64
+	var snapAssignVer uint64
+	if cacheAllowed {
+		snapSchoolGen = s.schoolGen.Load()
+		snapAssignEpoch = s.globalAssignEpoch.Load()
+		snapAssignScoped = s.readCache.counselorAssign.get(counselorID)
+		snapAssignVer = snapAssignEpoch + snapAssignScoped
+		var cached []School
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getCounselorSchoolRowsView(counselorID, extGen, snapSchoolGen, snapAssignVer)
+		} else {
+			cached, ok = s.readCache.getCounselorSchoolRows(counselorID, extGen, snapSchoolGen, snapAssignVer)
+		}
+		if ok {
+			return cached, nil
+		}
+	}
+
+	rows, err := s.stmts.counselorSchoolRows.QueryContext(
+		ctx,
+		counselorID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	schools := make([]School, 0)
+	for rows.Next() {
+		var school School
+		if err := rows.Scan(
+			&school.ID,
+			&school.Name,
+			&school.Level,
+			&school.SLAOrangeMins,
+			&school.SLAYellowMins,
+			&school.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		schools = append(schools, school)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if cacheAllowed {
+		s.readCache.putCounselorSchoolRows(counselorID, extGen, snapSchoolGen, snapAssignVer, schools, func() bool {
+			return s.canCommitSchoolAssignedWrite(extGen, snapSchoolGen, snapAssignEpoch, counselorID, snapAssignScoped)
+		})
+	}
+	return schools, nil
+}
+
+func (s *Store) ListCounselorCases(ctx context.Context, counselor User, filter CounselorCaseFilter) ([]Case, error) {
+	return s.listCounselorCases(ctx, counselor, filter, false)
+}
+
+func (s *Store) ListCounselorCasesView(ctx context.Context, counselor User, filter CounselorCaseFilter) ([]Case, error) {
+	return s.listCounselorCases(ctx, counselor, filter, true)
+}
+
+func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter CounselorCaseFilter, readOnlyView bool) ([]Case, error) {
+	if counselor.Role != RoleCounselor {
+		return nil, ErrForbidden
+	}
+	counselorID := strings.TrimSpace(counselor.ID)
+
+	schoolFilter := strings.TrimSpace(filter.SchoolID)
+	laneFilter := strings.TrimSpace(filter.Lane)
+	statusFilter := strings.TrimSpace(filter.Status)
+	if laneFilter != "" && !validCaseLanes[laneFilter] {
+		return nil, ErrValidation
+	}
+	if statusFilter != "" && !isValidCaseStatus(statusFilter) {
+		return nil, ErrValidation
+	}
+	afterID := strings.TrimSpace(filter.AfterID)
+	if afterID != "" && (filter.Offset != 0 || len(afterID) > maxCaseCursorIDLen) {
+		return nil, ErrValidation
+	}
+
+	limit := ClampCaseListLimit(filter.Limit)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	} else if offset > maxCaseListOffset {
+		offset = maxCaseListOffset
+	}
+
+	extGen, cacheAllowed := s.syncExternalStamp(domAuth | domCounselorAssign | domCase)
+	var snapAuthGen uint64
+	var snapAssignVer uint64
+	var snapCaseEpoch uint64
+	cacheKey := counselorCasesCacheKey{
+		counselorID:  counselorID,
+		schoolFilter: schoolFilter,
+		laneFilter:   laneFilter,
+		statusFilter: statusFilter,
+		afterID:      afterID,
+		limit:        limit,
+		offset:       offset,
+	}
+	if cacheAllowed {
+		snapAuthGen = s.authGen.Load()
+		snapAssignVer = s.counselorAssignScopedVer(counselorID)
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		var cached []Case
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getCounselorCasesView(cacheKey, extGen, snapAuthGen, snapAssignVer, snapCaseEpoch)
+		} else {
+			cached, ok = s.readCache.getCounselorCases(cacheKey, extGen, snapAuthGen, snapAssignVer, snapCaseEpoch)
+		}
+		if ok {
+			return cached, nil
+		}
+	}
+
+	var targetSchools []string
+	var schoolVers []schoolVerSnap
+	if schoolFilter != "" {
+		if cacheAllowed {
+			schoolVers = []schoolVerSnap{{
+				schoolID: schoolFilter,
+				ver:      s.readCache.schoolCaseVer.get(schoolFilter),
+			}}
+		}
+		assigned, err := s.isCounselorAssignedRead(ctx, counselorID, schoolFilter)
+		if err != nil {
+			return nil, err
+		}
+		if !assigned {
+			return nil, ErrForbidden
+		}
+		targetSchools = []string{schoolFilter}
+	} else {
+		assignedSchools, err := s.CounselorSchoolIDsView(ctx, counselorID)
+		if err != nil {
+			return nil, err
+		}
+		if len(assignedSchools) == 0 {
+			empty := []Case{}
+			if cacheAllowed {
+				s.readCache.putCounselorCases(cacheKey, cachedCounselorCasesEntry{
+					extGen:    extGen,
+					authGen:   snapAuthGen,
+					assignVer: snapAssignVer,
+					caseEpoch: snapCaseEpoch,
+					cases:     empty,
+				}, func() bool {
+					return s.canCommitCounselorCasesCache(extGen, snapAuthGen, snapAssignVer, snapCaseEpoch, counselorID, nil)
+				})
+			}
+			return empty, nil
+		}
+		targetSchools = assignedSchools
+		if cacheAllowed {
+			schoolVers = make([]schoolVerSnap, len(targetSchools))
+			for i, sid := range targetSchools {
+				schoolVers[i] = schoolVerSnap{
+					schoolID: sid,
+					ver:      s.readCache.schoolCaseVer.get(sid),
+				}
+			}
+		}
+	}
+
+	var result []Case
+	var err error
+	if len(targetSchools) == 1 {
+		schoolID := targetSchools[0]
+		if afterID == "" {
+			var rows *sql.Rows
+			if offset == 0 {
+				switch {
+				case laneFilter == "" && statusFilter == "":
+					rows, err = s.stmts.counselorCasesSingle.QueryContext(ctx, schoolID, limit, 0)
+				case laneFilter == "" && statusFilter != "":
+					rows, err = s.stmts.counselorCasesSingleStatus.QueryContext(ctx, schoolID, statusFilter, limit, 0)
+				case laneFilter != "" && statusFilter == "":
+					rows, err = s.stmts.counselorCasesSingleLane.QueryContext(ctx, schoolID, lanePriorityRank(laneFilter), limit, 0)
+				default:
+					rows, err = s.stmts.counselorCasesSingleLaneStatus.QueryContext(ctx, schoolID, statusFilter, lanePriorityRank(laneFilter), limit, 0)
+				}
+			} else {
+				switch {
+				case laneFilter == "" && statusFilter == "":
+					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleOffsetQuery, schoolID, limit, offset)
+				case laneFilter == "" && statusFilter != "":
+					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleStatusOffsetQuery, schoolID, statusFilter, limit, offset)
+				case laneFilter != "" && statusFilter == "":
+					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleLaneOffsetQuery, schoolID, lanePriorityRank(laneFilter), limit, offset)
+				default:
+					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleLaneStatusOffsetQuery, schoolID, statusFilter, lanePriorityRank(laneFilter), limit, offset)
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			anchor, anchorErr := loadCaseKeysetAnchor(ctx, s.stmts.counselorCaseKeysetAnchor, afterID)
+			if anchorErr != nil {
+				return nil, anchorErr
+			}
+			if anchor.schoolID != schoolID {
+				return nil, ErrValidation
+			}
+			seekMode, effAnchor := resolveCaseKeysetSeekMode(laneFilter, statusFilter, anchor)
+			switch seekMode {
+			case caseKeysetSeekEmpty:
+				result = []Case{}
+			case caseKeysetSeekFromStart:
+				var rows *sql.Rows
+				switch {
+				case laneFilter == "" && statusFilter == "":
+					rows, err = s.stmts.counselorCasesSingle.QueryContext(ctx, schoolID, limit, 0)
+				case laneFilter == "" && statusFilter != "":
+					rows, err = s.stmts.counselorCasesSingleStatus.QueryContext(ctx, schoolID, statusFilter, limit, 0)
+				case laneFilter != "" && statusFilter == "":
+					rows, err = s.stmts.counselorCasesSingleLane.QueryContext(ctx, schoolID, lanePriorityRank(laneFilter), limit, 0)
+				default:
+					rows, err = s.stmts.counselorCasesSingleLaneStatus.QueryContext(ctx, schoolID, statusFilter, lanePriorityRank(laneFilter), limit, 0)
+				}
+				if err != nil {
+					return nil, err
+				}
+				defer rows.Close()
+				result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
+				if err != nil {
+					return nil, err
+				}
+			default:
+				laneRank := 0
+				if laneFilter != "" {
+					laneRank = lanePriorityRank(laneFilter)
+				}
+				var argsBuf [10]any
+				args := appendCaseKeyQueryArgs(argsBuf[:0], schoolID, laneFilter, statusFilter, laneRank, true, effAnchor, limit)
+				rows, qErr := s.counselorCaseHydratedKeysetStmt(laneFilter, statusFilter).QueryContext(ctx, args...)
+				if qErr != nil {
+					return nil, qErr
+				}
+				defer rows.Close()
+				result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else if afterID != "" || (len(targetSchools) <= 32 && offset <= 1000-limit) {
+		result, err = s.listCounselorCasesMultiSchoolMerge(ctx, targetSchools, laneFilter, statusFilter, afterID, limit, offset)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		args := make([]any, 0, len(targetSchools)+4)
+		placeholders := make([]string, len(targetSchools))
+		for i, schoolID := range targetSchools {
+			placeholders[i] = "?"
+			args = append(args, schoolID)
+		}
+		innerWhere := `school_id IN (` + strings.Join(placeholders, ",") + `)`
+		innerOrder := caseTriageOrder
+		outerOrder := counselorCaseTriageOrder
+		switch {
+		case laneFilter != "" && statusFilter != "":
+			innerOrder = caseLaneStatusFilteredTriageOrder
+			outerOrder = counselorCaseLaneStatusFilteredTriageOrder
+		case laneFilter != "":
+			innerOrder = caseLaneFilteredTriageOrder
+			outerOrder = counselorCaseLaneFilteredTriageOrder
+		case statusFilter != "":
+			innerOrder = caseStatusFilteredTriageOrder
+			outerOrder = counselorCaseStatusFilteredTriageOrder
+		}
+		if laneFilter != "" {
+			innerWhere += ` AND lane_rank = ?`
+			args = append(args, lanePriorityRank(laneFilter))
+		}
+		if statusFilter != "" {
+			innerWhere += ` AND status = ?`
+			args = append(args, statusFilter)
+		}
+		args = append(args, limit, offset)
+		query := `WITH top_ids AS (
+			SELECT rowid AS rid
+			FROM cases
+			WHERE ` + innerWhere + innerOrder + ` LIMIT ? OFFSET ?
+		) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + outerOrder
+		var rows *sql.Rows
+		rows, err = s.readerDB().QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if cacheAllowed {
+		s.readCache.putCounselorCases(cacheKey, cachedCounselorCasesEntry{
+			extGen:     extGen,
+			authGen:    snapAuthGen,
+			assignVer:  snapAssignVer,
+			caseEpoch:  snapCaseEpoch,
+			schoolVers: schoolVers,
+			cases:      result,
+		}, func() bool {
+			return s.canCommitCounselorCasesCache(extGen, snapAuthGen, snapAssignVer, snapCaseEpoch, counselorID, schoolVers)
+		})
+	}
+	return result, nil
+}
+
+type caseTriageKey struct {
+	rowid      int64
+	closedRank int
+	laneRank   int
+	slaDueAt   string
+	createdAt  string
+}
+
+func caseTriageKeyPrecedes(left, right caseTriageKey) bool {
+	if left.closedRank != right.closedRank {
+		return left.closedRank < right.closedRank
+	}
+	if left.laneRank != right.laneRank {
+		return left.laneRank < right.laneRank
+	}
+	leftNoSLA := left.slaDueAt == ""
+	rightNoSLA := right.slaDueAt == ""
+	if leftNoSLA != rightNoSLA {
+		return !leftNoSLA
+	}
+	if left.slaDueAt != right.slaDueAt {
+		return left.slaDueAt < right.slaDueAt
+	}
+	if left.createdAt != right.createdAt {
+		return left.createdAt < right.createdAt
+	}
+	return left.rowid < right.rowid
+}
+
+func siftUpCaseTriageMaxHeap(heap []caseTriageKey, idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if !caseTriageKeyPrecedes(heap[parent], heap[idx]) {
+			return
+		}
+		heap[parent], heap[idx] = heap[idx], heap[parent]
+		idx = parent
+	}
+}
+
+func siftDownCaseTriageMaxHeap(heap []caseTriageKey, idx int) {
+	n := len(heap)
+	for {
+		left := idx*2 + 1
+		if left >= n {
+			return
+		}
+		worst := left
+		right := left + 1
+		if right < n && caseTriageKeyPrecedes(heap[left], heap[right]) {
+			worst = right
+		}
+		if !caseTriageKeyPrecedes(heap[idx], heap[worst]) {
+			return
+		}
+		heap[idx], heap[worst] = heap[worst], heap[idx]
+		idx = worst
+	}
+}
+
+func extractTopCaseRowIDs(topHeap []caseTriageKey, offset, limit int) []int64 {
+	if len(topHeap) <= offset {
+		return nil
+	}
+	for end := len(topHeap) - 1; end > 0; end-- {
+		topHeap[0], topHeap[end] = topHeap[end], topHeap[0]
+		siftDownCaseTriageMaxHeap(topHeap[:end], 0)
+	}
+	pageKeys := topHeap[offset:]
+	if len(pageKeys) > limit {
+		pageKeys = pageKeys[:limit]
+	}
+	out := make([]int64, len(pageKeys))
+	for idx, key := range pageKeys {
+		out[idx] = key.rowid
+	}
+	return out
+}
+
+func encodeInt64JSONArray(values []int64) string {
+	var stackBuf [512]byte
+	buf := stackBuf[:0]
+	needed := len(values)*8 + 2
+	if needed > len(stackBuf) {
+		buf = make([]byte, 0, needed)
+	}
+	buf = append(buf, '[')
+	for idx, value := range values {
+		if idx > 0 {
+			buf = append(buf, ',')
+		}
+		buf = strconv.AppendInt(buf, value, 10)
+	}
+	buf = append(buf, ']')
+	return string(buf)
+}
+
+func (s *Store) listCounselorCasesMultiSchoolMerge(
+	ctx context.Context,
+	schoolIDs []string,
+	laneFilter, statusFilter, afterID string,
+	limit, offset int,
+) ([]Case, error) {
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	limit = ClampCaseListLimit(limit)
+	if offset < 0 {
+		offset = 0
+	} else if offset > maxCaseListOffset {
+		offset = maxCaseListOffset
+	}
+
+	keyset := afterID != ""
+	var anchor caseKeysetAnchor
+	if keyset {
+		offset = 0
+		anchorStmt := readTx.StmtContext(ctx, s.stmts.counselorCaseKeysetAnchor)
+		anchor, err = loadCaseKeysetAnchor(ctx, anchorStmt, afterID)
+		_ = anchorStmt.Close()
+		if err != nil {
+			return nil, err
+		}
+		if !containsString(schoolIDs, anchor.schoolID) {
+			return nil, ErrValidation
+		}
+		seekMode, effAnchor := resolveCaseKeysetSeekMode(laneFilter, statusFilter, anchor)
+		switch seekMode {
+		case caseKeysetSeekEmpty:
+			return []Case{}, nil
+		case caseKeysetSeekFromStart:
+			keyset = false
+			anchor = caseKeysetAnchor{}
+		default:
+			anchor = effAnchor
+		}
+	}
+
+	laneRank := 0
+	if laneFilter != "" {
+		laneRank = lanePriorityRank(laneFilter)
+	}
+	var baseStmt *sql.Stmt
+	if keyset {
+		baseStmt = s.counselorCaseKeysetStmt(laneFilter, statusFilter)
+	} else {
+		switch {
+		case laneFilter == "" && statusFilter == "":
+			baseStmt = s.stmts.counselorCaseKeysSingle
+		case laneFilter == "" && statusFilter != "":
+			baseStmt = s.stmts.counselorCaseKeysSingleStatus
+		case laneFilter != "" && statusFilter == "":
+			baseStmt = s.stmts.counselorCaseKeysSingleLane
+		default:
+			baseStmt = s.stmts.counselorCaseKeysSingleLaneStatus
+		}
+	}
+	keyStmt := readTx.StmtContext(ctx, baseStmt)
+	defer keyStmt.Close()
+
+	perSchoolLimit := limit + offset
+	queryArgs := make([]any, 0, 10)
+	topHeap := make([]caseTriageKey, 0, min(perSchoolLimit, 64))
+	for _, schoolID := range schoolIDs {
+		queryArgs = appendCaseKeyQueryArgs(queryArgs[:0], schoolID, laneFilter, statusFilter, laneRank, keyset, anchor, perSchoolLimit)
+		var rows *sql.Rows
+		rows, err = keyStmt.QueryContext(ctx, queryArgs...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k caseTriageKey
+			if scanErr := rows.Scan(&k.rowid, &k.closedRank, &k.laneRank, &k.slaDueAt, &k.createdAt); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			if len(topHeap) < perSchoolLimit {
+				topHeap = append(topHeap, k)
+				siftUpCaseTriageMaxHeap(topHeap, len(topHeap)-1)
+			} else if caseTriageKeyPrecedes(k, topHeap[0]) {
+				topHeap[0] = k
+				siftDownCaseTriageMaxHeap(topHeap, 0)
+			} else {
+				break
+			}
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+	}
+
+	if len(topHeap) <= offset {
+		return []Case{}, nil
+	}
+
+	selectedRowIDs := extractTopCaseRowIDs(topHeap, offset, limit)
+	if len(selectedRowIDs) == 0 {
+		return []Case{}, nil
+	}
+
+	hydrateStmt := readTx.StmtContext(ctx, s.stmts.counselorCasesByRowIDJSON)
+	defer hydrateStmt.Close()
+
+	rows, err := hydrateStmt.QueryContext(ctx, encodeInt64JSONArray(selectedRowIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ordered := make([]Case, len(selectedRowIDs))
+	filled := make([]bool, len(selectedRowIDs))
+	filledCount := 0
+	var pos int
+	var found Case
+	var isWitness int
+	var imminentDanger int
+	var repeated int
+	var sleepOrFear int
+	var escalated int
+	var flagged int
+	var hasSensitiveMedia int
+	var assignedTo sql.NullString
+	var assignedToName sql.NullString
+	var closedAt sql.NullString
+	dest := [26]any{
+		&pos,
+		&found.ID,
+		&found.CaseCode,
+		&found.SchoolID,
+		&found.ReporterID,
+		&found.ReporterAnonCode,
+		&isWitness,
+		&found.Category,
+		&imminentDanger,
+		&repeated,
+		&sleepOrFear,
+		&found.Lane,
+		&found.Status,
+		&assignedTo,
+		&assignedToName,
+		&escalated,
+		&found.Description,
+		&found.IncidentLocation,
+		&found.OccurredAt,
+		&found.SLADueAt,
+		&found.ResolutionNote,
+		&flagged,
+		&hasSensitiveMedia,
+		&found.CreatedAt,
+		&found.UpdatedAt,
+		&closedAt,
+	}
+	destSlice := dest[:]
+	for rows.Next() {
+		found = Case{}
+		assignedTo = sql.NullString{}
+		assignedToName = sql.NullString{}
+		closedAt = sql.NullString{}
+		if scanErr := rows.Scan(destSlice...); scanErr != nil {
+			return nil, scanErr
+		}
+		found.IsWitness = isWitness == 1
+		found.ImminentDanger = imminentDanger == 1
+		found.Repeated = repeated == 1
+		found.SleepOrSchoolFear = sleepOrFear == 1
+		found.EscalatedToSchool = escalated == 1
+		found.FlaggedUnreliable = flagged == 1
+		found.HasSensitiveMedia = hasSensitiveMedia == 1
+		if assignedTo.Valid {
+			found.AssignedTo = assignedTo.String
+			if assignedToName.Valid {
+				found.AssignedToName = assignedToName.String
+			}
+		}
+		if closedAt.Valid {
+			found.ClosedAt = closedAt.String
+		}
+		if pos >= 0 && pos < len(ordered) && !filled[pos] {
+			ordered[pos] = found
+			filled[pos] = true
+			filledCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if filledCount == len(ordered) {
+		return ordered, nil
+	}
+	result := make([]Case, 0, filledCount)
+	for idx, ok := range filled {
+		if ok {
+			result = append(result, ordered[idx])
+		}
+	}
+	return result, nil
+}
+
+func (s *Store) GetCounselorCaseDetailView(ctx context.Context, counselor User, caseID string) (CaseDetail, error) {
+	return s.getCounselorCaseDetail(ctx, counselor, caseID, true)
+}
+
+func (s *Store) GetCounselorCaseDetail(ctx context.Context, counselor User, caseID string) (CaseDetail, error) {
+	return s.getCounselorCaseDetail(ctx, counselor, caseID, false)
+}
+
+func (s *Store) getCounselorCaseDetail(ctx context.Context, counselor User, caseID string, readOnlyView bool) (CaseDetail, error) {
+	if counselor.Role != RoleCounselor {
+		return CaseDetail{}, ErrForbidden
+	}
+	counselorID := strings.TrimSpace(counselor.ID)
+	caseID = strings.TrimSpace(caseID)
+	if counselorID == "" || caseID == "" {
+		return CaseDetail{}, ErrValidation
+	}
+
+	detail, err := s.loadCounselorCaseDetailSnapshot(ctx, counselorID, caseID, readOnlyView)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+
+	var detailBuf [160]byte
+	detailRaw := string(appendAuditCaseSchoolJSON(detailBuf[:0], detail.Case.CaseCode, detail.Case.SchoolID))
+	if err := s.withWriteConn(ctx, 0, func(ctx context.Context, _ *sql.Conn) error {
+		return s.insertAuditLogConnRaw(
+			ctx,
+			counselorID,
+			RoleCounselor,
+			"view_case",
+			"case",
+			detail.Case.ID,
+			detailRaw,
+		)
+	}); err != nil {
+		return CaseDetail{}, err
+	}
+
+	return detail, nil
+}
+
+func (s *Store) loadCounselorCaseDetailSnapshot(ctx context.Context, counselorID, caseID string, readOnlyView bool) (CaseDetail, error) {
+	extGen, cacheAllowed := s.syncExternalStamp(domCase | domAuth)
+	var snapCaseEpoch uint64
+	var snapCaseVer uint64
+	var snapAuthGen uint64
+	cacheKey := staffCaseDetailCacheKey{isCounselor: true, caseID: caseID}
+	if cacheAllowed && s.readCache != nil {
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		snapCaseVer = s.readCache.caseDetailVer.get(caseID)
+		snapAuthGen = s.authGen.Load()
+		if cached, ok := s.readCache.getStaffCaseDetailView(cacheKey, extGen, snapCaseEpoch, snapCaseVer, snapAuthGen); ok {
+			assigned, err := s.isCounselorAssignedRead(ctx, counselorID, cached.Case.SchoolID)
+			if err != nil {
+				return CaseDetail{}, err
+			}
+			if !assigned {
+				return CaseDetail{}, ErrForbidden
+			}
+			if readOnlyView {
+				return cached, nil
+			}
+			return cloneCaseDetail(cached), nil
+		}
+	}
+
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	foundCase, err := s.loadCounselorCaseByIDReadTx(ctx, readTx, caseID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	assigned, err := s.isCounselorAssignedReadTx(ctx, readTx, counselorID, foundCase.SchoolID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	if !assigned {
+		return CaseDetail{}, ErrForbidden
+	}
+
+	messages, err := s.loadCaseMessagesReadTx(ctx, readTx, foundCase.ID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	attachments, err := s.loadCaseAttachmentsReadTx(ctx, readTx, foundCase.ID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	detail := CaseDetail{
+		Case:        foundCase,
+		Messages:    messages,
+		Attachments: attachments,
+	}
+	if cacheAllowed && s.readCache != nil {
+		s.readCache.putStaffCaseDetail(cacheKey, cachedStaffCaseDetailEntry{
+			extGen:    extGen,
+			caseEpoch: snapCaseEpoch,
+			caseVer:   snapCaseVer,
+			authGen:   snapAuthGen,
+			detail:    detail,
+		}, snapAuthGen, func() bool {
+			return s.canCommitScopedWrite(domCase|domAuth, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer) &&
+				s.authGen.Load() == snapAuthGen
+		})
+	}
+	return detail, nil
+}
+
+func (s *Store) UpdateCounselorCase(ctx context.Context, counselor User, caseID string, patch CounselorCasePatch) (Case, error) {
+	res, err := s.UpdateCounselorCaseWithResult(ctx, counselor, caseID, patch)
+	return res.Case, err
+}
+
+func (s *Store) UpdateCounselorCaseWithResult(ctx context.Context, counselor User, caseID string, patch CounselorCasePatch) (CounselorCaseUpdateResult, error) {
+	if counselor.Role != RoleCounselor {
+		return CounselorCaseUpdateResult{}, ErrForbidden
+	}
+	counselorID := strings.TrimSpace(counselor.ID)
+	caseID = strings.TrimSpace(caseID)
+	if counselorID == "" || caseID == "" {
+		return CounselorCaseUpdateResult{}, ErrValidation
+	}
+	if patch.Status == nil && patch.Lane == nil && patch.AssignedTo == nil &&
+		patch.ResolutionNote == nil && patch.FlaggedUnreliable == nil && patch.EscalatedToSchool == nil {
+		return CounselorCaseUpdateResult{}, ErrValidation
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(patch.LaneReason)) > maxMetadataNoteRunes {
+		return CounselorCaseUpdateResult{}, ErrValidation
+	}
+
+	inFlightDomains := domCase
+	if patch.FlaggedUnreliable != nil {
+		inFlightDomains |= domHeatmap
+	}
+	var result CounselorCaseUpdateResult
+	flaggedChanged := false
+
+	err := s.withWriteConnDomains(ctx, inFlightDomains, domCase, func(ctx context.Context, conn *sql.Conn) error {
+		flaggedChanged = false
+		foundCase, err := s.loadCounselorCaseByIDConn(ctx, caseID)
+		if err != nil {
+			return err
+		}
+		assigned, err := s.isCounselorAssignedConn(ctx, counselorID, foundCase.SchoolID)
+		if err != nil {
+			return err
+		}
+		if !assigned {
+			return ErrForbidden
+		}
+		if foundCase.Status == CaseStatusClosed {
+			return ErrInvalidTransition
+		}
+
+		now := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
+		now = clampMonotonicTime(now, foundCase.CreatedAt)
+		nowStr := FormatTime(now)
+
+		prevStatus := foundCase.Status
+		prevLane := foundCase.Lane
+		prevEscalated := foundCase.EscalatedToSchool
+		prevAssigned := foundCase.AssignedTo
+		prevResolution := foundCase.ResolutionNote
+		prevFlagged := foundCase.FlaggedUnreliable
+
+		if patch.ResolutionNote != nil {
+			note := strings.TrimSpace(*patch.ResolutionNote)
+			if utf8.RuneCountInString(note) > maxResolutionRunes {
+				return ErrValidation
+			}
+			foundCase.ResolutionNote = note
+		}
+
+		if patch.Status != nil {
+			nextStatus := strings.TrimSpace(*patch.Status)
+			if !isValidCaseStatus(nextStatus) {
+				return ErrInvalidTransition
+			}
+			if nextStatus != foundCase.Status {
+				if !allowedCaseTransitions[foundCase.Status][nextStatus] {
+					return ErrInvalidTransition
+				}
+				if nextStatus == CaseStatusClosed {
+					if strings.TrimSpace(foundCase.ResolutionNote) == "" {
+						return ErrResolutionRequired
+					}
+					foundCase.ClosedAt = nowStr
+					foundCase.SLADueAt = ""
+				}
+				foundCase.Status = nextStatus
+			}
+		}
+
+		if patch.Lane != nil {
+			nextLane := strings.TrimSpace(*patch.Lane)
+			if !validCaseLanes[nextLane] {
+				return ErrValidation
+			}
+			if nextLane != foundCase.Lane {
+				if strings.TrimSpace(patch.LaneReason) == "" {
+					return ErrValidation
+				}
+				foundCase.Lane = nextLane
+				if foundCase.Status == CaseStatusClosed {
+					foundCase.SLADueAt = ""
+				} else {
+					slaOrangeMins, slaYellowMins, err := s.loadSchoolSLAConn(ctx, foundCase.SchoolID)
+					if err != nil {
+						return err
+					}
+					foundCase.SLADueAt = computeSLADueAt(now, nextLane, slaOrangeMins, slaYellowMins)
+				}
+			}
+		}
+
+		if patch.AssignedTo != nil {
+			assigneeID := strings.TrimSpace(*patch.AssignedTo)
+			if assigneeID != "" {
+				assigneeName, validAssignee, err := resolveSchoolCounselorTx(ctx, conn, assigneeID, foundCase.SchoolID)
+				if err != nil {
+					return err
+				}
+				if !validAssignee {
+					return ErrValidation
+				}
+				foundCase.AssignedTo = assigneeID
+				foundCase.AssignedToName = assigneeName
+			} else {
+				foundCase.AssignedTo = ""
+				foundCase.AssignedToName = ""
+			}
+		}
+
+		if patch.FlaggedUnreliable != nil {
+			foundCase.FlaggedUnreliable = *patch.FlaggedUnreliable
+		}
+		if patch.EscalatedToSchool != nil {
+			foundCase.EscalatedToSchool = *patch.EscalatedToSchool
+		}
+
+		foundCase.UpdatedAt = nowStr
+
+		var assignedToNull sql.NullString
+		if foundCase.AssignedTo != "" {
+			assignedToNull = sql.NullString{String: foundCase.AssignedTo, Valid: true}
+		}
+		var closedAtNull sql.NullString
+		if foundCase.ClosedAt != "" {
+			closedAtNull = sql.NullString{String: foundCase.ClosedAt, Valid: true}
+		}
+
+		if _, err := s.stmts.updateCounselorCase.ExecContext(
+			ctx,
+			foundCase.Status,
+			foundCase.Lane,
+			foundCase.SLADueAt,
+			assignedToNull,
+			foundCase.ResolutionNote,
+			boolToInt(foundCase.FlaggedUnreliable),
+			boolToInt(foundCase.EscalatedToSchool),
+			foundCase.UpdatedAt,
+			closedAtNull,
+			foundCase.ID,
+		); err != nil {
+			return err
+		}
+
+		auditDetail := map[string]any{
+			"prev_status":         prevStatus,
+			"status":              foundCase.Status,
+			"prev_lane":           prevLane,
+			"lane":                foundCase.Lane,
+			"assigned_to":         foundCase.AssignedTo,
+			"escalated_to_school": foundCase.EscalatedToSchool,
+			"flagged_unreliable":  foundCase.FlaggedUnreliable,
+		}
+		if reason := strings.TrimSpace(patch.LaneReason); reason != "" {
+			auditDetail["lane_reason"] = reason
+		}
+
+		if err := s.insertAuditLogConn(
+			ctx,
+			counselorID,
+			RoleCounselor,
+			"case_updated",
+			"case",
+			foundCase.ID,
+			auditDetail,
+		); err != nil {
+			return err
+		}
+
+		laneChanged := prevLane != foundCase.Lane
+		statusChanged := prevStatus != foundCase.Status
+		escalatedChanged := prevEscalated != foundCase.EscalatedToSchool
+		flaggedChanged = prevFlagged != foundCase.FlaggedUnreliable
+		changed := laneChanged ||
+			statusChanged ||
+			escalatedChanged ||
+			prevAssigned != foundCase.AssignedTo ||
+			prevResolution != foundCase.ResolutionNote ||
+			flaggedChanged
+
+		result = CounselorCaseUpdateResult{
+			Case:              foundCase,
+			PreviousLane:      prevLane,
+			PreviousStatus:    prevStatus,
+			PreviousEscalated: prevEscalated,
+			EscalatedToRed:    prevLane != LaneRed && foundCase.Lane == LaneRed && foundCase.Status != CaseStatusClosed,
+			LaneChanged:       laneChanged,
+			StatusChanged:     statusChanged,
+			EscalatedChanged:  escalatedChanged,
+			Changed:           changed,
+		}
+		overlayCase := foundCase
+		overlayCase.AssignedToName = ""
+		s.recordTxCaseOverlay(overlayCase)
+		return nil
+	}, func() {
+		if flaggedChanged {
+			s.heatmapGen.Add(1)
+			if s.readCache != nil {
+				s.readCache.schoolHeatmapVer.bump(result.Case.SchoolID)
+			}
+		}
+	})
+	if err != nil {
+		return CounselorCaseUpdateResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListSchoolEscalatedCases(ctx context.Context, staff User) ([]Case, error) {
+	return s.listSchoolEscalatedCasesForActor(ctx, staff, "", false)
+}
+
+func (s *Store) ListSchoolEscalatedCasesView(ctx context.Context, staff User) ([]Case, error) {
+	return s.listSchoolEscalatedCasesForActor(ctx, staff, "", true)
+}
+
+func (s *Store) ListSchoolEscalatedCasesForActor(ctx context.Context, actor User, filterSchoolID string) ([]Case, error) {
+	return s.listSchoolEscalatedCasesForActor(ctx, actor, filterSchoolID, false)
+}
+
+func (s *Store) ListSchoolEscalatedCasesForActorView(ctx context.Context, actor User, filterSchoolID string) ([]Case, error) {
+	return s.listSchoolEscalatedCasesForActor(ctx, actor, filterSchoolID, true)
+}
+
+func (s *Store) listSchoolEscalatedCasesForActor(ctx context.Context, actor User, filterSchoolID string, readOnlyView bool) ([]Case, error) {
+	requestedSchool := strings.TrimSpace(filterSchoolID)
+	actorSchool := strings.TrimSpace(actor.SchoolID)
+
+	var targetSchool string
+	switch actor.Role {
+	case RoleSchoolStaff:
+		if actorSchool == "" {
+			return nil, ErrForbidden
+		}
+		if requestedSchool != "" && requestedSchool != actorSchool {
+			return nil, ErrForbidden
+		}
+		targetSchool = actorSchool
+	case RoleAdmin:
+		if actorSchool != "" {
+			if requestedSchool != "" && requestedSchool != actorSchool {
+				return nil, ErrForbidden
+			}
+			targetSchool = actorSchool
+		} else if requestedSchool != "" {
+			found, err := s.schoolExistsRead(ctx, requestedSchool)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("%w: school not found", ErrNotFound)
+			}
+			targetSchool = requestedSchool
+		}
+	default:
+		return nil, ErrForbidden
+	}
+
+	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	var snapCaseEpoch uint64
+	var snapScopedVer uint64
+	var snapCaseGen uint64
+	if cacheAllowed {
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		if targetSchool != "" {
+			snapScopedVer = s.readCache.schoolCaseVer.get(targetSchool)
+		} else {
+			snapCaseGen = s.caseGen.Load()
+		}
+		var cached []Case
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getSchoolEscalatedCasesView(targetSchool, extGen, snapCaseEpoch, snapScopedVer, snapCaseGen)
+		} else {
+			cached, ok = s.readCache.getSchoolEscalatedCases(targetSchool, extGen, snapCaseEpoch, snapScopedVer, snapCaseGen)
+		}
+		if ok {
+			return cached, nil
+		}
+	}
+
+	var rows *sql.Rows
+	var err error
+	if targetSchool != "" {
+		rows, err = s.stmts.schoolEscalatedCases.QueryContext(
+			ctx,
+			targetSchool,
+			maxCaseListLimit,
+		)
+	} else {
+		rows, err = s.stmts.schoolEscalatedCasesAll.QueryContext(
+			ctx,
+			maxCaseListLimit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cases, err := scanCases(rows)
+	if err != nil {
+		return nil, err
+	}
+	if cacheAllowed {
+		s.readCache.putSchoolEscalatedCases(targetSchool, extGen, snapCaseEpoch, snapScopedVer, snapCaseGen, cases, func() bool {
+			if targetSchool != "" {
+				return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, targetSchool, &s.readCache.schoolCaseVer, snapScopedVer)
+			}
+			return s.canCommitCacheWrite(domCase, extGen, snapCaseGen, &s.caseGen) && s.globalCaseEpoch.Load() == snapCaseEpoch
+		})
+	}
+	return cases, nil
+}
+
+func (s *Store) GetSchoolEscalatedCaseDetailView(ctx context.Context, actor User, caseID string) (CaseDetail, error) {
+	return s.getSchoolEscalatedCaseDetail(ctx, actor, caseID, true)
+}
+
+func (s *Store) GetSchoolEscalatedCaseDetail(ctx context.Context, actor User, caseID string) (CaseDetail, error) {
+	return s.getSchoolEscalatedCaseDetail(ctx, actor, caseID, false)
+}
+
+func (s *Store) getSchoolEscalatedCaseDetail(ctx context.Context, actor User, caseID string, readOnlyView bool) (CaseDetail, error) {
+	actorSchool := strings.TrimSpace(actor.SchoolID)
+	switch actor.Role {
+	case RoleSchoolStaff:
+		if actorSchool == "" {
+			return CaseDetail{}, ErrForbidden
+		}
+	case RoleAdmin:
+	default:
+		return CaseDetail{}, ErrForbidden
+	}
+	actorID := strings.TrimSpace(actor.ID)
+	caseID = strings.TrimSpace(caseID)
+	if caseID == "" {
+		return CaseDetail{}, ErrValidation
+	}
+
+	detail, err := s.loadSchoolEscalatedCaseDetailSnapshot(ctx, actor.Role, actorSchool, caseID, readOnlyView)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+
+	var detailBuf [160]byte
+	detailRaw := string(appendAuditCaseSchoolJSON(detailBuf[:0], detail.Case.CaseCode, detail.Case.SchoolID))
+	if err := s.withWriteConn(ctx, 0, func(ctx context.Context, _ *sql.Conn) error {
+		return s.insertAuditLogConnRaw(
+			ctx,
+			actorID,
+			actor.Role,
+			"view_case",
+			"case",
+			detail.Case.ID,
+			detailRaw,
+		)
+	}); err != nil {
+		return CaseDetail{}, err
+	}
+
+	return detail, nil
+}
+
+func (s *Store) loadSchoolEscalatedCaseDetailSnapshot(ctx context.Context, actorRole, actorSchool, caseID string, readOnlyView bool) (CaseDetail, error) {
+	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	var snapCaseEpoch uint64
+	var snapCaseVer uint64
+	cacheKey := staffCaseDetailCacheKey{isCounselor: false, caseID: caseID}
+	if cacheAllowed && s.readCache != nil {
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		snapCaseVer = s.readCache.caseDetailVer.get(caseID)
+		if cached, ok := s.readCache.getStaffCaseDetailView(cacheKey, extGen, snapCaseEpoch, snapCaseVer, 0); ok {
+			if !cached.Case.EscalatedToSchool {
+				return CaseDetail{}, ErrForbidden
+			}
+			if actorRole == RoleSchoolStaff || actorSchool != "" {
+				if cached.Case.SchoolID != actorSchool {
+					return CaseDetail{}, ErrForbidden
+				}
+			}
+			if readOnlyView {
+				return cached, nil
+			}
+			return cloneCaseDetail(cached), nil
+		}
+	}
+
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	foundCase, err := s.loadCaseByIDReadTx(ctx, readTx, caseID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	if !foundCase.EscalatedToSchool {
+		return CaseDetail{}, ErrForbidden
+	}
+	if actorRole == RoleSchoolStaff || actorSchool != "" {
+		if foundCase.SchoolID != actorSchool {
+			return CaseDetail{}, ErrForbidden
+		}
+	}
+
+	messages, err := s.loadCaseMessagesReadTx(ctx, readTx, foundCase.ID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	attachments, err := s.loadCaseAttachmentsReadTx(ctx, readTx, foundCase.ID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
+	detail := CaseDetail{
+		Case:        foundCase,
+		Messages:    messages,
+		Attachments: attachments,
+	}
+	if cacheAllowed && s.readCache != nil {
+		s.readCache.putStaffCaseDetail(cacheKey, cachedStaffCaseDetailEntry{
+			extGen:    extGen,
+			caseEpoch: snapCaseEpoch,
+			caseVer:   snapCaseVer,
+			detail:    detail,
+		}, s.authGen.Load(), func() bool {
+			return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer)
+		})
+	}
+	return detail, nil
+}
+
+func (s *Store) GetSchoolHeatmap(ctx context.Context, staff User, days int) (SchoolHeatmap, error) {
+	return s.getSchoolHeatmapForSchool(ctx, staff, "", days, false)
+}
+
+func (s *Store) GetSchoolHeatmapView(ctx context.Context, staff User, days int) (SchoolHeatmap, error) {
+	return s.getSchoolHeatmapForSchool(ctx, staff, "", days, true)
+}
+
+func (s *Store) GetSchoolHeatmapForSchool(ctx context.Context, actor User, requestedSchoolID string, days int) (SchoolHeatmap, error) {
+	return s.getSchoolHeatmapForSchool(ctx, actor, requestedSchoolID, days, false)
+}
+
+func (s *Store) GetSchoolHeatmapForSchoolView(ctx context.Context, actor User, requestedSchoolID string, days int) (SchoolHeatmap, error) {
+	return s.getSchoolHeatmapForSchool(ctx, actor, requestedSchoolID, days, true)
+}
+
+func (s *Store) getSchoolHeatmapForSchool(ctx context.Context, actor User, requestedSchoolID string, days int, readOnlyView bool) (SchoolHeatmap, error) {
+	targetSchoolID, err := s.resolveSchoolOrAdminTargetSchoolIDRead(ctx, actor, requestedSchoolID)
+	if err != nil {
+		return SchoolHeatmap{}, err
+	}
+	if days <= 0 {
+		days = HeatmapDefaultDays
+	}
+	if days > 365 {
+		days = 365
+	}
+
+	cutoff := FormatTime(time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour))
+
+	extGen, cacheAllowed := s.syncExternalStamp(domHeatmap)
+	var snapHeatmapEpoch uint64
+	var snapSchoolHeatmapVer uint64
+	cacheKey := schoolDaysCacheKey{schoolID: targetSchoolID, days: days}
+	if cacheAllowed {
+		snapHeatmapEpoch = s.globalHeatmapEpoch.Load()
+		snapSchoolHeatmapVer = s.readCache.schoolHeatmapVer.get(targetSchoolID)
+		var cached SchoolHeatmap
+		var ok bool
+		if readOnlyView {
+			cached, ok = s.readCache.getHeatmapView(cacheKey, extGen, snapHeatmapEpoch, snapSchoolHeatmapVer, cutoff)
+		} else {
+			cached, ok = s.readCache.getHeatmap(cacheKey, extGen, snapHeatmapEpoch, snapSchoolHeatmapVer, cutoff)
+		}
+		if ok {
+			return cached, nil
+		}
+		flightKey := summaryFlightKey{
+			schoolID:  targetSchoolID,
+			days:      days,
+			extGen:    extGen,
+			epoch:     snapHeatmapEpoch,
+			scopedVer: snapSchoolHeatmapVer,
+		}
+		res, reused, flightErr := s.readCache.heatmapFlight.do(ctx, flightKey, cutoff, func(flightCtx context.Context) (SchoolHeatmap, string, error) {
+			computed, earliestCreatedAt, queryErr := s.querySchoolHeatmap(flightCtx, targetSchoolID, cutoff, days)
+			if queryErr != nil {
+				return SchoolHeatmap{}, "", queryErr
+			}
+			s.readCache.putHeatmap(cacheKey, cachedHeatmapEntry{
+				extGen:            extGen,
+				heatmapEpoch:      snapHeatmapEpoch,
+				schoolHeatmapVer:  snapSchoolHeatmapVer,
+				cachedCutoff:      cutoff,
+				earliestCreatedAt: earliestCreatedAt,
+				heatmap:           computed,
+			}, func() bool {
+				return s.canCommitScopedWrite(domHeatmap, extGen, snapHeatmapEpoch, &s.globalHeatmapEpoch, targetSchoolID, &s.readCache.schoolHeatmapVer, snapSchoolHeatmapVer)
+			})
+			return computed, earliestCreatedAt, nil
+		})
+		if flightErr != nil {
+			return SchoolHeatmap{}, flightErr
+		}
+		if reused {
+			if readOnlyView {
+				return res, nil
+			}
+			return cloneHeatmap(res), nil
+		}
+		computed, earliestCreatedAt, queryErr := s.querySchoolHeatmap(ctx, targetSchoolID, cutoff, days)
+		if queryErr != nil {
+			return SchoolHeatmap{}, queryErr
+		}
+		s.readCache.putHeatmap(cacheKey, cachedHeatmapEntry{
+			extGen:            extGen,
+			heatmapEpoch:      snapHeatmapEpoch,
+			schoolHeatmapVer:  snapSchoolHeatmapVer,
+			cachedCutoff:      cutoff,
+			earliestCreatedAt: earliestCreatedAt,
+			heatmap:           computed,
+		}, func() bool {
+			return s.canCommitScopedWrite(domHeatmap, extGen, snapHeatmapEpoch, &s.globalHeatmapEpoch, targetSchoolID, &s.readCache.schoolHeatmapVer, snapSchoolHeatmapVer)
+		})
+		return computed, nil
+	}
+
+	heatmap, _, err := s.querySchoolHeatmap(ctx, targetSchoolID, cutoff, days)
+	if err != nil {
+		return SchoolHeatmap{}, err
+	}
+	return heatmap, nil
+}
+
+func (s *Store) querySchoolHeatmap(ctx context.Context, targetSchoolID, cutoff string, days int) (SchoolHeatmap, string, error) {
+	heatmap := SchoolHeatmap{
+		SchoolID:     targetSchoolID,
+		Days:         days,
+		MinReporters: HeatmapMinReporters,
+		ByLocation:   []HeatmapBucket{},
+		ByTimeBucket: []HeatmapBucket{},
+		ByCategory:   []HeatmapBucket{},
+	}
+
+	rows, err := s.stmts.schoolHeatmap.QueryContext(
+		ctx,
+		targetSchoolID,
+		cutoff,
+	)
+	if err != nil {
+		return SchoolHeatmap{}, "", err
+	}
+	defer rows.Close()
+
+	type cachedLocationTarget struct {
+		display string
+		bucket  *heatmapBucketStats
+	}
+
+	reporterIDToIdx := make(map[string]uint32, 32)
+	locationBuckets := make(map[string]*heatmapBucketStats, 16)
+	locationTargetCache := make(map[string]cachedLocationTarget, 16)
+	var timeBucketCache map[string]int
+	var timeBucketStats [5]heatmapBucketStats
+	var categoryStats [7]heatmapBucketStats
+	var extraCategoryBuckets map[string]*heatmapBucketStats
+	totalCases := 0
+	earliestCreatedAt := ""
+
+	var createdAt string
+	var reporterID string
+	var location string
+	var occurredAt string
+	var category string
+
+	for rows.Next() {
+		if err := rows.Scan(&createdAt, &reporterID, &location, &occurredAt, &category); err != nil {
+			return SchoolHeatmap{}, "", err
+		}
+		if earliestCreatedAt == "" || createdAt < earliestCreatedAt {
+			earliestCreatedAt = createdAt
+		}
+		reporterIdx, seenReporter := reporterIDToIdx[reporterID]
+		if !seenReporter {
+			reporterIdx = uint32(len(reporterIDToIdx))
+			reporterIDToIdx[reporterID] = reporterIdx
+		}
+		totalCases++
+
+		cleanLocation := strings.TrimSpace(location)
+		if cleanLocation == "" {
+			addHeatmapLocationBucket(locationBuckets, "unknown", "unknown", reporterIdx)
+		} else if cached, ok := locationTargetCache[cleanLocation]; ok {
+			updateHeatmapLocationBucket(cached.bucket, cached.display, reporterIdx)
+		} else {
+			canonicalLocation := safety.CanonicalLocationKey(cleanLocation)
+			displayLocation := cleanLocation
+			if canonicalLocation == "unknown" {
+				displayLocation = "unknown"
+			}
+			bucket := addHeatmapLocationBucket(locationBuckets, canonicalLocation, displayLocation, reporterIdx)
+			locationTargetCache[cleanLocation] = cachedLocationTarget{
+				display: displayLocation,
+				bucket:  bucket,
+			}
+		}
+
+		timeKey := strings.TrimSpace(occurredAt)
+		bucketIdx := 4
+		if timeKey != "" {
+			if hour, ok := tryExtractISOHourVN(timeKey); ok {
+				bucketIdx = timeBucketIndexFromHour(hour)
+			} else {
+				if timeBucketCache == nil {
+					timeBucketCache = make(map[string]int, 16)
+				}
+				if cachedIdx, ok := timeBucketCache[timeKey]; ok {
+					bucketIdx = cachedIdx
+				} else {
+					bucketIdx = timeBucketIndexFromLabel(classifyTimeBucket(timeKey))
+					timeBucketCache[timeKey] = bucketIdx
+				}
+			}
+		}
+		recordHeatmapReporter(&timeBucketStats[bucketIdx], reporterIdx)
+
+		if catIdx := knownCategoryIndex(category); catIdx >= 0 {
+			recordHeatmapReporter(&categoryStats[catIdx], reporterIdx)
+		} else {
+			if extraCategoryBuckets == nil {
+				extraCategoryBuckets = make(map[string]*heatmapBucketStats, 4)
+			}
+			addHeatmapBucket(extraCategoryBuckets, category, reporterIdx)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return SchoolHeatmap{}, "", err
+	}
+
+	if len(reporterIDToIdx) < HeatmapMinReporters {
+		heatmap.SufficientSample = false
+	} else {
+		heatmap.SufficientSample = true
+		heatmap.DistinctReporters = len(reporterIDToIdx)
+		heatmap.TotalCases = totalCases
+		heatmap.ByLocation = suppressAndSortBuckets(locationBuckets, HeatmapMinBucketSize)
+		heatmap.ByTimeBucket = suppressAndSortFixedBuckets(heatmapTimeBucketKeys[:], timeBucketStats[:], nil, HeatmapMinBucketSize)
+		heatmap.ByCategory = suppressAndSortFixedBuckets(heatmapCategoryKeys[:], categoryStats[:], extraCategoryBuckets, HeatmapMinBucketSize)
+	}
+	return heatmap, earliestCreatedAt, nil
+}
+
+type queryRunner interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+const caseSelectColumns = `SELECT
+	id, case_code, school_id, reporter_id, reporter_anon_code, is_witness,
+	category, imminent_danger, repeated, sleep_or_school_fear, lane, status,
+	assigned_to, escalated_to_school, description, incident_location, occurred_at,
+	sla_due_at, resolution_note, flagged_unreliable, has_sensitive_media, created_at, updated_at, closed_at`
+
+const counselorCaseSelectColumns = `SELECT
+	c.id, c.case_code, c.school_id, c.reporter_id, c.reporter_anon_code, c.is_witness,
+	c.category, c.imminent_danger, c.repeated, c.sleep_or_school_fear, c.lane, c.status,
+	c.assigned_to, COALESCE(NULLIF(trim(u.name), ''), u.username, ''), c.escalated_to_school, c.description, c.incident_location, c.occurred_at,
+	c.sla_due_at, c.resolution_note, c.flagged_unreliable, c.has_sensitive_media, c.created_at, c.updated_at, c.closed_at`
+
+const caseTriageOrder = ` ORDER BY
+	closed_rank ASC,
+	lane_rank ASC,
+	no_sla_rank ASC,
+	sla_due_at ASC,
+	created_at ASC,
+	rowid ASC`
+
+const caseStatusFilteredTriageOrder = ` ORDER BY
+	lane_rank ASC,
+	no_sla_rank ASC,
+	sla_due_at ASC,
+	created_at ASC,
+	rowid ASC`
+
+const caseLaneFilteredTriageOrder = ` ORDER BY
+	closed_rank ASC,
+	no_sla_rank ASC,
+	sla_due_at ASC,
+	created_at ASC,
+	rowid ASC`
+
+const caseLaneStatusFilteredTriageOrder = ` ORDER BY
+	no_sla_rank ASC,
+	sla_due_at ASC,
+	created_at ASC,
+	rowid ASC`
+
+const counselorCaseTriageOrder = ` ORDER BY
+	c.closed_rank ASC,
+	c.lane_rank ASC,
+	c.no_sla_rank ASC,
+	c.sla_due_at ASC,
+	c.created_at ASC,
+	c.rowid ASC`
+
+const counselorCaseStatusFilteredTriageOrder = ` ORDER BY
+	c.lane_rank ASC,
+	c.no_sla_rank ASC,
+	c.sla_due_at ASC,
+	c.created_at ASC,
+	c.rowid ASC`
+
+const counselorCaseLaneFilteredTriageOrder = ` ORDER BY
+	c.closed_rank ASC,
+	c.no_sla_rank ASC,
+	c.sla_due_at ASC,
+	c.created_at ASC,
+	c.rowid ASC`
+
+const counselorCaseLaneStatusFilteredTriageOrder = ` ORDER BY
+	c.no_sla_rank ASC,
+	c.sla_due_at ASC,
+	c.created_at ASC,
+	c.rowid ASC`
+
+const (
+	counselorCasesSingleDeferredFrom = `
+		 FROM top_ids t
+		 CROSS JOIN cases c ON c.rowid = t.rid
+		 LEFT JOIN users u ON u.id = c.assigned_to`
+
+	counselorCasesSingleOffsetQuery = `WITH top_ids AS (
+		SELECT rowid AS rid
+		FROM cases
+		WHERE school_id = ?` + caseTriageOrder + ` LIMIT ? OFFSET ?
+	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseTriageOrder
+
+	counselorCasesSingleStatusOffsetQuery = `WITH top_ids AS (
+		SELECT rowid AS rid
+		FROM cases
+		WHERE school_id = ? AND status = ?` + caseStatusFilteredTriageOrder + ` LIMIT ? OFFSET ?
+	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseStatusFilteredTriageOrder
+
+	counselorCasesSingleLaneOffsetQuery = `WITH top_ids AS (
+		SELECT rowid AS rid
+		FROM cases
+		WHERE school_id = ? AND lane_rank = ?` + caseLaneFilteredTriageOrder + ` LIMIT ? OFFSET ?
+	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseLaneFilteredTriageOrder
+
+	counselorCasesSingleLaneStatusOffsetQuery = `WITH top_ids AS (
+		SELECT rowid AS rid
+		FROM cases
+		WHERE school_id = ? AND status = ? AND lane_rank = ?` + caseLaneStatusFilteredTriageOrder + ` LIMIT ? OFFSET ?
+	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseLaneStatusFilteredTriageOrder
+)
+
+func lanePriorityRank(lane string) int {
+	switch lane {
+	case LaneRed:
+		return 1
+	case LaneOrange:
+		return 2
+	case LaneYellow:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func (s *Store) loadCaseByIDRead(ctx context.Context, caseID string) (Case, error) {
+	extGen, cacheAllowed := s.syncExternalStamp(domCase | domAuth)
+	var snapCaseEpoch uint64
+	var snapCaseVer uint64
+	var snapAuthGen uint64
+	if cacheAllowed {
+		snapCaseEpoch = s.globalCaseEpoch.Load()
+		snapCaseVer = s.readCache.caseDetailVer.get(caseID)
+		snapAuthGen = s.authGen.Load()
+		if cached, ok := s.readCache.getCaseByID(caseID, extGen, snapCaseEpoch, snapCaseVer, snapAuthGen); ok {
+			return cached, nil
+		}
+	}
+	found, err := scanCaseRow(s.stmts.caseByID.QueryRowContext(ctx, caseID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Case{}, ErrNotFound
+	}
+	if err != nil {
+		return Case{}, err
+	}
+	if cacheAllowed {
+		s.readCache.putCaseByID(caseID, extGen, snapCaseEpoch, snapCaseVer, snapAuthGen, found, func() bool {
+			return s.canCommitScopedWrite(domCase|domAuth, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer) &&
+				s.authGen.Load() == snapAuthGen
+		})
+	}
+	return found, nil
+}
+
+func (s *Store) loadCaseByIDReadTx(ctx context.Context, tx *sql.Tx, caseID string) (Case, error) {
+	stmt := tx.StmtContext(ctx, s.stmts.caseByID)
+	defer stmt.Close()
+	found, err := scanCaseRow(stmt.QueryRowContext(ctx, caseID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Case{}, ErrNotFound
+	}
+	return found, err
+}
+
+func (s *Store) loadCaseByIDWriteConn(ctx context.Context, caseID string) (Case, error) {
+	if item, ok, deleted := s.findTxCaseOverlay(caseID); deleted {
+		return Case{}, ErrNotFound
+	} else if ok {
+		return item, nil
+	}
+	if s.dbPath != "" && s.writePreNoExt.Load() && s.readCache != nil {
+		extGen := s.externalGen.Load()
+		caseEpoch := s.globalCaseEpoch.Load()
+		caseVer := s.readCache.caseDetailVer.get(caseID)
+		authGen := s.authGen.Load()
+		if item, ok := s.readCache.getCaseByID(caseID, extGen, caseEpoch, caseVer, authGen); ok {
+			return item, nil
+		}
+		found, err := scanCaseRow(s.stmts.caseByIDTx.QueryRowContext(ctx, caseID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return Case{}, ErrNotFound
+		}
+		if err != nil {
+			return Case{}, err
+		}
+		s.readCache.putCaseByID(caseID, extGen, caseEpoch, caseVer, authGen, found, nil)
+		return found, nil
+	}
+	return s.loadCaseByIDConn(ctx, caseID)
+}
+
+func (s *Store) loadCaseByIDConn(ctx context.Context, caseID string) (Case, error) {
+	found, err := scanCaseRow(s.stmts.caseByIDTx.QueryRowContext(ctx, caseID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Case{}, ErrNotFound
+	}
+	return found, err
+}
+
+func (s *Store) loadCounselorCaseByIDReadTx(ctx context.Context, tx *sql.Tx, caseID string) (Case, error) {
+	stmt := tx.StmtContext(ctx, s.stmts.counselorCaseByID)
+	defer stmt.Close()
+	found, err := scanCounselorCaseRow(stmt.QueryRowContext(ctx, caseID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Case{}, ErrNotFound
+	}
+	return found, err
+}
+
+func (s *Store) loadCounselorCaseByIDConn(ctx context.Context, caseID string) (Case, error) {
+	found, err := scanCounselorCaseRow(s.stmts.counselorCaseByIDTx.QueryRowContext(ctx, caseID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Case{}, ErrNotFound
+	}
+	return found, err
+}
+
+func scanCases(rows *sql.Rows) ([]Case, error) {
+	return scanCasesImpl(rows, false, 16)
+}
+
+func scanCounselorCasesWithCap(rows *sql.Rows, initialCap int) ([]Case, error) {
+	return scanCasesImpl(rows, true, initialCap)
+}
+
+func scanCasesImpl(rows *sql.Rows, withAssignedName bool, initialCap int) ([]Case, error) {
+	if initialCap < 0 {
+		initialCap = 0
+	}
+	cases := make([]Case, 0, initialCap)
+	var found Case
+	var isWitness int
+	var imminentDanger int
+	var repeated int
+	var sleepOrFear int
+	var escalated int
+	var flagged int
+	var hasSensitiveMedia int
+	var assignedTo sql.NullString
+	var assignedToName sql.NullString
+	var closedAt sql.NullString
+
+	var dest [25]any
+	var destSlice []any
+	if withAssignedName {
+		dest = [25]any{
+			&found.ID,
+			&found.CaseCode,
+			&found.SchoolID,
+			&found.ReporterID,
+			&found.ReporterAnonCode,
+			&isWitness,
+			&found.Category,
+			&imminentDanger,
+			&repeated,
+			&sleepOrFear,
+			&found.Lane,
+			&found.Status,
+			&assignedTo,
+			&assignedToName,
+			&escalated,
+			&found.Description,
+			&found.IncidentLocation,
+			&found.OccurredAt,
+			&found.SLADueAt,
+			&found.ResolutionNote,
+			&flagged,
+			&hasSensitiveMedia,
+			&found.CreatedAt,
+			&found.UpdatedAt,
+			&closedAt,
+		}
+		destSlice = dest[:25]
+	} else {
+		dest = [25]any{
+			&found.ID,
+			&found.CaseCode,
+			&found.SchoolID,
+			&found.ReporterID,
+			&found.ReporterAnonCode,
+			&isWitness,
+			&found.Category,
+			&imminentDanger,
+			&repeated,
+			&sleepOrFear,
+			&found.Lane,
+			&found.Status,
+			&assignedTo,
+			&escalated,
+			&found.Description,
+			&found.IncidentLocation,
+			&found.OccurredAt,
+			&found.SLADueAt,
+			&found.ResolutionNote,
+			&flagged,
+			&hasSensitiveMedia,
+			&found.CreatedAt,
+			&found.UpdatedAt,
+			&closedAt,
+		}
+		destSlice = dest[:24]
+	}
+
+	for rows.Next() {
+		found = Case{}
+		assignedTo = sql.NullString{}
+		assignedToName = sql.NullString{}
+		closedAt = sql.NullString{}
+		if err := rows.Scan(destSlice...); err != nil {
+			return nil, err
+		}
+		found.IsWitness = isWitness == 1
+		found.ImminentDanger = imminentDanger == 1
+		found.Repeated = repeated == 1
+		found.SleepOrSchoolFear = sleepOrFear == 1
+		found.EscalatedToSchool = escalated == 1
+		found.FlaggedUnreliable = flagged == 1
+		found.HasSensitiveMedia = hasSensitiveMedia == 1
+		if assignedTo.Valid {
+			found.AssignedTo = assignedTo.String
+			if withAssignedName && assignedToName.Valid {
+				found.AssignedToName = assignedToName.String
+			}
+		}
+		if closedAt.Valid {
+			found.ClosedAt = closedAt.String
+		}
+		cases = append(cases, found)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cases, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanCaseRow(scanner rowScanner) (Case, error) {
+	return scanCaseRowImpl(scanner, false)
+}
+
+func scanCounselorCaseRow(scanner rowScanner) (Case, error) {
+	return scanCaseRowImpl(scanner, true)
+}
+
+func scanCaseRowImpl(scanner rowScanner, withAssignedName bool) (Case, error) {
+	var found Case
+	var isWitness int
+	var imminentDanger int
+	var repeated int
+	var sleepOrFear int
+	var escalated int
+	var flagged int
+	var hasSensitiveMedia int
+	var assignedTo sql.NullString
+	var assignedToName sql.NullString
+	var closedAt sql.NullString
+
+	var err error
+	if withAssignedName {
+		err = scanner.Scan(
+			&found.ID,
+			&found.CaseCode,
+			&found.SchoolID,
+			&found.ReporterID,
+			&found.ReporterAnonCode,
+			&isWitness,
+			&found.Category,
+			&imminentDanger,
+			&repeated,
+			&sleepOrFear,
+			&found.Lane,
+			&found.Status,
+			&assignedTo,
+			&assignedToName,
+			&escalated,
+			&found.Description,
+			&found.IncidentLocation,
+			&found.OccurredAt,
+			&found.SLADueAt,
+			&found.ResolutionNote,
+			&flagged,
+			&hasSensitiveMedia,
+			&found.CreatedAt,
+			&found.UpdatedAt,
+			&closedAt,
+		)
+	} else {
+		err = scanner.Scan(
+			&found.ID,
+			&found.CaseCode,
+			&found.SchoolID,
+			&found.ReporterID,
+			&found.ReporterAnonCode,
+			&isWitness,
+			&found.Category,
+			&imminentDanger,
+			&repeated,
+			&sleepOrFear,
+			&found.Lane,
+			&found.Status,
+			&assignedTo,
+			&escalated,
+			&found.Description,
+			&found.IncidentLocation,
+			&found.OccurredAt,
+			&found.SLADueAt,
+			&found.ResolutionNote,
+			&flagged,
+			&hasSensitiveMedia,
+			&found.CreatedAt,
+			&found.UpdatedAt,
+			&closedAt,
+		)
+	}
+	if err != nil {
+		return Case{}, err
+	}
+
+	found.IsWitness = isWitness == 1
+	found.ImminentDanger = imminentDanger == 1
+	found.Repeated = repeated == 1
+	found.SleepOrSchoolFear = sleepOrFear == 1
+	found.EscalatedToSchool = escalated == 1
+	found.FlaggedUnreliable = flagged == 1
+	found.HasSensitiveMedia = hasSensitiveMedia == 1
+	if assignedTo.Valid {
+		found.AssignedTo = assignedTo.String
+		if withAssignedName && assignedToName.Valid {
+			found.AssignedToName = assignedToName.String
+		}
+	}
+	if closedAt.Valid {
+		found.ClosedAt = closedAt.String
+	}
+	return found, nil
+}
+
+func (s *Store) loadCaseMessagesReadTx(ctx context.Context, tx *sql.Tx, caseID string) ([]CaseMessage, error) {
+	stmt := tx.StmtContext(ctx, s.stmts.caseMessages)
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(
+		ctx,
+		caseID,
+		maxCaseMessagesLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	messages := make([]CaseMessage, 0, 8)
+	for rows.Next() {
+		var msg CaseMessage
+		if err := rows.Scan(
+			&msg.ID,
+			&msg.CaseID,
+			&msg.SenderID,
+			&msg.SenderRole,
+			&msg.Body,
+			&msg.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		messages = append(messages, msg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return messages, nil
+}
+
+func (s *Store) loadCaseAttachmentsReadTx(ctx context.Context, tx *sql.Tx, caseID string) ([]CaseAttachment, error) {
+	stmt := tx.StmtContext(ctx, s.stmts.caseAttachments)
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(
+		ctx,
+		caseID,
+		maxCaseAttachmentsLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	attachments := make([]CaseAttachment, 0, 4)
+	for rows.Next() {
+		var att CaseAttachment
+		var filePath sql.NullString
+		var sensitiveInt int
+		if err := rows.Scan(
+			&att.ID,
+			&att.CaseID,
+			&att.SHA256Hash,
+			&filePath,
+			&att.MimeType,
+			&att.MetadataNote,
+			&sensitiveInt,
+			&att.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		att.SensitiveUnder18 = sensitiveInt == 1
+		if filePath.Valid && !att.SensitiveUnder18 {
+			att.FilePath = filePath.String
+		}
+		attachments = append(attachments, att)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return attachments, nil
+}
+
+func (s *Store) authorizeCaseActorConn(ctx context.Context, actor User, foundCase Case) error {
+	switch actor.Role {
+	case RoleStudent:
+		if foundCase.ReporterID != actor.ID {
+			return ErrForbidden
+		}
+		return nil
+	case RoleCounselor:
+		assigned, err := s.isCounselorAssignedConn(ctx, actor.ID, foundCase.SchoolID)
+		if err != nil {
+			return err
+		}
+		if !assigned {
+			return ErrForbidden
+		}
+		return nil
+	case RoleSchoolStaff:
+		if strings.TrimSpace(actor.SchoolID) == "" || foundCase.SchoolID != actor.SchoolID || !foundCase.EscalatedToSchool {
+			return ErrForbidden
+		}
+		return nil
+	default:
+		return ErrForbidden
+	}
+}
+
+func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, schoolID string) (bool, error) {
+	extGen, cacheAllowed := s.syncExternalStamp(domCounselorAssign)
+	var snapAssignEpoch uint64
+	var snapAssignScoped uint64
+	var snapAssignVer uint64
+	cacheKey := counselorSchoolKey{counselorID: counselorID, schoolID: schoolID}
+	if cacheAllowed {
+		snapAssignEpoch = s.globalAssignEpoch.Load()
+		snapAssignScoped = s.readCache.counselorAssign.get(counselorID)
+		snapAssignVer = snapAssignEpoch + snapAssignScoped
+		if assigned, ok := s.readCache.getCounselorAssigned(cacheKey, extGen, snapAssignVer); ok {
+			return assigned, nil
+		}
+	}
+
+	var exists int
+	err := s.stmts.isCounselorAssigned.QueryRowContext(
+		ctx,
+		counselorID,
+		schoolID,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		if cacheAllowed {
+			s.readCache.putCounselorAssigned(cacheKey, cachedBoolEntry{
+				extGen: extGen,
+				domGen: snapAssignVer,
+				value:  false,
+			}, func() bool {
+				return s.canCommitScopedWrite(domCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
+			})
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if cacheAllowed {
+		s.readCache.putCounselorAssigned(cacheKey, cachedBoolEntry{
+			extGen: extGen,
+			domGen: snapAssignVer,
+			value:  true,
+		}, func() bool {
+			return s.canCommitScopedWrite(domCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
+		})
+	}
+	return true, nil
+}
+
+func (s *Store) isCounselorAssignedReadTx(ctx context.Context, tx *sql.Tx, counselorID, schoolID string) (bool, error) {
+	stmt := tx.StmtContext(ctx, s.stmts.isCounselorAssigned)
+	defer stmt.Close()
+	var exists int
+	err := stmt.QueryRowContext(
+		ctx,
+		counselorID,
+		schoolID,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) isCounselorAssignedConn(ctx context.Context, counselorID, schoolID string) (bool, error) {
+	canCache := s.dbPath != "" && s.writePreNoExt.Load() && (s.localWritingMask.Load()&uint32(domCounselorAssign)) == 0
+	var extGen, assignVer uint64
+	var key counselorSchoolKey
+	if canCache && s.readCache != nil {
+		extGen = s.externalGen.Load()
+		assignVer = s.counselorAssignScopedVer(counselorID)
+		key = counselorSchoolKey{counselorID: counselorID, schoolID: schoolID}
+		if assigned, ok := s.readCache.getCounselorAssigned(key, extGen, assignVer); ok {
+			return assigned, nil
+		}
+	}
+	var exists int
+	err := s.stmts.isCounselorAssignedTx.QueryRowContext(
+		ctx,
+		counselorID,
+		schoolID,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		if canCache && s.readCache != nil {
+			s.readCache.putCounselorAssigned(key, cachedBoolEntry{extGen: extGen, domGen: assignVer, value: false}, nil)
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if canCache && s.readCache != nil {
+		s.readCache.putCounselorAssigned(key, cachedBoolEntry{extGen: extGen, domGen: assignVer, value: true}, nil)
+	}
+	return true, nil
+}
+
+func resolveSchoolCounselorTx(ctx context.Context, runner queryRunner, counselorID, schoolID string) (string, bool, error) {
+	var displayName string
+	err := runner.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(NULLIF(trim(u.name), ''), u.username, '')
+		 FROM users u
+		 JOIN counselor_schools cs ON cs.user_id = u.id
+		 WHERE u.id = ? AND u.role = ? AND u.status = ? AND cs.school_id = ?`,
+		counselorID,
+		RoleCounselor,
+		UserStatusActive,
+		schoolID,
+	).Scan(&displayName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return displayName, true, nil
+}
+
+func (s *Store) loadSchoolSLAConn(ctx context.Context, schoolID string) (int, int, error) {
+	canCache := s.dbPath != "" && s.writePreNoExt.Load() && (s.localWritingMask.Load()&uint32(domSchool)) == 0
+	var extGen, schoolGen uint64
+	if canCache && s.readCache != nil {
+		extGen = s.externalGen.Load()
+		schoolGen = s.schoolGen.Load()
+		if orangeMins, yellowMins, ok := s.readCache.getSchoolSLA(schoolID, extGen, schoolGen); ok {
+			return orangeMins, yellowMins, nil
+		}
+	}
+	var orangeMins int
+	var yellowMins int
+	err := s.stmts.schoolSLA.QueryRowContext(
+		ctx,
+		schoolID,
+	).Scan(&orangeMins, &yellowMins)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, ErrValidation
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if orangeMins <= 0 {
+		orangeMins = 240
+	}
+	if yellowMins <= 0 {
+		yellowMins = 1440
+	}
+	if canCache && s.readCache != nil {
+		s.readCache.putSchoolSLA(schoolID, extGen, schoolGen, orangeMins, yellowMins, nil)
+	}
+	return orangeMins, yellowMins, nil
+}
+
+func (s *Store) ensureUserAnonCodeConn(ctx context.Context, conn *sql.Conn, userID, cachedAnonCode string) (string, error) {
+	if trimmed := strings.TrimSpace(cachedAnonCode); trimmed != "" {
+		return trimmed, nil
+	}
+
+	var stored sql.NullString
+	if err := conn.QueryRowContext(ctx, `SELECT anon_code FROM users WHERE id = ?`, userID).Scan(&stored); err != nil {
+		return "", err
+	}
+	if stored.Valid && strings.TrimSpace(stored.String) != "" {
+		return strings.TrimSpace(stored.String), nil
+	}
+
+	generated, err := s.allocateUniqueAnonCodeConn(ctx)
+	if err != nil {
+		return "", err
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE users SET anon_code = ? WHERE id = ?`, generated, userID); err != nil {
+		return "", err
+	}
+	return generated, nil
+}
+
+func (s *Store) generateUniqueCaseCodeConn(ctx context.Context) (string, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		code, err := randomBase32Code(anonCodePrefix, caseCodeSuffixLength)
+		if err != nil {
+			return "", err
+		}
+		var clash int
+		err = s.stmts.caseCodeExists.QueryRowContext(ctx, code).Scan(&clash)
+		if errors.Is(err, sql.ErrNoRows) {
+			return code, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("failed to generate unique case_code")
+}
+
+func computeSLADueAt(now time.Time, lane string, orangeMins, yellowMins int) string {
+	switch lane {
+	case LaneRed:
+		return FormatTime(now.Add(redSLAMinutes * time.Minute))
+	case LaneOrange:
+		return FormatTime(now.Add(time.Duration(orangeMins) * time.Minute))
+	case LaneYellow:
+		return FormatTime(now.Add(time.Duration(yellowMins) * time.Minute))
+	default:
+		return ""
+	}
+}
+
+func isValidCaseStatus(status string) bool {
+	_, ok := allowedCaseTransitions[status]
+	return ok
+}
+
+func isValidSHA256Hex(raw string) bool {
+	if len(raw) != 64 {
+		return false
+	}
+	for index := 0; index < len(raw); index++ {
+		ch := raw[index]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+var (
+	vnLocation       = loadVietnamLocation()
+	heatmapTZLayouts = [3]string{
+		timeLayout,
+		time.RFC3339Nano,
+		time.RFC3339,
+	}
+	heatmapLocalLayouts = [6]string{
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+	}
+)
+
+func loadVietnamLocation() *time.Location {
+	loc, err := time.LoadLocation("Asia/Ho_Chi_Minh")
+	if err != nil || loc == nil {
+		return time.FixedZone("Asia/Ho_Chi_Minh", 7*3600)
+	}
+	return loc
+}
+
+func hasISODatePrefix(s string) bool {
+	return len(s) >= 10 &&
+		s[4] == '-' && s[7] == '-' &&
+		s[0] >= '0' && s[0] <= '9' &&
+		s[1] >= '0' && s[1] <= '9' &&
+		s[2] >= '0' && s[2] <= '9' &&
+		s[3] >= '0' && s[3] <= '9' &&
+		s[5] >= '0' && s[5] <= '9' &&
+		s[6] >= '0' && s[6] <= '9' &&
+		s[8] >= '0' && s[8] <= '9' &&
+		s[9] >= '0' && s[9] <= '9'
+}
+
+func classifyTimeBucket(occurredAt string) string {
+	trimmed := strings.TrimSpace(occurredAt)
+	if trimmed == "" {
+		return "unknown"
+	}
+
+	if hour, ok := tryExtractISOHourVN(trimmed); ok {
+		return hourToTimeBucket(hour)
+	}
+
+	if hasISODatePrefix(trimmed) {
+		for _, layout := range heatmapTZLayouts {
+			if parsed, err := time.Parse(layout, trimmed); err == nil {
+				return hourToTimeBucket(parsed.In(vnLocation).Hour())
+			}
+		}
+
+		for _, layout := range heatmapLocalLayouts {
+			if parsed, err := time.ParseInLocation(layout, trimmed, vnLocation); err == nil {
+				return hourToTimeBucket(parsed.Hour())
+			}
+		}
+	}
+
+	if bucket, ok := tryParseVietnameseTimeBucket(trimmed); ok {
+		return bucket
+	}
+	return "unknown"
+}
+
+func parseTwoDigits(s string, offset int) (int, bool) {
+	if offset+2 > len(s) {
+		return 0, false
+	}
+	d1, d2 := s[offset], s[offset+1]
+	if d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+		return 0, false
+	}
+	return int(d1-'0')*10 + int(d2-'0'), true
+}
+
+func parseFourDigits(s string, offset int) (int, bool) {
+	hi, ok1 := parseTwoDigits(s, offset)
+	lo, ok2 := parseTwoDigits(s, offset+2)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return hi*100 + lo, true
+}
+
+func daysInCalendarMonth(year, month int) int {
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
+func tryExtractISOHourVN(s string) (int, bool) {
+	if len(s) < 16 {
+		return 0, false
+	}
+	if s[4] != '-' || s[7] != '-' || s[13] != ':' {
+		return 0, false
+	}
+	if s[10] != 'T' && s[10] != 't' && s[10] != ' ' {
+		return 0, false
+	}
+
+	year, ok := parseFourDigits(s, 0)
+	if !ok {
+		return 0, false
+	}
+	month, ok := parseTwoDigits(s, 5)
+	if !ok || month < 1 || month > 12 {
+		return 0, false
+	}
+	day, ok := parseTwoDigits(s, 8)
+	if !ok || day < 1 || day > daysInCalendarMonth(year, month) {
+		return 0, false
+	}
+	hour, ok := parseTwoDigits(s, 11)
+	if !ok || hour > 23 {
+		return 0, false
+	}
+	minute, ok := parseTwoDigits(s, 14)
+	if !ok || minute > 59 {
+		return 0, false
+	}
+
+	pos := 16
+	if pos < len(s) && s[pos] == ':' {
+		sec, secOK := parseTwoDigits(s, pos+1)
+		if !secOK || sec > 59 {
+			return 0, false
+		}
+		pos += 3
+		if pos < len(s) && s[pos] == '.' {
+			pos++
+			fracStart := pos
+			for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+				pos++
+			}
+			if pos == fracStart {
+				return 0, false
+			}
+		}
+	}
+
+	if pos == len(s) {
+		return hour, true
+	}
+	if pos+1 == len(s) && (s[pos] == 'Z' || s[pos] == 'z') {
+		return (hour + 7) % 24, true
+	}
+	if pos+6 == len(s) && (s[pos] == '+' || s[pos] == '-') && s[pos+3] == ':' {
+		offH, okH := parseTwoDigits(s, pos+1)
+		offM, okM := parseTwoDigits(s, pos+4)
+		if !okH || !okM || offH > 23 || offM > 59 {
+			return 0, false
+		}
+		signedOffMins := offH*60 + offM
+		if s[pos] == '-' {
+			signedOffMins = -signedOffMins
+		}
+		vnTotalMins := (hour*60 + minute - signedOffMins + 7*60) % 1440
+		if vnTotalMins < 0 {
+			vnTotalMins += 1440
+		}
+		return vnTotalMins / 60, true
+	}
+	return 0, false
+}
+
+func tryParseVietnameseTimeBucket(raw string) (string, bool) {
+	var resultBucket string
+	var matched bool
+	safety.WithTokenViews(raw, func(views safety.TokenViews) {
+		if len(views.Stripped) == 0 {
+			return
+		}
+
+		hasSang := false
+		hasTrua := false
+		hasChieu := false
+		hasToi := false
+		hasDem := false
+		hasAM := false
+		hasPM := false
+
+		for idx, tok := range views.Stripped {
+			acc := ""
+			if idx < len(views.Accented) {
+				acc = views.Accented[idx]
+			}
+			switch tok {
+			case "am":
+				hasAM = true
+			case "pm":
+				hasPM = true
+			case "trua":
+				hasTrua = true
+			case "chieu":
+				hasChieu = true
+			case "khuya":
+				hasDem = true
+			case "sang":
+				if idx > 0 && views.Stripped[idx-1] == "rang" {
+					hasDem = true
+				} else if acc == "sáng" || hasTimeContextNeighbor(views.Stripped, idx) {
+					hasSang = true
+				}
+			case "toi":
+				if acc == "tối" || hasTimeContextNeighbor(views.Stripped, idx) {
+					hasToi = true
+				}
+			case "dem":
+				if acc == "đêm" || hasTimeContextNeighbor(views.Stripped, idx) {
+					hasDem = true
+				}
+			case "tan":
+				if idx+1 < len(views.Stripped) && (views.Stripped[idx+1] == "hoc" || views.Stripped[idx+1] == "truong") {
+					hasChieu = true
+				}
+			case "ra":
+				if idx+1 < len(views.Stripped) && views.Stripped[idx+1] == "choi" {
+					hasSang = true
+				}
+			case "dau":
+				if idx+1 < len(views.Stripped) && views.Stripped[idx+1] == "gio" {
+					hasSang = true
+				}
+			case "cuoi":
+				if idx+1 < len(views.Stripped) && views.Stripped[idx+1] == "gio" {
+					hasChieu = true
+				}
+			case "gio", "luc":
+				if idx+1 < len(views.Stripped) && views.Stripped[idx+1] == "ve" {
+					hasChieu = true
+				}
+			case "tiet":
+				if idx+1 < len(views.Stripped) && len(views.Stripped[idx+1]) == 1 && views.Stripped[idx+1][0] >= '1' && views.Stripped[idx+1][0] <= '5' {
+					hasSang = true
+				}
+			default:
+				if len(tok) > 2 && tok[0] >= '0' && tok[0] <= '9' {
+					if strings.HasSuffix(tok, "pm") {
+						hasPM = true
+					} else if strings.HasSuffix(tok, "am") {
+						hasAM = true
+					}
+				}
+			}
+		}
+
+		if hour, ok := extractExplicitVietnameseHour(raw, views.Stripped); ok {
+			switch {
+			case (hasChieu || hasPM) && hour >= 1 && hour <= 11:
+				hour += 12
+			case hasTrua && hour >= 1 && hour <= 3:
+				hour += 12
+			case hasToi:
+				if hour >= 5 && hour <= 11 {
+					hour += 12
+				} else if hour == 12 {
+					hour = 0
+				}
+			case hasDem:
+				if hour >= 8 && hour <= 11 {
+					hour += 12
+				} else if hour == 12 {
+					hour = 0
+				}
+			case (hasSang || hasAM) && hour == 12:
+				hour = 0
+			}
+			resultBucket = hourToTimeBucket(hour)
+			matched = true
+			return
+		}
+
+		switch {
+		case hasDem:
+			resultBucket = "22-06"
+			matched = true
+		case hasToi:
+			resultBucket = "18-22"
+			matched = true
+		case hasChieu || hasTrua:
+			resultBucket = "12-18"
+			matched = true
+		case hasSang:
+			resultBucket = "06-12"
+			matched = true
+		}
+	})
+	return resultBucket, matched
+}
+
+func hasTimeContextNeighbor(tokens []string, idx int) bool {
+	if idx > 0 {
+		prev := tokens[idx-1]
+		switch prev {
+		case "buoi", "ban", "nua", "gio", "ra", "choi":
+			return true
+		}
+		if len(prev) > 0 && prev[0] >= '0' && prev[0] <= '9' {
+			return true
+		}
+	}
+	if idx+1 < len(tokens) {
+		switch tokens[idx+1] {
+		case "nay", "qua", "hom", "som", "muon":
+			return true
+		}
+	}
+	return false
+}
+
+func extractExplicitVietnameseHour(raw string, stripped []string) (int, bool) {
+	for idx := 0; idx < len(raw); idx++ {
+		if raw[idx] < '0' || raw[idx] > '9' {
+			continue
+		}
+		if idx > 0 {
+			prevRune, _ := utf8.DecodeLastRuneInString(raw[:idx])
+			if unicode.IsDigit(prevRune) || unicode.IsLetter(prevRune) {
+				continue
+			}
+		}
+		end := idx
+		for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
+			end++
+		}
+		if end-idx > 2 || end >= len(raw) {
+			continue
+		}
+		hour := 0
+		for pos := idx; pos < end; pos++ {
+			hour = hour*10 + int(raw[pos]-'0')
+		}
+		if hour > 23 {
+			continue
+		}
+		sep := raw[end]
+		if sep == ':' {
+			minVal, ok := parseTwoDigits(raw, end+1)
+			if ok && minVal <= 59 {
+				after := end + 3
+				if after >= len(raw) || raw[after] < '0' || raw[after] > '9' {
+					return hour, true
+				}
+			}
+		} else if sep == 'h' || sep == 'H' || sep == 'g' || sep == 'G' {
+			after := end + 1
+			nextIsLetter := false
+			if after < len(raw) {
+				nextRune, _ := utf8.DecodeRuneInString(raw[after:])
+				nextIsLetter = unicode.IsLetter(nextRune)
+			}
+			if !nextIsLetter {
+				if after < len(raw) && raw[after] >= '0' && raw[after] <= '9' {
+					minEnd := after
+					for minEnd < len(raw) && raw[minEnd] >= '0' && raw[minEnd] <= '9' {
+						minEnd++
+					}
+					if minEnd-after <= 2 {
+						minVal := 0
+						for pos := after; pos < minEnd; pos++ {
+							minVal = minVal*10 + int(raw[pos]-'0')
+						}
+						if minVal <= 59 {
+							return hour, true
+						}
+					}
+				} else if !isPrecededByNonTimeUnit(raw[:idx]) || hasFollowingTimeQualifier(raw[after:]) {
+					return hour, true
+				}
+			}
+		}
+	}
+
+	for idx := 0; idx < len(stripped); idx++ {
+		tok := stripped[idx]
+		if len(tok) >= 3 && len(tok) <= 4 && (strings.HasSuffix(tok, "am") || strings.HasSuffix(tok, "pm")) {
+			if hour, ok := parseSmallHour(tok[:len(tok)-2], 1, 12); ok {
+				return hour, true
+			}
+		}
+		if idx+1 < len(stripped) {
+			next := stripped[idx+1]
+			if next == "gio" {
+				if hour, ok := parseSmallHour(tok, 0, 23); ok {
+					return hour, true
+				}
+			} else if next == "am" || next == "pm" {
+				if hour, ok := parseSmallHour(tok, 1, 12); ok {
+					return hour, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func isPrecededByNonTimeUnit(prefix string) bool {
+	end := len(prefix)
+	for end > 0 {
+		r, size := utf8.DecodeLastRuneInString(prefix[:end])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		end -= size
+	}
+	if end == 0 {
+		return false
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(prefix[:end])
+	if !unicode.IsLetter(lastRune) && !unicode.Is(unicode.Mn, lastRune) {
+		return false
+	}
+	start := end
+	for start > 0 {
+		r, size := utf8.DecodeLastRuneInString(prefix[:start])
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.Is(unicode.Mn, r) {
+			break
+		}
+		start -= size
+	}
+	var stack [32]byte
+	buf := stack[:0]
+	for _, r := range prefix[start:end] {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		stripped := safety.StripVietnameseRune(r)
+		if stripped == 0 || len(buf)+utf8.RuneLen(stripped) > len(stack) {
+			return false
+		}
+		buf = utf8.AppendRune(buf, stripped)
+	}
+	switch string(buf) {
+	case "lop", "phong", "khoi", "toa", "day", "tang", "nhom", "so", "ma", "xe", "khu", "can", "lo":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasFollowingTimeQualifier(suffix string) bool {
+	start := 0
+	for start < len(suffix) {
+		r, size := utf8.DecodeRuneInString(suffix[start:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		start += size
+	}
+	if start >= len(suffix) {
+		return false
+	}
+	firstRune, _ := utf8.DecodeRuneInString(suffix[start:])
+	if !unicode.IsLetter(firstRune) {
+		return false
+	}
+	end := start
+	for end < len(suffix) {
+		r, size := utf8.DecodeRuneInString(suffix[end:])
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.Is(unicode.Mn, r) {
+			break
+		}
+		end += size
+	}
+	var stack [32]byte
+	buf := stack[:0]
+	for _, r := range suffix[start:end] {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		stripped := safety.StripVietnameseRune(r)
+		if stripped == 0 || len(buf)+utf8.RuneLen(stripped) > len(stack) {
+			return false
+		}
+		buf = utf8.AppendRune(buf, stripped)
+	}
+	switch string(buf) {
+	case "sang", "trua", "chieu", "toi", "dem", "khuya", "am", "pm", "ruoi", "kem", "phut", "hon", "dung":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseSmallHour(raw string, minHour, maxHour int) (int, bool) {
+	if len(raw) < 1 || len(raw) > 2 {
+		return 0, false
+	}
+	hour := 0
+	for pos := 0; pos < len(raw); pos++ {
+		ch := raw[pos]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		hour = hour*10 + int(ch-'0')
+	}
+	if hour < minHour || hour > maxHour {
+		return 0, false
+	}
+	return hour, true
+}
+
+func hourToTimeBucket(hour int) string {
+	switch {
+	case hour >= 6 && hour < 12:
+		return "06-12"
+	case hour >= 12 && hour < 18:
+		return "12-18"
+	case hour >= 18 && hour < 22:
+		return "18-22"
+	default:
+		return "22-06"
+	}
+}
+
+var heatmapTimeBucketKeys = [5]string{"06-12", "12-18", "18-22", "22-06", "unknown"}
+
+var heatmapCategoryKeys = [7]string{
+	CategoryPhysicalAssault,
+	CategoryCyberbullying,
+	CategorySensitiveMedia,
+	CategoryIsolation,
+	CategoryWitness,
+	CategorySelfHarm,
+	CategoryOther,
+}
+
+func timeBucketIndexFromHour(hour int) int {
+	switch {
+	case hour >= 6 && hour < 12:
+		return 0
+	case hour >= 12 && hour < 18:
+		return 1
+	case hour >= 18 && hour < 22:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func timeBucketIndexFromLabel(label string) int {
+	switch label {
+	case "06-12":
+		return 0
+	case "12-18":
+		return 1
+	case "18-22":
+		return 2
+	case "22-06":
+		return 3
+	default:
+		return 4
+	}
+}
+
+func knownCategoryIndex(category string) int {
+	switch category {
+	case CategoryPhysicalAssault:
+		return 0
+	case CategoryCyberbullying:
+		return 1
+	case CategorySensitiveMedia:
+		return 2
+	case CategoryIsolation:
+		return 3
+	case CategoryWitness:
+		return 4
+	case CategorySelfHarm:
+		return 5
+	case CategoryOther:
+		return 6
+	default:
+		return -1
+	}
+}
+
+type heatmapBucketStats struct {
+	count           int
+	uniqueReporters uint8
+	seenReporters   [HeatmapMinBucketSize]uint32
+	displayLabel    string
+	displayRichness uint8
+	displayCount    int
+	variantCounts   map[string]int
+}
+
+func addHeatmapBucket(buckets map[string]*heatmapBucketStats, key string, reporterIdx uint32) {
+	entry, ok := buckets[key]
+	if !ok {
+		entry = &heatmapBucketStats{displayLabel: key}
+		buckets[key] = entry
+	}
+	recordHeatmapReporter(entry, reporterIdx)
+}
+
+func addHeatmapLocationBucket(buckets map[string]*heatmapBucketStats, canonicalKey, displayLabel string, reporterIdx uint32) *heatmapBucketStats {
+	entry, ok := buckets[canonicalKey]
+	if !ok {
+		entry = &heatmapBucketStats{
+			displayLabel:    displayLabel,
+			displayRichness: locationDisplayRichness(displayLabel),
+			displayCount:    1,
+		}
+		buckets[canonicalKey] = entry
+		recordHeatmapReporter(entry, reporterIdx)
+		return entry
+	}
+	updateHeatmapLocationBucket(entry, displayLabel, reporterIdx)
+	return entry
+}
+
+func updateHeatmapLocationBucket(entry *heatmapBucketStats, displayLabel string, reporterIdx uint32) {
+	recordHeatmapReporter(entry, reporterIdx)
+	if displayLabel == entry.displayLabel {
+		entry.displayCount++
+		if entry.variantCounts != nil {
+			entry.variantCounts[displayLabel] = entry.displayCount
+		}
+		return
+	}
+
+	if entry.variantCounts == nil {
+		entry.variantCounts = map[string]int{entry.displayLabel: entry.displayCount}
+	}
+	candCount := entry.variantCounts[displayLabel] + 1
+	entry.variantCounts[displayLabel] = candCount
+	candRichness := locationDisplayRichness(displayLabel)
+
+	if candRichness > entry.displayRichness ||
+		(candRichness == entry.displayRichness && (candCount > entry.displayCount ||
+			(candCount == entry.displayCount && displayLabel < entry.displayLabel))) {
+		entry.displayLabel = displayLabel
+		entry.displayRichness = candRichness
+		entry.displayCount = candCount
+	}
+}
+
+func recordHeatmapReporter(entry *heatmapBucketStats, reporterIdx uint32) {
+	entry.count++
+	if int(entry.uniqueReporters) < len(entry.seenReporters) {
+		for idx := uint8(0); idx < entry.uniqueReporters; idx++ {
+			if entry.seenReporters[idx] == reporterIdx {
+				return
+			}
+		}
+		entry.seenReporters[entry.uniqueReporters] = reporterIdx
+		entry.uniqueReporters++
+	}
+}
+
+func locationDisplayRichness(label string) uint8 {
+	var score uint8
+	firstChecked := false
+	hasNonASCII := false
+	for _, r := range label {
+		if !firstChecked && unicode.IsLetter(r) {
+			firstChecked = true
+			if unicode.IsUpper(r) {
+				score++
+			}
+		}
+		if r >= utf8.RuneSelf {
+			hasNonASCII = true
+		}
+	}
+	if hasNonASCII {
+		score += 2
+	}
+	if !startsWithLocationPreposition(label) {
+		score++
+	}
+	return score
+}
+
+func startsWithLocationPreposition(label string) bool {
+	var firstBuf [8]byte
+	var secondBuf [8]byte
+	firstLen := 0
+	secondLen := 0
+	firstOverflow := false
+	secondOverflow := false
+	wordCount := 0
+	inWord := false
+
+	for _, r := range label {
+		if r >= 0x2000 {
+			tokens := safety.TokenizeStripped(label)
+			if len(tokens) < 2 {
+				return false
+			}
+			switch tokens[0] {
+			case "o", "tai", "tren", "trong", "ngoai", "gan", "truoc", "sau", "ben", "phia":
+				return true
+			case "khu":
+				return len(tokens) >= 3 && tokens[1] == "vuc"
+			default:
+				return false
+			}
+		}
+		var ch byte
+		isWordChar := false
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				ch = byte(r + ('a' - 'A'))
+				isWordChar = true
+			} else if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				ch = byte(r)
+				isWordChar = true
+			}
+		} else if unicode.Is(unicode.Mn, r) {
+			continue
+		} else {
+			stripped := safety.StripVietnameseRune(r)
+			if stripped < utf8.RuneSelf && ((stripped >= 'a' && stripped <= 'z') || (stripped >= '0' && stripped <= '9')) {
+				ch = byte(stripped)
+				isWordChar = true
+			} else if unicode.IsLetter(stripped) || unicode.IsDigit(stripped) {
+				isWordChar = true
+			}
+		}
+
+		if isWordChar {
+			if !inWord {
+				inWord = true
+				wordCount++
+				if wordCount >= 3 {
+					break
+				}
+			}
+			if wordCount == 1 {
+				if ch != 0 && firstLen < len(firstBuf) {
+					firstBuf[firstLen] = ch
+					firstLen++
+				} else {
+					firstOverflow = true
+				}
+			} else if wordCount == 2 {
+				if ch != 0 && secondLen < len(secondBuf) {
+					secondBuf[secondLen] = ch
+					secondLen++
+				} else {
+					secondOverflow = true
+				}
+			}
+		} else {
+			inWord = false
+		}
+	}
+
+	if wordCount < 2 || firstOverflow {
+		return false
+	}
+	switch string(firstBuf[:firstLen]) {
+	case "o", "tai", "tren", "trong", "ngoai", "gan", "truoc", "sau", "ben", "phia":
+		return true
+	case "khu":
+		return wordCount >= 3 && !secondOverflow && string(secondBuf[:secondLen]) == "vuc"
+	default:
+		return false
+	}
+}
+
+func suppressAndSortFixedBuckets(
+	keys []string,
+	fixed []heatmapBucketStats,
+	extra map[string]*heatmapBucketStats,
+	minReporters int,
+) []HeatmapBucket {
+	buckets := make([]HeatmapBucket, 0, len(fixed)+len(extra))
+	for idx := range fixed {
+		stats := &fixed[idx]
+		if int(stats.uniqueReporters) < minReporters || stats.count < minReporters {
+			continue
+		}
+		buckets = append(buckets, HeatmapBucket{Key: keys[idx], Count: stats.count})
+	}
+	for key, stats := range extra {
+		if int(stats.uniqueReporters) < minReporters || stats.count < minReporters {
+			continue
+		}
+		buckets = append(buckets, HeatmapBucket{Key: key, Count: stats.count})
+	}
+	slices.SortFunc(buckets, func(left, right HeatmapBucket) int {
+		if left.Count != right.Count {
+			return right.Count - left.Count
+		}
+		return strings.Compare(left.Key, right.Key)
+	})
+	return buckets
+}
+
+func suppressAndSortBuckets(statsByKey map[string]*heatmapBucketStats, minReporters int) []HeatmapBucket {
+	buckets := make([]HeatmapBucket, 0, len(statsByKey))
+	for key, stats := range statsByKey {
+		if int(stats.uniqueReporters) < minReporters || stats.count < minReporters {
+			continue
+		}
+		label := stats.displayLabel
+		if label == "" {
+			label = key
+		}
+		buckets = append(buckets, HeatmapBucket{Key: label, Count: stats.count})
+	}
+	slices.SortFunc(buckets, func(left, right HeatmapBucket) int {
+		if left.Count != right.Count {
+			return right.Count - left.Count
+		}
+		return strings.Compare(left.Key, right.Key)
+	})
+	return buckets
+}
+
+func ClampCaseListLimit(limit int) int {
+	if limit <= 0 {
+		return defaultCaseListLimit
+	}
+	if limit > maxCaseListLimit {
+		return maxCaseListLimit
+	}
+	return limit
+}
+
+func (s *Store) countCaseAttachmentsRead(ctx context.Context, caseID string) (int, error) {
+	var count int
+	if err := s.stmts.caseAttachmentCount.QueryRowContext(ctx, caseID).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *Store) countCaseAttachmentsConn(ctx context.Context, caseID string) (int, error) {
+	var count int
+	if err := s.stmts.caseAttachmentCountTx.QueryRowContext(ctx, caseID).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+var evidenceCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+func stageEvidenceFileFromPath(realDataDir, caseID, attID, srcPath string) (string, string, error) {
+	if realDataDir == "" || caseID == "" || attID == "" ||
+		strings.Contains(caseID, "..") || strings.ContainsAny(caseID, `/\`) ||
+		strings.Contains(attID, "..") || strings.ContainsAny(attID, `/\`) {
+		return "", "", ErrValidation
+	}
+
+	dataRoot, err := os.OpenRoot(realDataDir)
+	if err != nil {
+		return "", "", err
+	}
+	defer dataRoot.Close()
+
+	evidenceRoot, err := ensureRootDirNoSymlink(dataRoot, "evidence")
+	if err != nil {
+		return "", "", err
+	}
+	defer evidenceRoot.Close()
+
+	caseRoot, err := ensureRootDirNoSymlink(evidenceRoot, caseID)
+	if err != nil {
+		return "", "", err
+	}
+	defer caseRoot.Close()
+
+	dstRel := filepath.Join("evidence", caseID, attID)
+	linked := false
+	if srcRel, relErr := filepath.Rel(realDataDir, srcPath); relErr == nil &&
+		srcRel != "" && srcRel != "." &&
+		!strings.HasPrefix(srcRel, "..") &&
+		!strings.ContainsAny(srcRel, `/\`) {
+		if fi, statErr := dataRoot.Lstat(srcRel); statErr == nil && fi.Mode().IsRegular() {
+			if linkErr := dataRoot.Link(srcRel, dstRel); linkErr == nil {
+				_ = dataRoot.Remove(srcRel)
+				linked = true
+			}
+		}
+	}
+
+	if !linked {
+		srcFile, openErr := os.Open(srcPath)
+		if openErr != nil {
+			return "", "", openErr
+		}
+		defer srcFile.Close()
+
+		evidenceFile, createErr := caseRoot.OpenFile(attID, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr != nil {
+			return "", "", createErr
+		}
+		bufPtr := evidenceCopyBufPool.Get().(*[]byte)
+		_, copyErr := io.CopyBuffer(evidenceFile, srcFile, *bufPtr)
+		evidenceCopyBufPool.Put(bufPtr)
+		if copyErr != nil {
+			_ = evidenceFile.Close()
+			_ = caseRoot.Remove(attID)
+			return "", "", copyErr
+		}
+		if closeErr := evidenceFile.Close(); closeErr != nil {
+			_ = caseRoot.Remove(attID)
+			return "", "", closeErr
+		}
+	}
+	targetPath := filepath.Join(realDataDir, "evidence", caseID, attID)
+	relPath := filepath.ToSlash(filepath.Join("evidence", caseID, attID))
+	return targetPath, relPath, nil
+}
+
+func stageEvidenceFile(realDataDir, caseID, attID string, content []byte) (string, string, error) {
+	if realDataDir == "" || caseID == "" || attID == "" ||
+		strings.Contains(caseID, "..") || strings.ContainsAny(caseID, `/\`) ||
+		strings.Contains(attID, "..") || strings.ContainsAny(attID, `/\`) {
+		return "", "", ErrValidation
+	}
+
+	dataRoot, err := os.OpenRoot(realDataDir)
+	if err != nil {
+		return "", "", err
+	}
+	defer dataRoot.Close()
+
+	evidenceRoot, err := ensureRootDirNoSymlink(dataRoot, "evidence")
+	if err != nil {
+		return "", "", err
+	}
+	defer evidenceRoot.Close()
+
+	caseRoot, err := ensureRootDirNoSymlink(evidenceRoot, caseID)
+	if err != nil {
+		return "", "", err
+	}
+	defer caseRoot.Close()
+
+	evidenceFile, err := caseRoot.OpenFile(attID, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := evidenceFile.Write(content); err != nil {
+		_ = evidenceFile.Close()
+		_ = caseRoot.Remove(attID)
+		return "", "", err
+	}
+	if err := evidenceFile.Close(); err != nil {
+		_ = caseRoot.Remove(attID)
+		return "", "", err
+	}
+	targetPath := filepath.Join(realDataDir, "evidence", caseID, attID)
+	relPath := filepath.ToSlash(filepath.Join("evidence", caseID, attID))
+	return targetPath, relPath, nil
+}
+
+func removeStagedEvidenceFile(realDataDir, caseID, attID string) {
+	if realDataDir == "" || caseID == "" || attID == "" {
+		return
+	}
+	dataRoot, err := os.OpenRoot(realDataDir)
+	if err != nil {
+		return
+	}
+	defer dataRoot.Close()
+
+	evidenceRoot, err := dataRoot.OpenRoot("evidence")
+	if err != nil {
+		return
+	}
+	defer evidenceRoot.Close()
+
+	caseRoot, err := evidenceRoot.OpenRoot(caseID)
+	if err != nil {
+		return
+	}
+	defer caseRoot.Close()
+
+	_ = caseRoot.Remove(attID)
+}
+
+func removeCaseEvidenceFiles(realDataDir, caseID string, attachmentIDs []string) {
+	if realDataDir == "" || caseID == "" ||
+		strings.Contains(caseID, "..") || strings.ContainsAny(caseID, `/\`) {
+		return
+	}
+	dataRoot, err := os.OpenRoot(realDataDir)
+	if err != nil {
+		return
+	}
+	defer dataRoot.Close()
+
+	evidenceRoot, err := dataRoot.OpenRoot("evidence")
+	if err != nil {
+		return
+	}
+	defer evidenceRoot.Close()
+
+	caseRoot, err := evidenceRoot.OpenRoot(caseID)
+	if err != nil {
+		return
+	}
+	for _, attID := range attachmentIDs {
+		if attID == "" || strings.Contains(attID, "..") || strings.ContainsAny(attID, `/\`) {
+			continue
+		}
+		_ = caseRoot.Remove(attID)
+	}
+	_ = caseRoot.Close()
+	_ = evidenceRoot.Remove(caseID)
+}
+
+func ensureRootDirNoSymlink(parent *os.Root, name string) (*os.Root, error) {
+	if err := parent.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: symlink not allowed at %s", ErrValidation, name)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%w: expected directory at %s", ErrValidation, name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	return child, nil
+}
+
+var allowedAttachmentMIMETypes = map[string]struct{}{
+	"image/jpeg":               {},
+	"image/png":                {},
+	"image/webp":               {},
+	"image/gif":                {},
+	"image/heic":               {},
+	"image/heif":               {},
+	"video/mp4":                {},
+	"video/quicktime":          {},
+	"video/webm":               {},
+	"video/x-m4v":              {},
+	"audio/mpeg":               {},
+	"audio/mp4":                {},
+	"audio/wav":                {},
+	"audio/webm":               {},
+	"application/pdf":          {},
+	"application/octet-stream": {},
+	"text/plain":               {},
+}
+
+var allowedSniffedAttachmentMIMETypes = map[string]struct{}{
+	"image/jpeg":      {},
+	"image/png":       {},
+	"image/webp":      {},
+	"image/gif":       {},
+	"image/heic":      {},
+	"image/heif":      {},
+	"video/mp4":       {},
+	"video/quicktime": {},
+	"video/webm":      {},
+	"video/x-m4v":     {},
+	"audio/mpeg":      {},
+	"audio/mp4":       {},
+	"audio/wav":       {},
+	"audio/webm":      {},
+	"application/pdf": {},
+	"text/plain":      {},
+}
+
+var canonicalAttachmentMIMEAliases = map[string]string{
+	"image/jpg":           "image/jpeg",
+	"image/apng":          "image/png",
+	"image/heic-sequence": "image/heic",
+	"image/heif-sequence": "image/heif",
+	"audio/x-m4a":         "audio/mp4",
+}
+
+func canonicalizeAttachmentMIME(normalized string) string {
+	if mapped, ok := canonicalAttachmentMIMEAliases[normalized]; ok {
+		return mapped
+	}
+	return normalized
+}
+
+func isCompatibleAttachmentMIME(claimed, detected string) bool {
+	if claimed == "" || claimed == "application/octet-stream" || claimed == detected {
+		return true
+	}
+	switch claimed {
+	case "image/heic", "image/heif":
+		return detected == "image/heic" || detected == "image/heif"
+	case "video/quicktime", "video/mp4", "video/x-m4v":
+		return detected == "video/quicktime" || detected == "video/mp4" || detected == "video/x-m4v"
+	case "audio/mp4":
+		return detected == "audio/mp4" || detected == "video/mp4"
+	case "audio/webm", "video/webm":
+		return detected == "audio/webm" || detected == "video/webm"
+	default:
+		return false
+	}
+}
+
+func validateAttachmentContentMIME(content []byte) (string, error) {
+	if len(content) == 0 {
+		return "", nil
+	}
+	detected := mimetype.Detect(content)
+	if detected == nil {
+		return "", fmt.Errorf("%w: unrecognized attachment content type", ErrValidation)
+	}
+	baseType, _, _ := strings.Cut(detected.String(), ";")
+	normalized := canonicalizeAttachmentMIME(strings.ToLower(strings.TrimSpace(baseType)))
+	if _, ok := allowedSniffedAttachmentMIMETypes[normalized]; ok {
+		return normalized, nil
+	}
+	return "", fmt.Errorf("%w: unsupported attachment content type", ErrValidation)
+}
+
+func normalizeAndValidateAttachmentMIME(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > maxMimeTypeRunes {
+		return "", ErrValidation
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: invalid attachment mime_type", ErrValidation)
+		}
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid attachment mime_type", ErrValidation)
+	}
+	normalized := canonicalizeAttachmentMIME(strings.ToLower(strings.TrimSpace(mediaType)))
+	if _, ok := allowedAttachmentMIMETypes[normalized]; !ok {
+		return "", fmt.Errorf("%w: unsupported attachment mime_type", ErrValidation)
+	}
+	return normalized, nil
+}

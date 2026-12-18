@@ -1,0 +1,168 @@
+name: Mobile Build and Release
+
+on:
+    push:
+        branches:
+            - main
+        tags:
+            - "v*"
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: mobile-cd-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    build-android:
+        name: Build Android APK
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up JDK 21
+              uses: actions/setup-java@v6
+              with:
+                  distribution: temurin
+                  java-version: 21
+
+            - name: Install Android SDK components
+              run: |
+                  set +o pipefail
+                  yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+                  set -o pipefail
+                  "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;36.0.0"
+
+            - name: Set up Gradle
+              uses: gradle/actions/setup-gradle@v6
+
+            - name: Configure optional API host
+              env:
+                  KEBEN_API_HOST: ${{ vars.KEBEN_API_HOST }}
+                  KEBEN_LEGACY_API_HOST: ${{ vars.KEBEN_LEGACY_API_HOST }}
+              run: |
+                  if [ -n "${KEBEN_API_HOST}" ] || [ -n "${KEBEN_LEGACY_API_HOST}" ]; then
+                      {
+                          printf 'sdk.dir=%s\n' "${ANDROID_HOME}"
+                          if [ -n "${KEBEN_API_HOST}" ]; then
+                              printf 'KEBEN_API_HOST=%s\n' "${KEBEN_API_HOST}"
+                          fi
+                          if [ -n "${KEBEN_LEGACY_API_HOST}" ]; then
+                              printf 'KEBEN_LEGACY_API_HOST=%s\n' "${KEBEN_LEGACY_API_HOST}"
+                          fi
+                      } > apps/android/local.properties
+                  fi
+
+            - name: Build Android debug and release APKs
+              working-directory: apps/android
+              run: |
+                  chmod +x gradlew
+                  ./gradlew assembleDebug assembleRelease --no-daemon
+
+            - name: Stage Android APKs
+              run: |
+                  mkdir -p build/android
+                  cp apps/android/app/build/outputs/apk/debug/app-debug.apk build/android/KeBen-android-debug.apk
+                  cp apps/android/app/build/outputs/apk/release/app-release-unsigned.apk build/android/KeBen-android-release-unsigned.apk
+
+            - name: Upload Android APKs
+              uses: actions/upload-artifact@v7
+              with:
+                  name: android-apks
+                  path: build/android/*.apk
+                  retention-days: 14
+                  if-no-files-found: error
+
+    build-ios:
+        name: Build iOS App
+        runs-on: macos-26
+        timeout-minutes: 30
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Print Xcode version
+              run: xcodebuild -version
+
+            - name: Configure optional API host
+              env:
+                  KEBEN_API_HOST: ${{ vars.KEBEN_API_HOST }}
+                  KEBEN_LEGACY_API_HOST: ${{ vars.KEBEN_LEGACY_API_HOST }}
+              run: |
+                  if [ -n "${KEBEN_API_HOST}" ] || [ -n "${KEBEN_LEGACY_API_HOST}" ]; then
+                      {
+                          if [ -n "${KEBEN_API_HOST}" ]; then
+                              printf 'KEBEN_API_HOST = %s\n' "${KEBEN_API_HOST}"
+                          fi
+                          if [ -n "${KEBEN_LEGACY_API_HOST}" ]; then
+                              printf 'KEBEN_LEGACY_API_HOST = %s\n' "${KEBEN_LEGACY_API_HOST}"
+                          fi
+                      } > apps/ios/Deployment.local.xcconfig
+                  fi
+
+            - name: Build unsigned iOS Release app
+              run: |
+                  xcodebuild \
+                      -project apps/ios/KeBen.xcodeproj \
+                      -scheme KeBen \
+                      -configuration Release \
+                      -sdk iphoneos \
+                      -destination "generic/platform=iOS" \
+                      -derivedDataPath build/ios \
+                      CODE_SIGNING_ALLOWED=NO \
+                      CODE_SIGNING_REQUIRED=NO \
+                      CODE_SIGN_IDENTITY="" \
+                      build
+
+            - name: Package unsigned IPA
+              run: |
+                  mkdir -p build/ipa/Payload
+                  cp -R build/ios/Build/Products/Release-iphoneos/KeBen.app build/ipa/Payload/KeBen.app
+                  (cd build/ipa && zip -qr ../KeBen-ios-unsigned.ipa Payload)
+
+            - name: Upload unsigned iOS IPA
+              uses: actions/upload-artifact@v7
+              with:
+                  name: ios-unsigned-ipa
+                  path: build/KeBen-ios-unsigned.ipa
+                  retention-days: 14
+                  if-no-files-found: error
+
+    release:
+        name: Publish GitHub Release
+        needs:
+            - build-android
+            - build-ios
+        if: startsWith(github.ref, 'refs/tags/v')
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: write
+        steps:
+            - name: Download build artifacts
+              uses: actions/download-artifact@v8
+              with:
+                  path: release-assets
+                  merge-multiple: true
+
+            - name: Generate SHA-256 checksums
+              run: |
+                  (cd release-assets && sha256sum KeBen-*.apk KeBen-*.ipa > SHA256SUMS.txt)
+
+            - name: Create or update GitHub Release
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  GH_REPO: ${{ github.repository }}
+                  RELEASE_TAG: ${{ github.ref_name }}
+              run: |
+                  if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+                      gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+                  else
+                      gh release create "${RELEASE_TAG}" release-assets/* \
+                          --title "${RELEASE_TAG}" \
+                          --generate-notes
+                  fi

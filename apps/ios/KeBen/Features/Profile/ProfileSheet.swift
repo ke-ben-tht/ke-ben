@@ -1,0 +1,501 @@
+import SwiftUI
+import UIKit
+
+struct ProfileSheet: View {
+    var app: AppState
+    var onOpenFriendSearch: (_ initialQuery: String) -> Void = { _ in }
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    @State private var showsQRCode = false
+    @State private var showsQRScanner = false
+    @State private var pendingScannedCode: String?
+    @State private var savedScreenBrightness: CGFloat?
+    @State private var boostedScreen: UIScreen?
+    @State private var qrImage: UIImage?
+    @State private var qrImageCode = ""
+    @State private var qrRenderFailed = false
+    @State private var qrRetryNonce = 0
+    @State private var copiedCode = false
+    @State private var copyFeedbackPulse = 0
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var isRefreshingCode = false
+    @State private var refreshCodeError: String?
+    @State private var refreshCodeTask: Task<Void, Never>?
+
+    private struct QRRenderKey: Equatable {
+        let showsQRCode: Bool
+        let friendCode: String?
+        let retryNonce: Int
+    }
+
+    private var cleanFriendCode: String? {
+        guard let raw = app.session?.friendCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw.uppercased()
+    }
+
+    private var isStudentAccount: Bool {
+        app.session?.role == "student"
+    }
+
+    private var shouldBoostBrightness: Bool {
+        showsQRCode && cleanFriendCode != nil && scenePhase == .active && !showsQRScanner
+    }
+
+    private var activeScreen: UIScreen? {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let foregroundScene = windowScenes.first { $0.activationState == .foregroundActive }
+            ?? windowScenes.first { $0.activationState == .foregroundInactive }
+            ?? windowScenes.first
+        return foregroundScene?.screen
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    if let session = app.session {
+                        identityHeader(session)
+
+                        if isStudentAccount {
+                            friendCodeCard
+                            Divider()
+                            qrCodeSection
+                            Divider()
+                            if DeviceCapabilities.supportsQRScanning {
+                                scanFriendButton
+                            } else {
+                                desktopQRNotice
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, AppLayout.pageHorizontal)
+                .padding(.vertical, 24)
+                .frame(maxWidth: AppLayout.sheetFormMaxWidth)
+                .frame(maxWidth: .infinity)
+            }
+            .background(AppTheme.canvasBackground.ignoresSafeArea())
+            .navigationTitle("Hồ sơ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .sensoryFeedback(.success, trigger: copyFeedbackPulse)
+        .fullScreenCover(isPresented: $showsQRScanner, onDismiss: {
+            if let scannedCode = pendingScannedCode {
+                pendingScannedCode = nil
+                onOpenFriendSearch(scannedCode)
+            }
+        }) {
+            QRScannerView { scannedCode in
+                pendingScannedCode = scannedCode
+            }
+        }
+        .task(id: app.session?.userID) {
+            refreshCodeError = nil
+            if isStudentAccount && cleanFriendCode == nil {
+                await refreshFriendCode()
+            }
+        }
+        .task(id: QRRenderKey(showsQRCode: showsQRCode, friendCode: cleanFriendCode, retryNonce: qrRetryNonce)) {
+            await syncQRImageIfNeeded()
+        }
+        .onChange(of: shouldBoostBrightness) { _, shouldBoost in
+            applyScreenBrightness(boost: shouldBoost)
+        }
+        .onAppear {
+            if shouldBoostBrightness {
+                applyScreenBrightness(boost: true)
+            }
+        }
+        .onDisappear {
+            restoreScreenBrightness()
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            refreshCodeTask?.cancel()
+            refreshCodeTask = nil
+        }
+    }
+
+    private func identityHeader(_ session: AuthSession) -> some View {
+        VStack(spacing: 10) {
+            FriendAvatarBadge(displayName: session.displayName, size: 74)
+
+            VStack(spacing: 3) {
+                Text(session.displayName)
+                    .font(AppTheme.title2)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("@\(session.username)")
+                    .font(AppTheme.detail)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4)
+        .padding(.bottom, 4)
+    }
+
+    private var friendCodeCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Mã kết bạn")
+                .font(AppTheme.detailSemibold)
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+
+            if let friendCode = cleanFriendCode {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 12) {
+                        friendCodeText(friendCode)
+                        Spacer(minLength: 8)
+                        copyFriendCodeButton(friendCode)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        friendCodeText(friendCode)
+                        copyFriendCodeButton(friendCode)
+                    }
+                }
+            } else if isRefreshingCode {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .accessibilityHidden(true)
+                    Text("Đang tải…")
+                        .font(AppTheme.detail)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        Text("Chưa có mã")
+                            .font(AppTheme.detail)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        reloadFriendCodeButton
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Chưa có mã")
+                            .font(AppTheme.detail)
+                            .foregroundStyle(.secondary)
+                        reloadFriendCodeButton
+                    }
+                }
+            }
+
+            if cleanFriendCode == nil, let refreshCodeError {
+                NoticeBanner(
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: AppTheme.statusWarning,
+                    text: refreshCodeError,
+                    onDismiss: {
+                        self.refreshCodeError = nil
+                    }
+                )
+            }
+
+            Text("Chia sẻ mã để bạn bè tìm bạn.")
+                .font(AppTheme.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var reloadFriendCodeButton: some View {
+        Button {
+            startRefreshFriendCode()
+        } label: {
+            Text("Tải lại")
+                .font(AppTheme.detailSemibold)
+                .frame(minHeight: 44)
+                .padding(.horizontal, 12)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+    }
+
+    private func friendCodeText(_ friendCode: String) -> some View {
+        Text(friendCode)
+            .font(AppTheme.font(.title3, weight: .bold).monospacedDigit())
+            .tracking(0.8)
+            .foregroundStyle(.primary)
+            .textSelection(.enabled)
+            .accessibilityLabel("Mã kết bạn \(friendCode)")
+    }
+
+    private func copyFriendCodeButton(_ friendCode: String) -> some View {
+        Button {
+            copyFriendCode(friendCode)
+        } label: {
+            Label(
+                copiedCode ? "Đã sao chép" : "Sao chép",
+                systemImage: copiedCode ? "checkmark" : "doc.on.doc"
+            )
+            .font(AppTheme.detailSemibold)
+            .foregroundStyle(copiedCode ? AppTheme.statusPositive : AppTheme.accentText)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+            .frame(minHeight: 44)
+            .background(
+                (copiedCode ? AppTheme.statusPositive : AppTheme.accentText).opacity(0.12),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(CardPressButtonStyle(pressedScale: 0.96))
+        .accessibilityLabel(copiedCode ? "Đã sao chép mã kết bạn" : "Sao chép mã kết bạn")
+    }
+
+    private var qrCodeSection: some View {
+        VStack(spacing: 0) {
+            Button {
+                withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
+                    showsQRCode.toggle()
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "qrcode")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(AppTheme.accentText)
+                        .frame(width: 26)
+                        .accessibilityHidden(true)
+
+                    Text(showsQRCode ? "Ẩn mã QR" : "Hiện mã QR")
+                        .font(AppTheme.bodySemibold)
+                        .foregroundStyle(.primary)
+
+                    Spacer(minLength: 8)
+
+                    Image(systemName: showsQRCode ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CardPressButtonStyle(pressedScale: 0.985))
+            .disabled(cleanFriendCode == nil)
+            .accessibilityLabel(showsQRCode ? "Ẩn mã QR kết bạn" : "Hiện mã QR kết bạn")
+
+            if showsQRCode, let friendCode = cleanFriendCode {
+                VStack(spacing: 10) {
+                    VStack(spacing: 10) {
+                        if let qrImage {
+                            Image(uiImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 204, height: 204)
+                                .accessibilityLabel("Mã QR kết bạn cho mã \(friendCode)")
+                        } else if qrRenderFailed {
+                            VStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(AppTheme.statusWarning)
+                                    .accessibilityHidden(true)
+
+                                Text("Không tạo được mã QR.")
+                                    .font(AppTheme.detail)
+                                    .foregroundStyle(Color.black.opacity(0.75))
+                                    .multilineTextAlignment(.center)
+
+                                Button {
+                                    qrRetryNonce += 1
+                                } label: {
+                                    Text("Thử lại")
+                                        .font(AppTheme.detailSemibold)
+                                        .frame(minHeight: 44)
+                                        .padding(.horizontal, 12)
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .tint(AppTheme.accentText)
+                            }
+                            .frame(minWidth: 204, maxWidth: 240, minHeight: 204)
+                        } else {
+                            ProgressView()
+                                .frame(width: 204, height: 204)
+                                .accessibilityLabel("Đang tạo mã QR")
+                        }
+
+                        if !qrRenderFailed {
+                            Text("Quét bằng Kề Bên")
+                                .font(AppTheme.caption)
+                                .foregroundStyle(Color.black.opacity(0.62))
+                        }
+                    }
+                    .environment(\.colorScheme, .light)
+                    .padding(20)
+                    .background(
+                        Color.white,
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .padding(.top, 14)
+                .frame(maxWidth: .infinity)
+                .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
+            }
+        }
+    }
+
+    private var desktopQRNotice: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "laptopcomputer")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+
+            Text("Máy tính không hỗ trợ quét QR; chỉ hiển thị mã để điện thoại quét.")
+                .font(AppTheme.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var scanFriendButton: some View {
+        Button {
+            showsQRScanner = true
+        } label: {
+            Label("Quét mã QR", systemImage: "qrcode.viewfinder")
+                .font(AppTheme.action)
+                .frame(maxWidth: .infinity, minHeight: AppLayout.primaryButtonMinHeight)
+                .appButtonContentPadding()
+        }
+        .appProminentCapsuleButton(
+            tint: AppTheme.prominentAccentFill,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: contrast == .increased
+        )
+        .accessibilityHint("Mở camera quét mã QR kết bạn ngay")
+    }
+
+    private func syncQRImageIfNeeded() async {
+        guard let friendCode = cleanFriendCode else {
+            qrImage = nil
+            qrImageCode = ""
+            qrRenderFailed = false
+            return
+        }
+        guard showsQRCode else {
+            if qrImageCode != friendCode {
+                qrImage = nil
+                qrImageCode = ""
+            }
+            qrRenderFailed = false
+            return
+        }
+        guard qrImage == nil || qrImageCode != friendCode else {
+            qrRenderFailed = false
+            return
+        }
+        qrRenderFailed = false
+        let payload = FriendCodeParser.encodeQRPayload(friendCode)
+        let renderTask = Task.detached(priority: .userInitiated) {
+            QRCodeImageRenderer.generate(from: payload, scale: 12)
+        }
+        let rendered = await withTaskCancellationHandler {
+            await renderTask.value
+        } onCancel: {
+            renderTask.cancel()
+        }
+        guard !Task.isCancelled, showsQRCode, cleanFriendCode == friendCode else { return }
+        if let rendered {
+            qrImage = rendered
+            qrImageCode = friendCode
+            qrRenderFailed = false
+        } else {
+            qrImage = nil
+            qrImageCode = ""
+            qrRenderFailed = true
+        }
+    }
+
+    private func applyScreenBrightness(boost: Bool) {
+        if boost {
+            guard let screen = activeScreen else { return }
+            if savedScreenBrightness == nil {
+                savedScreenBrightness = screen.brightness
+            }
+            boostedScreen = screen
+            let targetBrightness = max(screen.brightness, 0.85)
+            if screen.brightness < targetBrightness {
+                screen.brightness = targetBrightness
+            }
+        } else {
+            restoreScreenBrightness()
+        }
+    }
+
+    private func restoreScreenBrightness() {
+        guard let originalBrightness = savedScreenBrightness else { return }
+        if let screen = boostedScreen ?? activeScreen {
+            screen.brightness = originalBrightness
+        }
+        savedScreenBrightness = nil
+        boostedScreen = nil
+    }
+
+    private func copyFriendCode(_ friendCode: String) {
+        PrivateClipboard.copy(friendCode)
+        copyFeedbackPulse += 1
+        AccessibilityNotification.Announcement("Đã sao chép mã kết bạn.").post()
+        withAnimation(AppTheme.motion(AppTheme.feedbackAnimation, reduceMotion: reduceMotion)) {
+            copiedCode = true
+        }
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(AppTheme.motion(AppTheme.feedbackAnimation, reduceMotion: reduceMotion)) {
+                copiedCode = false
+            }
+        }
+    }
+
+    private func startRefreshFriendCode() {
+        guard !isRefreshingCode else { return }
+        refreshCodeTask?.cancel()
+        refreshCodeTask = Task {
+            await refreshFriendCode()
+            refreshCodeTask = nil
+        }
+    }
+
+    private func refreshFriendCode() async {
+        guard !isRefreshingCode else { return }
+        isRefreshingCode = true
+        refreshCodeError = nil
+        defer { isRefreshingCode = false }
+        await app.restoreSession()
+        guard !Task.isCancelled else { return }
+        if isStudentAccount && cleanFriendCode == nil {
+            refreshCodeError = "Không tải được mã. Kiểm tra mạng và thử lại."
+        }
+    }
+}

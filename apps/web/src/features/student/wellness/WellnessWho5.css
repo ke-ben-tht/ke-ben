@@ -1,0 +1,610 @@
+.st-well-who5 {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+}
+
+.st-well-who5-trigger {
+    position: relative;
+}
+
+.st-well-who5-open {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: calc(100% + var(--space-4));
+    min-height: 44px;
+    margin: 0 calc(var(--space-2) * -1);
+    padding: var(--space-2);
+    border: 0;
+    background: none;
+    color: inherit;
+    text-align: left;
+    border-radius: 14px;
+    transition: background-color 140ms ease-out;
+}
+
+.st-well-who5-trigger.is-hint-open .st-well-who5-open {
+    background: var(--surface-hover);
+}
+
+@media (hover: hover) {
+    .st-well-who5-open:hover {
+        background: var(--surface-hover);
+    }
+}
+
+.st-well-who5-open > svg:last-child {
+    transition: transform 140ms var(--st-ease-out, ease-out), color 140ms ease-out;
+}
+
+.st-well-who5-trigger.is-hint-open .st-well-who5-open > svg:last-child {
+    color: var(--tone-ink);
+    transform: translateX(2px);
+}
+
+.st-well-who5-open:active .st-well-who5-icon,
+.st-well-who5-open:active .st-well-ring {
+    transform: scale(0.94);
+}
+
+.st-well-who5-icon {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--accent-ink);
+    transition: transform 180ms var(--st-ease-out, ease-out);
+}
+
+.st-well-who5-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.st-well-who5-title {
+    font-weight: 600;
+}
+
+.st-well-who5-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+}
+
+.st-well-who5-row .st-well-who5-open {
+    flex: 1;
+    min-width: 0;
+}
+
+.st-well-who5-info-btn {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+}
+
+.st-well-field-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-2);
+}
+
+.st-well-jump-missing {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent-ink);
+    font: inherit;
+    font-weight: 600;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.st-well-who5-sub {
+    color: var(--tone-ink);
+    font-weight: 500;
+}
+
+.st-well-who5-hint-shell {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    visibility: hidden;
+    transition: grid-template-rows 190ms var(--st-ease-out, ease-out),
+        opacity 150ms ease-out,
+        visibility 0ms linear 190ms;
+}
+
+.st-well-who5-hint-inner {
+    overflow: hidden;
+    min-height: 0;
+}
+
+.st-well-who5-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    margin: var(--space-2) 0 0;
+    padding: 8px 12px;
+    border: 1px solid color-mix(in srgb, var(--tone-border) 72%, transparent);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--tone) 8%, transparent);
+    color: var(--ink-secondary);
+    font-size: var(--text-xs);
+    line-height: var(--leading-snug);
+    text-wrap: pretty;
+}
+
+.st-well-who5-hint-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--tone-ink);
+}
+
+.st-well-who5-trigger.is-hint-open .st-well-who5-hint-shell {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    visibility: visible;
+    transition: grid-template-rows 190ms var(--st-ease-out, ease-out),
+        opacity 150ms ease-out,
+        visibility 0ms linear 0ms;
+}
+
+.st-well-who5-banner {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-4);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--tone) 8%, transparent);
+    animation: gentle-fade-up var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out) both;
+}
+
+.st-well-guidance {
+    margin: 0;
+    line-height: 1.55;
+    text-wrap: pretty;
+}
+
+.st-well-ring {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    transition: transform 180ms var(--st-ease-out, ease-out);
+}
+
+.st-well-ring-svg {
+    display: block;
+}
+
+.st-well-ring-track {
+    fill: none;
+    stroke: var(--bg-subtle);
+}
+
+.st-well-ring-arc {
+    fill: none;
+    stroke: var(--tone);
+    stroke-linecap: round;
+    transition: stroke-dashoffset 500ms var(--st-ease-out, ease-out);
+}
+
+.st-well-ring-center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+}
+
+.st-well-ring-score {
+    color: var(--tone-ink);
+    font-size: var(--text-sm);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.st-well-ring--large .st-well-ring-score {
+    font-size: 2rem;
+    letter-spacing: var(--tracking-display);
+}
+
+.st-well-ring-max {
+    margin-top: 3px;
+    color: var(--ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.st-well-who5-result {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-4);
+    min-height: 260px;
+    padding: var(--space-5) var(--space-2);
+    text-align: center;
+    animation: gentle-scale-in 240ms var(--ease-out-gentle, ease-out) both;
+}
+
+.st-well-who5-result:focus {
+    outline: none;
+}
+
+.st-well-who5-result .st-well-guidance {
+    max-width: 42ch;
+}
+
+.st-well-who5-result-actions {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    width: 100%;
+}
+
+.st-well-step-shell {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+}
+
+.st-well-segments {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.st-well-segment {
+    display: flex;
+    align-items: center;
+    min-height: 28px;
+    margin: -11px 0;
+    padding: 11px 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+@media (pointer: coarse) {
+    .st-well-segment {
+        min-height: 44px;
+        margin: -19px 0;
+        padding: 19px 0;
+    }
+}
+
+.st-well-segment:disabled {
+    cursor: default;
+}
+
+.st-well-segment:focus-visible {
+    outline: none;
+}
+
+.st-well-segment:focus-visible .st-well-segment-bar {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: 3px;
+}
+
+.st-well-segment-bar {
+    width: 100%;
+    height: 5px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    transition: background-color 200ms var(--st-ease-out, ease-out);
+}
+
+.st-well-segment.is-reached .st-well-segment-bar {
+    background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.st-well-segment.is-current .st-well-segment-bar {
+    background: var(--accent);
+}
+
+@media (hover: hover) {
+    .st-well-segment:not(:disabled):not(.is-current):hover .st-well-segment-bar {
+        background: color-mix(in srgb, var(--accent) 68%, transparent);
+    }
+}
+
+.st-well-step-count {
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.st-well-step-main {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.st-well-step-timeframe {
+    margin: 0;
+    color: var(--ink-muted);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: var(--leading-snug);
+}
+
+.st-well-who5-question {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+}
+
+.st-well-step-stage[data-dir='forward'] {
+    animation: st-well-step-forward 200ms var(--ease-out-gentle, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.st-well-step-stage[data-dir='backward'] {
+    animation: st-well-step-backward 200ms var(--ease-out-gentle, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+@keyframes st-well-step-forward {
+    from {
+        opacity: 0;
+        transform: translate3d(10px, 0, 0);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+@keyframes st-well-step-backward {
+    from {
+        opacity: 0;
+        transform: translate3d(-10px, 0, 0);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+.st-well-step-question {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(1.25rem, 1.125rem + 0.45vw, 1.4375rem);
+    font-weight: 600;
+    letter-spacing: var(--tracking-heading);
+    line-height: var(--leading-snug);
+    color: var(--ink-primary);
+    text-wrap: balance;
+}
+
+.st-well-step-question:focus {
+    outline: none;
+}
+
+.st-well-option-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.st-well-option {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    width: calc(100% + var(--space-4));
+    min-height: 50px;
+    margin: 0 calc(var(--space-2) * -1);
+    padding: 10px var(--space-2);
+    border: 0;
+    border-radius: 14px;
+    background: transparent;
+    font-size: var(--text-base);
+    line-height: 1.35;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 140ms ease-out, transform 100ms ease-out;
+    -webkit-tap-highlight-color: transparent;
+}
+
+@media (hover: hover) {
+    .st-well-option:hover:not(:disabled):not(.is-selected) {
+        background: var(--surface-hover);
+    }
+}
+
+.st-well-option:active:not(:disabled) {
+    transform: scale(0.99);
+}
+
+.st-well-option:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+.st-well-option.is-selected {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.st-well-option-score {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--bg-subtle);
+    color: var(--ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+@media (hover: hover) {
+    .st-well-option:hover:not(.is-selected):not(:disabled) .st-well-option-score {
+        background: var(--accent-soft);
+        color: var(--accent-ink);
+    }
+}
+
+.st-well-option.is-selected .st-well-option-score {
+    background: var(--st-prominent-fill);
+    color: var(--ink-on-accent);
+}
+
+.st-well-option-label {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink-primary);
+    font-weight: 500;
+}
+
+.st-well-option.is-selected .st-well-option-label {
+    color: var(--accent-ink);
+    font-weight: 600;
+}
+
+.st-well-option-check {
+    flex-shrink: 0;
+    color: var(--accent-ink);
+    animation: gentle-scale-in 160ms var(--ease-out-gentle, ease-out) both;
+}
+
+.st-well-who5-disclaimer {
+    margin: 0;
+    font-size: var(--text-xs);
+    line-height: 1.45;
+    text-wrap: pretty;
+}
+
+.st-well-who5-footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+}
+
+.st-well-who5-back {
+    flex-shrink: 0;
+    width: 50px;
+    height: 50px;
+    padding: 0;
+    border-radius: 50%;
+}
+
+.st-well-who5-next {
+    flex: 1;
+    min-width: 0;
+    min-height: 50px;
+}
+
+.st-well-option:focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: -2px;
+    box-shadow: 0 0 0 4px var(--focus-ring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint-shell {
+        position: absolute;
+        left: 0;
+        bottom: calc(100% + 8px);
+        z-index: 5;
+        display: block;
+        width: max-content;
+        max-width: 100%;
+        pointer-events: none;
+        opacity: 0;
+        visibility: hidden;
+        transform: translateY(4px) scale(0.985);
+        transform-origin: bottom left;
+        transition: opacity 150ms var(--st-ease-out, ease-out),
+            transform 170ms var(--st-ease-out, ease-out),
+            visibility 0ms linear 170ms;
+    }
+
+    .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint-inner {
+        overflow: visible;
+    }
+
+    .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint {
+        margin: 0;
+        padding: 6px 11px;
+        border: 1px solid var(--tone-border);
+        border-radius: 10px;
+        background: color-mix(in srgb, var(--bg-surface) 92%, var(--tone-bg));
+        backdrop-filter: blur(12px) saturate(160%);
+        box-shadow: 0 4px 14px rgba(17, 22, 34, 0.08), 0 1px 2px rgba(17, 22, 34, 0.04);
+    }
+
+    :root[data-theme='dark'] .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint {
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+    }
+
+    .st-well-who5-trigger:not(.is-hint-open):has(.st-well-who5-open:hover, .st-well-who5-open:focus-visible) .st-well-who5-hint-shell {
+        opacity: 1;
+        visibility: visible;
+        transform: none;
+        transition: opacity 150ms var(--st-ease-out, ease-out),
+            transform 170ms var(--st-ease-out, ease-out),
+            visibility 0ms linear 0ms;
+    }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    .st-well-who5-trigger .st-well-who5-hint,
+    .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint {
+        background: var(--bg-surface);
+        backdrop-filter: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    .st-well-who5-trigger .st-well-who5-hint,
+    .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint {
+        border-color: var(--border-strong);
+        background: var(--bg-surface);
+        color: var(--ink-primary);
+        backdrop-filter: none;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .st-well-step-stage,
+    .st-well-step-stage[data-dir='forward'],
+    .st-well-step-stage[data-dir='backward'] {
+        animation: none;
+    }
+
+    .st-well-ring-arc {
+        transition: none;
+    }
+
+    .st-well-who5-trigger:not(.is-hint-open) .st-well-who5-hint-shell {
+        transform: none;
+    }
+
+    .st-well-who5-trigger.is-hint-open .st-well-who5-open > svg:last-child,
+    .st-well-who5-open:active .st-well-who5-icon,
+    .st-well-who5-open:active .st-well-ring {
+        transform: none;
+    }
+}
