@@ -1,4 +1,14 @@
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+    memo,
+    useCallback,
+    useDeferredValue,
+    useEffect,
+    useLayoutEffect,
+    useMemo,
+    useRef,
+    useState,
+    type FormEvent,
+} from 'react';
 import {
     AlertCircle,
     Building2,
@@ -13,8 +23,8 @@ import {
     X,
 } from 'lucide-react';
 import { ApiClient, ApiError, apiClient } from '../../../shared/api/client';
-import { CopyButton, type CopyErrorReason } from '../../../shared/components/arc/CopyButton';
-import { Skeleton } from '../../../shared/components/arc/Skeleton';
+import { CopyButton, type CopyErrorReason } from '../../../shared/components/ui/CopyButton';
+import { Skeleton } from '../../../shared/components/ui/Skeleton';
 import { normalizeSearchVI } from '../../../shared/ux';
 import {
     SCHOOL_LEVEL_LABELS,
@@ -25,6 +35,7 @@ import {
     type SchoolLevel,
     type UserProfile,
 } from '../../../shared/types/api';
+import { formatCooldownErrorMessage, useRetryCooldown } from '../useRetryCooldown';
 import './admin.css';
 
 interface AdminSchoolsViewProps {
@@ -36,6 +47,7 @@ interface AdminSchoolsViewProps {
     onSchoolUpdated: (school: School) => void;
     onRefreshSchools?: () => void;
     refreshNonce?: number;
+    active?: boolean;
     client?: ApiClient;
 }
 
@@ -47,6 +59,9 @@ const MAX_SLA_MINS = 43200;
 const MAX_INVITE_USES = 100000;
 const MAX_INVITE_EXPIRES_DAYS = 3650;
 const INVITE_PREVIEW_LIMIT = 3;
+const ONE_DAY_MS = 86_400_000;
+const INVITE_EXPIRING_SOON_MS = 7 * ONE_DAY_MS;
+const INVITE_NEAR_FULL_PCT = 85;
 const ORANGE_SLA_PRESETS = [
     { label: '2 giờ', mins: 120 },
     { label: '4 giờ', mins: 240 },
@@ -73,8 +88,8 @@ function formatDurationMinutesShort(minutes: number): string {
         return `${minutes} phút`;
     }
     const hours = Math.floor(minutes / 60);
-    const rem = minutes % 60;
-    return rem > 0 ? `${hours}g ${rem}p` : `${hours} giờ`;
+    const remainingMinutes = minutes % 60;
+    return remainingMinutes > 0 ? `${hours}g ${remainingMinutes}p` : `${hours} giờ`;
 }
 
 function parsePositiveInt(raw: string): number | null {
@@ -98,25 +113,45 @@ function formatSlaPreview(raw: string): string | null {
     return `= ${formatDurationMinutesShort(parsed)}`;
 }
 
+type CreateSchoolInvalidField =
+    | 'name'
+    | 'orange'
+    | 'yellow'
+    | 'code'
+    | 'maxUses'
+    | 'expiresDays'
+    | null;
+
+type DrawerInvalidField =
+    | 'name'
+    | 'orange'
+    | 'yellow'
+    | 'code'
+    | 'maxUses'
+    | 'expiresDays'
+    | null;
+
 function validateInviteInputs(
     rawCode: string,
     rawMaxUses: string,
     rawExpiresDays: string,
-): { error: string } | { code: string; maxUses: number; expiresDays: number } {
+):
+    | { error: string; field: 'code' | 'maxUses' | 'expiresDays' }
+    | { code: string; maxUses: number; expiresDays: number } {
     const code = rawCode.trim();
     if (code && /\s/.test(code)) {
-        return { error: 'Mã mời không chứa khoảng trắng.' };
+        return { error: 'Mã mời không chứa khoảng trắng.', field: 'code' };
     }
     if ([...code].length > 64) {
-        return { error: 'Mã mời tối đa 64 ký tự.' };
+        return { error: 'Mã mời tối đa 64 ký tự.', field: 'code' };
     }
     const maxUses = parsePositiveInt(rawMaxUses);
     if (!maxUses || maxUses > MAX_INVITE_USES) {
-        return { error: 'Số lượt dùng từ 1 đến 100.000.' };
+        return { error: 'Số lượt dùng từ 1 đến 100.000.', field: 'maxUses' };
     }
     const expiresDays = parsePositiveInt(rawExpiresDays);
     if (!expiresDays || expiresDays > MAX_INVITE_EXPIRES_DAYS) {
-        return { error: 'Hạn dùng từ 1 đến 3.650 ngày.' };
+        return { error: 'Hạn dùng từ 1 đến 3.650 ngày.', field: 'expiresDays' };
     }
     return { code, maxUses, expiresDays };
 }
@@ -126,25 +161,30 @@ interface IndexedInvite {
     normalizedCode: string;
     expiresMs: number;
     formattedExpires: string;
-    usagePct: number;
+    usagePercent: number;
 }
 
 const EMPTY_INDEXED_INVITES: IndexedInvite[] = [];
 
 interface AdminSchoolCardProps {
     school: School;
-    activeScopedInvites: IndexedInvite[];
+    schoolInvites: IndexedInvite[];
+    activeInviteCount: number;
+    displayedCapacityUsed: number;
+    displayedCapacityMax: number;
     hasAnyInvites: boolean;
     schoolMatchesQuery: boolean;
-    normalizedSearchQuery: string;
+    hasSearchQuery: boolean;
     hideInactiveInvites: boolean;
     loadingInvites: boolean;
     invitesEmpty: boolean;
     invitesError: string | null;
     isGlobalAdmin: boolean;
     drawerSubmitting: boolean;
+    drawerCooldownSeconds: number;
     activeDrawerMode: 'edit' | 'invite' | null;
     drawerError: string | null;
+    drawerInvalidField: DrawerInvalidField;
     editName: string;
     editLevel: SchoolLevel;
     editOrangeInput: string;
@@ -172,18 +212,23 @@ interface AdminSchoolCardProps {
 
 const AdminSchoolCard = memo(function AdminSchoolCard({
     school,
-    activeScopedInvites,
+    schoolInvites,
+    activeInviteCount,
+    displayedCapacityUsed,
+    displayedCapacityMax,
     hasAnyInvites,
     schoolMatchesQuery,
-    normalizedSearchQuery,
+    hasSearchQuery,
     hideInactiveInvites,
     loadingInvites,
     invitesEmpty,
     invitesError,
     isGlobalAdmin,
     drawerSubmitting,
+    drawerCooldownSeconds,
     activeDrawerMode,
     drawerError,
+    drawerInvalidField,
     editName,
     editLevel,
     editOrangeInput,
@@ -209,13 +254,7 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
     onCopyError,
 }: AdminSchoolCardProps) {
     const [invitesExpanded, setInvitesExpanded] = useState(false);
-    const schoolInvites =
-        normalizedSearchQuery && !schoolMatchesQuery
-            ? activeScopedInvites.filter(({ normalizedCode }) =>
-                  normalizedCode.includes(normalizedSearchQuery),
-              )
-            : activeScopedInvites;
-    const canCollapseInvites = !normalizedSearchQuery && schoolInvites.length > INVITE_PREVIEW_LIMIT;
+    const canCollapseInvites = !hasSearchQuery && schoolInvites.length > INVITE_PREVIEW_LIMIT;
     const visibleInvites =
         canCollapseInvites && !invitesExpanded
             ? schoolInvites.slice(0, INVITE_PREVIEW_LIMIT)
@@ -223,26 +262,66 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
     const hiddenInviteCount = schoolInvites.length - visibleInvites.length;
     const isEditing = activeDrawerMode === 'edit';
     const isIssuingInvite = activeDrawerMode === 'invite';
+    const isExpanded = isEditing || isIssuingInvite || invitesExpanded;
+    const isDrawerCoolingDown = drawerCooldownSeconds > 0;
+    const displayedDrawerError = drawerError
+        ? formatCooldownErrorMessage(drawerError, drawerCooldownSeconds)
+        : null;
+    const editErrorId = `school-edit-error-${school.id}`;
+    const inviteErrorId = `school-invite-error-${school.id}`;
+    const showMissingInviteAlert = !loadingInvites && !invitesError && activeInviteCount === 0;
+    const inviteSummaryText =
+        loadingInvites && invitesEmpty
+            ? 'Đang tải mã mời…'
+            : invitesError && invitesEmpty
+                ? 'Không tải được mã mời'
+                : displayedCapacityMax > 0
+                    ? `${schoolInvites.length} mã · ${displayedCapacityUsed}/${displayedCapacityMax} lượt`
+                    : `${schoolInvites.length} mã`;
 
     return (
-        <li className="admin-school-card">
+        <li
+            className={`admin-school-card${isExpanded ? ' admin-school-card--expanded' : ''}`}
+        >
             <div className="admin-school-card-top">
-                <div className="admin-school-card-info">
-                    <div className="admin-school-identity">
-                        <span className="admin-school-name">{school.name}</span>
-                        <span className="admin-level-badge">
-                            {formatSchoolLevel(school.level)}
-                        </span>
-                    </div>
-                    <div className="admin-school-meta">
-                        <span className="font-tabular admin-school-id-chip">{school.id}</span>
-                        <span
-                            className="font-tabular admin-school-sla"
-                            title="Hạn phản hồi mức Cam và Vàng"
-                        >
-                            Cam {formatDurationMinutesShort(school.sla_orange_mins)} · Vàng{' '}
-                            {formatDurationMinutesShort(school.sla_yellow_mins)}
-                        </span>
+                <div className="admin-school-leading">
+                    <div className="admin-school-card-info">
+                        <div className="admin-school-identity">
+                            <span className="admin-school-name">{school.name}</span>
+                            <span className="admin-level-text">
+                                {formatSchoolLevel(school.level)}
+                            </span>
+                            <span className="font-tabular admin-school-id-text">{school.id}</span>
+                        </div>
+                        <div className="admin-school-meta">
+                            <span
+                                className="admin-sla-inline"
+                                title="Hạn phản hồi mức Cam và Vàng"
+                            >
+                                <span className="admin-sla-item admin-sla-item--orange">
+                                    <span className="admin-sla-dot" aria-hidden="true" />
+                                    <span>Cam {formatDurationMinutesShort(school.sla_orange_mins)}</span>
+                                </span>
+                                <span className="admin-meta-sep" aria-hidden="true">·</span>
+                                <span className="admin-sla-item admin-sla-item--yellow">
+                                    <span className="admin-sla-dot" aria-hidden="true" />
+                                    <span>Vàng {formatDurationMinutesShort(school.sla_yellow_mins)}</span>
+                                </span>
+                            </span>
+                            <span className="admin-meta-sep" aria-hidden="true">·</span>
+                            <span className="font-tabular admin-school-invite-summary">
+                                {inviteSummaryText}
+                            </span>
+                            {showMissingInviteAlert ? (
+                                <>
+                                    <span className="admin-meta-sep" aria-hidden="true">·</span>
+                                    <span className="admin-inline-alert-tag">
+                                        <AlertCircle size={12} aria-hidden="true" />
+                                        <span>Chưa có mã hoạt động</span>
+                                    </span>
+                                </>
+                            ) : null}
+                        </div>
                     </div>
                 </div>
 
@@ -282,10 +361,10 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                     onSubmit={(event) => onSaveSchoolEdit(event, school.id)}
                     noValidate
                 >
-                    {drawerError ? (
-                        <div className="alert alert-danger" role="alert">
+                    {displayedDrawerError ? (
+                        <div id={editErrorId} className="alert alert-danger" role="alert">
                             <AlertCircle size={15} aria-hidden="true" />
-                            <span>{drawerError}</span>
+                            <span>{displayedDrawerError}</span>
                         </div>
                     ) : null}
 
@@ -301,6 +380,12 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                 maxLength={120}
                                 value={editName}
                                 disabled={drawerSubmitting}
+                                aria-invalid={drawerInvalidField === 'name' ? true : undefined}
+                                aria-describedby={
+                                    drawerInvalidField === 'name' && displayedDrawerError
+                                        ? editErrorId
+                                        : undefined
+                                }
                                 onChange={(event) => onEditNameChange(event.target.value)}
                             />
                         </div>
@@ -324,8 +409,9 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
 
                     <div className="admin-form-pair">
                         <div className="field">
-                            <label htmlFor={`edit-school-orange-${school.id}`} className="field-label">
-                                Hạn phản hồi Cam (phút)
+                            <label htmlFor={`edit-school-orange-${school.id}`} className="field-label admin-label-with-dot">
+                                <span className="admin-ledger-dot admin-ledger-dot--warn" aria-hidden="true" />
+                                <span>Hạn phản hồi Cam (phút)</span>
                             </label>
                             <input
                                 id={`edit-school-orange-${school.id}`}
@@ -335,6 +421,12 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                 className="input font-tabular"
                                 value={editOrangeInput}
                                 disabled={drawerSubmitting}
+                                aria-invalid={drawerInvalidField === 'orange' ? true : undefined}
+                                aria-describedby={
+                                    drawerInvalidField === 'orange' && displayedDrawerError
+                                        ? editErrorId
+                                        : undefined
+                                }
                                 onChange={(event) => onEditOrangeChange(event.target.value)}
                             />
                             {formatSlaPreview(editOrangeInput) ? (
@@ -358,8 +450,9 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                         </div>
 
                         <div className="field">
-                            <label htmlFor={`edit-school-yellow-${school.id}`} className="field-label">
-                                Hạn phản hồi Vàng (phút)
+                            <label htmlFor={`edit-school-yellow-${school.id}`} className="field-label admin-label-with-dot">
+                                <span className="admin-ledger-dot admin-ledger-dot--yellow" aria-hidden="true" />
+                                <span>Hạn phản hồi Vàng (phút)</span>
                             </label>
                             <input
                                 id={`edit-school-yellow-${school.id}`}
@@ -369,6 +462,12 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                 className="input font-tabular"
                                 value={editYellowInput}
                                 disabled={drawerSubmitting}
+                                aria-invalid={drawerInvalidField === 'yellow' ? true : undefined}
+                                aria-describedby={
+                                    drawerInvalidField === 'yellow' && displayedDrawerError
+                                        ? editErrorId
+                                        : undefined
+                                }
                                 onChange={(event) => onEditYellowChange(event.target.value)}
                             />
                             {formatSlaPreview(editYellowInput) ? (
@@ -401,8 +500,16 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                         >
                             Hủy
                         </button>
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={drawerSubmitting}>
-                            {drawerSubmitting ? 'Đang lưu…' : 'Lưu thay đổi'}
+                        <button
+                            type="submit"
+                            className="btn btn-primary btn-sm"
+                            disabled={drawerSubmitting || isDrawerCoolingDown}
+                        >
+                            {drawerSubmitting
+                                ? 'Đang lưu…'
+                                : isDrawerCoolingDown
+                                    ? `Chờ ${drawerCooldownSeconds}s`
+                                    : 'Lưu thay đổi'}
                         </button>
                     </div>
                 </form>
@@ -416,10 +523,10 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                     onSubmit={(event) => onCreateInlineInvite(event, school)}
                     noValidate
                 >
-                    {drawerError ? (
-                        <div className="alert alert-danger" role="alert">
+                    {displayedDrawerError ? (
+                        <div id={inviteErrorId} className="alert alert-danger" role="alert">
                             <AlertCircle size={15} aria-hidden="true" />
-                            <span>{drawerError}</span>
+                            <span>{displayedDrawerError}</span>
                         </div>
                     ) : null}
 
@@ -436,6 +543,12 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                 placeholder="Để trống để tự tạo"
                                 value={inlineInviteCode}
                                 disabled={drawerSubmitting}
+                                aria-invalid={drawerInvalidField === 'code' ? true : undefined}
+                                aria-describedby={
+                                    drawerInvalidField === 'code' && displayedDrawerError
+                                        ? inviteErrorId
+                                        : undefined
+                                }
                                 onChange={(event) => onInlineInviteCodeChange(event.target.value)}
                             />
                         </div>
@@ -452,6 +565,12 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                 className="input font-tabular"
                                 value={inlineMaxUsesInput}
                                 disabled={drawerSubmitting}
+                                aria-invalid={drawerInvalidField === 'maxUses' ? true : undefined}
+                                aria-describedby={
+                                    drawerInvalidField === 'maxUses' && displayedDrawerError
+                                        ? inviteErrorId
+                                        : undefined
+                                }
                                 onChange={(event) => onInlineMaxUsesChange(event.target.value)}
                             />
                         </div>
@@ -468,6 +587,12 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                 className="input font-tabular"
                                 value={inlineExpiresDaysInput}
                                 disabled={drawerSubmitting}
+                                aria-invalid={drawerInvalidField === 'expiresDays' ? true : undefined}
+                                aria-describedby={
+                                    drawerInvalidField === 'expiresDays' && displayedDrawerError
+                                        ? inviteErrorId
+                                        : undefined
+                                }
                                 onChange={(event) => onInlineExpiresDaysChange(event.target.value)}
                             />
                         </div>
@@ -482,92 +607,144 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                         >
                             Hủy
                         </button>
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={drawerSubmitting}>
-                            {drawerSubmitting ? 'Đang tạo…' : 'Tạo mã'}
+                        <button
+                            type="submit"
+                            className="btn btn-primary btn-sm"
+                            disabled={drawerSubmitting || isDrawerCoolingDown}
+                        >
+                            {drawerSubmitting
+                                ? 'Đang tạo…'
+                                : isDrawerCoolingDown
+                                    ? `Chờ ${drawerCooldownSeconds}s`
+                                    : 'Tạo mã'}
                         </button>
                     </div>
                 </form>
             ) : null}
 
             <div className="admin-invite-block">
-                <div className="admin-invite-block-head">
-                    <span className="eyebrow">Mã mời học sinh</span>
-                    <span className="font-tabular detail-muted-copy">
-                        {loadingInvites && invitesEmpty
-                            ? 'Đang tải…'
-                            : `${schoolInvites.length} mã`}
-                    </span>
-                </div>
-
                 {loadingInvites && invitesEmpty ? (
                     <p className="detail-muted-copy">Đang tải mã mời…</p>
                 ) : invitesError && invitesEmpty ? (
                     <p className="detail-muted-copy">Không tải được danh sách mã mời.</p>
                 ) : schoolInvites.length === 0 ? (
                     <p className="detail-muted-copy">
-                        {normalizedSearchQuery && !schoolMatchesQuery
+                        {hasSearchQuery && !schoolMatchesQuery
                             ? 'Không tìm thấy mã mời khớp từ khóa.'
                             : hideInactiveInvites && hasAnyInvites
-                              ? 'Không có mã mời đang hoạt động.'
-                              : 'Chưa có mã mời.'}
+                                ? 'Không có mã mời đang hoạt động.'
+                                : 'Chưa có mã mời.'}
                     </p>
                 ) : (
                     <>
-                        <ul
-                            className="admin-invite-list"
-                            aria-label={`Mã mời của ${school.name}`}
-                        >
-                            {visibleInvites.map(({ invite, expiresMs, formattedExpires, usagePct }) => {
-                                const state = getInviteStatus(invite, expiresMs, nowMs);
-                                return (
-                                    <li key={invite.code} className="admin-invite-row">
-                                        <span className="font-tabular admin-invite-code">
-                                            {invite.code}
-                                        </span>
-                                        <span
-                                            className={`admin-status-badge${
-                                                state.tone === 'expired'
-                                                    ? ' admin-status-badge--disabled'
-                                                    : state.tone === 'exhausted'
-                                                        ? ' admin-status-badge--warn'
-                                                        : ''
-                                            }`}
-                                        >
-                                            {state.label}
-                                        </span>
-                                        <div className="admin-invite-usage">
-                                            <span className="font-tabular admin-invite-usage-count">
-                                                {invite.used_count}/{invite.max_uses} lượt
-                                            </span>
-                                            <span
-                                                className="admin-invite-meter"
-                                                aria-hidden="true"
+                        <div className="admin-table-scroll">
+                            <table
+                                className="admin-invite-table"
+                                aria-label={`Mã mời của ${school.name}`}
+                            >
+                                <colgroup>
+                                    <col className="admin-invite-col-code" />
+                                    <col className="admin-invite-col-status" />
+                                    <col className="admin-invite-col-usage" />
+                                    <col className="admin-invite-col-expiry" />
+                                    <col className="admin-invite-col-action" />
+                                </colgroup>
+                                <thead>
+                                    <tr>
+                                        <th scope="col">Mã mời</th>
+                                        <th scope="col">Trạng thái</th>
+                                        <th scope="col">Lượt dùng</th>
+                                        <th scope="col">Hạn dùng</th>
+                                        <th scope="col" className="admin-table-col-actions">
+                                            <span className="sr-only">Thao tác</span>
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {visibleInvites.map(({ invite, expiresMs, formattedExpires, usagePercent }) => {
+                                        const state = getInviteStatus(invite, expiresMs, nowMs);
+                                        const soonDays =
+                                            state.tone === 'active'
+                                                ? getInviteExpiryWarningDays(expiresMs, nowMs)
+                                                : null;
+                                        const isNearFull =
+                                            state.tone === 'active' && usagePercent >= INVITE_NEAR_FULL_PCT;
+                                        const meterClass =
+                                            state.tone === 'expired'
+                                                ? 'admin-invite-meter-fill--expired'
+                                                : state.tone === 'exhausted'
+                                                    ? 'admin-invite-meter-fill--exhausted'
+                                                    : isNearFull
+                                                        ? 'admin-invite-meter-fill--near-full'
+                                                        : '';
+                                        return (
+                                            <tr
+                                                key={invite.code}
+                                                className={`admin-invite-row${state.tone !== 'active' ? ' admin-invite-row--inactive' : ''}`}
                                             >
-                                                <span
-                                                    className={`admin-invite-meter-fill admin-invite-meter-fill--${state.tone}`}
-                                                    style={{ width: `${usagePct}%` }}
-                                                />
-                                            </span>
-                                        </div>
-                                        <span className="font-tabular admin-invite-expiry">
-                                            HSD {formattedExpires}
-                                        </span>
-                                        <CopyButton
-                                            value={invite.code}
-                                            label="Sao chép"
-                                            copiedLabel="Đã chép"
-                                            ariaLabel={`Sao chép mã mời ${invite.code}`}
-                                            copiedAriaLabel={`Đã chép mã mời ${invite.code}`}
-                                            variant="plain"
-                                            size="sm"
-                                            resetAfterMs={1800}
-                                            onCopied={() => onCopySuccess(invite.code)}
-                                            onCopyError={onCopyError}
-                                        />
-                                    </li>
-                                );
-                            })}
-                        </ul>
+                                                <th scope="row" className="admin-invite-cell admin-invite-cell--code">
+                                                    <span className="font-tabular admin-invite-code">
+                                                        {invite.code}
+                                                    </span>
+                                                </th>
+                                                <td className="admin-invite-cell">
+                                                    <span
+                                                        className={`admin-status-badge${
+                                                            state.tone === 'expired'
+                                                                ? ' admin-status-badge--disabled'
+                                                                : state.tone === 'exhausted'
+                                                                    ? ' admin-status-badge--warn'
+                                                                    : ' admin-status-badge--quiet'
+                                                        }`}
+                                                    >
+                                                        {state.label}
+                                                    </span>
+                                                </td>
+                                                <td className="admin-invite-cell">
+                                                    <div className="admin-invite-usage">
+                                                        <span className="font-tabular admin-invite-usage-count">
+                                                            {invite.used_count}/{invite.max_uses} lượt
+                                                        </span>
+                                                        <span
+                                                            className="admin-invite-meter"
+                                                            aria-hidden="true"
+                                                        >
+                                                            <span
+                                                                className={`admin-invite-meter-fill${meterClass ? ` ${meterClass}` : ''}`}
+                                                                style={{ width: `${usagePercent}%` }}
+                                                            />
+                                                        </span>
+                                                    </div>
+                                                </td>
+                                                <td className="admin-invite-cell">
+                                                    <span
+                                                        className={`font-tabular admin-invite-expiry${soonDays !== null ? ' admin-invite-expiry--soon' : ''}`}
+                                                    >
+                                                        {soonDays !== null
+                                                            ? `Còn ${soonDays} ngày · ${formattedExpires}`
+                                                            : `HSD ${formattedExpires}`}
+                                                    </span>
+                                                </td>
+                                                <td className="admin-invite-cell admin-invite-cell--action">
+                                                    <CopyButton
+                                                        value={invite.code}
+                                                        label="Sao chép"
+                                                        copiedLabel="Đã chép"
+                                                        ariaLabel={`Sao chép mã mời ${invite.code}`}
+                                                        copiedAriaLabel={`Đã chép mã mời ${invite.code}`}
+                                                        variant="plain"
+                                                        size="sm"
+                                                        resetAfterMs={1800}
+                                                        onCopied={() => onCopySuccess(invite.code)}
+                                                        onCopyError={onCopyError}
+                                                    />
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
 
                         {canCollapseInvites ? (
                             <div className="admin-invite-more">
@@ -599,6 +776,17 @@ function getInviteStatus(invite: InviteCode, expiresMs: number, nowMs: number): 
         return { label: 'Đã hết lượt', tone: 'exhausted' };
     }
     return { label: 'Đang dùng', tone: 'active' };
+}
+
+function getInviteExpiryWarningDays(expiresMs: number, nowMs: number): number | null {
+    if (Number.isNaN(expiresMs)) {
+        return null;
+    }
+    const remainingMs = expiresMs - nowMs;
+    if (remainingMs <= 0 || remainingMs > INVITE_EXPIRING_SOON_MS) {
+        return null;
+    }
+    return Math.max(1, Math.ceil(remainingMs / ONE_DAY_MS));
 }
 
 function CreatedInviteBanner({
@@ -656,21 +844,35 @@ function CreatedInviteBanner({
     );
 }
 
-export function AdminSchoolsView({
-    user,
-    schools,
-    schoolsLoading = false,
-    schoolsError = null,
-    onSchoolCreated,
-    onSchoolUpdated,
-    onRefreshSchools,
-    refreshNonce = 0,
-    client = apiClient,
-}: AdminSchoolsViewProps) {
-    const scopedSchoolId = user.school_id?.trim() || '';
-    const isGlobalAdmin = !scopedSchoolId;
+interface AdminCreateSchoolCardProps {
+    isGlobalAdmin: boolean;
+    scopedSchoolId: string;
+    hasActiveDrawer: boolean;
+    createdBanner: CreatedBannerState | null;
+    client: ApiClient;
+    onSchoolCreated: (school: School) => void;
+    onInviteCreated: (invite: InviteCode) => void;
+    onBannerChange: (banner: CreatedBannerState | null) => void;
+    onBusyChange: (busy: boolean) => void;
+    onClose: (restoreFocus: boolean) => void;
+    onCopySuccess: (code: string) => void;
+    onCopyError: (reason: CopyErrorReason) => void;
+}
 
-    const [createOpen, setCreateOpen] = useState(false);
+const AdminCreateSchoolCard = memo(function AdminCreateSchoolCard({
+    isGlobalAdmin,
+    scopedSchoolId,
+    hasActiveDrawer,
+    createdBanner,
+    client,
+    onSchoolCreated,
+    onInviteCreated,
+    onBannerChange,
+    onBusyChange,
+    onClose,
+    onCopySuccess,
+    onCopyError,
+}: AdminCreateSchoolCardProps) {
     const [schoolName, setSchoolName] = useState('');
     const [schoolLevel, setSchoolLevel] = useState<SchoolLevel>('thpt');
     const [slaOrangeInput, setSlaOrangeInput] = useState(String(DEFAULT_SLA_ORANGE_MINS));
@@ -681,19 +883,698 @@ export function AdminSchoolsView({
         String(DEFAULT_INVITE_EXPIRES_DAYS),
     );
     const [creatingSchool, setCreatingSchool] = useState(false);
-    const [createFormError, setCreateFormError] = useState<string | null>(null);
-    const [createdBanner, setCreatedBanner] = useState<CreatedBannerState | null>(null);
-    const [directoryBanner, setDirectoryBanner] = useState<CreatedBannerState | null>(null);
 
     const [scopedCode, setScopedCode] = useState('');
     const [scopedMaxUses, setScopedMaxUses] = useState(String(DEFAULT_INVITE_MAX_USES));
     const [scopedExpiresDays, setScopedExpiresDays] = useState(String(DEFAULT_INVITE_EXPIRES_DAYS));
     const [creatingScopedInvite, setCreatingScopedInvite] = useState(false);
 
+    const [createFormError, setCreateFormError] = useState<string | null>(null);
+    const [invalidField, setInvalidField] = useState<CreateSchoolInvalidField>(null);
+    const cooldown = useRetryCooldown();
+
+    const isMountedRef = useRef(true);
+    const busyRef = useRef(false);
+    const hasActiveDrawerRef = useRef(hasActiveDrawer);
+    hasActiveDrawerRef.current = hasActiveDrawer;
+    const panelRef = useRef<HTMLElement | null>(null);
+
+    const isBusy = creatingSchool || creatingScopedInvite;
+    const errorAlertId = isGlobalAdmin ? 'create-school-form-error' : 'scoped-invite-form-error';
+    const displayedError = createFormError
+        ? formatCooldownErrorMessage(createFormError, cooldown.remainingSeconds)
+        : null;
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            onBusyChange(false);
+        };
+    }, [onBusyChange]);
+
+    useEffect(() => {
+        const firstFocusable = panelRef.current?.querySelector<HTMLElement>(
+            'input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
+        );
+        firstFocusable?.focus();
+    }, []);
+
+    useEffect(() => {
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || busyRef.current) {
+                return;
+            }
+            const panelNode = panelRef.current;
+            if (panelNode?.closest('[hidden]')) {
+                return;
+            }
+            const activeElement = document.activeElement;
+            if (hasActiveDrawerRef.current) {
+                if (!panelNode || !activeElement || !panelNode.contains(activeElement)) {
+                    return;
+                }
+            } else if (
+                panelNode &&
+                activeElement &&
+                activeElement !== document.body &&
+                !panelNode.contains(activeElement)
+            ) {
+                return;
+            }
+            event.preventDefault();
+            onClose(true);
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [onClose]);
+
+    const focusPanelField = (fieldId: string) => {
+        panelRef.current?.querySelector<HTMLElement>(`#${fieldId}`)?.focus();
+    };
+
+    const clearFormError = () => {
+        if (createFormError) {
+            setCreateFormError(null);
+        }
+        if (invalidField) {
+            setInvalidField(null);
+        }
+    };
+
+    const handleCreateSchool = async (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        if (busyRef.current || creatingSchool || cooldown.isCoolingDown) {
+            return;
+        }
+
+        const trimmedName = schoolName.trim();
+        if (!trimmedName) {
+            setCreateFormError('Nhập tên trường.');
+            setInvalidField('name');
+            onBannerChange(null);
+            focusPanelField('admin-school-name');
+            return;
+        }
+        if ([...trimmedName].length > 120) {
+            setCreateFormError('Tên trường tối đa 120 ký tự.');
+            setInvalidField('name');
+            onBannerChange(null);
+            focusPanelField('admin-school-name');
+            return;
+        }
+
+        const slaOrange = parsePositiveInt(slaOrangeInput);
+        const slaYellow = parsePositiveInt(slaYellowInput);
+        if (!slaOrange || slaOrange > MAX_SLA_MINS) {
+            setCreateFormError('Hạn phản hồi Cam và Vàng từ 1 đến 43.200 phút.');
+            setInvalidField('orange');
+            onBannerChange(null);
+            focusPanelField('admin-school-sla-orange');
+            return;
+        }
+        if (!slaYellow || slaYellow > MAX_SLA_MINS) {
+            setCreateFormError('Hạn phản hồi Cam và Vàng từ 1 đến 43.200 phút.');
+            setInvalidField('yellow');
+            onBannerChange(null);
+            focusPanelField('admin-school-sla-yellow');
+            return;
+        }
+        if (slaOrange > slaYellow) {
+            setCreateFormError('Hạn phản hồi Cam không được lớn hơn hạn phản hồi Vàng.');
+            setInvalidField('orange');
+            onBannerChange(null);
+            focusPanelField('admin-school-sla-orange');
+            return;
+        }
+
+        const inviteValidation = validateInviteInputs(
+            initialInviteCode,
+            initialMaxUsesInput,
+            initialExpiresDaysInput,
+        );
+        if ('error' in inviteValidation) {
+            setCreateFormError(inviteValidation.error);
+            setInvalidField(inviteValidation.field);
+            onBannerChange(null);
+            const targetId =
+                inviteValidation.field === 'code'
+                    ? 'admin-school-invite-code'
+                    : inviteValidation.field === 'maxUses'
+                        ? 'admin-school-max-uses'
+                        : 'admin-school-expires-days';
+            focusPanelField(targetId);
+            return;
+        }
+
+        busyRef.current = true;
+        setCreatingSchool(true);
+        onBusyChange(true);
+        setCreateFormError(null);
+        setInvalidField(null);
+        onBannerChange(null);
+
+        try {
+            const result = await client.createAdminSchool({
+                name: trimmedName,
+                level: schoolLevel,
+                sla_orange_mins: slaOrange,
+                sla_yellow_mins: slaYellow,
+                ...(inviteValidation.code ? { invite_code: inviteValidation.code } : {}),
+                max_uses: inviteValidation.maxUses,
+                expires_days: inviteValidation.expiresDays,
+            });
+            onSchoolCreated(result.school);
+            onInviteCreated(result.invite_code);
+            if (!isMountedRef.current) {
+                return;
+            }
+            setSchoolName('');
+            setInitialInviteCode('');
+            onBannerChange({
+                message: `Đã thêm ${result.school.name} (${formatSchoolLevel(result.school.level)}) và mã mời.`,
+                inviteCode: result.invite_code.code,
+            });
+        } catch (error) {
+            if (!isMountedRef.current) {
+                return;
+            }
+            cooldown.startCooldownFromError(error);
+            setCreateFormError(
+                error instanceof ApiError ? error.message : 'Không tạo được trường.',
+            );
+        } finally {
+            busyRef.current = false;
+            onBusyChange(false);
+            if (isMountedRef.current) {
+                setCreatingSchool(false);
+            }
+        }
+    };
+
+    const handleCreateScopedInvite = async (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        if (busyRef.current || creatingScopedInvite || !scopedSchoolId || cooldown.isCoolingDown) {
+            return;
+        }
+
+        const inviteValidation = validateInviteInputs(scopedCode, scopedMaxUses, scopedExpiresDays);
+        if ('error' in inviteValidation) {
+            setCreateFormError(inviteValidation.error);
+            setInvalidField(inviteValidation.field);
+            onBannerChange(null);
+            const targetId =
+                inviteValidation.field === 'code'
+                    ? 'scoped-invite-code'
+                    : inviteValidation.field === 'maxUses'
+                        ? 'scoped-invite-max-uses'
+                        : 'scoped-invite-expires-days';
+            focusPanelField(targetId);
+            return;
+        }
+
+        busyRef.current = true;
+        setCreatingScopedInvite(true);
+        onBusyChange(true);
+        setCreateFormError(null);
+        setInvalidField(null);
+        onBannerChange(null);
+
+        try {
+            const created = await client.createAdminSchoolInvite(scopedSchoolId, {
+                ...(inviteValidation.code ? { code: inviteValidation.code } : {}),
+                max_uses: inviteValidation.maxUses,
+                expires_days: inviteValidation.expiresDays,
+            });
+            onInviteCreated(created);
+            if (!isMountedRef.current) {
+                return;
+            }
+            setScopedCode('');
+            onBannerChange({
+                message: 'Đã tạo mã mời.',
+                inviteCode: created.code,
+            });
+        } catch (error) {
+            if (!isMountedRef.current) {
+                return;
+            }
+            cooldown.startCooldownFromError(error);
+            setCreateFormError(
+                error instanceof ApiError ? error.message : 'Không tạo được mã mời.',
+            );
+        } finally {
+            busyRef.current = false;
+            onBusyChange(false);
+            if (isMountedRef.current) {
+                setCreatingScopedInvite(false);
+            }
+        }
+    };
+
+    return (
+        <section
+            id="admin-create-school-panel"
+            ref={panelRef}
+            className="admin-create-card"
+            aria-labelledby="create-school-panel-heading"
+        >
+            <div className="admin-card-header">
+                <div className="heatmap-dimension-title">
+                    {isGlobalAdmin ? (
+                        <Building2 size={18} className="icon-accent" aria-hidden="true" />
+                    ) : (
+                        <Ticket size={18} className="icon-accent" aria-hidden="true" />
+                    )}
+                    <h2 id="create-school-panel-heading" className="analytics-section-title">
+                        {isGlobalAdmin ? 'Thêm trường mới' : 'Tạo mã mời học sinh'}
+                    </h2>
+                </div>
+                <button
+                    type="button"
+                    className="btn btn-ghost btn-sm admin-card-close"
+                    aria-label="Đóng biểu mẫu"
+                    disabled={isBusy}
+                    onClick={() => onClose(true)}
+                >
+                    <X size={16} aria-hidden="true" />
+                </button>
+            </div>
+
+            <div className="admin-card-body">
+                {isGlobalAdmin ? (
+                    <form className="admin-user-form" onSubmit={handleCreateSchool} noValidate>
+                        {displayedError ? (
+                            <div id={errorAlertId} className="alert alert-danger" role="alert">
+                                <AlertCircle size={17} className="alert-icon" aria-hidden="true" />
+                                <span>{displayedError}</span>
+                            </div>
+                        ) : null}
+
+                        {createdBanner ? (
+                            <CreatedInviteBanner
+                                banner={createdBanner}
+                                onCopySuccess={onCopySuccess}
+                                onCopyError={onCopyError}
+                                onDismiss={() => onBannerChange(null)}
+                            />
+                        ) : null}
+
+                        <div className="admin-form-grid-school">
+                            <div className="field">
+                                <label htmlFor="admin-school-name" className="field-label">
+                                    Tên trường học
+                                </label>
+                                <input
+                                    id="admin-school-name"
+                                    type="text"
+                                    className="input"
+                                    autoComplete="off"
+                                    maxLength={120}
+                                    placeholder="vd. THPT Chu Văn An"
+                                    value={schoolName}
+                                    disabled={creatingSchool}
+                                    aria-invalid={invalidField === 'name' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'name' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setSchoolName(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+
+                            <div className="field">
+                                <label htmlFor="admin-school-level" className="field-label">
+                                    Cấp học
+                                </label>
+                                <select
+                                    id="admin-school-level"
+                                    className="select"
+                                    value={schoolLevel}
+                                    disabled={creatingSchool}
+                                    onChange={(event) => setSchoolLevel(event.target.value as SchoolLevel)}
+                                >
+                                    <option value="thpt">THPT</option>
+                                    <option value="thcs">THCS</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div className="admin-form-grid">
+                            <div className="field">
+                                <label htmlFor="admin-school-sla-orange" className="field-label admin-label-with-dot">
+                                    <span className="admin-ledger-dot admin-ledger-dot--warn" aria-hidden="true" />
+                                    <span>Hạn phản hồi Cam (phút)</span>
+                                </label>
+                                <input
+                                    id="admin-school-sla-orange"
+                                    type="number"
+                                    min={1}
+                                    max={MAX_SLA_MINS}
+                                    className="input font-tabular"
+                                    value={slaOrangeInput}
+                                    disabled={creatingSchool}
+                                    aria-invalid={invalidField === 'orange' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'orange' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setSlaOrangeInput(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                                {formatSlaPreview(slaOrangeInput) ? (
+                                    <span className="detail-muted-copy font-tabular">
+                                        {formatSlaPreview(slaOrangeInput)}
+                                    </span>
+                                ) : null}
+                                <div className="admin-sla-presets" role="group" aria-label="Gợi ý hạn phản hồi Cam">
+                                    {ORANGE_SLA_PRESETS.map((preset) => (
+                                        <button
+                                            key={preset.mins}
+                                            type="button"
+                                            className={`btn btn-ghost btn-xs${slaOrangeInput.trim() === String(preset.mins) ? ' admin-preset-active' : ''}`}
+                                            disabled={creatingSchool}
+                                            onClick={() => {
+                                                setSlaOrangeInput(String(preset.mins));
+                                                clearFormError();
+                                            }}
+                                        >
+                                            {preset.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className="field">
+                                <label htmlFor="admin-school-sla-yellow" className="field-label admin-label-with-dot">
+                                    <span className="admin-ledger-dot admin-ledger-dot--yellow" aria-hidden="true" />
+                                    <span>Hạn phản hồi Vàng (phút)</span>
+                                </label>
+                                <input
+                                    id="admin-school-sla-yellow"
+                                    type="number"
+                                    min={1}
+                                    max={MAX_SLA_MINS}
+                                    className="input font-tabular"
+                                    value={slaYellowInput}
+                                    disabled={creatingSchool}
+                                    aria-invalid={invalidField === 'yellow' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'yellow' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setSlaYellowInput(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                                {formatSlaPreview(slaYellowInput) ? (
+                                    <span className="detail-muted-copy font-tabular">
+                                        {formatSlaPreview(slaYellowInput)}
+                                    </span>
+                                ) : null}
+                                <div className="admin-sla-presets" role="group" aria-label="Gợi ý hạn phản hồi Vàng">
+                                    {YELLOW_SLA_PRESETS.map((preset) => (
+                                        <button
+                                            key={preset.mins}
+                                            type="button"
+                                            className={`btn btn-ghost btn-xs${slaYellowInput.trim() === String(preset.mins) ? ' admin-preset-active' : ''}`}
+                                            disabled={creatingSchool}
+                                            onClick={() => {
+                                                setSlaYellowInput(String(preset.mins));
+                                                clearFormError();
+                                            }}
+                                        >
+                                            {preset.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="admin-form-section-divider">
+                            <span className="eyebrow">Mã mời ban đầu</span>
+                        </div>
+
+                        <div className="admin-form-grid-invite">
+                            <div className="field">
+                                <label htmlFor="admin-school-invite-code" className="field-label">
+                                    Mã mời (tùy chọn)
+                                </label>
+                                <input
+                                    id="admin-school-invite-code"
+                                    type="text"
+                                    className="input font-tabular"
+                                    autoComplete="off"
+                                    maxLength={64}
+                                    placeholder="Để trống để tự tạo"
+                                    value={initialInviteCode}
+                                    disabled={creatingSchool}
+                                    aria-invalid={invalidField === 'code' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'code' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setInitialInviteCode(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+
+                            <div className="field">
+                                <label htmlFor="admin-school-max-uses" className="field-label">
+                                    Số lần dùng tối đa
+                                </label>
+                                <input
+                                    id="admin-school-max-uses"
+                                    type="number"
+                                    min={1}
+                                    max={MAX_INVITE_USES}
+                                    className="input font-tabular"
+                                    value={initialMaxUsesInput}
+                                    disabled={creatingSchool}
+                                    aria-invalid={invalidField === 'maxUses' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'maxUses' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setInitialMaxUsesInput(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+
+                            <div className="field">
+                                <label htmlFor="admin-school-expires-days" className="field-label">
+                                    Hạn dùng (ngày)
+                                </label>
+                                <input
+                                    id="admin-school-expires-days"
+                                    type="number"
+                                    min={1}
+                                    max={MAX_INVITE_EXPIRES_DAYS}
+                                    className="input font-tabular"
+                                    value={initialExpiresDaysInput}
+                                    disabled={creatingSchool}
+                                    aria-invalid={invalidField === 'expiresDays' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'expiresDays' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setInitialExpiresDaysInput(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="admin-form-footer admin-form-footer--end">
+                            <button
+                                type="submit"
+                                className="btn btn-primary"
+                                disabled={creatingSchool || cooldown.isCoolingDown}
+                            >
+                                <Plus size={16} aria-hidden="true" />
+                                <span>
+                                    {creatingSchool
+                                        ? 'Đang thêm…'
+                                        : cooldown.isCoolingDown
+                                            ? `Chờ ${cooldown.remainingSeconds}s`
+                                            : 'Thêm trường'}
+                                </span>
+                            </button>
+                        </div>
+                    </form>
+                ) : (
+                    <form className="admin-user-form" onSubmit={handleCreateScopedInvite} noValidate>
+                        {displayedError ? (
+                            <div id={errorAlertId} className="alert alert-danger" role="alert">
+                                <AlertCircle size={17} className="alert-icon" aria-hidden="true" />
+                                <span>{displayedError}</span>
+                            </div>
+                        ) : null}
+
+                        {createdBanner ? (
+                            <CreatedInviteBanner
+                                banner={createdBanner}
+                                onCopySuccess={onCopySuccess}
+                                onCopyError={onCopyError}
+                                onDismiss={() => onBannerChange(null)}
+                            />
+                        ) : null}
+
+                        <div className="admin-form-grid-invite">
+                            <div className="field">
+                                <label htmlFor="scoped-invite-code" className="field-label">
+                                    Mã mời (tùy chọn)
+                                </label>
+                                <input
+                                    id="scoped-invite-code"
+                                    type="text"
+                                    className="input font-tabular"
+                                    autoComplete="off"
+                                    maxLength={64}
+                                    placeholder="Để trống để tự tạo"
+                                    value={scopedCode}
+                                    disabled={creatingScopedInvite}
+                                    aria-invalid={invalidField === 'code' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'code' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setScopedCode(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+
+                            <div className="field">
+                                <label htmlFor="scoped-invite-max-uses" className="field-label">
+                                    Số lần dùng tối đa
+                                </label>
+                                <input
+                                    id="scoped-invite-max-uses"
+                                    type="number"
+                                    min={1}
+                                    max={MAX_INVITE_USES}
+                                    className="input font-tabular"
+                                    value={scopedMaxUses}
+                                    disabled={creatingScopedInvite}
+                                    aria-invalid={invalidField === 'maxUses' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'maxUses' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setScopedMaxUses(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+
+                            <div className="field">
+                                <label htmlFor="scoped-invite-expires-days" className="field-label">
+                                    Hạn dùng (ngày)
+                                </label>
+                                <input
+                                    id="scoped-invite-expires-days"
+                                    type="number"
+                                    min={1}
+                                    max={MAX_INVITE_EXPIRES_DAYS}
+                                    className="input font-tabular"
+                                    value={scopedExpiresDays}
+                                    disabled={creatingScopedInvite}
+                                    aria-invalid={invalidField === 'expiresDays' ? true : undefined}
+                                    aria-describedby={
+                                        invalidField === 'expiresDays' && displayedError
+                                            ? errorAlertId
+                                            : undefined
+                                    }
+                                    onChange={(event) => {
+                                        setScopedExpiresDays(event.target.value);
+                                        clearFormError();
+                                    }}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="admin-form-footer">
+                            <p className="policy-inline-note">
+                                <Lock size={14} aria-hidden="true" />
+                                <span>
+                                    Chỉ tạo được mã mời cho trường bạn phụ trách.
+                                </span>
+                            </p>
+
+                            <button
+                                type="submit"
+                                className="btn btn-primary"
+                                disabled={creatingScopedInvite || cooldown.isCoolingDown}
+                            >
+                                <Ticket size={16} aria-hidden="true" />
+                                <span>
+                                    {creatingScopedInvite
+                                        ? 'Đang tạo…'
+                                        : cooldown.isCoolingDown
+                                            ? `Chờ ${cooldown.remainingSeconds}s`
+                                            : 'Tạo mã mời'}
+                                </span>
+                            </button>
+                        </div>
+                    </form>
+                )}
+            </div>
+        </section>
+    );
+});
+
+export function AdminSchoolsView({
+    user,
+    schools,
+    schoolsLoading = false,
+    schoolsError = null,
+    onSchoolCreated,
+    onSchoolUpdated,
+    onRefreshSchools,
+    refreshNonce = 0,
+    active = true,
+    client = apiClient,
+}: AdminSchoolsViewProps) {
+    const scopedSchoolId = user.school_id?.trim() || '';
+    const isGlobalAdmin = !scopedSchoolId;
+
+    const [createOpen, setCreateOpen] = useState(false);
+    const [isCreateBusy, setIsCreateBusy] = useState(false);
+    const [createdBanner, setCreatedBanner] = useState<CreatedBannerState | null>(null);
+    const [directoryBanner, setDirectoryBanner] = useState<CreatedBannerState | null>(null);
+
     const [invites, setInvites] = useState<InviteCode[]>([]);
     const [loadingInvites, setLoadingInvites] = useState(true);
     const [invitesError, setInvitesError] = useState<string | null>(null);
     const [reloadNonce, setReloadNonce] = useState(0);
+    const invitesCooldown = useRetryCooldown();
+    const invitesFetchAbortRef = useRef<AbortController | null>(null);
+    const invitesMutationEpochRef = useRef(0);
+    const invitesLoadedOnceRef = useRef(false);
+    const lastInvitesFetchKeyRef = useRef<string | null>(null);
+    const locallyCreatedInvitesRef = useRef<Map<string, InviteCode>>(new Map());
 
     const [levelFilter, setLevelFilter] = useState<SchoolLevel | ''>('');
     const [hideInactiveInvites, setHideInactiveInvites] = useState(false);
@@ -702,7 +1583,9 @@ export function AdminSchoolsView({
 
     const [activeDrawer, setActiveDrawer] = useState<ActiveSchoolDrawer>(null);
     const [drawerError, setDrawerError] = useState<string | null>(null);
+    const [drawerInvalidField, setDrawerInvalidField] = useState<DrawerInvalidField>(null);
     const [drawerSubmitting, setDrawerSubmitting] = useState(false);
+    const drawerCooldown = useRetryCooldown();
 
     const [editName, setEditName] = useState('');
     const [editLevel, setEditLevel] = useState<SchoolLevel>('thpt');
@@ -718,20 +1601,20 @@ export function AdminSchoolsView({
     const [copiedCode, setCopiedCode] = useState<string | null>(null);
     const [copyError, setCopyError] = useState<string | null>(null);
     const isMountedRef = useRef(true);
-    const creatingSchoolRef = useRef(false);
-    const creatingScopedInviteRef = useRef(false);
+    const isCreateBusyRef = useRef(false);
+    isCreateBusyRef.current = isCreateBusy;
     const drawerSubmittingRef = useRef(false);
     const copyTimerRef = useRef<number | null>(null);
     const activeDrawerRef = useRef<HTMLFormElement | null>(null);
     const activeDrawerKeyRef = useRef<string | null>(null);
     const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
-    const createPanelRef = useRef<HTMLElement | null>(null);
+    const pendingDrawerFocusRestoreRef = useRef(false);
     const createTriggerRef = useRef<HTMLButtonElement | null>(null);
-
-    const isCreateBusy = creatingSchool || creatingScopedInvite;
+    const searchInputRef = useRef<HTMLInputElement | null>(null);
+    const directoryHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
     const closeCreatePanel = useCallback((restoreFocus = false) => {
-        if (creatingSchoolRef.current || creatingScopedInviteRef.current) {
+        if (isCreateBusyRef.current) {
             return;
         }
         setCreateOpen(false);
@@ -751,17 +1634,33 @@ export function AdminSchoolsView({
     }, []);
 
     const closeDrawer = useCallback((restoreFocus = false) => {
+        pendingDrawerFocusRestoreRef.current = restoreFocus;
         setActiveDrawer(null);
         setDrawerError(null);
-        if (restoreFocus) {
-            drawerTriggerRef.current?.focus();
-        }
+        setDrawerInvalidField(null);
     }, []);
+
+    useLayoutEffect(() => {
+        if (activeDrawer !== null || !pendingDrawerFocusRestoreRef.current) {
+            return;
+        }
+        pendingDrawerFocusRestoreRef.current = false;
+        const trigger = drawerTriggerRef.current;
+        if (trigger && trigger.isConnected && !trigger.disabled) {
+            trigger.focus();
+        } else if (searchInputRef.current && searchInputRef.current.isConnected) {
+            searchInputRef.current.focus();
+        } else {
+            directoryHeadingRef.current?.focus();
+        }
+    }, [activeDrawer]);
 
     useEffect(() => {
         isMountedRef.current = true;
         return () => {
             isMountedRef.current = false;
+            invitesFetchAbortRef.current?.abort();
+            invitesFetchAbortRef.current = null;
             if (copyTimerRef.current !== null) {
                 window.clearTimeout(copyTimerRef.current);
                 copyTimerRef.current = null;
@@ -770,48 +1669,28 @@ export function AdminSchoolsView({
     }, []);
 
     useEffect(() => {
+        invitesFetchAbortRef.current?.abort();
+        invitesFetchAbortRef.current = null;
+        invitesLoadedOnceRef.current = false;
+        lastInvitesFetchKeyRef.current = null;
+        locallyCreatedInvitesRef.current.clear();
         setCreateOpen(false);
+        setIsCreateBusy(false);
         setCreatedBanner(null);
-    }, [user.id]);
-
-    useEffect(() => {
-        if (!createOpen) {
-            return;
-        }
-        const firstFocusable = createPanelRef.current?.querySelector<HTMLElement>(
-            'input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
-        );
-        firstFocusable?.focus();
-    }, [createOpen]);
-
-    useEffect(() => {
-        if (!createOpen) {
-            return;
-        }
-        const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key !== 'Escape' || isCreateBusy) {
-                return;
-            }
-            const panelNode = createPanelRef.current;
-            const activeElement = document.activeElement;
-            if (activeDrawer) {
-                if (!panelNode || !activeElement || !panelNode.contains(activeElement)) {
-                    return;
-                }
-            } else if (
-                panelNode &&
-                activeElement &&
-                activeElement !== document.body &&
-                !panelNode.contains(activeElement)
-            ) {
-                return;
-            }
-            event.preventDefault();
-            closeCreatePanel(true);
-        };
-        window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [createOpen, isCreateBusy, activeDrawer, closeCreatePanel]);
+        setDirectoryBanner(null);
+        setActiveDrawer(null);
+        setDrawerError(null);
+        setDrawerInvalidField(null);
+        setInvites([]);
+        setInvitesError(null);
+        setCopyError(null);
+        setCopiedCode(null);
+        setLevelFilter('');
+        setHideInactiveInvites(false);
+        setSearchQuery('');
+        drawerCooldown.clearCooldown();
+        invitesCooldown.clearCooldown();
+    }, [user.id, drawerCooldown.clearCooldown, invitesCooldown.clearCooldown]);
 
     useEffect(() => {
         if (!activeDrawer) {
@@ -824,7 +1703,7 @@ export function AdminSchoolsView({
     }, [activeDrawer]);
 
     useEffect(() => {
-        if (!activeDrawer) {
+        if (!active || !activeDrawer) {
             return;
         }
         const handleKeyDown = (event: KeyboardEvent) => {
@@ -846,20 +1725,48 @@ export function AdminSchoolsView({
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [activeDrawer, drawerSubmitting, closeDrawer]);
+    }, [active, activeDrawer, drawerSubmitting, closeDrawer]);
 
     useEffect(() => {
+        if (!active) {
+            return;
+        }
+        const fetchKey = `${user.id}:${scopedSchoolId}:${reloadNonce}:${refreshNonce}`;
+        if (lastInvitesFetchKeyRef.current === fetchKey) {
+            return;
+        }
+        lastInvitesFetchKeyRef.current = null;
         let cancelled = false;
+        invitesFetchAbortRef.current?.abort();
         const controller = new AbortController();
+        invitesFetchAbortRef.current = controller;
+        const startMutationEpoch = invitesMutationEpochRef.current;
         setLoadingInvites(true);
         setInvitesError(null);
 
         void client
             .listAdminInvites(undefined, controller.signal)
             .then((loaded) => {
-                if (!cancelled && !controller.signal.aborted) {
-                    setInvites(loaded);
+                if (cancelled || controller.signal.aborted) {
+                    return;
                 }
+                lastInvitesFetchKeyRef.current = fetchKey;
+                invitesLoadedOnceRef.current = true;
+                if (invitesMutationEpochRef.current !== startMutationEpoch) {
+                    const loadedCodes = new Set(loaded.map((item) => item.code));
+                    const localFresh: InviteCode[] = [];
+                    for (const [code, invite] of locallyCreatedInvitesRef.current.entries()) {
+                        if (loadedCodes.has(code)) {
+                            locallyCreatedInvitesRef.current.delete(code);
+                        } else {
+                            localFresh.push(invite);
+                        }
+                    }
+                    setInvites(localFresh.length > 0 ? [...localFresh, ...loaded] : loaded);
+                    return;
+                }
+                locallyCreatedInvitesRef.current.clear();
+                setInvites(loaded);
             })
             .catch((error) => {
                 if (
@@ -874,8 +1781,12 @@ export function AdminSchoolsView({
                         ? error.message
                         : 'Không tải được danh sách mã mời.',
                 );
+                invitesCooldown.startCooldownFromError(error);
             })
             .finally(() => {
+                if (invitesFetchAbortRef.current === controller) {
+                    invitesFetchAbortRef.current = null;
+                }
                 if (!cancelled && !controller.signal.aborted) {
                     setLoadingInvites(false);
                 }
@@ -884,8 +1795,11 @@ export function AdminSchoolsView({
         return () => {
             cancelled = true;
             controller.abort();
+            if (invitesFetchAbortRef.current === controller) {
+                invitesFetchAbortRef.current = null;
+            }
         };
-    }, [client, reloadNonce, refreshNonce]);
+    }, [active, client, user.id, scopedSchoolId, reloadNonce, refreshNonce, invitesCooldown.startCooldownFromError]);
 
     const invitesBySchool = useMemo(() => {
         const map = new Map<string, IndexedInvite[]>();
@@ -895,7 +1809,7 @@ export function AdminSchoolsView({
                 normalizedCode: normalizeSearchVI(item.code),
                 expiresMs: Date.parse(item.expires_at),
                 formattedExpires: formatShortDateVI(item.expires_at),
-                usagePct:
+                usagePercent:
                     item.max_uses > 0
                         ? Math.min(100, Math.round((item.used_count / item.max_uses) * 100))
                         : 0,
@@ -912,7 +1826,7 @@ export function AdminSchoolsView({
 
     const nowMs = useMemo(
         () => Date.now(),
-        [invites, hideInactiveInvites, reloadNonce, refreshNonce],
+        [invites, reloadNonce, refreshNonce],
     );
 
     const normalizedSearchQuery = useMemo(
@@ -924,18 +1838,31 @@ export function AdminSchoolsView({
         () =>
             schools.map((school) => {
                 const schoolInvites = invitesBySchool.get(school.id) ?? EMPTY_INDEXED_INVITES;
-                const activeScopedInvites = hideInactiveInvites
-                    ? schoolInvites.filter(
-                          ({ invite, expiresMs }) =>
-                              getInviteStatus(invite, expiresMs, nowMs).tone === 'active',
-                      )
-                    : schoolInvites;
+                let activeInviteCount = 0;
+                let activeCapacityUsed = 0;
+                let activeCapacityMax = 0;
+                const activeScopedInvites: IndexedInvite[] = [];
+                for (const entry of schoolInvites) {
+                    const isActive =
+                        getInviteStatus(entry.invite, entry.expiresMs, nowMs).tone === 'active';
+                    if (isActive) {
+                        activeInviteCount += 1;
+                        activeCapacityUsed += entry.invite.used_count;
+                        activeCapacityMax += entry.invite.max_uses;
+                    }
+                    if (!hideInactiveInvites || isActive) {
+                        activeScopedInvites.push(entry);
+                    }
+                }
                 const normalizedSchoolText = isGlobalAdmin
                     ? normalizeSearchVI([school.name, school.id, school.level].join(' '))
                     : '';
                 return {
                     school,
                     hasAnyInvites: schoolInvites.length > 0,
+                    activeInviteCount,
+                    activeCapacityUsed,
+                    activeCapacityMax,
                     activeScopedInvites,
                     normalizedSchoolText,
                 };
@@ -943,11 +1870,66 @@ export function AdminSchoolsView({
         [schools, invitesBySchool, hideInactiveInvites, nowMs, isGlobalAdmin],
     );
 
+    const overviewStats = useMemo(() => {
+        let thptCount = 0;
+        let thcsCount = 0;
+        let schoolsWithoutActiveInvite = 0;
+        let activeInvites = 0;
+        let exhaustedInvites = 0;
+        let expiredInvites = 0;
+        let expiringSoonInvites = 0;
+        let activeCapacityUsed = 0;
+        let activeCapacityMax = 0;
+
+        for (const entry of indexedSchools) {
+            if (entry.school.level === 'thpt') {
+                thptCount += 1;
+            } else if (entry.school.level === 'thcs') {
+                thcsCount += 1;
+            }
+            if (entry.activeInviteCount === 0) {
+                schoolsWithoutActiveInvite += 1;
+            }
+            const schoolInvites = invitesBySchool.get(entry.school.id) ?? EMPTY_INDEXED_INVITES;
+            for (const inviteEntry of schoolInvites) {
+                const status = getInviteStatus(inviteEntry.invite, inviteEntry.expiresMs, nowMs);
+                if (status.tone === 'active') {
+                    activeInvites += 1;
+                    activeCapacityUsed += inviteEntry.invite.used_count;
+                    activeCapacityMax += inviteEntry.invite.max_uses;
+                    if (getInviteExpiryWarningDays(inviteEntry.expiresMs, nowMs) !== null) {
+                        expiringSoonInvites += 1;
+                    }
+                } else if (status.tone === 'exhausted') {
+                    exhaustedInvites += 1;
+                } else {
+                    expiredInvites += 1;
+                }
+            }
+        }
+
+        return {
+            thptCount,
+            thcsCount,
+            schoolsWithoutActiveInvite,
+            activeInvites,
+            exhaustedInvites,
+            expiredInvites,
+            expiringSoonInvites,
+            totalInvites: activeInvites + exhaustedInvites + expiredInvites,
+            activeCapacityUsed,
+            activeCapacityMax,
+        };
+    }, [indexedSchools, invitesBySchool, nowMs]);
+
     const displayedSchools = useMemo(() => {
         const matched: Array<{
             school: School;
             hasAnyInvites: boolean;
-            activeScopedInvites: IndexedInvite[];
+            activeInviteCount: number;
+            displayedCapacityUsed: number;
+            displayedCapacityMax: number;
+            schoolInvites: IndexedInvite[];
             schoolMatchesQuery: boolean;
         }> = [];
         for (const entry of indexedSchools) {
@@ -957,32 +1939,56 @@ export function AdminSchoolsView({
             const schoolMatchesQuery =
                 !normalizedSearchQuery ||
                 (isGlobalAdmin && entry.normalizedSchoolText.includes(normalizedSearchQuery));
-            if (
-                normalizedSearchQuery &&
-                !schoolMatchesQuery &&
-                !entry.activeScopedInvites.some((inviteEntry) =>
-                    inviteEntry.normalizedCode.includes(normalizedSearchQuery),
-                )
-            ) {
+            const matchingInvites =
+                normalizedSearchQuery && !schoolMatchesQuery
+                    ? entry.activeScopedInvites.filter((inviteEntry) =>
+                        inviteEntry.normalizedCode.includes(normalizedSearchQuery),
+                    )
+                    : entry.activeScopedInvites;
+            if (normalizedSearchQuery && !schoolMatchesQuery && matchingInvites.length === 0) {
                 continue;
+            }
+            let displayedCapacityUsed = entry.activeCapacityUsed;
+            let displayedCapacityMax = entry.activeCapacityMax;
+            if (matchingInvites !== entry.activeScopedInvites) {
+                displayedCapacityUsed = 0;
+                displayedCapacityMax = 0;
+                for (const inviteEntry of matchingInvites) {
+                    if (
+                        getInviteStatus(inviteEntry.invite, inviteEntry.expiresMs, nowMs).tone ===
+                        'active'
+                    ) {
+                        displayedCapacityUsed += inviteEntry.invite.used_count;
+                        displayedCapacityMax += inviteEntry.invite.max_uses;
+                    }
+                }
             }
             matched.push({
                 school: entry.school,
                 hasAnyInvites: entry.hasAnyInvites,
-                activeScopedInvites: entry.activeScopedInvites,
+                activeInviteCount: entry.activeInviteCount,
+                displayedCapacityUsed,
+                displayedCapacityMax,
+                schoolInvites: matchingInvites,
                 schoolMatchesQuery,
             });
         }
         return matched;
-    }, [indexedSchools, levelFilter, normalizedSearchQuery, isGlobalAdmin]);
+    }, [indexedSchools, levelFilter, normalizedSearchQuery, isGlobalAdmin, nowMs]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         if (
             activeDrawer &&
             !drawerSubmitting &&
             !displayedSchools.some(({ school }) => school.id === activeDrawer.schoolId)
         ) {
-            closeDrawer(false);
+            const activeElement = document.activeElement;
+            const focusWasLostOrInsideDrawer = Boolean(
+                !activeElement ||
+                    activeElement === document.body ||
+                    activeDrawerRef.current?.contains(activeElement),
+            );
+            closeDrawer(focusWasLostOrInsideDrawer);
         }
     }, [activeDrawer, displayedSchools, drawerSubmitting, closeDrawer]);
 
@@ -1010,6 +2016,9 @@ export function AdminSchoolsView({
     }, []);
 
     const handleRefresh = () => {
+        if (loadingInvites || schoolsLoading || invitesCooldown.isCoolingDown) {
+            return;
+        }
         setReloadNonce((prev) => prev + 1);
         onRefreshSchools?.();
     };
@@ -1039,6 +2048,28 @@ export function AdminSchoolsView({
         expiresDays: inlineExpiresDaysInput,
     };
 
+    const recordLocalInviteCreated = useCallback((invite: InviteCode) => {
+        invitesMutationEpochRef.current += 1;
+        locallyCreatedInvitesRef.current.set(invite.code, invite);
+        if (invitesLoadedOnceRef.current) {
+            invitesFetchAbortRef.current?.abort();
+            invitesFetchAbortRef.current = null;
+            setLoadingInvites(false);
+        }
+        setInvites((prev) => [invite, ...prev.filter((item) => item.code !== invite.code)]);
+    }, []);
+
+    const handleInviteCreated = useCallback(
+        (invite: InviteCode) => {
+            recordLocalInviteCreated(invite);
+        },
+        [recordLocalInviteCreated],
+    );
+
+    const focusDrawerField = useCallback((fieldId: string) => {
+        activeDrawerRef.current?.querySelector<HTMLElement>(`#${fieldId}`)?.focus();
+    }, []);
+
     const openEditDrawer = useCallback(
         (school: School, trigger: HTMLButtonElement | null) => {
             if (drawerSubmittingRef.current) {
@@ -1055,6 +2086,7 @@ export function AdminSchoolsView({
             setEditOrangeInput(String(school.sla_orange_mins));
             setEditYellowInput(String(school.sla_yellow_mins));
             setDrawerError(null);
+            setDrawerInvalidField(null);
             setActiveDrawer({ schoolId: school.id, mode: 'edit' });
         },
         [closeDrawer],
@@ -1075,149 +2107,16 @@ export function AdminSchoolsView({
             setInlineMaxUsesInput(String(DEFAULT_INVITE_MAX_USES));
             setInlineExpiresDaysInput(String(DEFAULT_INVITE_EXPIRES_DAYS));
             setDrawerError(null);
+            setDrawerInvalidField(null);
             setActiveDrawer({ schoolId, mode: 'invite' });
         },
         [closeDrawer],
     );
 
-    const handleCreateSchool = async (event: FormEvent<HTMLFormElement>) => {
-        event.preventDefault();
-        if (creatingSchoolRef.current || creatingSchool) {
-            return;
-        }
-
-        const trimmedName = schoolName.trim();
-        if (!trimmedName) {
-            setCreateFormError('Nhập tên trường.');
-            setCreatedBanner(null);
-            return;
-        }
-        if ([...trimmedName].length > 120) {
-            setCreateFormError('Tên trường tối đa 120 ký tự.');
-            setCreatedBanner(null);
-            return;
-        }
-
-        const slaOrange = parsePositiveInt(slaOrangeInput);
-        const slaYellow = parsePositiveInt(slaYellowInput);
-        if (!slaOrange || slaOrange > MAX_SLA_MINS || !slaYellow || slaYellow > MAX_SLA_MINS) {
-            setCreateFormError('Hạn phản hồi Cam và Vàng từ 1 đến 43.200 phút.');
-            setCreatedBanner(null);
-            return;
-        }
-        if (slaOrange > slaYellow) {
-            setCreateFormError('Hạn phản hồi Cam không được lớn hơn hạn phản hồi Vàng.');
-            setCreatedBanner(null);
-            return;
-        }
-
-        const inviteValidation = validateInviteInputs(
-            initialInviteCode,
-            initialMaxUsesInput,
-            initialExpiresDaysInput,
-        );
-        if ('error' in inviteValidation) {
-            setCreateFormError(inviteValidation.error);
-            setCreatedBanner(null);
-            return;
-        }
-
-        creatingSchoolRef.current = true;
-        setCreatingSchool(true);
-        setCreateFormError(null);
-        setCreatedBanner(null);
-
-        try {
-            const result = await client.createAdminSchool({
-                name: trimmedName,
-                level: schoolLevel,
-                sla_orange_mins: slaOrange,
-                sla_yellow_mins: slaYellow,
-                ...(inviteValidation.code ? { invite_code: inviteValidation.code } : {}),
-                max_uses: inviteValidation.maxUses,
-                expires_days: inviteValidation.expiresDays,
-            });
-            onSchoolCreated(result.school);
-            if (!isMountedRef.current) {
-                return;
-            }
-            setInvites((prev) => [
-                result.invite_code,
-                ...prev.filter((inv) => inv.code !== result.invite_code.code),
-            ]);
-            setSchoolName('');
-            setInitialInviteCode('');
-            setCreatedBanner({
-                message: `Đã thêm ${result.school.name} (${formatSchoolLevel(result.school.level)}) và mã mời.`,
-                inviteCode: result.invite_code.code,
-            });
-        } catch (error) {
-            if (!isMountedRef.current) {
-                return;
-            }
-            setCreateFormError(
-                error instanceof ApiError ? error.message : 'Không tạo được trường.',
-            );
-        } finally {
-            creatingSchoolRef.current = false;
-            if (isMountedRef.current) {
-                setCreatingSchool(false);
-            }
-        }
-    };
-
-    const handleCreateScopedInvite = async (event: FormEvent<HTMLFormElement>) => {
-        event.preventDefault();
-        if (creatingScopedInviteRef.current || creatingScopedInvite || !scopedSchoolId) {
-            return;
-        }
-
-        const inviteValidation = validateInviteInputs(scopedCode, scopedMaxUses, scopedExpiresDays);
-        if ('error' in inviteValidation) {
-            setCreateFormError(inviteValidation.error);
-            setCreatedBanner(null);
-            return;
-        }
-
-        creatingScopedInviteRef.current = true;
-        setCreatingScopedInvite(true);
-        setCreateFormError(null);
-        setCreatedBanner(null);
-
-        try {
-            const created = await client.createAdminSchoolInvite(scopedSchoolId, {
-                ...(inviteValidation.code ? { code: inviteValidation.code } : {}),
-                max_uses: inviteValidation.maxUses,
-                expires_days: inviteValidation.expiresDays,
-            });
-            if (!isMountedRef.current) {
-                return;
-            }
-            setInvites((prev) => [created, ...prev.filter((inv) => inv.code !== created.code)]);
-            setScopedCode('');
-            setCreatedBanner({
-                message: 'Đã tạo mã mời.',
-                inviteCode: created.code,
-            });
-        } catch (error) {
-            if (!isMountedRef.current) {
-                return;
-            }
-            setCreateFormError(
-                error instanceof ApiError ? error.message : 'Không tạo được mã mời.',
-            );
-        } finally {
-            creatingScopedInviteRef.current = false;
-            if (isMountedRef.current) {
-                setCreatingScopedInvite(false);
-            }
-        }
-    };
-
     const handleSaveSchoolEdit = useCallback(
         async (event: FormEvent<HTMLFormElement>, schoolId: string) => {
             event.preventDefault();
-            if (drawerSubmittingRef.current) {
+            if (drawerSubmittingRef.current || drawerCooldown.isCoolingDown) {
                 return;
             }
 
@@ -1225,22 +2124,35 @@ export function AdminSchoolsView({
             const trimmedName = draft.name.trim();
             if (!trimmedName || [...trimmedName].length > 120) {
                 setDrawerError('Tên trường từ 1 đến 120 ký tự.');
+                setDrawerInvalidField('name');
+                focusDrawerField(`edit-school-name-${schoolId}`);
                 return;
             }
             const slaOrange = parsePositiveInt(draft.orange);
             const slaYellow = parsePositiveInt(draft.yellow);
-            if (!slaOrange || slaOrange > MAX_SLA_MINS || !slaYellow || slaYellow > MAX_SLA_MINS) {
+            if (!slaOrange || slaOrange > MAX_SLA_MINS) {
                 setDrawerError('Hạn phản hồi Cam và Vàng từ 1 đến 43.200 phút.');
+                setDrawerInvalidField('orange');
+                focusDrawerField(`edit-school-orange-${schoolId}`);
+                return;
+            }
+            if (!slaYellow || slaYellow > MAX_SLA_MINS) {
+                setDrawerError('Hạn phản hồi Cam và Vàng từ 1 đến 43.200 phút.');
+                setDrawerInvalidField('yellow');
+                focusDrawerField(`edit-school-yellow-${schoolId}`);
                 return;
             }
             if (slaOrange > slaYellow) {
                 setDrawerError('Hạn phản hồi Cam không được lớn hơn hạn phản hồi Vàng.');
+                setDrawerInvalidField('orange');
+                focusDrawerField(`edit-school-orange-${schoolId}`);
                 return;
             }
 
             drawerSubmittingRef.current = true;
             setDrawerSubmitting(true);
             setDrawerError(null);
+            setDrawerInvalidField(null);
             setDirectoryBanner(null);
 
             try {
@@ -1262,6 +2174,7 @@ export function AdminSchoolsView({
                 if (!isMountedRef.current) {
                     return;
                 }
+                drawerCooldown.startCooldownFromError(error);
                 setDrawerError(
                     error instanceof ApiError ? error.message : 'Không cập nhật được trường.',
                 );
@@ -1272,13 +2185,20 @@ export function AdminSchoolsView({
                 }
             }
         },
-        [client, closeDrawer, onSchoolUpdated],
+        [
+            client,
+            closeDrawer,
+            drawerCooldown.isCoolingDown,
+            drawerCooldown.startCooldownFromError,
+            focusDrawerField,
+            onSchoolUpdated,
+        ],
     );
 
     const handleCreateInlineInvite = useCallback(
         async (event: FormEvent<HTMLFormElement>, school: School) => {
             event.preventDefault();
-            if (drawerSubmittingRef.current) {
+            if (drawerSubmittingRef.current || drawerCooldown.isCoolingDown) {
                 return;
             }
 
@@ -1290,12 +2210,21 @@ export function AdminSchoolsView({
             );
             if ('error' in inviteValidation) {
                 setDrawerError(inviteValidation.error);
+                setDrawerInvalidField(inviteValidation.field);
+                const fieldId =
+                    inviteValidation.field === 'code'
+                        ? `new-invite-code-${school.id}`
+                        : inviteValidation.field === 'maxUses'
+                            ? `new-invite-uses-${school.id}`
+                            : `new-invite-days-${school.id}`;
+                focusDrawerField(fieldId);
                 return;
             }
 
             drawerSubmittingRef.current = true;
             setDrawerSubmitting(true);
             setDrawerError(null);
+            setDrawerInvalidField(null);
             setDirectoryBanner(null);
 
             try {
@@ -1307,7 +2236,7 @@ export function AdminSchoolsView({
                 if (!isMountedRef.current) {
                     return;
                 }
-                setInvites((prev) => [created, ...prev.filter((inv) => inv.code !== created.code)]);
+                recordLocalInviteCreated(created);
                 closeDrawer(true);
                 setDirectoryBanner({
                     message: `Đã tạo mã mời cho ${school.name}.`,
@@ -1317,6 +2246,7 @@ export function AdminSchoolsView({
                 if (!isMountedRef.current) {
                     return;
                 }
+                drawerCooldown.startCooldownFromError(error);
                 setDrawerError(
                     error instanceof ApiError ? error.message : 'Không tạo được mã mời.',
                 );
@@ -1327,7 +2257,14 @@ export function AdminSchoolsView({
                 }
             }
         },
-        [client, closeDrawer],
+        [
+            client,
+            closeDrawer,
+            drawerCooldown.isCoolingDown,
+            drawerCooldown.startCooldownFromError,
+            focusDrawerField,
+            recordLocalInviteCreated,
+        ],
     );
 
     const handleSaveSchoolEditSubmit = useCallback(
@@ -1347,34 +2284,43 @@ export function AdminSchoolsView({
     const handleEditNameChange = useCallback((value: string) => {
         setEditName(value);
         setDrawerError((prev) => (prev ? null : prev));
+        setDrawerInvalidField((prev) => (prev ? null : prev));
     }, []);
 
     const handleEditOrangeChange = useCallback((value: string) => {
         setEditOrangeInput(value);
         setDrawerError((prev) => (prev ? null : prev));
+        setDrawerInvalidField((prev) => (prev ? null : prev));
     }, []);
 
     const handleEditYellowChange = useCallback((value: string) => {
         setEditYellowInput(value);
         setDrawerError((prev) => (prev ? null : prev));
+        setDrawerInvalidField((prev) => (prev ? null : prev));
     }, []);
 
     const handleInlineInviteCodeChange = useCallback((value: string) => {
         setInlineInviteCode(value);
         setDrawerError((prev) => (prev ? null : prev));
+        setDrawerInvalidField((prev) => (prev ? null : prev));
     }, []);
 
     const handleInlineMaxUsesChange = useCallback((value: string) => {
         setInlineMaxUsesInput(value);
         setDrawerError((prev) => (prev ? null : prev));
+        setDrawerInvalidField((prev) => (prev ? null : prev));
     }, []);
 
     const handleInlineExpiresDaysChange = useCallback((value: string) => {
         setInlineExpiresDaysInput(value);
         setDrawerError((prev) => (prev ? null : prev));
+        setDrawerInvalidField((prev) => (prev ? null : prev));
     }, []);
 
     const isRefreshing = loadingInvites || schoolsLoading;
+    const invitesUnavailable = Boolean(invitesError && invites.length === 0);
+    const invitesLoadingInitial = loadingInvites && invites.length === 0;
+    const hasSearchQuery = Boolean(normalizedSearchQuery);
 
     return (
         <section className="admin-view-shell" aria-labelledby="admin-schools-heading">
@@ -1395,10 +2341,16 @@ export function AdminSchoolsView({
                         type="button"
                         className="btn btn-ghost btn-sm"
                         onClick={handleRefresh}
-                        disabled={isRefreshing}
+                        disabled={isRefreshing || invitesCooldown.isCoolingDown}
                     >
                         <RefreshCw size={14} className={isRefreshing ? 'icon-spin' : undefined} aria-hidden="true" />
-                        <span>{isRefreshing ? 'Đang tải…' : 'Làm mới'}</span>
+                        <span>
+                            {isRefreshing
+                                ? 'Đang tải…'
+                                : invitesCooldown.isCoolingDown
+                                    ? `Chờ ${invitesCooldown.remainingSeconds}s`
+                                    : 'Làm mới'}
+                        </span>
                     </button>
 
                     <button
@@ -1432,340 +2384,176 @@ export function AdminSchoolsView({
             </div>
 
             <div className="admin-page-stack" data-page-enter>
-                {createOpen ? (
+                {schools.length > 0 ? (
                     <section
-                        id="admin-create-school-panel"
-                        ref={createPanelRef}
-                        className="admin-surface-card admin-create-card"
-                        aria-labelledby="create-school-panel-heading"
+                        className="admin-overview-band"
+                        aria-label="Tổng quan trường học và mã mời"
                     >
-                        <div className="admin-card-header">
-                            <div className="heatmap-dimension-title">
-                                {isGlobalAdmin ? (
-                                    <Building2 size={18} className="icon-accent" aria-hidden="true" />
-                                ) : (
-                                    <Ticket size={18} className="icon-accent" aria-hidden="true" />
-                                )}
-                                <h2 id="create-school-panel-heading" className="analytics-section-title">
-                                    {isGlobalAdmin ? 'Thêm trường mới' : 'Tạo mã mời học sinh'}
-                                </h2>
-                            </div>
-                            <button
-                                type="button"
-                                className="btn btn-ghost btn-sm admin-card-close"
-                                aria-label="Đóng biểu mẫu"
-                                disabled={isCreateBusy}
-                                onClick={() => closeCreatePanel(true)}
-                            >
-                                <X size={16} aria-hidden="true" />
-                            </button>
-                        </div>
+                        {isGlobalAdmin ? (
+                            <div className="admin-summary-row">
+                                <button
+                                    type="button"
+                                    className={`admin-summary-item${levelFilter === '' ? ' admin-summary-item--active' : ''}`}
+                                    aria-pressed={levelFilter === ''}
+                                    onClick={() => setLevelFilter('')}
+                                >
+                                    <span className="admin-summary-label">Tổng trường</span>
+                                    <strong className="admin-summary-value">{schools.length}</strong>
+                                </button>
 
-                        <div className="admin-card-body">
-                            {isGlobalAdmin ? (
-                                <form className="admin-user-form" onSubmit={handleCreateSchool} noValidate>
-                                    {createFormError ? (
-                                        <div className="alert alert-danger" role="alert">
-                                            <AlertCircle size={17} className="alert-icon" aria-hidden="true" />
-                                            <span>{createFormError}</span>
-                                        </div>
-                                    ) : null}
+                                <span className="admin-summary-sep" aria-hidden="true" />
 
-                                    {createdBanner ? (
-                                        <CreatedInviteBanner
-                                            banner={createdBanner}
-                                            onCopySuccess={handleCopySuccess}
-                                            onCopyError={handleCopyError}
-                                            onDismiss={() => setCreatedBanner(null)}
-                                        />
-                                    ) : null}
+                                <button
+                                    type="button"
+                                    className={`admin-summary-item${levelFilter === 'thpt' ? ' admin-summary-item--active' : ''}`}
+                                    aria-pressed={levelFilter === 'thpt'}
+                                    onClick={() =>
+                                        setLevelFilter((prev) => (prev === 'thpt' ? '' : 'thpt'))
+                                    }
+                                >
+                                    <span className="admin-summary-label">Trường THPT</span>
+                                    <strong className="admin-summary-value">
+                                        {overviewStats.thptCount}
+                                    </strong>
+                                </button>
 
-                                    <div className="admin-form-grid-school">
-                                        <div className="field">
-                                            <label htmlFor="admin-school-name" className="field-label">
-                                                Tên trường học
-                                            </label>
-                                            <input
-                                                id="admin-school-name"
-                                                type="text"
-                                                className="input"
-                                                autoComplete="off"
-                                                maxLength={120}
-                                                placeholder="vd. THPT Chu Văn An"
-                                                value={schoolName}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => {
-                                                    setSchoolName(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
+                                <span className="admin-summary-sep" aria-hidden="true" />
 
-                                        <div className="field">
-                                            <label htmlFor="admin-school-level" className="field-label">
-                                                Cấp học
-                                            </label>
-                                            <select
-                                                id="admin-school-level"
-                                                className="select"
-                                                value={schoolLevel}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => setSchoolLevel(event.target.value as SchoolLevel)}
-                                            >
-                                                <option value="thpt">THPT</option>
-                                                <option value="thcs">THCS</option>
-                                            </select>
-                                        </div>
-                                    </div>
+                                <button
+                                    type="button"
+                                    className={`admin-summary-item${levelFilter === 'thcs' ? ' admin-summary-item--active' : ''}`}
+                                    aria-pressed={levelFilter === 'thcs'}
+                                    onClick={() =>
+                                        setLevelFilter((prev) => (prev === 'thcs' ? '' : 'thcs'))
+                                    }
+                                >
+                                    <span className="admin-summary-label">Trường THCS</span>
+                                    <strong className="admin-summary-value">
+                                        {overviewStats.thcsCount}
+                                    </strong>
+                                </button>
 
-                                    <div className="admin-form-grid">
-                                        <div className="field">
-                                            <label htmlFor="admin-school-sla-orange" className="field-label">
-                                                Hạn phản hồi Cam (phút)
-                                            </label>
-                                            <input
-                                                id="admin-school-sla-orange"
-                                                type="number"
-                                                min={1}
-                                                max={MAX_SLA_MINS}
-                                                className="input font-tabular"
-                                                value={slaOrangeInput}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => {
-                                                    setSlaOrangeInput(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                            {formatSlaPreview(slaOrangeInput) ? (
-                                                <span className="detail-muted-copy font-tabular">
-                                                    {formatSlaPreview(slaOrangeInput)}
+                                <span className="admin-summary-sep" aria-hidden="true" />
+
+                                <button
+                                    type="button"
+                                    className={`admin-summary-item${hideInactiveInvites ? ' admin-summary-item--active' : ''}`}
+                                    aria-pressed={hideInactiveInvites}
+                                    onClick={() => setHideInactiveInvites((prev) => !prev)}
+                                >
+                                    <span className="admin-summary-label">Mã đang dùng</span>
+                                    <strong className="admin-summary-value">
+                                        {invitesLoadingInitial || invitesUnavailable ? (
+                                            '—'
+                                        ) : (
+                                            <>
+                                                {overviewStats.activeInvites}
+                                                <span className="admin-summary-total">
+                                                    /{overviewStats.totalInvites}
                                                 </span>
-                                            ) : null}
-                                            <div className="admin-sla-presets" role="group" aria-label="Gợi ý hạn phản hồi Cam">
-                                                {ORANGE_SLA_PRESETS.map((preset) => (
-                                                    <button
-                                                        key={preset.mins}
-                                                        type="button"
-                                                        className={`btn btn-ghost btn-xs${slaOrangeInput.trim() === String(preset.mins) ? ' admin-preset-active' : ''}`}
-                                                        disabled={creatingSchool}
-                                                        onClick={() => {
-                                                            setSlaOrangeInput(String(preset.mins));
-                                                            if (createFormError) setCreateFormError(null);
-                                                        }}
-                                                    >
-                                                        {preset.label}
-                                                    </button>
-                                                ))}
-                                            </div>
-                                        </div>
+                                            </>
+                                        )}
+                                    </strong>
+                                </button>
 
-                                        <div className="field">
-                                            <label htmlFor="admin-school-sla-yellow" className="field-label">
-                                                Hạn phản hồi Vàng (phút)
-                                            </label>
-                                            <input
-                                                id="admin-school-sla-yellow"
-                                                type="number"
-                                                min={1}
-                                                max={MAX_SLA_MINS}
-                                                className="input font-tabular"
-                                                value={slaYellowInput}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => {
-                                                    setSlaYellowInput(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                            {formatSlaPreview(slaYellowInput) ? (
-                                                <span className="detail-muted-copy font-tabular">
-                                                    {formatSlaPreview(slaYellowInput)}
-                                                </span>
-                                            ) : null}
-                                            <div className="admin-sla-presets" role="group" aria-label="Gợi ý hạn phản hồi Vàng">
-                                                {YELLOW_SLA_PRESETS.map((preset) => (
-                                                    <button
-                                                        key={preset.mins}
-                                                        type="button"
-                                                        className={`btn btn-ghost btn-xs${slaYellowInput.trim() === String(preset.mins) ? ' admin-preset-active' : ''}`}
-                                                        disabled={creatingSchool}
-                                                        onClick={() => {
-                                                            setSlaYellowInput(String(preset.mins));
-                                                            if (createFormError) setCreateFormError(null);
-                                                        }}
-                                                    >
-                                                        {preset.label}
-                                                    </button>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div className="admin-form-section-divider">
-                                        <span className="eyebrow">Mã mời ban đầu</span>
-                                    </div>
-
-                                    <div className="admin-form-grid-invite">
-                                        <div className="field">
-                                            <label htmlFor="admin-school-invite-code" className="field-label">
-                                                Mã mời (tùy chọn)
-                                            </label>
-                                            <input
-                                                id="admin-school-invite-code"
-                                                type="text"
-                                                className="input font-tabular"
-                                                autoComplete="off"
-                                                maxLength={64}
-                                                placeholder="Để trống để tự tạo"
-                                                value={initialInviteCode}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => {
-                                                    setInitialInviteCode(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
-
-                                        <div className="field">
-                                            <label htmlFor="admin-school-max-uses" className="field-label">
-                                                Số lần dùng tối đa
-                                            </label>
-                                            <input
-                                                id="admin-school-max-uses"
-                                                type="number"
-                                                min={1}
-                                                max={MAX_INVITE_USES}
-                                                className="input font-tabular"
-                                                value={initialMaxUsesInput}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => {
-                                                    setInitialMaxUsesInput(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
-
-                                        <div className="field">
-                                            <label htmlFor="admin-school-expires-days" className="field-label">
-                                                Hạn dùng (ngày)
-                                            </label>
-                                            <input
-                                                id="admin-school-expires-days"
-                                                type="number"
-                                                min={1}
-                                                max={MAX_INVITE_EXPIRES_DAYS}
-                                                className="input font-tabular"
-                                                value={initialExpiresDaysInput}
-                                                disabled={creatingSchool}
-                                                onChange={(event) => {
-                                                    setInitialExpiresDaysInput(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
-                                    </div>
-
-                                    <div className="admin-form-footer admin-form-footer--end">
-                                        <button type="submit" className="btn btn-primary" disabled={creatingSchool}>
-                                            <Plus size={16} aria-hidden="true" />
-                                            <span>{creatingSchool ? 'Đang thêm…' : 'Thêm trường'}</span>
-                                        </button>
-                                    </div>
-                                </form>
-                            ) : (
-                                <form className="admin-user-form" onSubmit={handleCreateScopedInvite} noValidate>
-                                    {createFormError ? (
-                                        <div className="alert alert-danger" role="alert">
-                                            <AlertCircle size={17} className="alert-icon" aria-hidden="true" />
-                                            <span>{createFormError}</span>
-                                        </div>
-                                    ) : null}
-
-                                    {createdBanner ? (
-                                        <CreatedInviteBanner
-                                            banner={createdBanner}
-                                            onCopySuccess={handleCopySuccess}
-                                            onCopyError={handleCopyError}
-                                            onDismiss={() => setCreatedBanner(null)}
-                                        />
-                                    ) : null}
-
-                                    <div className="admin-form-grid-invite">
-                                        <div className="field">
-                                            <label htmlFor="scoped-invite-code" className="field-label">
-                                                Mã mời (tùy chọn)
-                                            </label>
-                                            <input
-                                                id="scoped-invite-code"
-                                                type="text"
-                                                className="input font-tabular"
-                                                autoComplete="off"
-                                                maxLength={64}
-                                                placeholder="Để trống để tự tạo"
-                                                value={scopedCode}
-                                                disabled={creatingScopedInvite}
-                                                onChange={(event) => {
-                                                    setScopedCode(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
-
-                                        <div className="field">
-                                            <label htmlFor="scoped-invite-max-uses" className="field-label">
-                                                Số lần dùng tối đa
-                                            </label>
-                                            <input
-                                                id="scoped-invite-max-uses"
-                                                type="number"
-                                                min={1}
-                                                max={MAX_INVITE_USES}
-                                                className="input font-tabular"
-                                                value={scopedMaxUses}
-                                                disabled={creatingScopedInvite}
-                                                onChange={(event) => {
-                                                    setScopedMaxUses(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
-
-                                        <div className="field">
-                                            <label htmlFor="scoped-invite-expires-days" className="field-label">
-                                                Hạn dùng (ngày)
-                                            </label>
-                                            <input
-                                                id="scoped-invite-expires-days"
-                                                type="number"
-                                                min={1}
-                                                max={MAX_INVITE_EXPIRES_DAYS}
-                                                className="input font-tabular"
-                                                value={scopedExpiresDays}
-                                                disabled={creatingScopedInvite}
-                                                onChange={(event) => {
-                                                    setScopedExpiresDays(event.target.value);
-                                                    if (createFormError) setCreateFormError(null);
-                                                }}
-                                            />
-                                        </div>
-                                    </div>
-
-                                    <div className="admin-form-footer">
-                                        <p className="policy-inline-note">
-                                            <Lock size={14} aria-hidden="true" />
+                                <div className="admin-summary-notes">
+                                    <span
+                                        className={`admin-summary-note${
+                                            invitesUnavailable ||
+                                            (!loadingInvites &&
+                                                !invitesError &&
+                                                overviewStats.schoolsWithoutActiveInvite > 0)
+                                                ? ' admin-summary-note--warn'
+                                                : ''
+                                        }`}
+                                    >
+                                        {invitesLoadingInitial
+                                            ? 'Đang kiểm tra mã mời…'
+                                            : invitesUnavailable
+                                                ? 'Không tải được mã mời'
+                                                : overviewStats.schoolsWithoutActiveInvite > 0
+                                                    ? `${overviewStats.schoolsWithoutActiveInvite} trường chưa có mã`
+                                                    : 'Đủ mã mời hoạt động'}
+                                    </span>
+                                    {!loadingInvites &&
+                                    !invitesUnavailable &&
+                                    overviewStats.expiringSoonInvites > 0 ? (
+                                        <span className="admin-summary-note admin-summary-note--warn">
+                                            <AlertCircle size={12} aria-hidden="true" />
                                             <span>
-                                                Chỉ tạo được mã mời cho trường bạn phụ trách.
+                                                {overviewStats.expiringSoonInvites} mã sắp hết hạn
+                                                (≤ 7 ngày)
                                             </span>
-                                        </p>
+                                        </span>
+                                    ) : null}
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="admin-summary-row">
+                                <button
+                                    type="button"
+                                    className={`admin-summary-item${hideInactiveInvites ? ' admin-summary-item--active' : ''}`}
+                                    aria-pressed={hideInactiveInvites}
+                                    onClick={() => setHideInactiveInvites((prev) => !prev)}
+                                >
+                                    <span className="admin-summary-label">Mã đang dùng</span>
+                                    <strong className="admin-summary-value">
+                                        {invitesLoadingInitial || invitesUnavailable
+                                            ? '—'
+                                            : `${overviewStats.activeInvites}/${overviewStats.totalInvites}`}
+                                    </strong>
+                                </button>
 
-                                        <button type="submit" className="btn btn-primary" disabled={creatingScopedInvite}>
-                                            <Ticket size={16} aria-hidden="true" />
-                                            <span>{creatingScopedInvite ? 'Đang tạo…' : 'Tạo mã mời'}</span>
-                                        </button>
+                                <span className="admin-summary-sep" aria-hidden="true" />
+
+                                <div className="admin-summary-item admin-summary-item--static">
+                                    <span className="admin-summary-label">Lượt đã dùng</span>
+                                    <strong className="admin-summary-value">
+                                        {invitesLoadingInitial || invitesUnavailable
+                                            ? '—'
+                                            : `${overviewStats.activeCapacityUsed}/${overviewStats.activeCapacityMax}`}
+                                    </strong>
+                                </div>
+
+                                {!loadingInvites &&
+                                !invitesUnavailable &&
+                                overviewStats.expiringSoonInvites > 0 ? (
+                                    <div className="admin-summary-notes">
+                                        <span className="admin-summary-note admin-summary-note--warn">
+                                            <AlertCircle size={12} aria-hidden="true" />
+                                            <span>
+                                                {overviewStats.expiringSoonInvites} mã sắp hết hạn
+                                            </span>
+                                        </span>
                                     </div>
-                                </form>
-                            )}
-                        </div>
+                                ) : invitesUnavailable ? (
+                                    <div className="admin-summary-notes">
+                                        <span className="admin-summary-note admin-summary-note--warn">
+                                            Không tải được mã mời
+                                        </span>
+                                    </div>
+                                ) : null}
+                            </div>
+                        )}
                     </section>
+                ) : null}
+
+                {createOpen ? (
+                    <AdminCreateSchoolCard
+                        key={user.id}
+                        isGlobalAdmin={isGlobalAdmin}
+                        scopedSchoolId={scopedSchoolId}
+                        hasActiveDrawer={activeDrawer !== null}
+                        createdBanner={createdBanner}
+                        client={client}
+                        onSchoolCreated={onSchoolCreated}
+                        onInviteCreated={handleInviteCreated}
+                        onBannerChange={setCreatedBanner}
+                        onBusyChange={setIsCreateBusy}
+                        onClose={closeCreatePanel}
+                        onCopySuccess={handleCopySuccess}
+                        onCopyError={handleCopyError}
+                    />
                 ) : createdBanner ? (
                     <CreatedInviteBanner
                         banner={createdBanner}
@@ -1775,18 +2563,15 @@ export function AdminSchoolsView({
                     />
                 ) : null}
 
-                <section className="admin-surface-card" aria-labelledby="schools-directory-heading">
-                    <div className="admin-card-header">
-                        <div className="heatmap-dimension-title">
-                            <Building2 size={18} className="icon-accent" aria-hidden="true" />
-                            <h2 id="schools-directory-heading" className="analytics-section-title">
-                                Danh sách trường học
-                            </h2>
-                        </div>
-                        <span className="font-tabular panel-header-count">
-                            {displayedSchools.length}/{schools.length} trường
-                        </span>
-                    </div>
+                <section className="admin-directory-section" aria-labelledby="schools-directory-heading">
+                    <h2
+                        id="schools-directory-heading"
+                        ref={directoryHeadingRef}
+                        tabIndex={-1}
+                        className="sr-only admin-directory-heading"
+                    >
+                        Danh sách trường học
+                    </h2>
 
                     <div className="admin-card-body">
                         {schools.length > 0 ? (
@@ -1800,7 +2585,10 @@ export function AdminSchoolsView({
                                                 aria-pressed={levelFilter === ''}
                                                 onClick={() => setLevelFilter('')}
                                             >
-                                                Tất cả
+                                                <span>Tất cả</span>
+                                                <span className="admin-chip-count" aria-hidden="true">
+                                                    {schools.length}
+                                                </span>
                                             </button>
                                             {(['thpt', 'thcs'] as const).map((level) => (
                                                 <button
@@ -1810,7 +2598,12 @@ export function AdminSchoolsView({
                                                     aria-pressed={levelFilter === level}
                                                     onClick={() => setLevelFilter((prev) => (prev === level ? '' : level))}
                                                 >
-                                                    {SCHOOL_LEVEL_LABELS[level]}
+                                                    <span>{SCHOOL_LEVEL_LABELS[level]}</span>
+                                                    <span className="admin-chip-count" aria-hidden="true">
+                                                        {level === 'thpt'
+                                                            ? overviewStats.thptCount
+                                                            : overviewStats.thcsCount}
+                                                    </span>
                                                 </button>
                                             ))}
                                         </div>
@@ -1830,6 +2623,7 @@ export function AdminSchoolsView({
                                 <div className="triage-search-wrap" role="search">
                                     <Search size={15} className="triage-search-icon" aria-hidden="true" />
                                     <input
+                                        ref={searchInputRef}
                                         type="search"
                                         aria-label="Tìm kiếm trường học"
                                         className="input triage-search-input"
@@ -1846,7 +2640,10 @@ export function AdminSchoolsView({
                                             type="button"
                                             className="triage-search-clear"
                                             aria-label="Xóa từ khóa tìm kiếm trường học"
-                                            onClick={() => setSearchQuery('')}
+                                            onClick={() => {
+                                                setSearchQuery('');
+                                                searchInputRef.current?.focus();
+                                            }}
                                         >
                                             <X size={14} aria-hidden="true" />
                                         </button>
@@ -1878,14 +2675,21 @@ export function AdminSchoolsView({
                             <div className="alert alert-danger alert-spacer" role="alert">
                                 <AlertCircle size={16} className="alert-icon" aria-hidden="true" />
                                 <div className="alert-body">
-                                    <div>{invitesError}</div>
+                                    <div>
+                                        {formatCooldownErrorMessage(
+                                            invitesError,
+                                            invitesCooldown.remainingSeconds,
+                                        )}
+                                    </div>
                                     <button
                                         type="button"
                                         className="btn btn-sm alert-action-btn"
-                                        disabled={loadingInvites}
+                                        disabled={loadingInvites || invitesCooldown.isCoolingDown}
                                         onClick={() => setReloadNonce((prev) => prev + 1)}
                                     >
-                                        Thử lại
+                                        {invitesCooldown.isCoolingDown
+                                            ? `Chờ ${invitesCooldown.remainingSeconds}s`
+                                            : 'Thử lại'}
                                     </button>
                                 </div>
                             </div>
@@ -1931,8 +2735,8 @@ export function AdminSchoolsView({
                                             ? 'Chưa có trường học nào.'
                                             : 'Chưa có thông tin trường phụ trách.'
                                         : isGlobalAdmin
-                                          ? 'Không tìm thấy trường khớp bộ lọc.'
-                                          : 'Không tìm thấy mã mời khớp bộ lọc.'}
+                                            ? 'Không tìm thấy trường khớp bộ lọc.'
+                                            : 'Không tìm thấy mã mời khớp bộ lọc.'}
                                 </p>
                                 {schools.length > 0 && (levelFilter || searchQuery.trim() !== '') ? (
                                     <button
@@ -1941,6 +2745,7 @@ export function AdminSchoolsView({
                                         onClick={() => {
                                             setLevelFilter('');
                                             setSearchQuery('');
+                                            searchInputRef.current?.focus();
                                         }}
                                     >
                                         Xóa bộ lọc
@@ -1949,64 +2754,85 @@ export function AdminSchoolsView({
                             </div>
                         ) : (
                             <ul className="admin-school-list" aria-label="Danh sách trường học">
-                                {displayedSchools.map(({ school, hasAnyInvites, activeScopedInvites, schoolMatchesQuery }) => {
-                                    const cardDrawerMode =
-                                        activeDrawer?.schoolId === school.id
-                                            ? activeDrawer.mode
-                                            : null;
-                                    const isEditing = cardDrawerMode === 'edit';
-                                    const isIssuingInvite = cardDrawerMode === 'invite';
+                                {displayedSchools.map(
+                                    ({
+                                        school,
+                                        hasAnyInvites,
+                                        activeInviteCount,
+                                        displayedCapacityUsed,
+                                        displayedCapacityMax,
+                                        schoolInvites,
+                                        schoolMatchesQuery,
+                                    }) => {
+                                        const cardDrawerMode =
+                                            activeDrawer?.schoolId === school.id
+                                                ? activeDrawer.mode
+                                                : null;
+                                        const isEditing = cardDrawerMode === 'edit';
+                                        const isIssuingInvite = cardDrawerMode === 'invite';
 
-                                    return (
-                                        <AdminSchoolCard
-                                            key={school.id}
-                                            school={school}
-                                            activeScopedInvites={activeScopedInvites}
-                                            hasAnyInvites={hasAnyInvites}
-                                            schoolMatchesQuery={schoolMatchesQuery}
-                                            normalizedSearchQuery={normalizedSearchQuery}
-                                            hideInactiveInvites={hideInactiveInvites}
-                                            loadingInvites={loadingInvites}
-                                            invitesEmpty={invites.length === 0}
-                                            invitesError={invitesError}
-                                            isGlobalAdmin={isGlobalAdmin}
-                                            drawerSubmitting={drawerSubmitting}
-                                            activeDrawerMode={cardDrawerMode}
-                                            drawerError={cardDrawerMode ? drawerError : null}
-                                            editName={isEditing ? editName : ''}
-                                            editLevel={isEditing ? editLevel : 'thpt'}
-                                            editOrangeInput={isEditing ? editOrangeInput : ''}
-                                            editYellowInput={isEditing ? editYellowInput : ''}
-                                            inlineInviteCode={
-                                                isIssuingInvite ? inlineInviteCode : ''
-                                            }
-                                            inlineMaxUsesInput={
-                                                isIssuingInvite ? inlineMaxUsesInput : ''
-                                            }
-                                            inlineExpiresDaysInput={
-                                                isIssuingInvite ? inlineExpiresDaysInput : ''
-                                            }
-                                            nowMs={nowMs}
-                                            onOpenInviteDrawer={openInviteDrawer}
-                                            onOpenEditDrawer={openEditDrawer}
-                                            onRegisterDrawerNode={registerDrawerNode}
-                                            onSaveSchoolEdit={handleSaveSchoolEditSubmit}
-                                            onEditNameChange={handleEditNameChange}
-                                            onEditLevelChange={setEditLevel}
-                                            onEditOrangeChange={handleEditOrangeChange}
-                                            onEditYellowChange={handleEditYellowChange}
-                                            onCreateInlineInvite={handleCreateInlineInviteSubmit}
-                                            onInlineInviteCodeChange={handleInlineInviteCodeChange}
-                                            onInlineMaxUsesChange={handleInlineMaxUsesChange}
-                                            onInlineExpiresDaysChange={
-                                                handleInlineExpiresDaysChange
-                                            }
-                                            onCloseDrawer={closeDrawer}
-                                            onCopySuccess={handleCopySuccess}
-                                            onCopyError={handleCopyError}
-                                        />
-                                    );
-                                })}
+                                        return (
+                                            <AdminSchoolCard
+                                                key={school.id}
+                                                school={school}
+                                                schoolInvites={schoolInvites}
+                                                activeInviteCount={activeInviteCount}
+                                                displayedCapacityUsed={displayedCapacityUsed}
+                                                displayedCapacityMax={displayedCapacityMax}
+                                                hasAnyInvites={hasAnyInvites}
+                                                schoolMatchesQuery={schoolMatchesQuery}
+                                                hasSearchQuery={hasSearchQuery}
+                                                hideInactiveInvites={hideInactiveInvites}
+                                                loadingInvites={loadingInvites}
+                                                invitesEmpty={invites.length === 0}
+                                                invitesError={invitesError}
+                                                isGlobalAdmin={isGlobalAdmin}
+                                                drawerSubmitting={drawerSubmitting}
+                                                drawerCooldownSeconds={
+                                                    cardDrawerMode
+                                                        ? drawerCooldown.remainingSeconds
+                                                        : 0
+                                                }
+                                                activeDrawerMode={cardDrawerMode}
+                                                drawerError={cardDrawerMode ? drawerError : null}
+                                                drawerInvalidField={
+                                                    cardDrawerMode ? drawerInvalidField : null
+                                                }
+                                                editName={isEditing ? editName : ''}
+                                                editLevel={isEditing ? editLevel : 'thpt'}
+                                                editOrangeInput={isEditing ? editOrangeInput : ''}
+                                                editYellowInput={isEditing ? editYellowInput : ''}
+                                                inlineInviteCode={
+                                                    isIssuingInvite ? inlineInviteCode : ''
+                                                }
+                                                inlineMaxUsesInput={
+                                                    isIssuingInvite ? inlineMaxUsesInput : ''
+                                                }
+                                                inlineExpiresDaysInput={
+                                                    isIssuingInvite ? inlineExpiresDaysInput : ''
+                                                }
+                                                nowMs={nowMs}
+                                                onOpenInviteDrawer={openInviteDrawer}
+                                                onOpenEditDrawer={openEditDrawer}
+                                                onRegisterDrawerNode={registerDrawerNode}
+                                                onSaveSchoolEdit={handleSaveSchoolEditSubmit}
+                                                onEditNameChange={handleEditNameChange}
+                                                onEditLevelChange={setEditLevel}
+                                                onEditOrangeChange={handleEditOrangeChange}
+                                                onEditYellowChange={handleEditYellowChange}
+                                                onCreateInlineInvite={handleCreateInlineInviteSubmit}
+                                                onInlineInviteCodeChange={handleInlineInviteCodeChange}
+                                                onInlineMaxUsesChange={handleInlineMaxUsesChange}
+                                                onInlineExpiresDaysChange={
+                                                    handleInlineExpiresDaysChange
+                                                }
+                                                onCloseDrawer={closeDrawer}
+                                                onCopySuccess={handleCopySuccess}
+                                                onCopyError={handleCopyError}
+                                            />
+                                        );
+                                    },
+                                )}
                             </ul>
                         )}
                     </div>

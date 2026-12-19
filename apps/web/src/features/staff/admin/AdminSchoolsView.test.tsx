@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, type TokenStorage } from '../../../shared/api/client';
 import type { InviteCode, School, UserProfile } from '../../../shared/types/api';
@@ -26,6 +26,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
 });
@@ -122,7 +123,7 @@ describe('AdminSchoolsView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(
@@ -265,7 +266,7 @@ describe('AdminSchoolsView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('scoped_tok');
 
         render(
@@ -309,7 +310,7 @@ describe('AdminSchoolsView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         Object.defineProperty(navigator, 'clipboard', {
@@ -359,7 +360,7 @@ describe('AdminSchoolsView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(
@@ -432,7 +433,7 @@ describe('AdminSchoolsView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
         const onSchoolCreated = vi.fn();
         const onSchoolUpdated = vi.fn();
@@ -524,7 +525,7 @@ describe('AdminSchoolsView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(
@@ -597,7 +598,7 @@ describe('AdminSchoolsView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('scoped_tok');
 
         const addEventListenerSpy = vi.spyOn(window, 'addEventListener');
@@ -631,5 +632,271 @@ describe('AdminSchoolsView', () => {
             (call) => call[0] === 'keydown',
         ).length;
         expect(keydownAfterOpen - keydownBeforeOpen).toBe(1);
+    });
+
+    it('renders interactive school and invite overview metrics, flags schools without active codes, and highlights soon-expiring invites', async () => {
+        const storage = new MemoryTokenStorage();
+        const multiSchools: School[] = [
+            {
+                id: 'sch_1',
+                name: 'THPT Nguyễn Du',
+                level: 'thpt',
+                sla_orange_mins: 240,
+                sla_yellow_mins: 1440,
+                created_at: '2026-12-01T00:00:00Z',
+            },
+            {
+                id: 'sch_2',
+                name: 'THCS Lê Quý Đôn',
+                level: 'thcs',
+                sla_orange_mins: 180,
+                sla_yellow_mins: 720,
+                created_at: '2026-12-01T00:00:00Z',
+            },
+        ];
+        const soonIso = new Date(Date.now() + 3 * 86_400_000).toISOString();
+        const mixedInvites: InviteCode[] = [
+            {
+                code: 'SOON01',
+                school_id: 'sch_1',
+                max_uses: 50,
+                used_count: 45,
+                expires_at: soonIso,
+                created_at: '2026-12-01T00:00:00Z',
+            },
+            {
+                code: 'OLD01',
+                school_id: 'sch_1',
+                max_uses: 50,
+                used_count: 10,
+                expires_at: '2020-01-01T00:00:00Z',
+                created_at: '2020-01-01T00:00:00Z',
+            },
+        ];
+
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url === '/api/admin/invites') {
+                return jsonResponse(mixedInvites);
+            }
+            return jsonResponse({}, 404);
+        });
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+
+        render(
+            <AdminSchoolsView
+                user={globalAdmin}
+                schools={multiSchools}
+                onSchoolCreated={vi.fn()}
+                onSchoolUpdated={vi.fn()}
+                client={client}
+            />,
+        );
+
+        expect(await screen.findByText('SOON01')).toBeInTheDocument();
+        expect(screen.getByText('OLD01')).toBeInTheDocument();
+
+        const overview = screen.getByRole('region', { name: 'Tổng quan trường học và mã mời' });
+        expect(within(overview).getByText('1 trường chưa có mã')).toBeInTheDocument();
+        expect(within(overview).getByText(/1 mã sắp hết hạn/)).toBeInTheDocument();
+
+        const schoolList = screen.getByRole('list', { name: 'Danh sách trường học' });
+        expect(within(schoolList).getByText('Chưa có mã hoạt động')).toBeInTheDocument();
+        expect(within(schoolList).getByText(/Còn [23] ngày/)).toBeInTheDocument();
+
+        fireEvent.click(within(overview).getByRole('button', { name: /Trường THCS/ }));
+        expect(within(schoolList).getByText('THCS Lê Quý Đôn')).toBeInTheDocument();
+        expect(within(schoolList).queryByText('THPT Nguyễn Du')).not.toBeInTheDocument();
+
+        fireEvent.click(within(overview).getByRole('button', { name: /Tổng trường/ }));
+        expect(within(schoolList).getByText('THPT Nguyễn Du')).toBeInTheDocument();
+
+        fireEvent.click(within(overview).getByRole('button', { name: /Mã đang dùng/ }));
+        expect(screen.getByText('SOON01')).toBeInTheDocument();
+        expect(screen.queryByText('OLD01')).not.toBeInTheDocument();
+    });
+
+    it('never claims active invites on fetch error, validates fields with aria-invalid/describedby, resets cross-user state, restores focus on clear, and honors 429 cooldowns', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const storage = new MemoryTokenStorage();
+        let inviteFetchCount = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/admin/invites' && method === 'GET') {
+                inviteFetchCount += 1;
+                if (inviteFetchCount === 1) {
+                    return jsonResponse({ error: 'database unavailable' }, 500);
+                }
+                return jsonResponse([
+                    {
+                        code: 'TBL2026',
+                        school_id: 'sch_1',
+                        max_uses: 50,
+                        used_count: 10,
+                        expires_at: '2027-03-01T00:00:00Z',
+                        created_at: '2026-12-01T00:00:00Z',
+                    },
+                ] satisfies InviteCode[]);
+            }
+            if (url === '/api/admin/schools' && method === 'POST') {
+                return new Response(JSON.stringify({ error: 'rate limited' }), {
+                    status: 429,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Retry-After': '12',
+                    },
+                });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+
+        const { rerender } = render(
+            <AdminSchoolsView
+                user={globalAdmin}
+                schools={initialSchools}
+                onSchoolCreated={vi.fn()}
+                onSchoolUpdated={vi.fn()}
+                client={client}
+            />,
+        );
+
+        await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+        const overview = screen.getByRole('region', { name: 'Tổng quan trường học và mã mời' });
+        expect(within(overview).queryByText('Đủ mã mời hoạt động')).not.toBeInTheDocument();
+        expect(within(overview).getAllByText('Không tải được mã mời').length).toBeGreaterThan(0);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thêm trường mới' }));
+        const createPanel = screen.getByRole('region', { name: 'Thêm trường mới' });
+        fireEvent.click(within(createPanel).getByRole('button', { name: 'Thêm trường' }));
+        const nameInput = within(createPanel).getByLabelText('Tên trường học');
+        expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+        expect(nameInput).toHaveAttribute('aria-describedby', 'create-school-form-error');
+        expect(nameInput).toHaveFocus();
+
+        fireEvent.change(nameInput, { target: { value: 'THPT Rate Limit' } });
+        fireEvent.click(within(createPanel).getByRole('button', { name: 'Thêm trường' }));
+
+        const cooldownSubmit = await within(createPanel).findByRole('button', {
+            name: /Chờ \d+s/,
+        });
+        expect(cooldownSubmit).toBeDisabled();
+
+        await act(async () => {
+            vi.advanceTimersByTime(13_000);
+        });
+        await waitFor(() => {
+            expect(
+                within(createPanel).getByRole('button', { name: 'Thêm trường' }),
+            ).toBeEnabled();
+        });
+
+        const searchInput = screen.getByLabelText('Tìm kiếm trường học');
+        fireEvent.change(searchInput, { target: { value: 'Nguyễn Du' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Xóa từ khóa tìm kiếm trường học' }));
+        expect(searchInput).toHaveFocus();
+
+        const otherAdmin: UserProfile = {
+            ...globalAdmin,
+            id: 'adm_2',
+            username: 'admin.two',
+        };
+        rerender(
+            <AdminSchoolsView
+                user={otherAdmin}
+                schools={initialSchools}
+                onSchoolCreated={vi.fn()}
+                onSchoolUpdated={vi.fn()}
+                client={client}
+            />,
+        );
+
+        expect(screen.queryByRole('region', { name: 'Thêm trường mới' })).not.toBeInTheDocument();
+        const inviteTable = await screen.findByRole('table', {
+            name: 'Mã mời của THPT Nguyễn Du',
+        });
+        expect(within(inviteTable).getByText('TBL2026')).toBeInTheDocument();
+        expect(within(inviteTable).getByRole('columnheader', { name: 'Mã mời' })).toBeInTheDocument();
+    });
+
+    it('preserves newly created inline invite when earlier invites GET resolves late and honors invitesCooldown on Refresh', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const storage = new MemoryTokenStorage();
+        let resolveStaleInvites!: (response: Response) => void;
+        let invitesCalls = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/admin/invites' && method === 'GET') {
+                invitesCalls += 1;
+                if (invitesCalls === 1) {
+                    return new Promise<Response>((resolve) => {
+                        resolveStaleInvites = resolve;
+                    });
+                }
+                return new Response(JSON.stringify({ error: 'rate limited' }), {
+                    status: 429,
+                    headers: { 'Content-Type': 'application/json', 'Retry-After': '9' },
+                });
+            }
+            if (url === '/api/admin/schools/sch_1/invites' && method === 'POST') {
+                return jsonResponse({
+                    code: 'RACE2026',
+                    school_id: 'sch_1',
+                    max_uses: 30,
+                    used_count: 0,
+                    expires_at: '2026-12-31T00:00:00Z',
+                    created_at: '2026-12-03T10:00:00Z',
+                } satisfies InviteCode);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+
+        render(
+            <AdminSchoolsView
+                user={globalAdmin}
+                schools={initialSchools}
+                onSchoolCreated={vi.fn()}
+                onSchoolUpdated={vi.fn()}
+                client={client}
+            />,
+        );
+
+        await waitFor(() => expect(invitesCalls).toBe(1));
+        fireEvent.click(screen.getAllByRole('button', { name: 'Tạo mã mời' })[0]);
+        const codeInput = await screen.findByLabelText('Mã mời (tùy chọn)');
+        fireEvent.change(codeInput, { target: { value: 'RACE2026' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Tạo mã' }));
+
+        const inviteTable = await screen.findByRole('table', {
+            name: 'Mã mời của THPT Nguyễn Du',
+        });
+        expect(within(inviteTable).getByText('RACE2026')).toBeInTheDocument();
+
+        await act(async () => {
+            resolveStaleInvites(jsonResponse(initialInvites));
+            await Promise.resolve();
+        });
+
+        expect(within(inviteTable).getByText('RACE2026')).toBeInTheDocument();
+        expect(within(inviteTable).getByText('NGUYENDU1')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Làm mới' }));
+        const cooldownButtons = await screen.findAllByRole('button', { name: /Chờ \d+s/ });
+        expect(cooldownButtons.length).toBeGreaterThanOrEqual(2);
+        for (const button of cooldownButtons) {
+            expect(button).toBeDisabled();
+            fireEvent.click(button);
+        }
+        expect(invitesCalls).toBe(2);
     });
 });
