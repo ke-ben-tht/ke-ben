@@ -1,10 +1,9 @@
 import { create as createQRCode } from 'qrcode';
 import { encodeFriendQRPayload } from '../shared/friendCode';
+import { registerQRCodeCacheCleaner } from './qrCleanup';
 export { encodeFriendQRPayload, parseFriendCodeInput, parseFriendQRPayload } from '../shared/friendCode';
 
 export const QR_QUIET_ZONE = 4;
-export const QR_DARK_COLOR = '#111111';
-export const QR_LIGHT_COLOR = '#ffffff';
 
 const MAX_QR_CACHE_ENTRIES = 24;
 
@@ -16,10 +15,15 @@ export interface QRCodeMatrix {
 export interface QRCodeSvgData {
     viewBoxSize: number;
     pathData: string;
-    dataUrl: string;
 }
 
 const qrSvgCache = new Map<string, QRCodeSvgData>();
+
+export function clearQRCodeCache(): void {
+    qrSvgCache.clear();
+}
+
+registerQRCodeCacheCleaner(clearQRCodeCache);
 
 function setBoundedCacheEntry(key: string, value: QRCodeSvgData): void {
     if (qrSvgCache.has(key)) {
@@ -78,17 +82,11 @@ export function buildQRCodeSvgData(value: string, quietZone = QR_QUIET_ZONE): QR
     const matrix = buildQRCodeMatrix(value);
     const viewBoxSize = matrix.size + quietZone * 2;
     const pathData = buildQRCodeSvgPath(matrix, quietZone);
-    const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${viewBoxSize} ${viewBoxSize}" shape-rendering="crispEdges"><rect width="${viewBoxSize}" height="${viewBoxSize}" fill="${QR_LIGHT_COLOR}"/><path d="${pathData}" fill="${QR_DARK_COLOR}"/></svg>`;
-    const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
-    const built: QRCodeSvgData = { viewBoxSize, pathData, dataUrl };
+    const built: QRCodeSvgData = { viewBoxSize, pathData };
     setBoundedCacheEntry(cacheKey, built);
     return built;
 }
 
 export function buildFriendQRSvgData(friendCode: string, quietZone = QR_QUIET_ZONE): QRCodeSvgData {
     return buildQRCodeSvgData(encodeFriendQRPayload(friendCode), quietZone);
-}
-
-export function buildQRCodeDataUrl(value: string, quietZone = QR_QUIET_ZONE): string {
-    return buildQRCodeSvgData(value, quietZone).dataUrl;
 }

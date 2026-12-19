@@ -22,7 +22,9 @@ import {
 import { detectDeviceCapabilities } from '../../../shared/device';
 import { isCoarsePointerDevice } from '../../../shared/ux';
 import { Notice, Sheet } from '../shared/ui';
+import { useScreenWakeLock } from '../shared/useScreenWakeLock';
 import { parseFriendCodeInput, parseFriendQRPayload } from '../shared/friendCode';
+import { registerSharedQRWorkerTerminator } from './qrCleanup';
 import type {
     QRCanvasSlot,
     QRDecodeWorkerRequest,
@@ -37,6 +39,8 @@ const WORKER_SCAN_BACKOFF_MAX_MS = 220;
 const VIDEO_NOT_READY_RETRY_MS = 40;
 const INVALID_NOTICE_COOLDOWN_MS = 1200;
 const WORKER_IDLE_TERMINATE_MS = 60_000;
+const TORCH_TEARDOWN_TIMEOUT_MS = 150;
+const WORKER_READY_WAIT_MS = 120;
 
 const VIDEO_ROI_RATIO = 0.72;
 const VIDEO_ROI_DIMENSION = 320;
@@ -91,16 +95,19 @@ const QR_DECODER_UNAVAILABLE_MESSAGE =
     'Trình duyệt không hỗ trợ giải mã mã QR lúc này. Hãy nhập mã kết bạn bên dưới.';
 
 let sharedWorker: Worker | null = null;
-let sharedWorkerCtor: unknown = undefined;
+let sharedWorkerConstructor: unknown = undefined;
 let sharedWorkerDisabled = false;
 let sharedWorkerWarmedUp = false;
 let sharedWorkerSupportsBitmap = false;
+let sharedWorkerReadyPromise: Promise<boolean> | null = null;
+let sharedWorkerReadyResolve: ((supportsBitmap: boolean) => void) | null = null;
 let sharedActiveConsumers = 0;
 let sharedIdleTimerId: number | null = null;
 let sharedNextRequestId = 1;
+let sharedNextConsumerId = 1;
 const sharedPendingRequests = new Map<
     number,
-    { resolve: (value: WorkerDecodeOutcome) => void }
+    { consumerId: number; resolve: (value: WorkerDecodeOutcome) => void }
 >();
 
 let cachedCreateImageBitmapFn: unknown = undefined;
@@ -179,6 +186,14 @@ function clearSharedIdleTimer(): void {
     }
 }
 
+function resolveSharedWorkerReady(supportsBitmap: boolean): void {
+    const resolver = sharedWorkerReadyResolve;
+    sharedWorkerReadyResolve = null;
+    if (resolver) {
+        resolver(supportsBitmap);
+    }
+}
+
 function teardownSharedWorker(workerFailed: boolean): void {
     clearSharedIdleTimer();
     if (sharedWorker) {
@@ -187,18 +202,26 @@ function teardownSharedWorker(workerFailed: boolean): void {
     }
     sharedWorkerWarmedUp = false;
     sharedWorkerSupportsBitmap = false;
+    resolveSharedWorkerReady(false);
+    sharedWorkerReadyPromise = null;
     for (const entry of sharedPendingRequests.values()) {
         entry.resolve({ data: null, workerFailed });
     }
     sharedPendingRequests.clear();
 }
 
+export function terminateSharedQRWorker(): void {
+    teardownSharedWorker(false);
+}
+
+registerSharedQRWorkerTerminator(terminateSharedQRWorker);
+
 function syncSharedWorkerEnvironment(): void {
-    const currentCtor = typeof Worker === 'undefined' ? undefined : Worker;
-    if (sharedWorkerCtor !== currentCtor) {
+    const currentWorkerConstructor = typeof Worker === 'undefined' ? undefined : Worker;
+    if (sharedWorkerConstructor !== currentWorkerConstructor) {
         teardownSharedWorker(false);
-        sharedWorkerCtor = currentCtor;
-        sharedWorkerDisabled = typeof currentCtor !== 'function';
+        sharedWorkerConstructor = currentWorkerConstructor;
+        sharedWorkerDisabled = typeof currentWorkerConstructor !== 'function';
     }
 }
 
@@ -232,6 +255,7 @@ function ensureSharedWorker(): Worker | null {
             const payload = event.data;
             if (payload.type === 'ready') {
                 sharedWorkerSupportsBitmap = Boolean(payload.supportsOffscreenCanvas);
+                resolveSharedWorkerReady(sharedWorkerSupportsBitmap);
                 return;
             }
             if (payload.type !== 'result') {
@@ -265,7 +289,46 @@ function ensureSharedWorker(): Worker | null {
     }
 }
 
+function sendSharedWorkerWarmup(instance: Worker): void {
+    if (sharedWorkerWarmedUp) {
+        return;
+    }
+    sharedWorkerWarmedUp = true;
+    sharedWorkerReadyPromise = new Promise<boolean>((resolve) => {
+        sharedWorkerReadyResolve = resolve;
+    });
+    try {
+        const warmupRequest: QRDecodeWorkerRequest = { type: 'warmup' };
+        instance.postMessage(warmupRequest);
+    } catch {
+        sharedWorkerDisabled = true;
+        teardownSharedWorker(true);
+    }
+}
+
+async function waitForSharedWorkerReady(timeoutMs: number): Promise<void> {
+    const readyPromise = sharedWorkerReadyPromise;
+    if (!readyPromise) {
+        return;
+    }
+    let timerId: number | null = null;
+    const timeoutPromise = new Promise<void>((resolve) => {
+        timerId = window.setTimeout(() => {
+            timerId = null;
+            resolve();
+        }, timeoutMs);
+    });
+    try {
+        await Promise.race([readyPromise.then(() => undefined), timeoutPromise]);
+    } finally {
+        if (timerId !== null) {
+            window.clearTimeout(timerId);
+        }
+    }
+}
+
 function postSharedWorkerDecode(
+    consumerId: number,
     instance: Worker,
     imageData: ImageData,
     width: number,
@@ -275,7 +338,7 @@ function postSharedWorkerDecode(
     const requestId = sharedNextRequestId;
     sharedNextRequestId += 1;
     return new Promise<WorkerDecodeOutcome>((resolve) => {
-        sharedPendingRequests.set(requestId, { resolve });
+        sharedPendingRequests.set(requestId, { consumerId, resolve });
         const buffer = imageData.data.buffer;
         const request: QRDecodeWorkerRequest = {
             type: 'decode',
@@ -297,6 +360,7 @@ function postSharedWorkerDecode(
 }
 
 function postSharedWorkerDecodeBitmap(
+    consumerId: number,
     instance: Worker,
     bitmap: ImageBitmap,
     cropX: number,
@@ -311,7 +375,7 @@ function postSharedWorkerDecodeBitmap(
     const requestId = sharedNextRequestId;
     sharedNextRequestId += 1;
     return new Promise<WorkerDecodeOutcome>((resolve) => {
-        sharedPendingRequests.set(requestId, { resolve });
+        sharedPendingRequests.set(requestId, { consumerId, resolve });
         const request: QRDecodeWorkerRequest = {
             type: 'decodeBitmap',
             id: requestId,
@@ -346,6 +410,8 @@ function createQRCanvasDecoder(): QRCanvasDecoder {
         sharedWorkerDisabled = false;
     }
     sharedActiveConsumers += 1;
+    const consumerId = sharedNextConsumerId;
+    sharedNextConsumerId += 1;
     let disposed = false;
     const contextCache = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
 
@@ -367,15 +433,8 @@ function createQRCanvasDecoder(): QRCanvasDecoder {
                 return;
             }
             const instance = ensureSharedWorker();
-            if (instance && !sharedWorkerWarmedUp) {
-                sharedWorkerWarmedUp = true;
-                try {
-                    const warmupRequest: QRDecodeWorkerRequest = { type: 'warmup' };
-                    instance.postMessage(warmupRequest);
-                } catch {
-                    sharedWorkerDisabled = true;
-                    teardownSharedWorker(true);
-                }
+            if (instance) {
+                sendSharedWorkerWarmup(instance);
             }
         },
         async decodeCanvas(
@@ -418,6 +477,20 @@ function createQRCanvasDecoder(): QRCanvasDecoder {
                 throw new QRDecoderUnavailableError(QR_DECODER_UNAVAILABLE_MESSAGE);
             }
 
+            if (!sharedWorkerWarmedUp) {
+                sendSharedWorkerWarmup(activeWorker);
+                if (typeof createImageBitmap === 'function') {
+                    await waitForSharedWorkerReady(WORKER_READY_WAIT_MS);
+                    if (disposed) {
+                        return null;
+                    }
+                    activeWorker = ensureSharedWorker();
+                    if (!activeWorker) {
+                        throw new QRDecoderUnavailableError(QR_DECODER_UNAVAILABLE_MESSAGE);
+                    }
+                }
+            }
+
             if (
                 sharedWorkerSupportsBitmap &&
                 typeof createImageBitmap === 'function'
@@ -445,6 +518,7 @@ function createQRCanvasDecoder(): QRCanvasDecoder {
                             ? 'roi'
                             : 'full';
                     const bitmapOutcome = await postSharedWorkerDecodeBitmap(
+                        consumerId,
                         activeWorker,
                         bitmap,
                         bitmapMatchesTarget ? 0 : cropX,
@@ -488,6 +562,7 @@ function createQRCanvasDecoder(): QRCanvasDecoder {
             const imageData = context.getImageData(0, 0, width, height);
 
             const outcome = await postSharedWorkerDecode(
+                consumerId,
                 activeWorker,
                 imageData,
                 width,
@@ -504,6 +579,12 @@ function createQRCanvasDecoder(): QRCanvasDecoder {
                 return;
             }
             disposed = true;
+            for (const [requestId, entry] of sharedPendingRequests) {
+                if (entry.consumerId === consumerId) {
+                    sharedPendingRequests.delete(requestId);
+                    entry.resolve({ data: null, workerFailed: false });
+                }
+            }
             sharedActiveConsumers = Math.max(0, sharedActiveConsumers - 1);
             scheduleSharedWorkerIdleTermination();
         },
@@ -527,19 +608,6 @@ interface CameraVideoTrack extends MediaStreamTrack {
     getCapabilities(): MediaTrackCapabilities & {
         focusMode?: string[];
         torch?: boolean;
-    };
-}
-
-interface ScreenWakeLockSentinelLike {
-    released?: boolean;
-    release(): Promise<void>;
-    addEventListener?: (type: 'release', listener: () => void) => void;
-    removeEventListener?: (type: 'release', listener: () => void) => void;
-}
-
-interface WakeLockNavigatorLike {
-    wakeLock?: {
-        request(type: 'screen'): Promise<ScreenWakeLockSentinelLike>;
     };
 }
 
@@ -737,6 +805,7 @@ export function QRScannerSheet({
     const [cameraAttempt, setCameraAttempt] = useState(0);
     const [torchSupported, setTorchSupported] = useState(false);
     const [torchEnabled, setTorchEnabled] = useState(false);
+    const [torchPending, setTorchPending] = useState(false);
 
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -744,7 +813,7 @@ export function QRScannerSheet({
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const streamRef = useRef<MediaStream | null>(null);
     const timerIdRef = useRef<number | null>(null);
-    const rafIdRef = useRef<number | null>(null);
+    const animationFrameIdRef = useRef<number | null>(null);
     const videoFrameIdRef = useRef<number | null>(null);
     const videoFrameTargetRef = useRef<HTMLVideoElement | null>(null);
     const detectedRef = useRef(false);
@@ -757,6 +826,7 @@ export function QRScannerSheet({
     const nativeDetectorRef = useRef<BarcodeDetectorLike | null>(null);
     const nativeDetectorCheckedRef = useRef(false);
     const torchEnabledRef = useRef(false);
+    const torchPendingRef = useRef(false);
     const onDetectedCodeRef = useRef(onDetectedCode);
     onDetectedCodeRef.current = onDetectedCode;
 
@@ -780,9 +850,9 @@ export function QRScannerSheet({
             window.clearTimeout(timerIdRef.current);
             timerIdRef.current = null;
         }
-        if (rafIdRef.current !== null) {
-            window.cancelAnimationFrame(rafIdRef.current);
-            rafIdRef.current = null;
+        if (animationFrameIdRef.current !== null) {
+            window.cancelAnimationFrame(animationFrameIdRef.current);
+            animationFrameIdRef.current = null;
         }
         if (videoFrameIdRef.current !== null) {
             videoFrameTargetRef.current?.cancelVideoFrameCallback?.(videoFrameIdRef.current);
@@ -799,25 +869,48 @@ export function QRScannerSheet({
         detachTrackListenersRef.current = null;
         const stream = streamRef.current;
         streamRef.current = null;
-        const wasTorchEnabled = torchEnabledRef.current;
+        const shouldDisableTorch = torchEnabledRef.current || torchPendingRef.current;
         torchEnabledRef.current = false;
+        torchPendingRef.current = false;
         if (!closedRef.current) {
             setTorchEnabled(false);
             setTorchSupported(false);
+            setTorchPending(false);
         }
         if (stream) {
-            if (wasTorchEnabled) {
-                const videoTrack = stream.getVideoTracks?.()[0];
-                if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
-                    void videoTrack
-                        .applyConstraints({
-                            advanced: [{ torch: false } as MediaTrackConstraintSet],
-                        })
-                        .catch(() => {});
+            const tracks = stream.getTracks();
+            const videoTrack = shouldDisableTorch ? stream.getVideoTracks?.()[0] : undefined;
+            if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+                for (const track of tracks) {
+                    if (track !== videoTrack) {
+                        track.stop();
+                    }
                 }
-            }
-            for (const track of stream.getTracks()) {
-                track.stop();
+                let stopped = false;
+                const stopVideoTrackOnce = () => {
+                    if (stopped) {
+                        return;
+                    }
+                    stopped = true;
+                    videoTrack.stop();
+                };
+                const fallbackTimerId = window.setTimeout(
+                    stopVideoTrackOnce,
+                    TORCH_TEARDOWN_TIMEOUT_MS,
+                );
+                void videoTrack
+                    .applyConstraints({
+                        advanced: [{ torch: false } as MediaTrackConstraintSet],
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                        window.clearTimeout(fallbackTimerId);
+                        stopVideoTrackOnce();
+                    });
+            } else {
+                for (const track of tracks) {
+                    track.stop();
+                }
             }
         }
         if (videoRef.current) {
@@ -838,95 +931,7 @@ export function QRScannerSheet({
         };
     }, []);
 
-    useEffect(() => {
-        if (!canScanQR || cameraStatus !== 'active') {
-            return;
-        }
-        const wakeLockApi = (navigator as unknown as WakeLockNavigatorLike).wakeLock;
-        if (!wakeLockApi || typeof wakeLockApi.request !== 'function') {
-            return;
-        }
-        let disposed = false;
-        let requestSeq = 0;
-        let activeSentinel: ScreenWakeLockSentinelLike | null = null;
-        let activeReleaseCleanup: (() => void) | null = null;
-
-        const detachActiveSentinel = () => {
-            activeReleaseCleanup?.();
-            activeReleaseCleanup = null;
-            const sentinel = activeSentinel;
-            activeSentinel = null;
-            return sentinel;
-        };
-
-        const releaseLock = () => {
-            requestSeq += 1;
-            const sentinel = detachActiveSentinel();
-            if (sentinel && !sentinel.released) {
-                void sentinel.release().catch(() => {});
-            }
-        };
-
-        const acquireLock = () => {
-            if (disposed || document.hidden || (activeSentinel && !activeSentinel.released)) {
-                return;
-            }
-            requestSeq += 1;
-            const currentRequestSeq = requestSeq;
-            void wakeLockApi
-                .request('screen')
-                .then((sentinel) => {
-                    if (disposed || document.hidden || currentRequestSeq !== requestSeq) {
-                        if (!sentinel.released) {
-                            void sentinel.release().catch(() => {});
-                        }
-                        return;
-                    }
-                    if (sentinel.released) {
-                        return;
-                    }
-                    const previousSentinel = detachActiveSentinel();
-                    if (
-                        previousSentinel &&
-                        previousSentinel !== sentinel &&
-                        !previousSentinel.released
-                    ) {
-                        void previousSentinel.release().catch(() => {});
-                    }
-                    activeSentinel = sentinel;
-                    if (typeof sentinel.addEventListener === 'function') {
-                        const handleSentinelRelease = () => {
-                            if (activeSentinel === sentinel) {
-                                activeSentinel = null;
-                                activeReleaseCleanup = null;
-                            }
-                        };
-                        sentinel.addEventListener('release', handleSentinelRelease);
-                        activeReleaseCleanup = () => {
-                            sentinel.removeEventListener?.('release', handleSentinelRelease);
-                        };
-                    }
-                })
-                .catch(() => {});
-        };
-
-        const handleWakeVisibilityChange = () => {
-            if (document.hidden) {
-                releaseLock();
-            } else {
-                acquireLock();
-            }
-        };
-
-        document.addEventListener('visibilitychange', handleWakeVisibilityChange);
-        acquireLock();
-
-        return () => {
-            disposed = true;
-            document.removeEventListener('visibilitychange', handleWakeVisibilityChange);
-            releaseLock();
-        };
-    }, [cameraStatus, canScanQR]);
+    useScreenWakeLock(canScanQR && cameraStatus === 'active');
 
     const handleClose = useCallback(() => {
         closedRef.current = true;
@@ -956,25 +961,36 @@ export function QRScannerSheet({
     }, []);
 
     const handleToggleTorch = async () => {
-        const videoTrack = streamRef.current?.getVideoTracks?.()[0];
+        if (torchPendingRef.current) {
+            return;
+        }
+        const currentStream = streamRef.current;
+        const videoTrack = currentStream?.getVideoTracks?.()[0];
         if (!videoTrack || typeof videoTrack.applyConstraints !== 'function') {
             return;
         }
         const nextTorch = !torchEnabledRef.current;
+        torchPendingRef.current = true;
+        setTorchPending(true);
         try {
             await videoTrack.applyConstraints({
                 advanced: [{ torch: nextTorch } as MediaTrackConstraintSet],
             });
-            if (closedRef.current) {
+            if (closedRef.current || streamRef.current !== currentStream) {
                 return;
             }
             torchEnabledRef.current = nextTorch;
             setTorchEnabled(nextTorch);
         } catch {
-            if (!closedRef.current) {
+            if (!closedRef.current && streamRef.current === currentStream) {
                 torchEnabledRef.current = false;
                 setTorchEnabled(false);
                 setTorchSupported(false);
+            }
+        } finally {
+            torchPendingRef.current = false;
+            if (!closedRef.current) {
+                setTorchPending(false);
             }
         }
     };
@@ -1041,9 +1057,9 @@ export function QRScannerSheet({
         if (!detector) {
             getDecoder().warmup();
         } else {
-            const detectorCtor = getBarcodeDetectorConstructor();
-            if (typeof detectorCtor?.getSupportedFormats === 'function') {
-                void detectorCtor
+            const detectorConstructor = getBarcodeDetectorConstructor();
+            if (typeof detectorConstructor?.getSupportedFormats === 'function') {
+                void detectorConstructor
                     .getSupportedFormats()
                     .then((formats) => {
                         if (cancelled) {
@@ -1079,7 +1095,7 @@ export function QRScannerSheet({
             }
             if (
                 timerIdRef.current !== null ||
-                rafIdRef.current !== null ||
+                animationFrameIdRef.current !== null ||
                 videoFrameIdRef.current !== null
             ) {
                 return;
@@ -1144,8 +1160,8 @@ export function QRScannerSheet({
                 return;
             }
             if (delayMs <= 4) {
-                rafIdRef.current = window.requestAnimationFrame(() => {
-                    rafIdRef.current = null;
+                animationFrameIdRef.current = window.requestAnimationFrame(() => {
+                    animationFrameIdRef.current = null;
                     void scanFrame();
                 });
                 return;
@@ -1666,6 +1682,7 @@ export function QRScannerSheet({
                         <button
                             type="button"
                             className={`st-scanner-torch${torchEnabled ? ' is-on' : ''}`}
+                            disabled={torchPending}
                             aria-pressed={torchEnabled}
                             aria-label={torchEnabled ? 'Tắt đèn pin' : 'Bật đèn pin'}
                             onClick={() => void handleToggleTorch()}
@@ -1680,7 +1697,7 @@ export function QRScannerSheet({
 
                     {cameraStatus === 'starting' ? (
                         <div className="st-scanner-placeholder" role="status">
-                            <Loader2 size={24} className="st-spin" aria-hidden="true" />
+                            <Loader2 size={24} className="icon-spin" aria-hidden="true" />
                             <span>Đang mở camera…</span>
                         </div>
                     ) : null}
@@ -1741,7 +1758,7 @@ export function QRScannerSheet({
                         ref={fileInputRef}
                         type="file"
                         accept="image/*"
-                        className="st-scanner-sr-only"
+                        className="sr-only"
                         aria-label="Chọn ảnh chứa mã QR"
                         tabIndex={-1}
                         disabled={decodingImage}
@@ -1754,7 +1771,7 @@ export function QRScannerSheet({
                         onClick={() => fileInputRef.current?.click()}
                     >
                         {decodingImage ? (
-                            <Loader2 size={17} className="st-spin" aria-hidden="true" />
+                            <Loader2 size={17} className="icon-spin" aria-hidden="true" />
                         ) : (
                             <ImageUp size={17} aria-hidden="true" />
                         )}
