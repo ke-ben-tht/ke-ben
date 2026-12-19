@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,7 +13,8 @@ import (
 )
 
 func TestPutStaffCaseDetailPreservesLiveCounselorEntries(t *testing.T) {
-	rc := newStoreReadCache(nil)
+	t.Parallel()
+	rc := newStoreReadCache()
 	const extGen uint64 = 1
 	const caseEpoch uint64 = 1
 	const liveAuthGen uint64 = 7
@@ -66,7 +68,7 @@ func TestPutStaffCaseDetailPreservesLiveCounselorEntries(t *testing.T) {
 		t.Fatalf("school_staff put wiped live counselor entries: count=%d want>=%d", got, maxCaseDetailEntries/2)
 	}
 
-	rc2 := newStoreReadCache(nil)
+	rc2 := newStoreReadCache()
 	staleCount := 64
 	for i := 0; i < maxCaseDetailEntries; i++ {
 		caseID := fmt.Sprintf("case_mix_%d", i)
@@ -118,7 +120,8 @@ func TestPutStaffCaseDetailPreservesLiveCounselorEntries(t *testing.T) {
 }
 
 func TestByteBoundedSameKeyRefreshSkipsEvictionAtCapacity(t *testing.T) {
-	rc := newStoreReadCache(nil)
+	t.Parallel()
+	rc := newStoreReadCache()
 	const extGen uint64 = 1
 	const authGen uint64 = 1
 	const epoch uint64 = 1
@@ -223,7 +226,8 @@ func TestByteBoundedSameKeyRefreshSkipsEvictionAtCapacity(t *testing.T) {
 }
 
 func TestClockSecondChanceProtectsHotEntries(t *testing.T) {
-	rc := newStoreReadCache(nil)
+	t.Parallel()
+	rc := newStoreReadCache()
 	const extGen uint64 = 1
 	const authGen uint64 = 1
 	const epoch uint64 = 1
@@ -326,7 +330,8 @@ func TestClockSecondChanceProtectsHotEntries(t *testing.T) {
 }
 
 func TestStalePruningAndSyncMapMetadataCaches(t *testing.T) {
-	rc := newStoreReadCache(nil)
+	t.Parallel()
+	rc := newStoreReadCache()
 	const extGen uint64 = 1
 	const epoch uint64 = 1
 
@@ -418,7 +423,7 @@ func TestStalePruningAndSyncMapMetadataCaches(t *testing.T) {
 		}, nil)
 	}
 	for i := 0; i < 16; i++ {
-		rc.bumpUserFriendVersions(nil, pairKeys[i].lowID)
+		rc.bumpUserFriendVersions(pairKeys[i].lowID)
 	}
 	newPair := pairKeys[maxFriendPairPerShard]
 	rc.putFriendPair(newPair, cachedFriendPairEntry{
@@ -466,6 +471,7 @@ func TestStalePruningAndSyncMapMetadataCaches(t *testing.T) {
 }
 
 func TestSummarySingleflightDeduplicationCancelIsolationAndSlidingWindow(t *testing.T) {
+	t.Parallel()
 	var group summarySingleflight[SchoolHeatmap]
 	key := summaryFlightKey{schoolID: "sch_sf", days: 30, extGen: 1, epoch: 1, scopedVer: 1}
 
@@ -599,5 +605,76 @@ func TestSummarySingleflightDeduplicationCancelIsolationAndSlidingWindow(t *test
 	})
 	if err != nil || !reused || emptyRes.SchoolID != "sch_empty" {
 		t.Fatalf("empty earliestCreatedAt flight got (%+v, reused=%v, err=%v)", emptyRes, reused, err)
+	}
+}
+
+func TestCaseByIDByteBoundedCacheAndUserPrefsCleanup(t *testing.T) {
+	t.Parallel()
+	rc := newStoreReadCache()
+	const extGen uint64 = 1
+	const caseEpoch uint64 = 1
+	const authGen uint64 = 1
+
+	largeDesc := strings.Repeat("a", 128<<10)
+	for i := range 96 {
+		cid := fmt.Sprintf("cas_big_%03d", i)
+		rc.putCaseByID(cid, extGen, caseEpoch, rc.caseDetailVer.get(cid), authGen, Case{
+			ID:          cid,
+			SchoolID:    "sch_1",
+			Description: largeDesc,
+		}, nil)
+	}
+	if gotBytes := rc.caseByIDBytes.Load(); gotBytes > maxCaseByIDBytes {
+		t.Fatalf("caseByIDBytes = %d, exceeds cap %d", gotBytes, maxCaseByIDBytes)
+	}
+
+	oversized := Case{
+		ID:          "cas_oversized",
+		SchoolID:    "sch_1",
+		Description: strings.Repeat("b", maxCaseByIDEntryBytes+4096),
+	}
+	rc.putCaseByID(oversized.ID, extGen, caseEpoch, 0, authGen, oversized, nil)
+	if _, ok := rc.getCaseByID(oversized.ID, extGen, caseEpoch, 0, authGen); ok {
+		t.Fatal("oversized case entry exceeded maxCaseByIDEntryBytes but was cached")
+	}
+
+	rc2 := newStoreReadCache()
+	for i := range 80 {
+		cid := fmt.Sprintf("cas_stale_%03d", i)
+		rc2.putCaseByID(cid, extGen, caseEpoch, rc2.caseDetailVer.get(cid), authGen, Case{
+			ID:          cid,
+			SchoolID:    "sch_1",
+			Description: largeDesc,
+		}, nil)
+	}
+	for i := range 30 {
+		rc2.caseDetailVer.bump(fmt.Sprintf("cas_stale_%03d", i))
+	}
+	hotID := "cas_stale_079"
+	if _, ok := rc2.getCaseByID(hotID, extGen, caseEpoch, rc2.caseDetailVer.get(hotID), authGen); !ok {
+		t.Fatalf("expected %s cached before stale-first eviction", hotID)
+	}
+	rc2.putCaseByID("cas_trigger", extGen, caseEpoch, 0, authGen, Case{
+		ID:          "cas_trigger",
+		SchoolID:    "sch_1",
+		Description: largeDesc,
+	}, nil)
+	if _, ok := rc2.getCaseByID(hotID, extGen, caseEpoch, rc2.caseDetailVer.get(hotID), authGen); !ok {
+		t.Fatalf("live hot case %s evicted instead of purging stale caseDetailVer entries first", hotID)
+	}
+
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.parseCachedUserPreferences(`{"theme":"calm","locale":"vi"}`)
+	if got := st.readCache.userPrefsCount.Load(); got == 0 {
+		t.Fatal("expected store-scoped userPrefsCache to cache parsed preferences")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.readCache.userPrefsCount.Load(); got != 0 {
+		t.Fatalf("userPrefsCount after Close() = %d, want 0", got)
 	}
 }

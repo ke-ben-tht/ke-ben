@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+const platformSupportsSHMMmap = false
+
 func openReadOnlyFD(string) int {
 	return -1
 }

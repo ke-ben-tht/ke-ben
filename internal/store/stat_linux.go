@@ -4,6 +4,8 @@ package store
 
 import "syscall"
 
+const platformSupportsSHMMmap = true
+
 func openReadOnlyFD(path string) int {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql/driver"
 	"os"
 	"runtime"
 	"strings"
@@ -16,19 +17,20 @@ import (
 type cacheDomain uint32
 
 const (
-	domAuth cacheDomain = 1 << iota
-	domCase
-	domHeatmap
-	domMood
-	domWHO5
-	domFriend
-	domSchool
-	domCounselorAssign
-	domPasscode
-	domInvites
-	domAdminUsers
-	domPush
-	domAll = domAuth | domCase | domHeatmap | domMood | domWHO5 | domFriend | domSchool | domCounselorAssign | domPasscode | domInvites | domAdminUsers | domPush
+	cacheDomainAuth cacheDomain = 1 << iota
+	cacheDomainCase
+	cacheDomainHeatmap
+	cacheDomainMood
+	cacheDomainWHO5
+	cacheDomainFriend
+	cacheDomainSchool
+	cacheDomainCounselorAssign
+	cacheDomainPasscode
+	cacheDomainInvites
+	cacheDomainAdminUsers
+	cacheDomainPush
+	cacheDomainAudit
+	cacheDomainAll = cacheDomainAuth | cacheDomainCase | cacheDomainHeatmap | cacheDomainMood | cacheDomainWHO5 | cacheDomainFriend | cacheDomainSchool | cacheDomainCounselorAssign | cacheDomainPasscode | cacheDomainInvites | cacheDomainAdminUsers | cacheDomainPush | cacheDomainAudit
 )
 
 const (
@@ -36,6 +38,8 @@ const (
 	friendCacheShardCount          = 16
 	friendCodeCacheShardCount      = 16
 	friendPairCacheShardCount      = 16
+	caseByIDShardCount             = 32
+	caseByIDShardMask              = caseByIDShardCount - 1
 	maxAuthCachePerShard           = 512
 	maxFriendCodePerShard          = 512
 	maxFriendPairPerShard          = 256
@@ -60,6 +64,8 @@ const (
 	maxCaseDetailBytes             = 12 << 20
 	maxCaseDetailEntryBytes        = 512 << 10
 	maxCaseByIDEntries             = 2048
+	maxCaseByIDBytes               = 8 << 20
+	maxCaseByIDEntryBytes          = 256 << 10
 	maxFriendsListEntries          = 512
 	maxFriendsListBytes            = 8 << 20
 	maxFriendsListEntryBytes       = 256 << 10
@@ -75,6 +81,8 @@ const (
 	maxCounselorSchoolsEntries     = 512
 	maxCounselorSchoolRowsEntries  = 256
 	maxAdminListEntries            = 64
+	maxAuditLogsEntries            = 64
+	maxAuditLogsEntryBytes         = 256 << 10
 	summarySingleflightTimeout     = 15 * time.Second
 )
 
@@ -83,7 +91,57 @@ const (
 	walIndexHeaderHalfBytes = 48
 	shmMmapBytes            = 4096
 	shmTornReadRetries      = 3
+	shmInodeVerifyInterval  = 250 * time.Millisecond
+	nonMmapStatInterval     = 50 * time.Millisecond
 )
+
+var (
+	shmCoarseClockMu    sync.Mutex
+	shmCoarseClockUsers int
+	shmCoarseClockStop  chan struct{}
+	_                   [64]byte
+	shmCoarseClockTick  atomic.Uint64
+	_                   [56]byte
+)
+
+func acquireSHMCoarseClock() {
+	shmCoarseClockMu.Lock()
+	if shmCoarseClockUsers == 0 {
+		if shmCoarseClockTick.Load() == 0 {
+			shmCoarseClockTick.Store(1)
+		}
+		stopCh := make(chan struct{})
+		shmCoarseClockStop = stopCh
+		go runSHMCoarseClock(stopCh)
+	}
+	shmCoarseClockUsers++
+	shmCoarseClockMu.Unlock()
+}
+
+func releaseSHMCoarseClock() {
+	shmCoarseClockMu.Lock()
+	if shmCoarseClockUsers > 0 {
+		shmCoarseClockUsers--
+		if shmCoarseClockUsers == 0 && shmCoarseClockStop != nil {
+			close(shmCoarseClockStop)
+			shmCoarseClockStop = nil
+		}
+	}
+	shmCoarseClockMu.Unlock()
+}
+
+func runSHMCoarseClock(stopCh <-chan struct{}) {
+	ticker := time.NewTicker(shmInodeVerifyInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			shmCoarseClockTick.Add(1)
+		}
+	}
+}
 
 type scopedVersionMap struct {
 	stripes [scopedVersionStripeCount]atomic.Uint64
@@ -96,7 +154,7 @@ func (m *scopedVersionMap) get(key string) uint64 {
 	return m.stripes[stringShardIndex(key, scopedVersionStripeCount-1)].Load()
 }
 
-func (m *scopedVersionMap) getOrCreatePtr(key string) *atomic.Uint64 {
+func (m *scopedVersionMap) counterFor(key string) *atomic.Uint64 {
 	if m == nil || key == "" {
 		return nil
 	}
@@ -212,7 +270,7 @@ type summaryFlightCall[T any] struct {
 	cutoff            string
 	earliestCreatedAt string
 	err               error
-	panicVal          any
+	recovered         any
 	panicked          bool
 }
 
@@ -258,7 +316,7 @@ func (g *summarySingleflight[T]) do(
 			}()
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					call.panicVal = recovered
+					call.recovered = recovered
 					call.panicked = true
 				}
 			}()
@@ -275,7 +333,7 @@ func (g *summarySingleflight[T]) do(
 	}
 
 	if call.panicked {
-		panic(call.panicVal)
+		panic(call.recovered)
 	}
 	if call.err != nil {
 		return zero, false, call.err
@@ -287,33 +345,34 @@ func (g *summarySingleflight[T]) do(
 }
 
 type shmMapping struct {
-	data []byte
+	data  []byte
+	inode uint64
 }
 
 type dbFileStamp struct {
 	dbExists   bool
-	dbIno      uint64
+	dbInode    uint64
 	dbSize     int64
 	dbModNano  int64
 	walExists  bool
-	walIno     uint64
+	walInode   uint64
 	walSize    int64
 	walModNano int64
 	shmExists  bool
-	shmIno     uint64
+	shmInode   uint64
 	shmHasHdr  bool
 	shmTorn    bool
 	shmWords   [6]uint64
 }
 
 type cachedAuthEntry struct {
-	extGen        uint64
-	authGen       uint64
-	userVer       uint64
-	userVerPtr    *atomic.Uint64
-	user          User
-	expiresAt     time.Time
-	expiresAtNano int64
+	extGen             uint64
+	authGen            uint64
+	userVer            uint64
+	userVersionCounter *atomic.Uint64
+	user               User
+	expiresAt          time.Time
+	expiresAtNano      int64
 }
 
 type authCacheShard struct {
@@ -428,7 +487,7 @@ type counselorCasesCacheKey struct {
 	offset       int
 }
 
-type schoolVerSnap struct {
+type schoolVersionSnapshot struct {
 	schoolID string
 	ver      uint64
 }
@@ -438,7 +497,7 @@ type cachedCounselorCasesEntry struct {
 	authGen    uint64
 	assignVer  uint64
 	caseEpoch  uint64
-	schoolVers []schoolVerSnap
+	schoolVers []schoolVersionSnapshot
 	sizeBytes  int
 	cases      []Case
 }
@@ -472,18 +531,26 @@ type staffCaseDetailCacheKey struct {
 }
 
 type cachedStaffCaseDetailEntry struct {
-	extGen    uint64
-	caseEpoch uint64
-	caseVer   uint64
-	authGen   uint64
-	sizeBytes int
-	detail    CaseDetail
+	extGen             uint64
+	caseEpoch          uint64
+	caseVer            uint64
+	authGen            uint64
+	sizeBytes          int
+	detail             CaseDetail
+	caseIDVal          driver.Value
+	viewAuditDetailVal driver.Value
 }
 
 type adminUsersCacheKey struct {
 	schoolFilter string
 	roleFilter   string
 	scoped       bool
+}
+
+type auditLogsCacheKey struct {
+	targetType string
+	targetID   string
+	limit      int
 }
 
 type cachedVersionedSlice[T any] struct {
@@ -506,23 +573,33 @@ type boundedVersionedSliceCache[K comparable, T any] struct {
 }
 
 type cachedCaseByIDEntry struct {
-	extGen    uint64
-	caseEpoch uint64
-	caseVer   uint64
-	authGen   uint64
-	item      Case
+	extGen     uint64
+	caseEpoch  uint64
+	caseVer    uint64
+	authGen    uint64
+	sizeBytes  int
+	item       Case
+	referenced atomic.Bool
+}
+
+type caseByIDShard struct {
+	mu      sync.RWMutex
+	genExt  uint64
+	genAuth uint64
+	entries map[string]*cachedCaseByIDEntry
+	_       [32]byte
 }
 
 type cachedFriendsListEntry struct {
-	extGen     uint64
-	authGen    uint64
-	friendGen  uint64
-	userVer    uint64
-	verPtr     *atomic.Uint64
-	sizeBytes  int
-	entries    []FriendEntry
-	byCode     map[string]int
-	referenced atomic.Bool
+	extGen         uint64
+	authGen        uint64
+	friendGen      uint64
+	userVer        uint64
+	versionCounter *atomic.Uint64
+	sizeBytes      int
+	entries        []FriendEntry
+	byCode         map[string]int
+	referenced     atomic.Bool
 }
 
 type friendMessagesCacheKey struct {
@@ -551,18 +628,18 @@ type cachedFriendshipMetaEntry struct {
 }
 
 type friendMessagesShard struct {
-	mu         sync.RWMutex
-	genExt     uint64
-	genAuth    uint64
-	genFriend  uint64
-	metaGenExt uint64
-	metaGenAut uint64
-	metaGenFrd uint64
-	metaGen    uint64
-	totalBytes int
-	messages   map[friendMessagesCacheKey]*cachedFriendMessagesEntry
-	meta       map[string]cachedFriendshipMetaEntry
-	_          [48]byte
+	mu            sync.RWMutex
+	genExt        uint64
+	genAuth       uint64
+	genFriend     uint64
+	metaGenExt    uint64
+	metaGenAuth   uint64
+	metaGenFriend uint64
+	metaGen       uint64
+	totalBytes    int
+	messages      map[friendMessagesCacheKey]*cachedFriendMessagesEntry
+	meta          map[string]cachedFriendshipMetaEntry
+	_             [48]byte
 }
 
 type counselorSchoolKey struct {
@@ -584,23 +661,25 @@ type cachedSchoolSLAEntry struct {
 }
 
 type cachedCounselorSchoolsEntry struct {
-	extGen    uint64
-	assignVer uint64
-	schoolIDs []string
+	extGen      uint64
+	assignEpoch uint64
+	assignVer   uint64
+	schoolIDs   []string
 }
 
 type cachedSchoolsEntry struct {
-	extGen    uint64
-	schoolGen uint64
-	assignVer uint64
-	schools   []School
+	extGen      uint64
+	schoolGen   uint64
+	assignEpoch uint64
+	assignVer   uint64
+	schools     []School
 }
 
 type storeReadCache struct {
-	authShards       [authCacheShardCount]authCacheShard
-	friendCodeShards [friendCodeCacheShardCount]friendCodeCacheShard
-	friendPairShards [friendPairCacheShardCount]friendPairCacheShard
-	friendMsgsShards [friendCacheShardCount]friendMessagesShard
+	authShards           [authCacheShardCount]authCacheShard
+	friendCodeShards     [friendCodeCacheShardCount]friendCodeCacheShard
+	friendPairShards     [friendPairCacheShardCount]friendPairCacheShard
+	friendMessagesShards [friendCacheShardCount]friendMessagesShard
 
 	userAuthVer      scopedVersionMap
 	userFriendVer    scopedVersionMap
@@ -615,23 +694,23 @@ type storeReadCache struct {
 	counselorAssign  scopedVersionMap
 	schoolMetaVer    scopedVersionMap
 
-	friendsListMap     sync.Map
-	friendsListCount   atomic.Int32
-	friendsListBytes   atomic.Int64
-	friendsListEvictMu sync.Mutex
-	friendsListGenExt  uint64
-	friendsListGenAuth uint64
-	friendsListGenFrd  uint64
+	friendsListMap       sync.Map
+	friendsListCount     atomic.Int32
+	friendsListBytes     atomic.Int64
+	friendsListEvictMu   sync.Mutex
+	friendsListGenExt    uint64
+	friendsListGenAuth   uint64
+	friendsListGenFriend uint64
 
 	heatmapsMap     sync.Map
 	heatmapsCount   atomic.Int32
 	heatmapsEvictMu sync.Mutex
 	heatmapGenExt   uint64
 
-	moodSummariesMap sync.Map
-	moodSummariesCnt atomic.Int32
-	moodEvictMu      sync.Mutex
-	moodGenExt       uint64
+	moodSummariesMap   sync.Map
+	moodSummariesCount atomic.Int32
+	moodEvictMu        sync.Mutex
+	moodGenExt         uint64
 
 	moodCheckinsMap     sync.Map
 	moodCheckinsCount   atomic.Int32
@@ -670,29 +749,28 @@ type storeReadCache struct {
 	caseDetailEvictMu     sync.Mutex
 	caseDetailGenExt      uint64
 
-	caseByIDMap     sync.Map
+	caseByIDShards  [caseByIDShardCount]caseByIDShard
 	caseByIDCount   atomic.Int32
+	caseByIDBytes   atomic.Int64
 	caseByIDEvictMu sync.Mutex
-	caseByIDGenExt  uint64
-	caseByIDGenAuth uint64
 
-	schoolExistsMap     sync.Map
-	schoolExistsCount   atomic.Int32
-	schoolExistsEvictMu sync.Mutex
-	schoolExistsGenExt  uint64
-	schoolExistsGenSch  uint64
+	schoolExistsMap       sync.Map
+	schoolExistsCount     atomic.Int32
+	schoolExistsEvictMu   sync.Mutex
+	schoolExistsGenExt    uint64
+	schoolExistsGenSchool uint64
 
-	schoolSLAMap     sync.Map
-	schoolSLACount   atomic.Int32
-	schoolSLAEvictMu sync.Mutex
-	schoolSLAGenExt  uint64
-	schoolSLAGenSch  uint64
+	schoolSLAMap       sync.Map
+	schoolSLACount     atomic.Int32
+	schoolSLAEvictMu   sync.Mutex
+	schoolSLAGenExt    uint64
+	schoolSLAGenSchool uint64
 
-	schoolsListMap     sync.Map
-	schoolsListCount   atomic.Int32
-	schoolsListEvictMu sync.Mutex
-	schoolsListGenExt  uint64
-	schoolsListGenSch  uint64
+	schoolsListMap       sync.Map
+	schoolsListCount     atomic.Int32
+	schoolsListEvictMu   sync.Mutex
+	schoolsListGenExt    uint64
+	schoolsListGenSchool uint64
 
 	counselorAssignedMap     sync.Map
 	counselorAssignedCount   atomic.Int32
@@ -702,13 +780,13 @@ type storeReadCache struct {
 	counselorSchoolsMap     sync.Map
 	counselorSchoolsCount   atomic.Int32
 	counselorSchoolsEvictMu sync.Mutex
-	counselorSchoolsExt     uint64
+	counselorSchoolsGenExt  uint64
 
-	counselorSchoolRowsMap     sync.Map
-	counselorSchoolRowsCount   atomic.Int32
-	counselorSchoolRowsEvictMu sync.Mutex
-	counselorSchoolRowsExt     uint64
-	counselorSchoolRowsSch     uint64
+	counselorSchoolRowsMap       sync.Map
+	counselorSchoolRowsCount     atomic.Int32
+	counselorSchoolRowsEvictMu   sync.Mutex
+	counselorSchoolRowsGenExt    uint64
+	counselorSchoolRowsGenSchool uint64
 
 	staffCaseDetailsMap    sync.Map
 	staffCaseDetailCount   atomic.Int32
@@ -718,20 +796,29 @@ type storeReadCache struct {
 
 	adminUsersCache   boundedVersionedSliceCache[adminUsersCacheKey, AdminManagedUser]
 	adminInvitesCache boundedVersionedSliceCache[string, InviteCode]
+	auditLogsCache    boundedVersionedSliceCache[auditLogsCacheKey, AuditLog]
+
+	userPrefsEvictMu sync.Mutex
+	userPrefsCount   atomic.Int32
+	userPrefsCache   sync.Map
 
 	heatmapFlight     summarySingleflight[SchoolHeatmap]
 	moodSummaryFlight summarySingleflight[SchoolMoodSummary]
 }
 
-func newStoreReadCache(_ *Store) *storeReadCache {
+func newStoreReadCache() *storeReadCache {
 	c := &storeReadCache{
 		adminUsersCache:   boundedVersionedSliceCache[adminUsersCacheKey, AdminManagedUser]{maxItems: maxAdminListEntries},
 		adminInvitesCache: boundedVersionedSliceCache[string, InviteCode]{maxItems: maxAdminListEntries},
+		auditLogsCache:    boundedVersionedSliceCache[auditLogsCacheKey, AuditLog]{maxItems: maxAuditLogsEntries},
 	}
 
-	for i := range c.friendMsgsShards {
-		c.friendMsgsShards[i].messages = make(map[friendMessagesCacheKey]*cachedFriendMessagesEntry, 16)
-		c.friendMsgsShards[i].meta = make(map[string]cachedFriendshipMetaEntry, 16)
+	for i := range c.friendMessagesShards {
+		c.friendMessagesShards[i].messages = make(map[friendMessagesCacheKey]*cachedFriendMessagesEntry, 16)
+		c.friendMessagesShards[i].meta = make(map[string]cachedFriendshipMetaEntry, 16)
+	}
+	for i := range c.caseByIDShards {
+		c.caseByIDShards[i].entries = make(map[string]*cachedCaseByIDEntry, 16)
 	}
 	return c
 }
@@ -847,7 +934,7 @@ func estimateCaseDetailBytes(d CaseDetail) int {
 	}
 	for i := range d.Attachments {
 		att := &d.Attachments[i]
-		total += int(unsafe.Sizeof(*att)) + len(att.ID) + len(att.CaseID) + len(att.SHA256Hash) + len(att.FilePath) + len(att.MimeType) + len(att.MetadataNote) + len(att.CreatedAt)
+		total += int(unsafe.Sizeof(*att)) + len(att.ID) + len(att.CaseID) + len(att.SHA256Hash) + len(att.FilePath) + len(att.MIMEType) + len(att.MetadataNote) + len(att.CreatedAt)
 	}
 	return total
 }
@@ -901,8 +988,8 @@ func estimateWHO5Bytes(items []WHO5Assessment) int {
 
 func walIndexHeaderChangeAndSalt(hdr [6]uint64) (uint32, uint64) {
 	rawBytes := (*[48]byte)(unsafe.Pointer(&hdr[0]))
-	iChange := *(*uint32)(unsafe.Pointer(&rawBytes[8]))
-	return iChange, hdr[4]
+	changeCounter := *(*uint32)(unsafe.Pointer(&rawBytes[8]))
+	return changeCounter, hdr[4]
 }
 
 func parseWALIndexHeaderPair(buf []byte) ([6]uint64, bool, bool) {
@@ -964,26 +1051,139 @@ func readSHMHeaderPath(path string) ([6]uint64, bool, bool) {
 
 func stampsMatch(left, right *dbFileStamp) bool {
 	if left.shmHasHdr && right.shmHasHdr {
+		if left.shmInode != 0 && right.shmInode != 0 && left.shmInode != right.shmInode {
+			return false
+		}
 		return left.shmWords == right.shmWords
 	}
 	return *left == *right
 }
 
-func readSHMMappingMatchesKnown(m *shmMapping, expected [6]uint64) (bool, bool) {
+type atomicSHMStamp struct {
+	seq   atomic.Uint64
+	inode atomic.Uint64
+	w1    atomic.Uint64
+	w5    atomic.Uint64
+	w0    atomic.Uint64
+	w2    atomic.Uint64
+	w3    atomic.Uint64
+	w4    atomic.Uint64
+}
+
+func (a *atomicSHMStamp) store(inode uint64, hdr [6]uint64) {
+	a.seq.Add(1)
+	a.inode.Store(inode)
+	a.w1.Store(hdr[1])
+	a.w5.Store(hdr[5])
+	a.w0.Store(hdr[0])
+	a.w2.Store(hdr[2])
+	a.w3.Store(hdr[3])
+	a.w4.Store(hdr[4])
+	a.seq.Add(1)
+}
+
+func (a *atomicSHMStamp) loadFull() (uint64, [6]uint64, bool) {
+	for {
+		seq1 := a.seq.Load()
+		if seq1 == 0 {
+			return 0, [6]uint64{}, false
+		}
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		inode := a.inode.Load()
+		hdr := [6]uint64{
+			a.w0.Load(),
+			a.w1.Load(),
+			a.w2.Load(),
+			a.w3.Load(),
+			a.w4.Load(),
+			a.w5.Load(),
+		}
+		if a.seq.Load() == seq1 {
+			return inode, hdr, true
+		}
+	}
+}
+
+func (a *atomicSHMStamp) loadFast() (uint64, uint64, uint64, uint64, bool) {
+	seq1 := a.seq.Load()
+	if seq1 == 0 || seq1&1 != 0 {
+		return 0, 0, 0, seq1, false
+	}
+	inode := a.inode.Load()
+	w1 := a.w1.Load()
+	w5 := a.w5.Load()
+	if a.seq.Load() != seq1 {
+		return 0, 0, 0, seq1, false
+	}
+	return inode, w1, w5, seq1, true
+}
+
+func (s *Store) storeKnownStamp(stamp *dbFileStamp) {
+	if stamp == nil {
+		s.shmStampBase.Store(nil)
+		s.knownStamp.Store(nil)
+		return
+	}
+	if stamp.shmHasHdr {
+		s.shmStamp.store(stamp.shmInode, stamp.shmWords)
+		s.shmStampBase.Store(stamp)
+	} else {
+		s.shmStampBase.Store(nil)
+	}
+	s.knownStamp.Store(stamp)
+}
+
+func (s *Store) updateFastSHMStamp(inode uint64, hdr [6]uint64) {
+	known := s.knownStamp.Load()
+	if known != nil && known == s.shmStampBase.Load() {
+		s.shmStamp.store(inode, hdr)
+		return
+	}
+	postStamp := dbFileStamp{
+		shmExists: true,
+		shmInode:  inode,
+		shmHasHdr: true,
+		shmWords:  hdr,
+	}
+	s.storeKnownStamp(&postStamp)
+}
+
+func (s *Store) loadKnownStamp() (dbFileStamp, bool) {
+	known := s.knownStamp.Load()
+	if known == nil {
+		return dbFileStamp{}, false
+	}
+	if base := s.shmStampBase.Load(); base != nil && base == known {
+		if inode, hdr, ok := s.shmStamp.loadFull(); ok {
+			return dbFileStamp{
+				shmExists: true,
+				shmInode:  inode,
+				shmHasHdr: true,
+				shmWords:  hdr,
+			}, true
+		}
+	}
+	return *known, true
+}
+
+func readSHMMappingMatchesKnownWords(m *shmMapping, expectedW1, expectedW5 uint64) (bool, bool) {
 	if m == nil || len(m.data) < walIndexHeaderPairBytes {
 		return false, false
 	}
 	base := unsafe.Pointer(&m.data[0])
 	c1 := atomic.LoadUint64((*uint64)(unsafe.Add(base, 56)))
 	w1 := atomic.LoadUint64((*uint64)(unsafe.Add(base, 8)))
-	if c1 != w1 || w1 != expected[1] || (*[8]byte)(unsafe.Pointer(&w1))[4] == 0 {
+	if c1 != w1 || w1 != expectedW1 || (*[8]byte)(unsafe.Pointer(&w1))[4] == 0 {
 		runtime.KeepAlive(m)
 		return false, true
 	}
 	c5 := atomic.LoadUint64((*uint64)(unsafe.Add(base, 88)))
 	w5 := atomic.LoadUint64((*uint64)(unsafe.Add(base, 40)))
 	runtime.KeepAlive(m)
-	if c5 != w5 || w5 != expected[5] {
+	if c5 != w5 || w5 != expectedW5 {
 		return false, true
 	}
 	return true, true
@@ -1019,8 +1219,13 @@ func readSHMMappingHeader(m *shmMapping) ([6]uint64, bool, bool, bool) {
 	return [6]uint64{}, false, true, true
 }
 
-func (s *Store) readSHMMmapHeader() ([6]uint64, bool, bool, bool) {
-	return readSHMMappingHeader(s.shmMapping.Load())
+func (s *Store) readSHMMmapHeader() ([6]uint64, uint64, bool, bool, bool) {
+	m := s.shmMapping.Load()
+	hdr, valid, torn, mapped := readSHMMappingHeader(m)
+	if !mapped {
+		return [6]uint64{}, 0, false, false, false
+	}
+	return hdr, m.inode, valid, torn, true
 }
 
 func (s *Store) ensureStatFDsLocked() {
@@ -1030,7 +1235,7 @@ func (s *Store) ensureStatFDsLocked() {
 	s.refreshStatFDs(true, true, true)
 }
 
-func (s *Store) publishSHMMapping(fd int, size int64) bool {
+func (s *Store) publishSHMMapping(fd int, inode uint64, size int64) bool {
 	if size < shmMmapBytes {
 		return false
 	}
@@ -1039,10 +1244,47 @@ func (s *Store) publishSHMMapping(fd int, size int64) bool {
 		munmapReadOnlySHM(data)
 		return false
 	}
-	mapping := &shmMapping{data: data}
+	mapping := &shmMapping{data: data, inode: inode}
 	runtime.AddCleanup(mapping, munmapReadOnlySHM, data)
 	s.shmMapping.Store(mapping)
 	return true
+}
+
+func (s *Store) verifySHMInodeLive() bool {
+	if s.dbPath == "" || s.shmPath == "" || !platformSupportsSHMMmap {
+		return true
+	}
+	s.statFDMu.RLock()
+	if s.statFDsClosed {
+		s.statFDMu.RUnlock()
+		return true
+	}
+	fd := s.shmFD
+	var mappedInode uint64
+	if m := s.shmMapping.Load(); m != nil {
+		mappedInode = m.inode
+	}
+	if fd < 0 {
+		s.statFDMu.RUnlock()
+		return false
+	}
+	fdIno, _, _, fdOK := fstatStamp(fd)
+	s.statFDMu.RUnlock()
+	if !fdOK || (mappedInode != 0 && fdIno != mappedInode) {
+		return false
+	}
+	pathIno, _, _, pathOK := statPathStamp(s.shmPath)
+	return pathOK && pathIno == fdIno
+}
+
+func (s *Store) refreshWriteDataVersionLocked() {
+	if s.stmts == nil || s.stmts.dataVersion == nil || s.closed.Load() {
+		return
+	}
+	var curDataVer int64
+	if err := s.stmts.dataVersion.QueryRowContext(context.Background()).Scan(&curDataVer); err == nil {
+		s.lastWriteDataVer = curDataVer
+	}
 }
 
 func (s *Store) refreshStatFDs(checkDB, checkWAL, checkSHM bool) bool {
@@ -1060,8 +1302,10 @@ func (s *Store) refreshStatFDs(checkDB, checkWAL, checkSHM bool) bool {
 			return
 		}
 		if *fd >= 0 {
-			if _, _, _, ok := fstatStamp(*fd); ok {
-				return
+			if fdIno, _, _, ok := fstatStamp(*fd); ok {
+				if pathIno, _, _, pathOK := statPathStamp(path); pathOK && pathIno == fdIno {
+					return
+				}
 			}
 			closeReadOnlyFD(*fd)
 			*fd = -1
@@ -1080,9 +1324,12 @@ func (s *Store) refreshStatFDs(checkDB, checkWAL, checkSHM bool) bool {
 	}
 	if checkSHM && s.shmPath != "" {
 		if s.shmFD >= 0 {
-			if _, size, _, ok := fstatStamp(s.shmFD); ok {
-				if s.shmMapping.Load() == nil && size >= shmMmapBytes {
-					if s.publishSHMMapping(s.shmFD, size) {
+			fdIno, size, _, ok := fstatStamp(s.shmFD)
+			pathIno, _, _, pathOK := statPathStamp(s.shmPath)
+			if ok && pathOK && fdIno == pathIno {
+				curMap := s.shmMapping.Load()
+				if (curMap == nil || curMap.inode != fdIno) && size >= shmMmapBytes {
+					if s.publishSHMMapping(s.shmFD, fdIno, size) {
 						changed = true
 					}
 				}
@@ -1096,8 +1343,8 @@ func (s *Store) refreshStatFDs(checkDB, checkWAL, checkSHM bool) bool {
 		if s.shmFD < 0 {
 			if newFD := openReadOnlyFD(s.shmPath); newFD >= 0 {
 				s.shmFD = newFD
-				if _, size, _, ok := fstatStamp(newFD); ok && size >= shmMmapBytes {
-					s.publishSHMMapping(newFD, size)
+				if fdIno, size, _, ok := fstatStamp(newFD); ok && size >= shmMmapBytes {
+					s.publishSHMMapping(newFD, fdIno, size)
 				}
 				changed = true
 			}
@@ -1138,14 +1385,14 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 	if s.dbFD >= 0 {
 		if ino, size, modNano, ok := fstatStamp(s.dbFD); ok {
 			stamp.dbExists = true
-			stamp.dbIno = ino
+			stamp.dbInode = ino
 			stamp.dbSize = size
 			stamp.dbModNano = modNano
 		} else {
 			needDB = true
 			if ino, size, modNano, ok := statPathStamp(s.dbPath); ok {
 				stamp.dbExists = true
-				stamp.dbIno = ino
+				stamp.dbInode = ino
 				stamp.dbSize = size
 				stamp.dbModNano = modNano
 			}
@@ -1153,7 +1400,7 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 	} else if ino, size, modNano, ok := statPathStamp(s.dbPath); ok {
 		needDB = true
 		stamp.dbExists = true
-		stamp.dbIno = ino
+		stamp.dbInode = ino
 		stamp.dbSize = size
 		stamp.dbModNano = modNano
 	}
@@ -1161,14 +1408,14 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 	if s.walFD >= 0 {
 		if ino, size, modNano, ok := fstatStamp(s.walFD); ok {
 			stamp.walExists = true
-			stamp.walIno = ino
+			stamp.walInode = ino
 			stamp.walSize = size
 			stamp.walModNano = modNano
 		} else {
 			needWAL = true
 			if ino, size, modNano, ok := statPathStamp(s.walPath); ok {
 				stamp.walExists = true
-				stamp.walIno = ino
+				stamp.walInode = ino
 				stamp.walSize = size
 				stamp.walModNano = modNano
 			}
@@ -1176,7 +1423,7 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 	} else if ino, size, modNano, ok := statPathStamp(s.walPath); ok {
 		needWAL = true
 		stamp.walExists = true
-		stamp.walIno = ino
+		stamp.walInode = ino
 		stamp.walSize = size
 		stamp.walModNano = modNano
 	}
@@ -1185,8 +1432,8 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 		if s.shmFD >= 0 {
 			if ino, size, _, ok := fstatStamp(s.shmFD); ok {
 				stamp.shmExists = true
-				stamp.shmIno = ino
-				if hdr, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
+				stamp.shmInode = ino
+				if hdr, mappedIno, valid, torn, mapped := s.readSHMMmapHeader(); mapped && (mappedIno == 0 || mappedIno == ino) {
 					stamp.shmWords = hdr
 					stamp.shmHasHdr = valid
 					stamp.shmTorn = torn
@@ -1200,7 +1447,7 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 				needSHM = true
 				if ino, size, _, ok := statPathStamp(s.shmPath); ok {
 					stamp.shmExists = true
-					stamp.shmIno = ino
+					stamp.shmInode = ino
 					if size >= walIndexHeaderPairBytes {
 						stamp.shmWords, stamp.shmHasHdr, stamp.shmTorn = readSHMHeaderPath(s.shmPath)
 					}
@@ -1209,7 +1456,7 @@ func (s *Store) statDiskOnce() (dbFileStamp, bool, bool, bool) {
 		} else if ino, size, _, ok := statPathStamp(s.shmPath); ok {
 			needSHM = true
 			stamp.shmExists = true
-			stamp.shmIno = ino
+			stamp.shmInode = ino
 			if size >= walIndexHeaderPairBytes {
 				stamp.shmWords, stamp.shmHasHdr, stamp.shmTorn = readSHMHeaderPath(s.shmPath)
 			}
@@ -1230,30 +1477,115 @@ func (s *Store) statDisk() dbFileStamp {
 	return stamp
 }
 
+func (s *Store) ensureSHMInodeFresh() bool {
+	if s.dbPath == "" || !platformSupportsSHMMmap {
+		return true
+	}
+	curTick := shmCoarseClockTick.Load()
+	if curTick == s.lastSHMInodeTick.Load() {
+		return true
+	}
+	s.shmInodeVerifyMu.Lock()
+	if curTick == s.lastSHMInodeTick.Load() {
+		s.shmInodeVerifyMu.Unlock()
+		return true
+	}
+	if !s.verifySHMInodeLive() {
+		s.refreshStatFDs(true, true, true)
+		if s.shmMapping.Load() == nil {
+			known := s.knownStamp.Load()
+			if known != nil && !known.shmExists {
+				s.lastSHMInodeTick.Store(curTick)
+				s.shmInodeVerifyMu.Unlock()
+				return true
+			}
+		}
+		s.shmInodeVerifyMu.Unlock()
+		return false
+	}
+	s.lastSHMInodeTick.Store(curTick)
+	s.shmInodeVerifyMu.Unlock()
+	return true
+}
+
 func (s *Store) stampMatchesKnown() bool {
+	return s.stampMatchesKnownForDomain(cacheDomainAll)
+}
+
+func (s *Store) stampMatchesKnownForDomain(domain cacheDomain) bool {
 	if s.dbPath == "" {
 		return true
 	}
-	known := s.knownStamp.Load()
-	if known != nil && known.shmHasHdr {
-		if matched, mapped := readSHMMappingMatchesKnown(s.shmMapping.Load(), known.shmWords); mapped {
-			return matched
+	if platformSupportsSHMMmap && s.shmMapping.Load() != nil {
+		if !s.verifySHMInodeLive() {
+			s.refreshStatFDs(true, true, true)
+			return false
 		}
 	}
-	if hdr, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
+	for spin := 0; ; spin++ {
+		known := s.knownStamp.Load()
+		if known != nil {
+			base := s.shmStampBase.Load()
+			useFast := base != nil && base == known
+			var expectedInode, expectedW1, expectedW5, stampSeq uint64
+			hasExpected := false
+			if useFast {
+				expectedInode, expectedW1, expectedW5, stampSeq, hasExpected = s.shmStamp.loadFast()
+				if !hasExpected && spin < 256 && (stampSeq&1) != 0 {
+					runtime.Gosched()
+					continue
+				}
+			} else if known.shmHasHdr {
+				expectedInode = known.shmInode
+				expectedW1 = known.shmWords[1]
+				expectedW5 = known.shmWords[5]
+				hasExpected = true
+			}
+			if hasExpected {
+				m := s.shmMapping.Load()
+				if m != nil && (expectedInode == 0 || m.inode == 0 || expectedInode == m.inode) {
+					if matched, mapped := readSHMMappingMatchesKnownWords(m, expectedW1, expectedW5); mapped {
+						if matched {
+							return true
+						}
+						if s.knownStamp.Load() != known || (useFast && s.shmStamp.seq.Load() != stampSeq) {
+							continue
+						}
+						if (s.commitPublishSeq.Load()&1) != 0 && (s.localWritingMask.Load()&uint32(domain)) == 0 && spin < 256 {
+							runtime.Gosched()
+							continue
+						}
+						return false
+					}
+				}
+			}
+		}
+		break
+	}
+	if hdr, inode, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
 		if torn {
 			return false
 		}
 		if valid {
-			return known != nil && known.shmHasHdr && known.shmWords == hdr
+			known, hasKnown := s.loadKnownStamp()
+			return hasKnown && known.shmHasHdr &&
+				(known.shmInode == 0 || inode == 0 || known.shmInode == inode) &&
+				known.shmWords == hdr
+		}
+	}
+	if !platformSupportsSHMMmap {
+		known := s.knownStamp.Load()
+		lastNano := s.lastFallbackStatNano.Load()
+		if known != nil && lastNano != 0 && time.Now().UnixNano()-lastNano < int64(nonMmapStatInterval) {
+			return true
 		}
 	}
 	cur := s.statDisk()
 	if cur.shmTorn {
 		return false
 	}
-	known = s.knownStamp.Load()
-	return known != nil && stampsMatch(known, &cur)
+	known, hasKnown := s.loadKnownStamp()
+	return hasKnown && stampsMatch(&known, &cur)
 }
 
 func (s *Store) syncExternalStamp(domain cacheDomain) (uint64, bool) {
@@ -1263,32 +1595,73 @@ func (s *Store) syncExternalStamp(domain cacheDomain) (uint64, bool) {
 	if s.dbPath == "" {
 		return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
 	}
+	if !platformSupportsSHMMmap {
+		known := s.knownStamp.Load()
+		lastNano := s.lastFallbackStatNano.Load()
+		if known != nil && lastNano != 0 && time.Now().UnixNano()-lastNano < int64(nonMmapStatInterval) {
+			return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
+		}
+	} else {
+		if !s.ensureSHMInodeFresh() {
+			return s.syncExternalStampSlow(domain, true)
+		}
+		if s.shmMapping.Load() == nil {
+			known := s.knownStamp.Load()
+			lastNano := s.lastFallbackStatNano.Load()
+			if known != nil && !known.shmExists && lastNano != 0 && time.Now().UnixNano()-lastNano < int64(nonMmapStatInterval) {
+				return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
+			}
+		}
+	}
 	for spin := 0; ; spin++ {
 		known := s.knownStamp.Load()
-		if known != nil && known.shmHasHdr {
-			if matched, mapped := readSHMMappingMatchesKnown(s.shmMapping.Load(), known.shmWords); mapped {
-				if matched {
-					return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
-				}
-				if s.knownStamp.Load() != known {
-					continue
-				}
-				if (s.commitPublishSeq.Load()&1) != 0 && (s.localWritingMask.Load()&uint32(domain)) == 0 && spin < 64 {
+		if known != nil {
+			base := s.shmStampBase.Load()
+			useFast := base != nil && base == known
+			var expectedInode, expectedW1, expectedW5, stampSeq uint64
+			hasExpected := false
+			if useFast {
+				expectedInode, expectedW1, expectedW5, stampSeq, hasExpected = s.shmStamp.loadFast()
+				if !hasExpected && spin < 256 && (stampSeq&1) != 0 {
 					runtime.Gosched()
 					continue
 				}
-				return s.syncExternalStampSlow(domain, true)
+			} else if known.shmHasHdr {
+				expectedInode = known.shmInode
+				expectedW1 = known.shmWords[1]
+				expectedW5 = known.shmWords[5]
+				hasExpected = true
+			}
+			if hasExpected {
+				m := s.shmMapping.Load()
+				if m != nil && (expectedInode == 0 || m.inode == 0 || expectedInode == m.inode) {
+					if matched, mapped := readSHMMappingMatchesKnownWords(m, expectedW1, expectedW5); mapped {
+						if matched {
+							return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
+						}
+						if s.knownStamp.Load() != known || (useFast && s.shmStamp.seq.Load() != stampSeq) {
+							continue
+						}
+						if (s.commitPublishSeq.Load()&1) != 0 && (s.localWritingMask.Load()&uint32(domain)) == 0 && spin < 256 {
+							runtime.Gosched()
+							continue
+						}
+						return s.syncExternalStampSlow(domain, true)
+					}
+				}
 			}
 		}
 		break
 	}
-	if hdr, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
+	if hdr, inode, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
 		if torn {
 			return 0, false
 		}
 		if valid {
-			known := s.knownStamp.Load()
-			if known != nil && known.shmHasHdr && known.shmWords == hdr {
+			known, hasKnown := s.loadKnownStamp()
+			if hasKnown && known.shmHasHdr &&
+				(known.shmInode == 0 || inode == 0 || known.shmInode == inode) &&
+				known.shmWords == hdr {
 				return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
 			}
 			return s.syncExternalStampSlow(domain, true)
@@ -1303,8 +1676,11 @@ func (s *Store) syncExternalStampSlow(domain cacheDomain, alreadyMismatched bool
 		if curStamp.shmTorn {
 			return 0, false
 		}
-		known := s.knownStamp.Load()
-		if known != nil && stampsMatch(known, &curStamp) {
+		known, hasKnown := s.loadKnownStamp()
+		if hasKnown && stampsMatch(&known, &curStamp) {
+			if !platformSupportsSHMMmap || s.shmMapping.Load() == nil {
+				s.lastFallbackStatNano.Store(time.Now().UnixNano())
+			}
 			return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
 		}
 	}
@@ -1315,20 +1691,31 @@ func (s *Store) syncExternalStampSlow(domain cacheDomain, alreadyMismatched bool
 		return 0, false
 	}
 	defer s.handoffOrReleaseWriteLeaderFrom(true)
-	if hdr, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
+	if s.closed.Load() {
+		return 0, false
+	}
+	if platformSupportsSHMMmap && !s.verifySHMInodeLive() {
+		s.refreshStatFDs(true, true, true)
+	}
+	if hdr, inode, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
 		if torn {
 			return 0, false
 		}
 		if valid {
 			recheck := dbFileStamp{
 				shmExists: true,
+				shmInode:  inode,
 				shmHasHdr: true,
 				shmWords:  hdr,
 			}
-			known := s.knownStamp.Load()
-			if known == nil || !stampsMatch(known, &recheck) {
+			known, hasKnown := s.loadKnownStamp()
+			if !hasKnown || !stampsMatch(&known, &recheck) {
 				s.externalGen.Add(1)
-				s.knownStamp.Store(&recheck)
+				s.storeKnownStamp(&recheck)
+				s.refreshWriteDataVersionLocked()
+			}
+			if platformSupportsSHMMmap {
+				s.lastSHMInodeTick.Store(shmCoarseClockTick.Load())
 			}
 			return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
 		}
@@ -1338,16 +1725,23 @@ func (s *Store) syncExternalStampSlow(domain cacheDomain, alreadyMismatched bool
 	if recheck.shmTorn {
 		return 0, false
 	}
-	known := s.knownStamp.Load()
-	if known == nil || !stampsMatch(known, &recheck) {
+	known, hasKnown := s.loadKnownStamp()
+	if !hasKnown || !stampsMatch(&known, &recheck) {
 		s.externalGen.Add(1)
-		s.knownStamp.Store(&recheck)
+		s.storeKnownStamp(&recheck)
+		s.refreshWriteDataVersionLocked()
+	}
+	if !platformSupportsSHMMmap || s.shmMapping.Load() == nil {
+		s.lastFallbackStatNano.Store(time.Now().UnixNano())
+	}
+	if platformSupportsSHMMmap {
+		s.lastSHMInodeTick.Store(shmCoarseClockTick.Load())
 	}
 	return s.externalGen.Load(), (s.localWritingMask.Load() & uint32(domain)) == 0
 }
 
 func (s *Store) AuthCacheGen() (uint64, uint64) {
-	extGen, ok := s.syncExternalStamp(domAuth)
+	extGen, ok := s.syncExternalStamp(cacheDomainAuth)
 	if !ok {
 		return 0, 0
 	}
@@ -1358,7 +1752,7 @@ func (s *Store) AuthTokensFresh(snapExt, snapAuthSeq uint64) bool {
 	if snapExt == 0 || snapAuthSeq == 0 {
 		return false
 	}
-	extGen, ok := s.syncExternalStamp(domAuth)
+	extGen, ok := s.syncExternalStamp(cacheDomainAuth)
 	if !ok {
 		return false
 	}
@@ -1366,7 +1760,7 @@ func (s *Store) AuthTokensFresh(snapExt, snapAuthSeq uint64) bool {
 }
 
 func (s *Store) CounselorCasesCacheToken(counselorID string) (extGen, authGen, assignGen, caseGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domAuth | domCounselorAssign | domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainAuth | cacheDomainCounselorAssign | cacheDomainCase)
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
@@ -1374,7 +1768,7 @@ func (s *Store) CounselorCasesCacheToken(counselorID string) (extGen, authGen, a
 }
 
 func (s *Store) CounselorCasesCacheTokenFor(counselorID, schoolFilter string) (extGen, authGen, assignVer, scopeCaseVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domAuth | domCounselorAssign | domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainAuth | cacheDomainCounselorAssign | cacheDomainCase)
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
@@ -1390,7 +1784,7 @@ func (s *Store) CounselorCasesCacheTokenFor(counselorID, schoolFilter string) (e
 }
 
 func (s *Store) StudentCasesCacheToken() (extGen, caseGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainCase)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1398,7 +1792,7 @@ func (s *Store) StudentCasesCacheToken() (extGen, caseGen uint64, ok bool) {
 }
 
 func (s *Store) StudentCasesCacheTokenFor(studentID string) (extGen, studentVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainCase)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1406,7 +1800,7 @@ func (s *Store) StudentCasesCacheTokenFor(studentID string) (extGen, studentVer 
 }
 
 func (s *Store) CaseDetailCacheTokenFor(caseID string) (extGen, detailVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainCase)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1414,7 +1808,7 @@ func (s *Store) CaseDetailCacheTokenFor(caseID string) (extGen, detailVer uint64
 }
 
 func (s *Store) CounselorCaseDetailCacheTokenFor(caseID string) (extGen, detailVer, authGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domCase | domAuth)
+	extGen, ok = s.syncExternalStamp(cacheDomainCase | cacheDomainAuth)
 	if !ok {
 		return 0, 0, 0, false
 	}
@@ -1422,7 +1816,7 @@ func (s *Store) CounselorCaseDetailCacheTokenFor(caseID string) (extGen, detailV
 }
 
 func (s *Store) SchoolCasesCacheToken() (extGen, caseGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainCase)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1430,7 +1824,7 @@ func (s *Store) SchoolCasesCacheToken() (extGen, caseGen uint64, ok bool) {
 }
 
 func (s *Store) SchoolCasesCacheTokenFor(schoolID string) (extGen, schoolCaseVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domCase)
+	extGen, ok = s.syncExternalStamp(cacheDomainCase)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1442,23 +1836,15 @@ func (s *Store) SchoolCasesCacheTokenFor(schoolID string) (extGen, schoolCaseVer
 }
 
 func (s *Store) HeatmapCacheToken() (extGen, heatmapGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domHeatmap)
+	extGen, ok = s.syncExternalStamp(cacheDomainHeatmap)
 	if !ok {
 		return 0, 0, false
 	}
 	return extGen, s.heatmapGen.Load(), true
 }
 
-func (s *Store) HeatmapCacheTokenFor(schoolID string) (extGen, schoolHeatmapVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domHeatmap)
-	if !ok {
-		return 0, 0, false
-	}
-	return extGen, s.schoolHeatmapScopedVer(strings.TrimSpace(schoolID)), true
-}
-
 func (s *Store) HeatmapAndSchoolsCacheToken(schoolID string) (extGen, schoolHeatmapVer, schoolGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domHeatmap | domSchool)
+	extGen, ok = s.syncExternalStamp(cacheDomainHeatmap | cacheDomainSchool)
 	if !ok {
 		return 0, 0, 0, false
 	}
@@ -1466,26 +1852,18 @@ func (s *Store) HeatmapAndSchoolsCacheToken(schoolID string) (extGen, schoolHeat
 }
 
 func (s *Store) MoodSummaryCacheToken() (extGen, moodGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domMood)
+	extGen, ok = s.syncExternalStamp(cacheDomainMood)
 	if !ok {
 		return 0, 0, false
 	}
 	return extGen, s.moodGen.Load(), true
 }
 
-func (s *Store) MoodSummaryCacheTokenFor(schoolID string) (extGen, schoolMoodVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domMood)
-	if !ok {
-		return 0, 0, false
-	}
-	return extGen, s.schoolMoodScopedVer(strings.TrimSpace(schoolID)), true
-}
-
 func (s *Store) MoodSummaryAndSchoolsCacheToken(schoolID, counselorID string) (extGen, schoolMoodVer, schoolGen, assignVer uint64, ok bool) {
 	cleanCounselor := strings.TrimSpace(counselorID)
-	mask := domMood | domSchool
+	mask := cacheDomainMood | cacheDomainSchool
 	if cleanCounselor != "" {
-		mask |= domCounselorAssign
+		mask |= cacheDomainCounselorAssign
 	}
 	extGen, ok = s.syncExternalStamp(mask)
 	if !ok {
@@ -1498,7 +1876,7 @@ func (s *Store) MoodSummaryAndSchoolsCacheToken(schoolID, counselorID string) (e
 }
 
 func (s *Store) FriendsListCacheToken(actorID string) (extGen, authGen, friendGen, userVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domAuth | domFriend)
+	extGen, ok = s.syncExternalStamp(cacheDomainAuth | cacheDomainFriend)
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
@@ -1507,7 +1885,7 @@ func (s *Store) FriendsListCacheToken(actorID string) (extGen, authGen, friendGe
 }
 
 func (s *Store) FriendMessagesCacheToken(friendshipID string) (extGen, authGen, friendGen, msgVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domAuth | domFriend)
+	extGen, ok = s.syncExternalStamp(cacheDomainAuth | cacheDomainFriend)
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
@@ -1516,7 +1894,7 @@ func (s *Store) FriendMessagesCacheToken(friendshipID string) (extGen, authGen, 
 }
 
 func (s *Store) SchoolsCacheToken() (extGen, schoolGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domSchool)
+	extGen, ok = s.syncExternalStamp(cacheDomainSchool)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1524,7 +1902,7 @@ func (s *Store) SchoolsCacheToken() (extGen, schoolGen uint64, ok bool) {
 }
 
 func (s *Store) CounselorSchoolsCacheToken() (extGen, schoolGen, assignGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domSchool | domCounselorAssign)
+	extGen, ok = s.syncExternalStamp(cacheDomainSchool | cacheDomainCounselorAssign)
 	if !ok {
 		return 0, 0, 0, false
 	}
@@ -1532,7 +1910,7 @@ func (s *Store) CounselorSchoolsCacheToken() (extGen, schoolGen, assignGen uint6
 }
 
 func (s *Store) CounselorSchoolsCacheTokenFor(counselorID string) (extGen, schoolGen, assignVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domSchool | domCounselorAssign)
+	extGen, ok = s.syncExternalStamp(cacheDomainSchool | cacheDomainCounselorAssign)
 	if !ok {
 		return 0, 0, 0, false
 	}
@@ -1540,7 +1918,7 @@ func (s *Store) CounselorSchoolsCacheTokenFor(counselorID string) (extGen, schoo
 }
 
 func (s *Store) AdminInvitesCacheToken() (extGen, invitesGen, schoolGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domInvites | domSchool)
+	extGen, ok = s.syncExternalStamp(cacheDomainInvites | cacheDomainSchool)
 	if !ok {
 		return 0, 0, 0, false
 	}
@@ -1548,7 +1926,7 @@ func (s *Store) AdminInvitesCacheToken() (extGen, invitesGen, schoolGen uint64, 
 }
 
 func (s *Store) AdminUsersCacheToken() (extGen, adminUsersGen, assignGen, schoolGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domAdminUsers | domCounselorAssign | domSchool)
+	extGen, ok = s.syncExternalStamp(cacheDomainAdminUsers | cacheDomainCounselorAssign | cacheDomainSchool)
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
@@ -1556,7 +1934,7 @@ func (s *Store) AdminUsersCacheToken() (extGen, adminUsersGen, assignGen, school
 }
 
 func (s *Store) UserCheckinsCacheToken() (extGen, moodGen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domMood)
+	extGen, ok = s.syncExternalStamp(cacheDomainMood)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1564,7 +1942,7 @@ func (s *Store) UserCheckinsCacheToken() (extGen, moodGen uint64, ok bool) {
 }
 
 func (s *Store) UserCheckinsCacheTokenFor(userID string) (extGen, userMoodVer uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domMood)
+	extGen, ok = s.syncExternalStamp(cacheDomainMood)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1572,7 +1950,7 @@ func (s *Store) UserCheckinsCacheTokenFor(userID string) (extGen, userMoodVer ui
 }
 
 func (s *Store) UserWHO5CacheToken() (extGen, who5Gen uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domWHO5)
+	extGen, ok = s.syncExternalStamp(cacheDomainWHO5)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1580,7 +1958,7 @@ func (s *Store) UserWHO5CacheToken() (extGen, who5Gen uint64, ok bool) {
 }
 
 func (s *Store) UserWHO5CacheTokenFor(userID string) (extGen, userWHO5Ver uint64, ok bool) {
-	extGen, ok = s.syncExternalStamp(domWHO5)
+	extGen, ok = s.syncExternalStamp(cacheDomainWHO5)
 	if !ok {
 		return 0, 0, false
 	}
@@ -1621,67 +1999,67 @@ func (s *Store) counselorAssignScopedVer(counselorID string) uint64 {
 
 func (s *Store) canCommitCacheWrite(domain cacheDomain, snapExt, snapDom uint64, domCounter *atomic.Uint64) bool {
 	return s.readCache != nil &&
+		s.stampMatchesKnownForDomain(domain) &&
 		(s.localWritingMask.Load()&uint32(domain)) == 0 &&
 		s.externalGen.Load() == snapExt &&
-		domCounter.Load() == snapDom &&
-		s.stampMatchesKnown()
+		domCounter.Load() == snapDom
 }
 
 func (s *Store) canCommitScopedWrite(domain cacheDomain, snapExt, snapEpoch uint64, epochCounter *atomic.Uint64, key string, vers *scopedVersionMap, snapScoped uint64) bool {
 	return s.readCache != nil &&
+		s.stampMatchesKnownForDomain(domain) &&
 		(s.localWritingMask.Load()&uint32(domain)) == 0 &&
 		s.externalGen.Load() == snapExt &&
 		epochCounter.Load() == snapEpoch &&
-		vers.get(key) == snapScoped &&
-		s.stampMatchesKnown()
+		vers.get(key) == snapScoped
 }
 
 func (s *Store) canCommitSchoolAssignedWrite(snapExt, snapSchool, snapAssignEpoch uint64, counselorID string, snapAssignScoped uint64) bool {
 	return s.readCache != nil &&
-		(s.localWritingMask.Load()&uint32(domSchool|domCounselorAssign)) == 0 &&
+		s.stampMatchesKnownForDomain(cacheDomainSchool|cacheDomainCounselorAssign) &&
+		(s.localWritingMask.Load()&uint32(cacheDomainSchool|cacheDomainCounselorAssign)) == 0 &&
 		s.externalGen.Load() == snapExt &&
 		s.schoolGen.Load() == snapSchool &&
 		s.globalAssignEpoch.Load() == snapAssignEpoch &&
-		s.readCache.counselorAssign.get(counselorID) == snapAssignScoped &&
-		s.stampMatchesKnown()
+		s.readCache.counselorAssign.get(counselorID) == snapAssignScoped
 }
 
 func (s *Store) canCommitAuthCacheWrite(snapExt, snapAuth, snapAuthMut uint64) bool {
 	return s.readCache != nil &&
-		(s.localWritingMask.Load()&uint32(domAuth)) == 0 &&
+		s.stampMatchesKnownForDomain(cacheDomainAuth) &&
+		(s.localWritingMask.Load()&uint32(cacheDomainAuth)) == 0 &&
 		s.externalGen.Load() == snapExt &&
 		s.authGen.Load() == snapAuth &&
-		s.authMutationSeq.Load() == snapAuthMut &&
-		s.stampMatchesKnown()
+		s.authMutationSeq.Load() == snapAuthMut
 }
 
-func (s *Store) canCommitCacheWrite2(domain cacheDomain, snapExt, snapDom1 uint64, domCounter1 *atomic.Uint64, snapDom2 uint64, domCounter2 *atomic.Uint64) bool {
+func (s *Store) canCommitCacheWritePair(domain cacheDomain, snapExt, snapDom1 uint64, domCounter1 *atomic.Uint64, snapDom2 uint64, domCounter2 *atomic.Uint64) bool {
 	return s.readCache != nil &&
+		s.stampMatchesKnownForDomain(domain) &&
+		(s.localWritingMask.Load()&uint32(domain)) == 0 &&
+		s.externalGen.Load() == snapExt &&
+		domCounter1.Load() == snapDom1 &&
+		domCounter2.Load() == snapDom2
+}
+
+func (s *Store) canCommitCacheWriteTriple(domain cacheDomain, snapExt, snapDom1 uint64, domCounter1 *atomic.Uint64, snapDom2 uint64, domCounter2 *atomic.Uint64, snapDom3 uint64, domCounter3 *atomic.Uint64) bool {
+	return s.readCache != nil &&
+		s.stampMatchesKnownForDomain(domain) &&
 		(s.localWritingMask.Load()&uint32(domain)) == 0 &&
 		s.externalGen.Load() == snapExt &&
 		domCounter1.Load() == snapDom1 &&
 		domCounter2.Load() == snapDom2 &&
-		s.stampMatchesKnown()
+		domCounter3.Load() == snapDom3
 }
 
-func (s *Store) canCommitCacheWrite3(domain cacheDomain, snapExt, snapDom1 uint64, domCounter1 *atomic.Uint64, snapDom2 uint64, domCounter2 *atomic.Uint64, snapDom3 uint64, domCounter3 *atomic.Uint64) bool {
-	return s.readCache != nil &&
-		(s.localWritingMask.Load()&uint32(domain)) == 0 &&
-		s.externalGen.Load() == snapExt &&
-		domCounter1.Load() == snapDom1 &&
-		domCounter2.Load() == snapDom2 &&
-		domCounter3.Load() == snapDom3 &&
-		s.stampMatchesKnown()
-}
-
-func (s *Store) canCommitCounselorCasesCache(snapExt, snapAuth, snapAssignVer, snapCaseEpoch uint64, counselorID string, schoolVers []schoolVerSnap) bool {
+func (s *Store) canCommitCounselorCasesCache(snapExt, snapAuth, snapAssignVer, snapCaseEpoch uint64, counselorID string, schoolVers []schoolVersionSnapshot) bool {
 	if s.readCache == nil ||
-		(s.localWritingMask.Load()&uint32(domAuth|domCounselorAssign|domCase)) != 0 ||
+		!s.stampMatchesKnownForDomain(cacheDomainAuth|cacheDomainCounselorAssign|cacheDomainCase) ||
+		(s.localWritingMask.Load()&uint32(cacheDomainAuth|cacheDomainCounselorAssign|cacheDomainCase)) != 0 ||
 		s.externalGen.Load() != snapExt ||
 		s.authGen.Load() != snapAuth ||
 		s.counselorAssignScopedVer(counselorID) != snapAssignVer ||
-		s.globalCaseEpoch.Load() != snapCaseEpoch ||
-		!s.stampMatchesKnown() {
+		s.globalCaseEpoch.Load() != snapCaseEpoch {
 		return false
 	}
 	for _, sv := range schoolVers {
@@ -1694,78 +2072,81 @@ func (s *Store) canCommitCounselorCasesCache(snapExt, snapAuth, snapAssignVer, s
 
 func (s *Store) canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend uint64) bool {
 	return s.readCache != nil &&
-		(s.localWritingMask.Load()&uint32(domAuth|domFriend)) == 0 &&
+		s.stampMatchesKnownForDomain(cacheDomainAuth|cacheDomainFriend) &&
+		(s.localWritingMask.Load()&uint32(cacheDomainAuth|cacheDomainFriend)) == 0 &&
 		s.externalGen.Load() == snapExt &&
 		s.authGen.Load() == snapAuth &&
-		s.friendGen.Load() == snapFriend &&
-		s.stampMatchesKnown()
+		s.friendGen.Load() == snapFriend
 }
 
 func (s *Store) canCommitFriendshipMetaCache(snapExt, snapAuth, snapFriend, snapMetaGen uint64) bool {
 	return s.readCache != nil &&
-		(s.localWritingMask.Load()&uint32(domAuth|domFriend)) == 0 &&
+		s.stampMatchesKnownForDomain(cacheDomainAuth|cacheDomainFriend) &&
+		(s.localWritingMask.Load()&uint32(cacheDomainAuth|cacheDomainFriend)) == 0 &&
 		s.externalGen.Load() == snapExt &&
 		s.authGen.Load() == snapAuth &&
 		s.friendGen.Load() == snapFriend &&
-		s.friendshipMetaGen.Load() == snapMetaGen &&
-		s.stampMatchesKnown()
+		s.friendshipMetaGen.Load() == snapMetaGen
 }
 
 func (s *Store) bumpDomains(domains cacheDomain) {
-	if domains&domAuth != 0 {
+	if domains&cacheDomainAuth != 0 {
 		s.authGen.Add(1)
 		s.authMutationSeq.Add(1)
 	}
-	if domains&(domAuth|domPasscode) != 0 {
+	if domains&(cacheDomainAuth|cacheDomainPasscode) != 0 {
 		s.passcodeGen.Add(1)
 	}
-	if domains&domCase != 0 {
+	if domains&cacheDomainCase != 0 {
 		s.caseGen.Add(1)
 	}
-	if domains&domHeatmap != 0 {
+	if domains&cacheDomainHeatmap != 0 {
 		s.heatmapGen.Add(1)
 	}
-	if domains&domMood != 0 {
+	if domains&cacheDomainMood != 0 {
 		s.moodGen.Add(1)
 	}
-	if domains&domWHO5 != 0 {
+	if domains&cacheDomainWHO5 != 0 {
 		s.who5Gen.Add(1)
 	}
-	if domains&domFriend != 0 {
+	if domains&cacheDomainFriend != 0 {
 		s.friendGen.Add(1)
 		s.friendshipMetaGen.Add(1)
 	}
-	if domains&domSchool != 0 {
+	if domains&cacheDomainSchool != 0 {
 		s.schoolGen.Add(1)
 	}
-	if domains&domCounselorAssign != 0 {
+	if domains&cacheDomainCounselorAssign != 0 {
 		s.counselorAssignGen.Add(1)
 	}
-	if domains&domInvites != 0 {
+	if domains&cacheDomainInvites != 0 {
 		s.invitesGen.Add(1)
 	}
-	if domains&domAdminUsers != 0 {
+	if domains&cacheDomainAdminUsers != 0 {
 		s.adminUsersGen.Add(1)
+	}
+	if domains&cacheDomainAudit != 0 {
+		s.auditGen.Add(1)
 	}
 }
 
 func (s *Store) bumpAllGlobalEpochs(domains cacheDomain) {
-	if domains&domCase != 0 {
+	if domains&cacheDomainCase != 0 {
 		s.globalCaseEpoch.Add(1)
 	}
-	if domains&domHeatmap != 0 {
+	if domains&cacheDomainHeatmap != 0 {
 		s.globalHeatmapEpoch.Add(1)
 	}
-	if domains&domMood != 0 {
+	if domains&cacheDomainMood != 0 {
 		s.globalMoodEpoch.Add(1)
 	}
-	if domains&domWHO5 != 0 {
+	if domains&cacheDomainWHO5 != 0 {
 		s.globalWHO5Epoch.Add(1)
 	}
-	if domains&domSchool != 0 {
+	if domains&cacheDomainSchool != 0 {
 		s.globalSchoolEpoch.Add(1)
 	}
-	if domains&domCounselorAssign != 0 {
+	if domains&cacheDomainCounselorAssign != 0 {
 		s.globalAssignEpoch.Add(1)
 	}
 }
@@ -1781,7 +2162,7 @@ func (c *storeReadCache) getAuth(tokenDigest [sha256.Size]byte, extGen, authGen 
 	if entry.extGen != extGen || entry.authGen != authGen {
 		return cachedAuthEntry{}, false
 	}
-	if entry.userVerPtr != nil && entry.userVerPtr.Load() != entry.userVer {
+	if entry.userVersionCounter != nil && entry.userVersionCounter.Load() != entry.userVer {
 		return cachedAuthEntry{}, false
 	}
 	markClockReferenced(&slot.referenced)
@@ -1792,12 +2173,12 @@ func (c *storeReadCache) putAuth(tokenDigest [sha256.Size]byte, entry cachedAuth
 	if entry.expiresAtNano == 0 && !entry.expiresAt.IsZero() {
 		entry.expiresAtNano = entry.expiresAt.UnixNano()
 	}
-	verPtr := c.userAuthVer.getOrCreatePtr(entry.user.ID)
-	entry.userVerPtr = verPtr
-	entry.userVer = verPtr.Load()
+	versionCounter := c.userAuthVer.counterFor(entry.user.ID)
+	entry.userVersionCounter = versionCounter
+	entry.userVer = versionCounter.Load()
 	shard := &c.authShards[tokenDigest[0]&(authCacheShardCount-1)]
 	shard.evictMu.Lock()
-	if verPtr.Load() != entry.userVer || (canCommit != nil && !canCommit()) {
+	if versionCounter.Load() != entry.userVer || (canCommit != nil && !canCommit()) {
 		shard.evictMu.Unlock()
 		return
 	}
@@ -1810,7 +2191,7 @@ func (c *storeReadCache) putAuth(tokenDigest [sha256.Size]byte, entry cachedAuth
 		if _, exists := shard.entries.Load(tokenDigest); !exists {
 			shard.entries.Range(func(k, v any) bool {
 				existing := &v.(*clockCacheEntry[cachedAuthEntry]).entry
-				staleUser := existing.userVerPtr != nil && existing.userVerPtr.Load() != existing.userVer
+				staleUser := existing.userVersionCounter != nil && existing.userVersionCounter.Load() != existing.userVer
 				if staleUser || existing.extGen != entry.extGen || existing.authGen != entry.authGen || !now.Before(existing.expiresAt) {
 					if _, loaded := shard.entries.LoadAndDelete(k); loaded {
 						shard.count.Add(-1)
@@ -1900,14 +2281,25 @@ func (c *storeReadCache) putFriendCode(code string, entry cachedFriendCodeEntry,
 		shard.genAuth = entry.authGen
 	} else if shard.count.Load() >= maxFriendCodePerShard {
 		if _, exists := shard.entries.Load(code); !exists {
-			toEvict := max(1, maxFriendCodePerShard/4)
-			shard.entries.Range(func(k, _ any) bool {
-				if _, loaded := shard.entries.LoadAndDelete(k); loaded {
-					shard.count.Add(-1)
-					toEvict--
+			shard.entries.Range(func(k, v any) bool {
+				existing := v.(*cachedFriendCodeEntry)
+				if existing.extGen != entry.extGen || existing.authGen != entry.authGen {
+					if _, loaded := shard.entries.LoadAndDelete(k); loaded {
+						shard.count.Add(-1)
+					}
 				}
-				return toEvict > 0
+				return true
 			})
+			if shard.count.Load() >= maxFriendCodePerShard {
+				toEvict := max(1, maxFriendCodePerShard/4)
+				shard.entries.Range(func(k, _ any) bool {
+					if _, loaded := shard.entries.LoadAndDelete(k); loaded {
+						shard.count.Add(-1)
+						toEvict--
+					}
+					return toEvict > 0
+				})
+			}
 		}
 	}
 	stored := entry
@@ -2091,9 +2483,9 @@ func (c *storeReadCache) putMoodSummary(key schoolDaysCacheKey, entry cachedMood
 	}
 	if c.moodGenExt != entry.extGen {
 		c.moodSummariesMap.Clear()
-		c.moodSummariesCnt.Store(0)
+		c.moodSummariesCount.Store(0)
 		c.moodGenExt = entry.extGen
-	} else if c.moodSummariesCnt.Load() >= maxMoodCacheEntries {
+	} else if c.moodSummariesCount.Load() >= maxMoodCacheEntries {
 		if _, exists := c.moodSummariesMap.Load(key); !exists {
 			c.moodSummariesMap.Range(func(k, v any) bool {
 				existing := v.(*cachedMoodSummaryEntry)
@@ -2102,16 +2494,16 @@ func (c *storeReadCache) putMoodSummary(key schoolDaysCacheKey, entry cachedMood
 					existing.moodEpoch != entry.moodEpoch ||
 					existing.schoolMoodVer != c.schoolMoodVer.get(mk.schoolID) {
 					if _, loaded := c.moodSummariesMap.LoadAndDelete(k); loaded {
-						c.moodSummariesCnt.Add(-1)
+						c.moodSummariesCount.Add(-1)
 					}
 				}
 				return true
 			})
-			if c.moodSummariesCnt.Load() >= maxMoodCacheEntries {
+			if c.moodSummariesCount.Load() >= maxMoodCacheEntries {
 				toEvict := max(1, maxMoodCacheEntries/4)
 				c.moodSummariesMap.Range(func(k, _ any) bool {
 					if _, loaded := c.moodSummariesMap.LoadAndDelete(k); loaded {
-						c.moodSummariesCnt.Add(-1)
+						c.moodSummariesCount.Add(-1)
 						toEvict--
 					}
 					return toEvict > 0
@@ -2121,7 +2513,7 @@ func (c *storeReadCache) putMoodSummary(key schoolDaysCacheKey, entry cachedMood
 	}
 	stored := entry
 	if _, loaded := c.moodSummariesMap.Swap(key, &stored); !loaded {
-		c.moodSummariesCnt.Add(1)
+		c.moodSummariesCount.Add(1)
 	}
 	c.moodEvictMu.Unlock()
 }
@@ -2700,100 +3092,194 @@ func (c *storeReadCache) putStudentCaseDetail(key studentCaseDetailCacheKey, ent
 }
 
 func (c *storeReadCache) getCaseByID(caseID string, extGen, caseEpoch, caseVer, authGen uint64) (Case, bool) {
-	raw, ok := c.caseByIDMap.Load(caseID)
-	if !ok {
+	if c == nil || caseID == "" {
 		return Case{}, false
 	}
-	entry := raw.(*cachedCaseByIDEntry)
-	if entry.extGen != extGen || entry.caseEpoch != caseEpoch || entry.caseVer != caseVer || entry.authGen != authGen {
+	shard := &c.caseByIDShards[stringShardIndex(caseID, caseByIDShardMask)]
+	shard.mu.RLock()
+	entry, ok := shard.entries[caseID]
+	if !ok || entry.extGen != extGen || entry.caseEpoch != caseEpoch || entry.caseVer != caseVer || entry.authGen != authGen {
+		shard.mu.RUnlock()
 		return Case{}, false
 	}
-	return entry.item, true
+	item := entry.item
+	markClockReferenced(&entry.referenced)
+	shard.mu.RUnlock()
+	return item, true
 }
 
 func (c *storeReadCache) putCaseByID(caseID string, extGen, caseEpoch, caseVer, authGen uint64, item Case, canCommit func() bool) {
-	if c == nil || caseID == "" {
-		return
-	}
-	c.caseByIDEvictMu.Lock()
-	if canCommit != nil && !canCommit() {
-		c.caseByIDEvictMu.Unlock()
-		return
-	}
-	if c.caseByIDGenExt != extGen || c.caseByIDGenAuth != authGen {
-		c.caseByIDMap.Clear()
-		c.caseByIDCount.Store(0)
-		c.caseByIDGenExt = extGen
-		c.caseByIDGenAuth = authGen
-	} else if c.caseByIDCount.Load() >= maxCaseByIDEntries {
-		if _, exists := c.caseByIDMap.Load(caseID); !exists {
-			toEvict := max(1, maxCaseByIDEntries/4)
-			c.caseByIDMap.Range(func(k, _ any) bool {
-				if _, loaded := c.caseByIDMap.LoadAndDelete(k); loaded {
-					c.caseByIDCount.Add(-1)
-					toEvict--
-				}
-				return toEvict > 0
-			})
-		}
-	}
-	stored := cachedCaseByIDEntry{
-		extGen:    extGen,
-		caseEpoch: caseEpoch,
-		caseVer:   caseVer,
-		authGen:   authGen,
-		item:      item,
-	}
-	if _, loaded := c.caseByIDMap.Swap(caseID, &stored); !loaded {
-		c.caseByIDCount.Add(1)
-	}
-	c.caseByIDEvictMu.Unlock()
+	c.storeCaseByID(caseID, extGen, caseEpoch, caseVer, authGen, item, canCommit)
 }
 
 func (c *storeReadCache) setCaseByIDDirect(caseID string, extGen, caseEpoch, caseVer, authGen uint64, item Case) {
+	c.storeCaseByID(caseID, extGen, caseEpoch, caseVer, authGen, item, nil)
+}
+
+func (c *storeReadCache) clearCaseByIDShardLocked(shard *caseByIDShard, extGen, authGen uint64) {
+	if len(shard.entries) > 0 {
+		var removedCount int32
+		var removedBytes int64
+		for _, existing := range shard.entries {
+			removedCount++
+			removedBytes += int64(existing.sizeBytes)
+		}
+		clear(shard.entries)
+		c.caseByIDCount.Add(-removedCount)
+		c.caseByIDBytes.Add(-removedBytes)
+	}
+	shard.genExt = extGen
+	shard.genAuth = authGen
+}
+
+func (c *storeReadCache) evictCaseByID(keepKey string, extGen, caseEpoch, authGen uint64, maxEntries int32, maxBytes int64) {
+	c.caseByIDEvictMu.Lock()
+	defer c.caseByIDEvictMu.Unlock()
+
+	for i := range c.caseByIDShards {
+		shard := &c.caseByIDShards[i]
+		shard.mu.Lock()
+		if shard.genExt != extGen || shard.genAuth != authGen {
+			c.clearCaseByIDShardLocked(shard, extGen, authGen)
+			shard.mu.Unlock()
+			continue
+		}
+		var removedCount int32
+		var removedBytes int64
+		for k, existing := range shard.entries {
+			if k == keepKey {
+				continue
+			}
+			if existing.extGen != extGen ||
+				existing.caseEpoch != caseEpoch ||
+				existing.authGen != authGen ||
+				existing.caseVer != c.caseDetailVer.get(k) {
+				delete(shard.entries, k)
+				removedCount++
+				removedBytes += int64(existing.sizeBytes)
+			}
+		}
+		if removedCount > 0 {
+			c.caseByIDCount.Add(-removedCount)
+			c.caseByIDBytes.Add(-removedBytes)
+		}
+		shard.mu.Unlock()
+	}
+
+	if c.caseByIDCount.Load() <= maxEntries && c.caseByIDBytes.Load() <= maxBytes {
+		return
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		for i := range c.caseByIDShards {
+			if c.caseByIDCount.Load() <= maxEntries && c.caseByIDBytes.Load() <= maxBytes {
+				return
+			}
+			shard := &c.caseByIDShards[i]
+			shard.mu.Lock()
+			for k, existing := range shard.entries {
+				if k == keepKey {
+					continue
+				}
+				if pass == 0 && existing.referenced.Swap(false) {
+					continue
+				}
+				delete(shard.entries, k)
+				c.caseByIDCount.Add(-1)
+				c.caseByIDBytes.Add(-int64(existing.sizeBytes))
+				if c.caseByIDCount.Load() <= maxEntries && c.caseByIDBytes.Load() <= maxBytes {
+					break
+				}
+			}
+			shard.mu.Unlock()
+		}
+	}
+}
+
+func (c *storeReadCache) storeCaseByID(caseID string, extGen, caseEpoch, caseVer, authGen uint64, item Case, canCommit func() bool) {
 	if c == nil || caseID == "" {
 		return
 	}
-	c.caseByIDEvictMu.Lock()
-	if c.caseByIDGenExt != extGen || c.caseByIDGenAuth != authGen {
-		c.caseByIDMap.Clear()
-		c.caseByIDCount.Store(0)
-		c.caseByIDGenExt = extGen
-		c.caseByIDGenAuth = authGen
-	} else if c.caseByIDCount.Load() >= maxCaseByIDEntries {
-		if _, exists := c.caseByIDMap.Load(caseID); !exists {
-			toEvict := max(1, maxCaseByIDEntries/4)
-			c.caseByIDMap.Range(func(k, _ any) bool {
-				if _, loaded := c.caseByIDMap.LoadAndDelete(k); loaded {
-					c.caseByIDCount.Add(-1)
-					toEvict--
-				}
-				return toEvict > 0
-			})
+	sizeBytes := estimateCaseBytes(item)
+	if sizeBytes > maxCaseByIDEntryBytes {
+		return
+	}
+	shard := &c.caseByIDShards[stringShardIndex(caseID, caseByIDShardMask)]
+	shard.mu.Lock()
+	if canCommit != nil && !canCommit() {
+		shard.mu.Unlock()
+		return
+	}
+	if shard.genExt != extGen || shard.genAuth != authGen {
+		c.clearCaseByIDShardLocked(shard, extGen, authGen)
+	}
+	existing, exists := shard.entries[caseID]
+	var prevBytes int64
+	if exists {
+		prevBytes = int64(existing.sizeBytes)
+	}
+	projectedCount := c.caseByIDCount.Load()
+	if !exists {
+		projectedCount++
+	}
+	projectedBytes := c.caseByIDBytes.Load() - prevBytes + int64(sizeBytes)
+	if projectedCount > maxCaseByIDEntries || projectedBytes > maxCaseByIDBytes {
+		shard.mu.Unlock()
+		targetEntries := int32(maxCaseByIDEntries)
+		if !exists {
+			targetEntries--
 		}
+		targetBytes := int64(maxCaseByIDBytes) - int64(sizeBytes) + prevBytes
+		c.evictCaseByID(caseID, extGen, caseEpoch, authGen, targetEntries, targetBytes)
+		shard.mu.Lock()
+		if canCommit != nil && !canCommit() {
+			shard.mu.Unlock()
+			return
+		}
+		if shard.genExt != extGen || shard.genAuth != authGen {
+			c.clearCaseByIDShardLocked(shard, extGen, authGen)
+		}
+		existing, exists = shard.entries[caseID]
 	}
-	stored := cachedCaseByIDEntry{
-		extGen:    extGen,
-		caseEpoch: caseEpoch,
-		caseVer:   caseVer,
-		authGen:   authGen,
-		item:      item,
-	}
-	if _, loaded := c.caseByIDMap.Swap(caseID, &stored); !loaded {
+	if exists {
+		deltaBytes := int64(sizeBytes) - int64(existing.sizeBytes)
+		existing.extGen = extGen
+		existing.caseEpoch = caseEpoch
+		existing.caseVer = caseVer
+		existing.authGen = authGen
+		existing.sizeBytes = sizeBytes
+		existing.item = item
+		existing.referenced.Store(false)
+		if deltaBytes != 0 {
+			c.caseByIDBytes.Add(deltaBytes)
+		}
+	} else {
+		shard.entries[caseID] = &cachedCaseByIDEntry{
+			extGen:    extGen,
+			caseEpoch: caseEpoch,
+			caseVer:   caseVer,
+			authGen:   authGen,
+			sizeBytes: sizeBytes,
+			item:      item,
+		}
 		c.caseByIDCount.Add(1)
+		c.caseByIDBytes.Add(int64(sizeBytes))
 	}
-	c.caseByIDEvictMu.Unlock()
+	shard.mu.Unlock()
 }
 
 func (c *storeReadCache) deleteCaseByID(caseID string) {
 	if c == nil || caseID == "" {
 		return
 	}
-	c.caseByIDEvictMu.Lock()
-	if _, loaded := c.caseByIDMap.LoadAndDelete(caseID); loaded {
+	shard := &c.caseByIDShards[stringShardIndex(caseID, caseByIDShardMask)]
+	shard.mu.Lock()
+	if existing, ok := shard.entries[caseID]; ok {
+		delete(shard.entries, caseID)
 		c.caseByIDCount.Add(-1)
+		c.caseByIDBytes.Add(-int64(existing.sizeBytes))
 	}
-	c.caseByIDEvictMu.Unlock()
+	shard.mu.Unlock()
 }
 
 func (c *storeReadCache) getUserFriendVer(userID string) uint64 {
@@ -2801,11 +3287,11 @@ func (c *storeReadCache) getUserFriendVer(userID string) uint64 {
 }
 
 func (c *storeReadCache) getOrCreateUserFriendVer(userID string) (uint64, *atomic.Uint64) {
-	ptr := c.userFriendVer.getOrCreatePtr(userID)
+	ptr := c.userFriendVer.counterFor(userID)
 	return ptr.Load(), ptr
 }
 
-func (c *storeReadCache) bumpUserFriendVersions(_ *Store, userIDs ...string) {
+func (c *storeReadCache) bumpUserFriendVersions(userIDs ...string) {
 	for _, userID := range userIDs {
 		if userID == "" {
 			continue
@@ -2821,8 +3307,8 @@ func (c *storeReadCache) getFriendsListEntryAndVer(actorID string, extGen, authG
 	}
 	entry := raw.(*cachedFriendsListEntry)
 	var ver uint64
-	if entry.verPtr != nil {
-		ver = entry.verPtr.Load()
+	if entry.versionCounter != nil {
+		ver = entry.versionCounter.Load()
 	} else {
 		ver = c.userFriendVer.get(actorID)
 	}
@@ -2897,29 +3383,29 @@ func (c *storeReadCache) putFriendsList(actorID string, extGen, authGen, friendG
 			}
 		}
 	}
-	verPtr := c.userFriendVer.getOrCreatePtr(actorID)
+	versionCounter := c.userFriendVer.counterFor(actorID)
 	stored := &cachedFriendsListEntry{
-		extGen:    extGen,
-		authGen:   authGen,
-		friendGen: friendGen,
-		userVer:   userVer,
-		verPtr:    verPtr,
-		sizeBytes: sizeBytes,
-		entries:   cloned,
-		byCode:    byCode,
+		extGen:         extGen,
+		authGen:        authGen,
+		friendGen:      friendGen,
+		userVer:        userVer,
+		versionCounter: versionCounter,
+		sizeBytes:      sizeBytes,
+		entries:        cloned,
+		byCode:         byCode,
 	}
 	c.friendsListEvictMu.Lock()
-	if verPtr.Load() != userVer || (canCommit != nil && !canCommit()) {
+	if versionCounter.Load() != userVer || (canCommit != nil && !canCommit()) {
 		c.friendsListEvictMu.Unlock()
 		return
 	}
-	if c.friendsListGenExt != extGen || c.friendsListGenAuth != authGen || c.friendsListGenFrd != friendGen {
+	if c.friendsListGenExt != extGen || c.friendsListGenAuth != authGen || c.friendsListGenFriend != friendGen {
 		c.friendsListMap.Clear()
 		c.friendsListCount.Store(0)
 		c.friendsListBytes.Store(0)
 		c.friendsListGenExt = extGen
 		c.friendsListGenAuth = authGen
-		c.friendsListGenFrd = friendGen
+		c.friendsListGenFriend = friendGen
 	} else {
 		var prevBytes int64
 		prev, exists := c.friendsListMap.Load(actorID)
@@ -2947,8 +3433,8 @@ func (c *storeReadCache) putFriendsList(actorID string, extGen, authGen, friendG
 					existing := v.(*cachedFriendsListEntry)
 					uid := k.(string)
 					curVer := uint64(0)
-					if existing.verPtr != nil {
-						curVer = existing.verPtr.Load()
+					if existing.versionCounter != nil {
+						curVer = existing.versionCounter.Load()
 					} else {
 						curVer = c.userFriendVer.get(uid)
 					}
@@ -2971,7 +3457,7 @@ func (c *storeReadCache) getFriendshipMsgVer(friendshipID string) uint64 {
 	return c.friendshipMsgVer.get(friendshipID)
 }
 
-func (c *storeReadCache) bumpFriendshipMsgVersion(_ *Store, friendshipID string) {
+func (c *storeReadCache) bumpFriendshipMsgVersion(friendshipID string) {
 	if friendshipID == "" {
 		return
 	}
@@ -2979,7 +3465,7 @@ func (c *storeReadCache) bumpFriendshipMsgVersion(_ *Store, friendshipID string)
 }
 
 func (c *storeReadCache) getFriendMessagesEntry(key friendMessagesCacheKey, extGen, authGen, friendGen uint64) (FriendMessagesResult, uint64, bool) {
-	shard := &c.friendMsgsShards[stringShardIndex(key.friendshipID, friendCacheShardCount-1)]
+	shard := &c.friendMessagesShards[stringShardIndex(key.friendshipID, friendCacheShardCount-1)]
 	shard.mu.RLock()
 	ver := c.friendshipMsgVer.get(key.friendshipID)
 	entry, ok := shard.messages[key]
@@ -3006,7 +3492,7 @@ func (c *storeReadCache) getFriendMessagesViewAndVer(key friendMessagesCacheKey,
 }
 
 func (c *storeReadCache) matchLatestFriendMessageID(actorID, friendshipID, afterID string, limit int, extGen, authGen, friendGen uint64) (FriendEntry, bool) {
-	shard := &c.friendMsgsShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
+	shard := &c.friendMessagesShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
 	shard.mu.RLock()
 	ver := c.friendshipMsgVer.get(friendshipID)
 	checkEntry := func(entry *cachedFriendMessagesEntry) (FriendEntry, bool) {
@@ -3059,12 +3545,12 @@ func (c *storeReadCache) putFriendMessages(key friendMessagesCacheKey, extGen, a
 		sizeBytes: sizeBytes,
 		result:    cloneFriendMessagesResult(result),
 	}
-	verPtr := c.friendshipMsgVer.getOrCreatePtr(key.friendshipID)
-	shard := &c.friendMsgsShards[stringShardIndex(key.friendshipID, friendCacheShardCount-1)]
+	versionCounter := c.friendshipMsgVer.counterFor(key.friendshipID)
+	shard := &c.friendMessagesShards[stringShardIndex(key.friendshipID, friendCacheShardCount-1)]
 	shard.mu.Lock()
 	curVer := uint64(0)
-	if verPtr != nil {
-		curVer = verPtr.Load()
+	if versionCounter != nil {
+		curVer = versionCounter.Load()
 	}
 	if curVer != msgVer || (canCommit != nil && !canCommit()) {
 		shard.mu.Unlock()
@@ -3121,7 +3607,7 @@ func (c *storeReadCache) putFriendMessages(key friendMessagesCacheKey, extGen, a
 }
 
 func (c *storeReadCache) getFriendshipMeta(friendshipID string, extGen, authGen, friendGen, metaGen uint64) (string, string, bool) {
-	shard := &c.friendMsgsShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
+	shard := &c.friendMessagesShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
 	shard.mu.RLock()
 	entry, ok := shard.meta[friendshipID]
 	shard.mu.RUnlock()
@@ -3132,7 +3618,7 @@ func (c *storeReadCache) getFriendshipMeta(friendshipID string, extGen, authGen,
 }
 
 func (c *storeReadCache) getFriendshipMetaAndMsgVer(friendshipID string, extGen, authGen, friendGen, metaGen uint64) (string, string, uint64, bool) {
-	shard := &c.friendMsgsShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
+	shard := &c.friendMessagesShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
 	shard.mu.RLock()
 	entry, ok := shard.meta[friendshipID]
 	msgVer := c.friendshipMsgVer.get(friendshipID)
@@ -3152,17 +3638,17 @@ func (c *storeReadCache) putFriendshipMeta(friendshipID string, extGen, authGen,
 		userLowID:  userLowID,
 		userHighID: userHighID,
 	}
-	shard := &c.friendMsgsShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
+	shard := &c.friendMessagesShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
 	shard.mu.Lock()
 	if canCommit != nil && !canCommit() {
 		shard.mu.Unlock()
 		return
 	}
-	if shard.metaGenExt != extGen || shard.metaGenAut != authGen || shard.metaGenFrd != friendGen || shard.metaGen != metaGen {
+	if shard.metaGenExt != extGen || shard.metaGenAuth != authGen || shard.metaGenFriend != friendGen || shard.metaGen != metaGen {
 		clear(shard.meta)
 		shard.metaGenExt = extGen
-		shard.metaGenAut = authGen
-		shard.metaGenFrd = friendGen
+		shard.metaGenAuth = authGen
+		shard.metaGenFriend = friendGen
 		shard.metaGen = metaGen
 	} else if _, exists := shard.meta[friendshipID]; !exists && len(shard.meta) >= maxFriendshipMetaPerShard {
 		toEvict := max(1, maxFriendshipMetaPerShard/4)
@@ -3179,7 +3665,7 @@ func (c *storeReadCache) putFriendshipMeta(friendshipID string, extGen, authGen,
 }
 
 func (c *storeReadCache) deleteFriendshipMeta(friendshipID string) {
-	shard := &c.friendMsgsShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
+	shard := &c.friendMessagesShards[stringShardIndex(friendshipID, friendCacheShardCount-1)]
 	shard.mu.Lock()
 	delete(shard.meta, friendshipID)
 	shard.mu.Unlock()
@@ -3203,11 +3689,11 @@ func (c *storeReadCache) putSchoolExists(schoolID string, entry cachedBoolEntry,
 		c.schoolExistsEvictMu.Unlock()
 		return
 	}
-	if c.schoolExistsGenExt != entry.extGen || c.schoolExistsGenSch != entry.domGen {
+	if c.schoolExistsGenExt != entry.extGen || c.schoolExistsGenSchool != entry.domGen {
 		c.schoolExistsMap.Clear()
 		c.schoolExistsCount.Store(0)
 		c.schoolExistsGenExt = entry.extGen
-		c.schoolExistsGenSch = entry.domGen
+		c.schoolExistsGenSchool = entry.domGen
 	} else if c.schoolExistsCount.Load() >= maxSchoolExistsEntries {
 		if _, exists := c.schoolExistsMap.Load(schoolID); !exists {
 			c.schoolExistsMap.Range(func(k, v any) bool {
@@ -3256,11 +3742,11 @@ func (c *storeReadCache) putSchoolSLA(schoolID string, extGen, schoolGen uint64,
 		c.schoolSLAEvictMu.Unlock()
 		return
 	}
-	if c.schoolSLAGenExt != extGen || c.schoolSLAGenSch != schoolGen {
+	if c.schoolSLAGenExt != extGen || c.schoolSLAGenSchool != schoolGen {
 		c.schoolSLAMap.Clear()
 		c.schoolSLACount.Store(0)
 		c.schoolSLAGenExt = extGen
-		c.schoolSLAGenSch = schoolGen
+		c.schoolSLAGenSchool = schoolGen
 	} else if c.schoolSLACount.Load() >= maxSchoolSLAEntries {
 		if _, exists := c.schoolSLAMap.Load(schoolID); !exists {
 			c.schoolSLAMap.Range(func(k, v any) bool {
@@ -3335,21 +3821,32 @@ func (c *storeReadCache) putSchoolsList(actorSchool string, extGen, schoolGen ui
 		c.schoolsListEvictMu.Unlock()
 		return
 	}
-	if c.schoolsListGenExt != extGen || c.schoolsListGenSch != schoolGen {
+	if c.schoolsListGenExt != extGen || c.schoolsListGenSchool != schoolGen {
 		c.schoolsListMap.Clear()
 		c.schoolsListCount.Store(0)
 		c.schoolsListGenExt = extGen
-		c.schoolsListGenSch = schoolGen
+		c.schoolsListGenSchool = schoolGen
 	} else if c.schoolsListCount.Load() >= maxSchoolsListEntries {
 		if _, exists := c.schoolsListMap.Load(actorSchool); !exists {
-			toEvict := max(1, maxSchoolsListEntries/4)
-			c.schoolsListMap.Range(func(k, _ any) bool {
-				if _, loaded := c.schoolsListMap.LoadAndDelete(k); loaded {
-					c.schoolsListCount.Add(-1)
-					toEvict--
+			c.schoolsListMap.Range(func(k, v any) bool {
+				existing := v.(*cachedSchoolsEntry)
+				if existing.extGen != extGen || existing.schoolGen != schoolGen {
+					if _, loaded := c.schoolsListMap.LoadAndDelete(k); loaded {
+						c.schoolsListCount.Add(-1)
+					}
 				}
-				return toEvict > 0
+				return true
 			})
+			if c.schoolsListCount.Load() >= maxSchoolsListEntries {
+				toEvict := max(1, maxSchoolsListEntries/4)
+				c.schoolsListMap.Range(func(k, _ any) bool {
+					if _, loaded := c.schoolsListMap.LoadAndDelete(k); loaded {
+						c.schoolsListCount.Add(-1)
+						toEvict--
+					}
+					return toEvict > 0
+				})
+			}
 		}
 	}
 	stored := entry
@@ -3449,20 +3946,34 @@ func (c *storeReadCache) putCounselorSchools(counselorID string, entry cachedCou
 		c.counselorSchoolsEvictMu.Unlock()
 		return
 	}
-	if c.counselorSchoolsExt != entry.extGen {
+	if c.counselorSchoolsGenExt != entry.extGen {
 		c.counselorSchoolsMap.Clear()
 		c.counselorSchoolsCount.Store(0)
-		c.counselorSchoolsExt = entry.extGen
+		c.counselorSchoolsGenExt = entry.extGen
 	} else if c.counselorSchoolsCount.Load() >= maxCounselorSchoolsEntries {
 		if _, exists := c.counselorSchoolsMap.Load(counselorID); !exists {
-			toEvict := max(1, maxCounselorSchoolsEntries/4)
-			c.counselorSchoolsMap.Range(func(k, _ any) bool {
-				if _, loaded := c.counselorSchoolsMap.LoadAndDelete(k); loaded {
-					c.counselorSchoolsCount.Add(-1)
-					toEvict--
+			c.counselorSchoolsMap.Range(func(k, v any) bool {
+				existing := v.(*cachedCounselorSchoolsEntry)
+				cid := k.(string)
+				if existing.extGen != entry.extGen ||
+					existing.assignEpoch != entry.assignEpoch ||
+					existing.assignVer != entry.assignEpoch+c.counselorAssign.get(cid) {
+					if _, loaded := c.counselorSchoolsMap.LoadAndDelete(k); loaded {
+						c.counselorSchoolsCount.Add(-1)
+					}
 				}
-				return toEvict > 0
+				return true
 			})
+			if c.counselorSchoolsCount.Load() >= maxCounselorSchoolsEntries {
+				toEvict := max(1, maxCounselorSchoolsEntries/4)
+				c.counselorSchoolsMap.Range(func(k, _ any) bool {
+					if _, loaded := c.counselorSchoolsMap.LoadAndDelete(k); loaded {
+						c.counselorSchoolsCount.Add(-1)
+						toEvict--
+					}
+					return toEvict > 0
+				})
+			}
 		}
 	}
 	stored := entry
@@ -3500,33 +4011,49 @@ func (c *storeReadCache) getCounselorSchoolRowsView(counselorID string, extGen, 
 	return entry.schools, true
 }
 
-func (c *storeReadCache) putCounselorSchoolRows(counselorID string, extGen, schoolGen, assignVer uint64, schools []School, canCommit func() bool) {
+func (c *storeReadCache) putCounselorSchoolRows(counselorID string, extGen, schoolGen, assignEpoch, assignVer uint64, schools []School, canCommit func() bool) {
 	entry := cachedSchoolsEntry{
-		extGen:    extGen,
-		schoolGen: schoolGen,
-		assignVer: assignVer,
-		schools:   cloneSliceNonNil(schools),
+		extGen:      extGen,
+		schoolGen:   schoolGen,
+		assignEpoch: assignEpoch,
+		assignVer:   assignVer,
+		schools:     cloneSliceNonNil(schools),
 	}
 	c.counselorSchoolRowsEvictMu.Lock()
 	if canCommit != nil && !canCommit() {
 		c.counselorSchoolRowsEvictMu.Unlock()
 		return
 	}
-	if c.counselorSchoolRowsExt != extGen || c.counselorSchoolRowsSch != schoolGen {
+	if c.counselorSchoolRowsGenExt != extGen || c.counselorSchoolRowsGenSchool != schoolGen {
 		c.counselorSchoolRowsMap.Clear()
 		c.counselorSchoolRowsCount.Store(0)
-		c.counselorSchoolRowsExt = extGen
-		c.counselorSchoolRowsSch = schoolGen
+		c.counselorSchoolRowsGenExt = extGen
+		c.counselorSchoolRowsGenSchool = schoolGen
 	} else if c.counselorSchoolRowsCount.Load() >= maxCounselorSchoolRowsEntries {
 		if _, exists := c.counselorSchoolRowsMap.Load(counselorID); !exists {
-			toEvict := max(1, maxCounselorSchoolRowsEntries/4)
-			c.counselorSchoolRowsMap.Range(func(k, _ any) bool {
-				if _, loaded := c.counselorSchoolRowsMap.LoadAndDelete(k); loaded {
-					c.counselorSchoolRowsCount.Add(-1)
-					toEvict--
+			c.counselorSchoolRowsMap.Range(func(k, v any) bool {
+				existing := v.(*cachedSchoolsEntry)
+				cid := k.(string)
+				if existing.extGen != extGen ||
+					existing.schoolGen != schoolGen ||
+					existing.assignEpoch != assignEpoch ||
+					existing.assignVer != assignEpoch+c.counselorAssign.get(cid) {
+					if _, loaded := c.counselorSchoolRowsMap.LoadAndDelete(k); loaded {
+						c.counselorSchoolRowsCount.Add(-1)
+					}
 				}
-				return toEvict > 0
+				return true
 			})
+			if c.counselorSchoolRowsCount.Load() >= maxCounselorSchoolRowsEntries {
+				toEvict := max(1, maxCounselorSchoolRowsEntries/4)
+				c.counselorSchoolRowsMap.Range(func(k, _ any) bool {
+					if _, loaded := c.counselorSchoolRowsMap.LoadAndDelete(k); loaded {
+						c.counselorSchoolRowsCount.Add(-1)
+						toEvict--
+					}
+					return toEvict > 0
+				})
+			}
 		}
 	}
 	stored := entry
@@ -3550,14 +4077,6 @@ func (c *storeReadCache) getStaffCaseDetailEntry(key staffCaseDetailCacheKey, ex
 	return entry, true
 }
 
-func (c *storeReadCache) getStaffCaseDetail(key staffCaseDetailCacheKey, extGen, caseEpoch, caseVer, authGen uint64) (CaseDetail, bool) {
-	entry, ok := c.getStaffCaseDetailEntry(key, extGen, caseEpoch, caseVer, authGen)
-	if !ok {
-		return CaseDetail{}, false
-	}
-	return cloneCaseDetail(entry.detail), true
-}
-
 func (c *storeReadCache) getStaffCaseDetailView(key staffCaseDetailCacheKey, extGen, caseEpoch, caseVer, authGen uint64) (CaseDetail, bool) {
 	entry, ok := c.getStaffCaseDetailEntry(key, extGen, caseEpoch, caseVer, authGen)
 	if !ok {
@@ -3573,6 +4092,13 @@ func (c *storeReadCache) putStaffCaseDetail(key staffCaseDetailCacheKey, entry c
 	}
 	entry.sizeBytes = sizeBytes
 	entry.detail = cloneCaseDetail(entry.detail)
+	if entry.caseIDVal == nil {
+		entry.caseIDVal = entry.detail.Case.ID
+	}
+	if entry.viewAuditDetailVal == nil {
+		var detailBuf [160]byte
+		entry.viewAuditDetailVal = string(appendAuditCaseSchoolJSON(detailBuf[:0], entry.detail.Case.CaseCode, entry.detail.Case.SchoolID))
+	}
 	c.staffCaseDetailEvictMu.Lock()
 	if canCommit != nil && !canCommit() {
 		c.staffCaseDetailEvictMu.Unlock()
@@ -3677,14 +4203,25 @@ func (b *boundedVersionedSliceCache[K, T]) putOwned(key K, extGen, v1, v2, v3 ui
 		b.genV3 = v3
 	} else if b.count.Load() >= b.maxItems {
 		if _, exists := b.entries.Load(key); !exists {
-			toEvict := max(1, int(b.maxItems)/4)
-			b.entries.Range(func(k, _ any) bool {
-				if _, loaded := b.entries.LoadAndDelete(k); loaded {
-					b.count.Add(-1)
-					toEvict--
+			b.entries.Range(func(k, v any) bool {
+				existing := v.(*cachedVersionedSlice[T])
+				if existing.extGen != extGen || existing.v1 != v1 || existing.v2 != v2 || existing.v3 != v3 {
+					if _, loaded := b.entries.LoadAndDelete(k); loaded {
+						b.count.Add(-1)
+					}
 				}
-				return toEvict > 0
+				return true
 			})
+			if b.count.Load() >= b.maxItems {
+				toEvict := max(1, int(b.maxItems)/4)
+				b.entries.Range(func(k, _ any) bool {
+					if _, loaded := b.entries.LoadAndDelete(k); loaded {
+						b.count.Add(-1)
+						toEvict--
+					}
+					return toEvict > 0
+				})
+			}
 		}
 	}
 	stored := entry
