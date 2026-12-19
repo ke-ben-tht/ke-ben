@@ -151,6 +151,19 @@ func BenchmarkDBListCounselorCasesStatusFiltered(b *testing.B) {
 	}
 }
 
+func BenchmarkDBListCounselorCasesStatusFilteredView(b *testing.B) {
+	st, _, counselor, _, _, _ := seedDiskBenchStore(b)
+	ctx := context.Background()
+	filter := CounselorCaseFilter{SchoolID: "sch_db", Status: CaseStatusNew, Limit: 50}
+	b.ResetTimer()
+	for b.Loop() {
+		cases, err := st.ListCounselorCasesView(ctx, counselor, filter)
+		if err != nil || len(cases) != 50 {
+			b.Fatalf("unexpected cases: len=%d err=%v", len(cases), err)
+		}
+	}
+}
+
 func BenchmarkDBGetStudentCaseDetail(b *testing.B) {
 	st, student, _, _, _, caseID := seedDiskBenchStore(b)
 	ctx := context.Background()
@@ -570,11 +583,14 @@ func BenchmarkDBSendFriendRequestWithMeta(b *testing.B) {
 	}
 
 	actor := User{ID: "stu_req_actor", Username: "stu_req_actor", Name: "Actor", Role: RoleStudent, SchoolID: "sch_req", FriendCode: "FR-REQACTOR", Status: UserStatusActive}
+	targetCodes := make([]string, targetCount)
+	for i := range targetCount {
+		targetCodes[i] = fmt.Sprintf("FR-RQ%06d", i)
+	}
 	idx := 0
 	b.ResetTimer()
 	for b.Loop() {
-		targetIdx := idx % targetCount
-		code := fmt.Sprintf("FR-RQ%06d", targetIdx)
+		code := targetCodes[idx%targetCount]
 		idx++
 		mut, err := st.SendFriendRequestWithMeta(ctx, actor, code)
 		if err != nil {
@@ -642,6 +658,38 @@ func BenchmarkDBListAuditLogsByType(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		logs, err := st.ListAuditLogs(ctx, "case", "", 50)
+		if err != nil || len(logs) != 50 {
+			b.Fatalf("unexpected audit logs: len=%d err=%v", len(logs), err)
+		}
+	}
+}
+
+func BenchmarkDBListAuditLogsByTypeView(b *testing.B) {
+	st, _, counselor, _, _, firstCaseID := seedDiskBenchStore(b)
+	ctx := context.Background()
+	nowStr := FormatTime(time.Now().UTC())
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := range 200 {
+			targetType := "case"
+			if i%2 == 1 {
+				targetType = "user"
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO audit_logs (actor_id, actor_role, action, target_type, target_id, detail_json, created_at)
+				 VALUES (?, 'counselor', 'view_case', ?, ?, '{}', ?)`,
+				counselor.ID, targetType, firstCaseID, nowStr,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		logs, err := st.ListAuditLogsView(ctx, "case", "", 50)
 		if err != nil || len(logs) != 50 {
 			b.Fatalf("unexpected audit logs: len=%d err=%v", len(logs), err)
 		}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 )
 
 func TestInitEmptyDirAndPragmas(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -145,12 +147,13 @@ func TestInitEmptyDirAndPragmas(t *testing.T) {
 	if err := reopened.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 18 {
-		t.Fatalf("schema_migrations count = %d, want 18", migCount)
+	if migCount != 20 {
+		t.Fatalf("schema_migrations count = %d, want 20", migCount)
 	}
 }
 
 func TestInMemoryStoreIsolation(t *testing.T) {
+	t.Parallel()
 	st1, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +190,7 @@ func TestInMemoryStoreIsolation(t *testing.T) {
 }
 
 func TestLegacyImportAndAuthAcrossRestart(t *testing.T) {
+	t.Parallel()
 	passStudent, err := bcrypt.GenerateFromPassword([]byte("ábcdf"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -290,18 +294,18 @@ func TestLegacyImportAndAuthAcrossRestart(t *testing.T) {
 		t.Fatalf("session token_hash mismatch: got %q", storedHash)
 	}
 
-	if _, _, err := st.LoginContext(ctx, "tester", "wrong"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, _, err := st.Login(ctx, "tester", "wrong"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
 	}
 
-	loggedUser, newToken, err := st.LoginContext(ctx, " @ TESTER ", "ábcdf")
+	loggedUser, newToken, err := st.Login(ctx, " @ TESTER ", "ábcdf")
 	if err != nil {
-		t.Fatalf("LoginContext: %v", err)
+		t.Fatalf("Login: %v", err)
 	}
 	if loggedUser.ID != "usr_1" || len(newToken) != 64 || newToken == "old-token" {
 		t.Fatalf("unexpected login result: user=%+v tokenLen=%d", loggedUser, len(newToken))
 	}
-	counselor, _, err := st.LoginContext(ctx, "cns1", "secret123")
+	counselor, _, err := st.Login(ctx, "cns1", "secret123")
 	if err != nil {
 		t.Fatalf("counselor login: %v", err)
 	}
@@ -358,6 +362,7 @@ func TestLegacyImportAndAuthAcrossRestart(t *testing.T) {
 }
 
 func TestInvalidLegacyStateDoesNotLoseFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	legacyPath := filepath.Join(dir, "state.json")
 	if err := os.WriteFile(legacyPath, []byte("{not valid json"), 0o600); err != nil {
@@ -376,6 +381,7 @@ func TestInvalidLegacyStateDoesNotLoseFile(t *testing.T) {
 }
 
 func TestDisabledUserRejected(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -413,10 +419,10 @@ func TestDisabledUserRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := st.LoginContext(ctx, "disabled_user", "pass1234"); !errors.Is(err, ErrAccountDisabled) {
+	if _, _, err := st.Login(ctx, "disabled_user", "pass1234"); !errors.Is(err, ErrAccountDisabled) {
 		t.Fatalf("expected ErrAccountDisabled on login, got %v", err)
 	}
-	if _, _, err := st.LoginContext(ctx, "disabled_user", "wrongpass"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, _, err := st.Login(ctx, "disabled_user", "wrongpass"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("expected ErrInvalidCredentials on wrong password, got %v", err)
 	}
 	if _, err := st.AuthenticateToken(ctx, rawToken); !errors.Is(err, ErrAccountDisabled) {
@@ -425,6 +431,7 @@ func TestDisabledUserRejected(t *testing.T) {
 }
 
 func TestAuditLogAndNullableActor(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -474,6 +481,7 @@ func TestAuditLogAndNullableActor(t *testing.T) {
 }
 
 func TestCaseAndMessageJSONRedaction(t *testing.T) {
+	t.Parallel()
 	c := Case{
 		ID:               "case_1",
 		CaseCode:         "KB-2026-001",
@@ -511,6 +519,7 @@ func TestCaseAndMessageJSONRedaction(t *testing.T) {
 }
 
 func TestConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -545,7 +554,7 @@ func TestConcurrentWrites(t *testing.T) {
 		wg.Add(1)
 		go func(workerIndex int) {
 			defer wg.Done()
-			_, token, err := st.LoginContext(ctx, "concuser", "concurrentpass")
+			_, token, err := st.Login(ctx, "concuser", "concurrentpass")
 			if err != nil {
 				errCh <- fmt.Errorf("worker %d login: %w", workerIndex, err)
 				return
@@ -586,6 +595,7 @@ func TestConcurrentWrites(t *testing.T) {
 }
 
 func TestMigration003BackfillsSensitiveUnder18(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "keben.db")
 	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
@@ -705,6 +715,7 @@ func explainPlan(t *testing.T, db *sql.DB, query string, args ...any) string {
 }
 
 func TestMigration004QueryPlansAndSessionPruning(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -754,7 +765,7 @@ func TestMigration004QueryPlansAndSessionPruning(t *testing.T) {
 		},
 		{
 			name:           "case_messages_list",
-			query:          `SELECT id, case_id, sender_id, sender_role, body, created_at FROM case_messages WHERE case_id = ? ORDER BY created_at ASC, id ASC LIMIT 1000`,
+			query:          `SELECT id, case_id, sender_id, sender_role, body, created_at FROM case_messages WHERE case_id = ? ORDER BY created_at DESC, id DESC LIMIT 1001`,
 			args:           []any{"cas_1"},
 			wantContains:   []string{"idx_case_messages_case_created_id"},
 			forbidContains: []string{"TEMP B-TREE"},
@@ -768,17 +779,30 @@ func TestMigration004QueryPlansAndSessionPruning(t *testing.T) {
 		},
 		{
 			name:           "audit_logs_by_target",
-			query:          `SELECT id, actor_id, actor_role, action, target_type, target_id, detail_json, created_at FROM audit_logs WHERE target_type = ? AND target_id = ? ORDER BY id DESC LIMIT 100`,
+			query:          `SELECT id, actor_id, actor_role, action, detail_json, created_at FROM audit_logs WHERE +target_type = ? AND target_id = ? ORDER BY id DESC LIMIT 100`,
 			args:           []any{"case", "cas_1"},
-			wantContains:   []string{"idx_audit_logs_target"},
-			forbidContains: []string{"SCAN audit_logs"},
+			wantContains:   []string{"idx_audit_logs_target_id"},
+			forbidContains: []string{"SCAN audit_logs", "TEMP B-TREE"},
+		},
+		{
+			name: "prune_view_case_audit_logs_indexed",
+			query: `DELETE FROM audit_logs
+				WHERE id IN (
+					SELECT id FROM audit_logs
+					WHERE action = 'view_case' AND created_at < ?
+					ORDER BY created_at ASC, id ASC
+					LIMIT ?
+				)`,
+			args:           []any{"2026-01-01T00:00:00.000000Z", 500},
+			wantContains:   []string{"COVERING INDEX idx_audit_logs_view_case_created"},
+			forbidContains: []string{"SCAN audit_logs", "TEMP B-TREE"},
 		},
 		{
 			name:           "invite_code_lookup_case_insensitive",
-			query:          `SELECT code, school_id, max_uses, used_count, expires_at FROM school_invite_codes WHERE UPPER(code) = UPPER(?) ORDER BY CASE WHEN code = ? THEN 0 ELSE 1 END LIMIT 1`,
-			args:           []any{"INV123", "INV123"},
+			query:          `SELECT code, school_id, max_uses, used_count, expires_at FROM school_invite_codes WHERE UPPER(code) = UPPER(?) LIMIT 1`,
+			args:           []any{"INV123"},
 			wantContains:   []string{"idx_school_invite_codes_upper_code"},
-			forbidContains: []string{"SCAN school_invite_codes"},
+			forbidContains: []string{"SCAN school_invite_codes", "TEMP B-TREE"},
 		},
 		{
 			name:           "invite_codes_by_school",
@@ -878,8 +902,8 @@ func TestMigration004QueryPlansAndSessionPruning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := st.LoginContext(ctx, "pruneuser", "prune123"); err != nil {
-		t.Fatalf("LoginContext: %v", err)
+	if _, _, err := st.Login(ctx, "pruneuser", "prune123"); err != nil {
+		t.Fatalf("Login: %v", err)
 	}
 
 	var remaining int
@@ -943,6 +967,7 @@ func BenchmarkHeatmapAggregation(b *testing.B) {
 }
 
 func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -1047,6 +1072,42 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 			forbidContains: []string{"SCAN audit_logs", "TEMP B-TREE"},
 		},
 		{
+			name: "case_staff_web_push_subs_materialized",
+			query: `WITH assigned_ok AS MATERIALIZED (
+				SELECT u.id, COALESCE(u.prefs_json, '{}') AS prefs_json
+				FROM users u
+				JOIN counselor_schools cs ON cs.user_id = u.id
+				WHERE ? != '' AND u.id = ? AND u.role = 'counselor' AND u.status = 'active' AND cs.school_id = ?
+			),
+			recipients AS (
+				SELECT id, prefs_json FROM assigned_ok
+				UNION ALL
+				SELECT u.id, COALESCE(u.prefs_json, '{}') AS prefs_json
+				FROM counselor_schools cs
+				CROSS JOIN users u ON u.id = cs.user_id
+				WHERE cs.school_id = ? AND u.role = 'counselor' AND u.status = 'active'
+				  AND NOT EXISTS (SELECT 1 FROM assigned_ok)
+				UNION ALL
+				SELECT u.id, COALESCE(u.prefs_json, '{}') AS prefs_json
+				FROM users u
+				WHERE ? = 1 AND u.school_id = ? AND u.role = 'school_staff' AND u.status = 'active'
+			)
+			SELECT sub.id, sub.user_id, sub.endpoint, sub.p256dh, sub.auth, sub.updated_at, r.prefs_json
+			FROM recipients r
+			JOIN web_push_subscriptions sub ON sub.user_id = r.id
+			WHERE (sub.session_token_hash = '' OR EXISTS (
+				SELECT 1 FROM sessions s
+				WHERE s.token_hash = sub.session_token_hash
+				  AND s.user_id = sub.user_id
+				  AND s.revoked_at IS NULL
+				  AND s.expires_at > ?
+			))
+			ORDER BY sub.updated_at DESC, sub.id DESC`,
+			args:           []any{"cns_1", "cns_1", "sch_1", "sch_1", 1, "sch_1", "2026-01-01T00:00:00.000000Z"},
+			wantContains:   []string{"MATERIALIZE assigned_ok", "idx_counselor_schools_school_user"},
+			forbidContains: []string{"SCAN users", "SCAN counselor_schools"},
+		},
+		{
 			name:           "missing_friend_code_partial_index",
 			query:          `SELECT id FROM users WHERE friend_code IS NULL OR trim(friend_code) = ''`,
 			wantContains:   []string{"USING INDEX idx_users_missing_friend_code"},
@@ -1060,17 +1121,37 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 			forbidContains: []string{"SCAN"},
 		},
 		{
-			name:           "recent student case messages uses partial index without temp sort",
-			query:          `SELECT body FROM case_messages WHERE case_id = ? AND sender_role = 'student' ORDER BY created_at DESC, rowid DESC LIMIT 3`,
+			name:           "recent student case messages uses case_created_id index without temp sort",
+			query:          `SELECT body FROM case_messages WHERE case_id = ? AND sender_role = 'student' ORDER BY created_at DESC, id DESC LIMIT 3`,
 			args:           []any{"cas_1"},
-			wantContains:   []string{"idx_case_messages_student_recent"},
+			wantContains:   []string{"idx_case_messages_case_created_id"},
 			forbidContains: []string{"TEMP B-TREE", "SCAN"},
 		},
 		{
-			name:           "student case message snapshot uses covering partial index",
+			name:           "student case message snapshot uses covering student_case index",
 			query:          `SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM case_messages WHERE case_id = ? AND sender_role = 'student'`,
 			args:           []any{"cas_1"},
-			wantContains:   []string{"COVERING INDEX idx_case_messages_student_recent"},
+			wantContains:   []string{"COVERING INDEX idx_case_messages_student_case"},
+			forbidContains: []string{"SCAN"},
+		},
+		{
+			name:           "stored attachments reconcile list uses covering partial index",
+			query:          `SELECT case_id, id FROM case_attachments WHERE file_path IS NOT NULL AND file_path != ''`,
+			wantContains:   []string{"COVERING INDEX idx_case_attachments_stored_case_id"},
+			forbidContains: []string{"TEMP B-TREE"},
+		},
+		{
+			name:           "case has stored attachments uses covering partial index",
+			query:          `SELECT 1 FROM case_attachments WHERE case_id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`,
+			args:           []any{"cas_1"},
+			wantContains:   []string{"COVERING INDEX idx_case_attachments_stored_case_id"},
+			forbidContains: []string{"SCAN"},
+		},
+		{
+			name:           "stored attachment point verify uses primary key index",
+			query:          `SELECT 1 FROM case_attachments WHERE case_id = ? AND id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`,
+			args:           []any{"cas_1", "att_1"},
+			wantContains:   []string{"SEARCH case_attachments USING INDEX sqlite_autoindex_case_attachments_1"},
 			forbidContains: []string{"SCAN"},
 		},
 		{
@@ -1111,7 +1192,7 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 			name:           "web push delete by session uses user session index",
 			query:          `DELETE FROM web_push_subscriptions WHERE user_id = ? AND session_token_hash = ? AND session_token_hash != ''`,
 			args:           []any{"usr_1", "tokhash"},
-			wantContains:   []string{"idx_web_push_subscriptions_user_sess_desc"},
+			wantContains:   []string{"idx_web_push_subs_session_token_hash_user"},
 			forbidContains: []string{"SCAN web_push_subscriptions"},
 		},
 		{
@@ -1280,6 +1361,27 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 			forbidContains: []string{"SCAN web_push_subscriptions", "SCAN sessions", "TEMP B-TREE"},
 		},
 		{
+			name: "prune orphaned session web push subs uses covering partial index",
+			query: `DELETE FROM web_push_subscriptions
+				WHERE rowid IN (
+					SELECT sub.rowid
+					FROM web_push_subscriptions sub
+					WHERE sub.session_token_hash != ''
+					  AND NOT EXISTS (
+						  SELECT 1 FROM sessions s
+						  WHERE s.token_hash = sub.session_token_hash
+							AND s.user_id = sub.user_id
+							AND s.revoked_at IS NULL
+							AND s.expires_at > ?
+					  )
+					LIMIT 500
+				)
+				RETURNING user_id`,
+			args:           []any{"2026-01-01T00:00:00.000000Z"},
+			wantContains:   []string{"COVERING INDEX idx_web_push_subs_session_token_hash_user", "sqlite_autoindex_sessions_1"},
+			forbidContains: []string{"SCAN sessions", "TEMP B-TREE"},
+		},
+		{
 			name:           "count user web push subscriptions uses covering index",
 			query:          `SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?`,
 			args:           []any{"usr_1"},
@@ -1309,14 +1411,14 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 	if err := st.readerDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 18 {
-		t.Fatalf("schema_migrations count = %d, want 18", migCount)
+	if migCount != 20 {
+		t.Fatalf("schema_migrations count = %d, want 20", migCount)
 	}
 
 	var obsoleteCount int
 	if err := st.readerDB().QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_cases_school_lane_status_sla', 'idx_cases_school_created', 'idx_users_created_id', 'idx_users_school_created_id', 'idx_friendships_low_status_updated', 'idx_friendships_high_status_updated', 'idx_users_active_student_id', 'idx_web_push_subscriptions_user_desc')",
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_cases_school_lane_status_sla', 'idx_cases_school_created', 'idx_users_created_id', 'idx_users_school_created_id', 'idx_friendships_low_status_updated', 'idx_friendships_high_status_updated', 'idx_users_active_student_id', 'idx_web_push_subscriptions_user_desc', 'idx_audit_logs_target', 'idx_case_messages_student_recent', 'idx_web_push_subs_session_token_hash')",
 	).Scan(&obsoleteCount); err != nil {
 		t.Fatal(err)
 	}
@@ -1337,7 +1439,8 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 	}
 }
 
-func TestParseTimeFastPathEdgeCases(t *testing.T) {
+func TestParseTimeMicroUTCEdgeCases(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw     string
 		wantOK  bool
@@ -1349,6 +1452,7 @@ func TestParseTimeFastPathEdgeCases(t *testing.T) {
 		{raw: "2026-04-19T19:34:56+07:00", wantOK: true, wantUTC: "2026-04-19T12:34:56.000000Z"},
 		{raw: "2025-02-29T12:00:00.000000Z", wantOK: false},
 		{raw: "2026-04-31T12:00:00.000000Z", wantOK: false},
+		{raw: "2027-01-01T0:00:00Z", wantOK: false},
 		{raw: "not-a-timestamp", wantOK: false},
 	}
 	for _, tc := range cases {
@@ -1367,6 +1471,7 @@ func TestParseTimeFastPathEdgeCases(t *testing.T) {
 }
 
 func TestStoreOpenWithSpecialCharsInDataDir(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "keben#dir?x=1%20test")
 	st, err := New(dir)
 	if err != nil {
@@ -1384,6 +1489,7 @@ func TestStoreOpenWithSpecialCharsInDataDir(t *testing.T) {
 }
 
 func TestDatabaseFilePermissionsRestricted(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "db-perms")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -1413,6 +1519,7 @@ func TestDatabaseFilePermissionsRestricted(t *testing.T) {
 }
 
 func TestLegacyImportSkipsDuplicateAndDisabledSessions(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -1489,6 +1596,7 @@ func TestLegacyImportSkipsDuplicateAndDisabledSessions(t *testing.T) {
 }
 
 func TestCrossProcessDiskCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	storeA, err := New(dir)
 	if err != nil {
@@ -1708,9 +1816,9 @@ func TestCrossProcessDiskCacheInvalidation(t *testing.T) {
 		t.Fatalf("storeA did not observe heatmap updates from storeB: %+v", heatmapAfter)
 	}
 
-	_, freshToken, err := storeA.LoginContext(ctx, "cache_stu_1", "pass1234")
+	_, freshToken, err := storeA.Login(ctx, "cache_stu_1", "pass1234")
 	if err != nil {
-		t.Fatalf("storeA LoginContext stu1: %v", err)
+		t.Fatalf("storeA Login stu1: %v", err)
 	}
 	if _, err := storeA.AuthenticateToken(ctx, freshToken); err != nil {
 		t.Fatalf("storeA warm freshToken: %v", err)
@@ -1727,6 +1835,7 @@ func TestCrossProcessDiskCacheInvalidation(t *testing.T) {
 }
 
 func TestCrossProcessSameMtimeInvalidationAndConcurrentClose(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 
@@ -1781,6 +1890,7 @@ func TestCrossProcessSameMtimeInvalidationAndConcurrentClose(t *testing.T) {
 }
 
 func TestLegacyImportBackupFilePermissions(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	legacyPath := filepath.Join(dir, "state.json")
 	if err := os.WriteFile(legacyPath, []byte(`{"users":{}}`), 0o644); err != nil {
@@ -1802,6 +1912,7 @@ func TestLegacyImportBackupFilePermissions(t *testing.T) {
 }
 
 func TestFineGrainedAuthCacheInvalidationAndCounselorSchoolsCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 
@@ -1866,12 +1977,12 @@ func TestFineGrainedAuthCacheInvalidationAndCounselorSchoolsCache(t *testing.T) 
 
 	authGenBefore := storeA.authGen.Load()
 
-	_, stu1SecondToken, err := storeA.LoginContext(ctx, "fine_stu1", "pass1234")
+	_, stu1SecondToken, err := storeA.Login(ctx, "fine_stu1", "pass1234")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := storeA.authGen.Load(); got != authGenBefore {
-		t.Fatalf("LoginContext bumped authGen from %d to %d", authGenBefore, got)
+		t.Fatalf("Login bumped authGen from %d to %d", authGenBefore, got)
 	}
 
 	if _, _, err := storeA.RegisterStudent(ctx, RegisterStudentInput{
@@ -1974,6 +2085,7 @@ func TestFineGrainedAuthCacheInvalidationAndCounselorSchoolsCache(t *testing.T) 
 }
 
 func TestAuthCacheTOCTOUAndMonotonicLowercaseZ(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -1996,7 +2108,7 @@ func TestAuthCacheTOCTOUAndMonotonicLowercaseZ(t *testing.T) {
 	}
 
 	tokenDigest := sha256.Sum256([]byte(tok))
-	snapExt, cacheable := st.syncExternalStamp(domAuth)
+	snapExt, cacheable := st.syncExternalStamp(cacheDomainAuth)
 	if !cacheable {
 		t.Fatal("expected cacheable auth state")
 	}
@@ -2032,7 +2144,7 @@ func TestAuthCacheTOCTOUAndMonotonicLowercaseZ(t *testing.T) {
 	}
 
 	for iter := 0; iter < 15; iter++ {
-		_, iterTok, err := st.LoginContext(ctx, "race_stu", "pass1234")
+		_, iterTok, err := st.Login(ctx, "race_stu", "pass1234")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2070,7 +2182,8 @@ func TestAuthCacheTOCTOUAndMonotonicLowercaseZ(t *testing.T) {
 	}
 }
 
-func TestScopedInvalidationsAuthFreshAndWriteSemCancel(t *testing.T) {
+func TestScopedInvalidationsAuthFreshAndWriteSemaphoreCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -2191,6 +2304,7 @@ func TestScopedInvalidationsAuthFreshAndWriteSemCancel(t *testing.T) {
 }
 
 func TestExportedCacheTokensAndWriteConnRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -2345,7 +2459,7 @@ func TestExportedCacheTokensAndWriteConnRecovery(t *testing.T) {
 		t.Fatalf("CounselorSchoolsCacheToken after school+assign: (%d,%d) -> (%d,%d) ok=%v", cnsSch1, cnsAsgn1, cnsSch2, cnsAsgn2, ok)
 	}
 
-	st.localWritingMask.Store(uint32(domAll))
+	st.localWritingMask.Store(uint32(cacheDomainAll))
 	if _, _, _, _, ok := st.CounselorCasesCacheToken(cns.ID); ok {
 		t.Fatal("CounselorCasesCacheToken should be false during write")
 	}
@@ -2386,7 +2500,7 @@ func TestExportedCacheTokensAndWriteConnRecovery(t *testing.T) {
 		defer func() {
 			recovered = recover()
 		}()
-		_ = st.withWriteConn(ctx, domMood, func(_ context.Context, _ *sql.Conn) error {
+		_ = st.withWriteConn(ctx, cacheDomainMood, func(_ context.Context, _ *sql.Conn) error {
 			if _, err := st.stmts.insertMoodCheckin.ExecContext(ctx, "chk_panic", stu1.ID, sch.ID, 5, "", "", FormatTime(time.Now().UTC())); err != nil {
 				return err
 			}
@@ -2412,6 +2526,7 @@ func TestExportedCacheTokensAndWriteConnRecovery(t *testing.T) {
 }
 
 func TestNoOpWriteDoesNotSwallowExternalCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 
@@ -2471,9 +2586,9 @@ func TestNoOpWriteDoesNotSwallowExternalCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	preHdr, preValid, preTorn, preMapped, prevStamp := storeA.capturePreWriteSHM()
-	if storeA.tryFastCommitSHM(preHdr, preValid, preTorn, preMapped, prevStamp) {
-		t.Fatal("tryFastCommitSHM accepted unchanged SHM change counter")
+	preHdr, preInode, preValid, preTorn, preMapped, prevStamp, hasPrev := storeA.capturePreWriteSHM()
+	if storeA.tryCommitSHMStamp(preHdr, preInode, preValid, preTorn, preMapped, prevStamp, hasPrev) {
+		t.Fatal("tryCommitSHMStamp accepted unchanged SHM change counter")
 	}
 
 	if _, err := storeA.AuthenticateToken(ctx, tok1); err != nil {
@@ -2516,7 +2631,7 @@ func TestNoOpWriteDoesNotSwallowExternalCommit(t *testing.T) {
 	if _, err := storeA.SetUserDisabled(ctx, stu3.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	_, tok4, err := storeA.LoginContext(ctx, "noop_stu3", "secret123")
+	_, tok4, err := storeA.Login(ctx, "noop_stu3", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2539,6 +2654,7 @@ func TestNoOpWriteDoesNotSwallowExternalCommit(t *testing.T) {
 }
 
 func TestAdminListsAndStaffCaseDetailCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -2690,6 +2806,7 @@ func TestAdminListsAndStaffCaseDetailCacheInvalidation(t *testing.T) {
 }
 
 func TestLegacyImportAnonCodeCollisionReallocatesAndScrubsBackup(t *testing.T) {
+	t.Parallel()
 	passHash, err := bcrypt.GenerateFromPassword([]byte("legacyPass123"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -2765,7 +2882,8 @@ func TestLegacyImportAnonCodeCollisionReallocatesAndScrubsBackup(t *testing.T) {
 	}
 }
 
-func TestCaseByIDCacheLockSymmetryAndDomPushInFlight(t *testing.T) {
+func TestCaseByIDCacheLockSymmetryAndPushDomainInFlight(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -2799,17 +2917,18 @@ func TestCaseByIDCacheLockSymmetryAndDomPushInFlight(t *testing.T) {
 	if st.HasAnyWebPushSubscriptions(ctx) {
 		t.Fatal("expected HasAnyWebPushSubscriptions=false initially")
 	}
-	st.localWritingMask.Store(uint32(domPush))
+	st.localWritingMask.Store(uint32(cacheDomainPush))
 	defer st.localWritingMask.Store(0)
 	if !st.HasAnyWebPushSubscriptions(ctx) {
-		t.Fatal("expected HasAnyWebPushSubscriptions=true while domPush write is in flight")
+		t.Fatal("expected HasAnyWebPushSubscriptions=true while cacheDomainPush write is in flight")
 	}
 	if !st.HasWebPushSubscriptionForUser(ctx, "usr_push_check") {
-		t.Fatal("expected HasWebPushSubscriptionForUser=true while domPush write is in flight")
+		t.Fatal("expected HasWebPushSubscriptionForUser=true while cacheDomainPush write is in flight")
 	}
 }
 
 func TestTimeFloorsClearedAfterWithWriteTxAndWebPushUpsertPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -2952,7 +3071,7 @@ func TestTimeFloorsClearedAfterWithWriteTxAndWebPushUpsertPrune(t *testing.T) {
 	}
 
 	st.lastSessionPrune.Store(0)
-	if _, _, err := st.LoginContext(ctx, "prune_push_stu", "secret123"); err != nil {
+	if _, _, err := st.Login(ctx, "prune_push_stu", "secret123"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2990,5 +3109,326 @@ func TestTimeFloorsClearedAfterWithWriteTxAndWebPushUpsertPrune(t *testing.T) {
 	}
 	if activeKept != 1 {
 		t.Fatalf("expected active-session push subscription preserved, count = %d", activeKept)
+	}
+}
+
+func TestStoreConnectionPoolAndSHMInodeInvalidation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	storeA, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeA.Close() })
+
+	if got := storeA.db.Stats().OpenConnections; got != 1 {
+		t.Fatalf("initial writeDB OpenConnections = %d, want 1", got)
+	}
+	var probe int
+	if err := storeA.DB().QueryRowContext(ctx, `SELECT 1`).Scan(&probe); err != nil || probe != 1 {
+		t.Fatalf("st.DB() query failed or deadlocked: probe=%d err=%v", probe, err)
+	}
+
+	sch, inv, err := storeA.CreateSchool(ctx, "THPT SHM", SchoolLevelTHPT, 240, 1440, "SHMT01", 20, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stu, _, err := storeA.RegisterStudent(ctx, RegisterStudentInput{
+		InviteCode: inv.Code,
+		Username:   "shm_stu",
+		Password:   "secret123",
+		Name:       "SHM Student",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cns, err := storeA.CreateStaffUser(ctx, "shm_cns", "SHM Counselor", "secret123", RoleCounselor, sch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdCase, err := storeA.CreateCase(ctx, stu, CreateCaseInput{
+		Category:    CategoryOther,
+		Description: "SHM view case audit test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	storeB, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeB.Close() })
+
+	if _, err := storeA.GetCounselorCaseDetailView(ctx, cns, createdCase.ID); err != nil {
+		t.Fatalf("warm GetCounselorCaseDetailView: %v", err)
+	}
+	extBeforeView := storeA.externalGen.Load()
+	if _, err := storeA.GetCounselorCaseDetailView(ctx, cns, createdCase.ID); err != nil {
+		t.Fatalf("GetCounselorCaseDetailView: %v", err)
+	}
+	if got := storeA.externalGen.Load(); got != extBeforeView {
+		t.Fatalf("bumpMask==0 audit write bumped externalGen: %d -> %d", extBeforeView, got)
+	}
+	if err := storeA.withWriteTxDomains(ctx, 0, 0, func(tx *sql.Tx) error {
+		return InsertAuditLogTx(ctx, tx, cns.ID, RoleCounselor, "view_case", "case", createdCase.ID, map[string]any{"probe": true})
+	}, nil); err != nil {
+		t.Fatalf("withWriteTxDomains(bumpMask=0): %v", err)
+	}
+	if got := storeA.externalGen.Load(); got != extBeforeView {
+		t.Fatalf("withWriteTxDomains(bumpMask=0) bumped externalGen: %d -> %d", extBeforeView, got)
+	}
+
+	extBeforeExternal := storeA.externalGen.Load()
+	if _, err := storeB.CreateMoodCheckin(ctx, stu, MoodCheckinInput{MoodLevel: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeA.ListMoodCheckins(ctx, stu.ID, 10); err != nil {
+		t.Fatal(err)
+	}
+	extAfterRead := storeA.externalGen.Load()
+	if extAfterRead != extBeforeExternal+1 {
+		t.Fatalf("externalGen after read sync = %d, want %d", extAfterRead, extBeforeExternal+1)
+	}
+
+	if err := storeA.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(ctx, `UPDATE schools SET name = name WHERE id = ?`, sch.ID)
+		return execErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := storeA.externalGen.Load(); got != extAfterRead {
+		t.Fatalf("slow-path WithWriteTx double-bumped externalGen after read sync: %d -> %d", extAfterRead, got)
+	}
+
+	if platformSupportsSHMMmap {
+		curMap := storeA.shmMapping.Load()
+		if curMap == nil {
+			t.Fatal("expected active SHM mapping on Unix store")
+		}
+		staleInode := curMap.inode + 1
+		storeA.shmMapping.Store(&shmMapping{
+			data:  curMap.data,
+			inode: staleInode,
+		})
+		if prev := storeA.knownStamp.Load(); prev != nil {
+			clone := *prev
+			clone.shmInode = staleInode
+			storeA.knownStamp.Store(&clone)
+		}
+		storeA.lastSHMInodeTick.Store(0)
+
+		extBeforeInode := storeA.externalGen.Load()
+		gotExt, ok := storeA.syncExternalStamp(cacheDomainCase)
+		if !ok {
+			t.Fatal("syncExternalStamp returned ok=false after SHM inode replacement")
+		}
+		if gotExt <= extBeforeInode {
+			t.Fatalf("expected SHM inode mismatch to bump externalGen: %d -> %d", extBeforeInode, gotExt)
+		}
+		remapped := storeA.shmMapping.Load()
+		if remapped == nil || remapped.inode != curMap.inode {
+			t.Fatalf("expected SHM mapping refreshed to live inode %d, got %+v", curMap.inode, remapped)
+		}
+		runtime.KeepAlive(curMap)
+	}
+}
+
+func TestUniqueInviteCodesCaseInsensitiveConstraint(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sch, inv, err := st.CreateSchool(ctx, "THPT InviteUniq", SchoolLevelTHPT, 240, 1440, "INVU01", 20, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dupErr := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO school_invite_codes (code, school_id, max_uses, used_count, expires_at, created_at)
+			 VALUES (?, ?, 10, 0, ?, ?)`,
+			strings.ToLower(inv.Code),
+			sch.ID,
+			FormatTime(time.Now().UTC().Add(24*time.Hour)),
+			FormatTime(time.Now().UTC()),
+		)
+		return execErr
+	})
+	if dupErr == nil {
+		t.Fatal("expected UNIQUE index idx_school_invite_codes_upper_code to reject case-colliding invite code")
+	}
+
+	if _, _, err := st.RegisterStudent(ctx, RegisterStudentInput{
+		InviteCode: strings.ToLower(inv.Code),
+		Username:   "inv_case_stu",
+		Password:   "secret123",
+		Name:       "Invite Case",
+	}); err != nil {
+		t.Fatalf("RegisterStudent with lowercase invite code failed: %v", err)
+	}
+}
+
+func TestSessionPruningCleansOrphanedPushSubsPastBatchLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	_, inv, err := st.CreateSchool(ctx, "THPT PushOrphan", SchoolLevelTHPT, 240, 1440, "PUSH01", 20, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stu, activeTok, err := st.RegisterStudent(ctx, RegisterStudentInput{
+		InviteCode: inv.Code,
+		Username:   "push_orphan_stu",
+		Password:   "secret123",
+		Name:       "Push Orphan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	var tailSessionHash string
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := range 505 {
+			h := HashToken(fmt.Sprintf("expired-sess-%04d", i))
+			if i == 504 {
+				tailSessionHash = h
+			}
+			exp := FormatTime(now.Add(-time.Duration(1000-i) * time.Minute))
+			created := FormatTime(now.Add(-48 * time.Hour))
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO sessions (token_hash, user_id, expires_at, revoked_at, created_at) VALUES (?, ?, ?, NULL, ?)`,
+				h, stu.ID, exp, created,
+			); execErr != nil {
+				return execErr
+			}
+		}
+		if _, execErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO web_push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, session_token_hash, created_at, updated_at)
+			 VALUES (?, ?, ?, 'p', 'a', 'ua', ?, ?, ?),
+			        (?, ?, ?, 'p', 'a', 'ua', ?, ?, ?)`,
+			"wps_tail", stu.ID, "https://push.example/tail", tailSessionHash, FormatTime(now), FormatTime(now),
+			"wps_missing_sess", stu.ID, "https://push.example/missing", HashToken("deleted-session"), FormatTime(now), FormatTime(now),
+		); execErr != nil {
+			return execErr
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.totalPushSubs.Store(2)
+
+	var prunedCount int64
+	if err := st.withWriteConn(ctx, cacheDomainPush, func(writeCtx context.Context, _ *sql.Conn) error {
+		st.lastSessionPrune.Store(0)
+		_, deletedByUser, pruneErr := st.pruneExpiredSessionsAndPushConn(writeCtx, now)
+		if pruneErr != nil {
+			return pruneErr
+		}
+		prunedCount = deletedByUser[stu.ID]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if prunedCount != 2 {
+		t.Fatalf("pruned orphaned push subs = %d, want 2", prunedCount)
+	}
+
+	var remaining int
+	if err := st.readerDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?`, stu.ID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining orphaned push subs = %d, want 0", remaining)
+	}
+
+	expiredQuotaHash := HashToken("expired-quota-sess")
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, execErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO sessions (token_hash, user_id, expires_at, revoked_at, created_at) VALUES (?, ?, ?, NULL, ?)`,
+			expiredQuotaHash, stu.ID, FormatTime(now.Add(-2*time.Hour)), FormatTime(now.Add(-24*time.Hour)),
+		); execErr != nil {
+			return execErr
+		}
+		for i := range MaxWebPushSubscriptionsPerUser {
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO web_push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, session_token_hash, created_at, updated_at)
+				 VALUES (?, ?, ?, 'p', 'a', 'ua', ?, ?, ?)`,
+				fmt.Sprintf("wps_q_%d", i), stu.ID, fmt.Sprintf("https://push.example/q/%d", i), expiredQuotaHash, FormatTime(now), FormatTime(now),
+			); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.UpsertWebPushSubscriptionWithSession(ctx, stu.ID, "https://push.example/fresh-active", "p", "a", "ua", HashToken(activeTok)); err != nil {
+		t.Fatalf("UpsertWebPushSubscriptionWithSession failed to reclaim expired quota: %v", err)
+	}
+	if err := st.readerDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?`, stu.ID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("push subs after reclaiming expired quota = %d, want 1", remaining)
+	}
+}
+
+func TestPruneViewCaseAuditLogsBefore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	oldTime := FormatTime(now.Add(-48 * time.Hour))
+	newTime := FormatTime(now.Add(-1 * time.Hour))
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO audit_logs (actor_id, actor_role, action, target_type, target_id, detail_json, created_at) VALUES
+			 (NULL, 'counselor', 'view_case', 'case', 'cas_1', '{}', ?),
+			 (NULL, 'counselor', 'view_case', 'case', 'cas_2', '{}', ?),
+			 (NULL, 'counselor', 'case_updated', 'case', 'cas_1', '{}', ?)`,
+			oldTime, newTime, oldTime,
+		)
+		return execErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := st.PruneViewCaseAuditLogsBefore(ctx, now.Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("PruneViewCaseAuditLogsBefore deleted = %d, want 1", deleted)
+	}
+	logs, err := st.ListAuditLogs(ctx, "case", "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("remaining case audit logs = %d, want 2", len(logs))
 	}
 }

@@ -15,6 +15,7 @@ import (
 )
 
 func TestPushZeroRowWriteTxDoesNotSwallowExternalCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 
@@ -158,6 +159,7 @@ func TestPushZeroRowWriteTxDoesNotSwallowExternalCommit(t *testing.T) {
 }
 
 func TestTimeFloorsBoundedAndDeletedWithCase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -214,6 +216,7 @@ func TestTimeFloorsBoundedAndDeletedWithCase(t *testing.T) {
 }
 
 func TestRevokeUserSessionsPurgesWebPushSubscriptions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -269,6 +272,7 @@ func TestRevokeUserSessionsPurgesWebPushSubscriptions(t *testing.T) {
 }
 
 func TestAdminUsersCacheScopedKeyNoCollision(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -330,6 +334,7 @@ func TestAdminUsersCacheScopedKeyNoCollision(t *testing.T) {
 }
 
 func TestUpsertWebPushSubscriptionNeverPrunesNewRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -398,7 +403,8 @@ func TestUpsertWebPushSubscriptionNeverPrunesNewRow(t *testing.T) {
 	}
 }
 
-func TestWebPushSubCountFastPathAndFusedStaffQuery(t *testing.T) {
+func TestWebPushSubscriptionCountCacheAndStaffQuery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 
@@ -523,6 +529,7 @@ func TestWebPushSubCountFastPathAndFusedStaffQuery(t *testing.T) {
 }
 
 func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := New(dataDir)
@@ -579,7 +586,7 @@ func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
 		t.Fatal("expected preflight HasSensitiveMedia=true after lookback truncation")
 	}
 	lookbackAtt, lookbackUpd, _, err := st.AddCaseAttachmentWithEscalation(ctx, student, lookbackCase.ID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Content:  pngBytes,
 	})
 	if err != nil {
@@ -598,7 +605,7 @@ func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstSensAtt, _, err := st.AddCaseAttachment(ctx, student, priorAttCase.ID, AddAttachmentInput{
-		MimeType:         "image/png",
+		MIMEType:         "image/png",
 		Content:          pngBytes,
 		SensitiveUnder18: true,
 	})
@@ -606,7 +613,7 @@ func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
 		t.Fatalf("first sensitive attachment = (%+v, %v)", firstSensAtt, err)
 	}
 	secondAtt, _, err := st.AddCaseAttachment(ctx, student, priorAttCase.ID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Content:  pngBytes,
 	})
 	if err != nil {
@@ -635,7 +642,7 @@ func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	toctouAtt, toctouUpd, escalated, err := st.AddCaseAttachmentWithPreflight(ctx, student, toctouCase.ID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Streamed: &StreamedAttachmentContent{
 			Size:       int64(len(pngBytes)),
 			SHA256Hash: pngHash,
@@ -665,7 +672,7 @@ func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawDescAtt, _, err := st.AddCaseAttachment(ctx, student, rawDescCaseID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Content:  pngBytes,
 	})
 	if err != nil {
@@ -678,6 +685,7 @@ func TestSensitiveMediaZeroDiskInvariants(t *testing.T) {
 }
 
 func TestWebPushSessionCleanupOnLogoutAndExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -698,7 +706,7 @@ func TestWebPushSessionCleanupOnLogoutAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, token2, err := st.LoginContext(ctx, "push_sess_stu", "secret123")
+	_, token2, err := st.Login(ctx, "push_sess_stu", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,7 +782,7 @@ func TestWebPushSessionCleanupOnLogoutAndExpiry(t *testing.T) {
 	}
 
 	st.lastSessionPrune.Store(0)
-	_, token3, err := st.LoginContext(ctx, "push_sess_stu", "secret123")
+	_, token3, err := st.Login(ctx, "push_sess_stu", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -820,6 +828,7 @@ func TestWebPushSessionCleanupOnLogoutAndExpiry(t *testing.T) {
 }
 
 func TestFriendReactionsEscapedIDsAndAppendJSONStringRFC8259(t *testing.T) {
+	t.Parallel()
 	samples := []struct {
 		raw  string
 		want string
@@ -927,6 +936,7 @@ func TestFriendReactionsEscapedIDsAndAppendJSONStringRFC8259(t *testing.T) {
 }
 
 func TestListManagedUsersViewNoMutationClone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -959,6 +969,7 @@ func TestListManagedUsersViewNoMutationClone(t *testing.T) {
 }
 
 func TestWebPushSessionBindingRejectsRevokedAndExpired(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -979,7 +990,7 @@ func TestWebPushSessionBindingRejectsRevokedAndExpired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, studentARevokedToken, err := st.LoginContext(ctx, "push_bound_stu_a", "secret123")
+	_, studentARevokedToken, err := st.Login(ctx, "push_bound_stu_a", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1004,15 +1015,15 @@ func TestWebPushSessionBindingRejectsRevokedAndExpired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, counselorActiveToken, err := st.LoginContext(ctx, "push_bound_cns", "secret123")
+	_, counselorActiveToken, err := st.Login(ctx, "push_bound_cns", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, counselorStaleToken, err := st.LoginContext(ctx, "push_bound_cns", "secret123")
+	_, counselorStaleToken, err := st.Login(ctx, "push_bound_cns", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, staffExpiredToken, err := st.LoginContext(ctx, "push_bound_staff", "secret123")
+	_, staffExpiredToken, err := st.Login(ctx, "push_bound_staff", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1094,11 +1105,11 @@ func TestWebPushSessionBindingRejectsRevokedAndExpired(t *testing.T) {
 		t.Fatalf("rejected upserts inserted %d rows, want 0", insertedRejectedCount)
 	}
 
-	_, studentAExpiringToken, err := st.LoginContext(ctx, "push_bound_stu_a", "secret123")
+	_, studentAExpiringToken, err := st.Login(ctx, "push_bound_stu_a", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, studentALaterRevokedToken, err := st.LoginContext(ctx, "push_bound_stu_a", "secret123")
+	_, studentALaterRevokedToken, err := st.Login(ctx, "push_bound_stu_a", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
