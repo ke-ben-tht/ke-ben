@@ -1,5 +1,5 @@
 import type { SVGProps } from 'react';
-import { SHIELD_ONE_EYE_PATH, SHIELD_OUTLINE_PATH, SHIELD_SMILE_PATH } from './KeBenShieldStatic';
+import { SHIELD_OUTLINE_PATH, SHIELD_RIGHT_EYE_PATH, SHIELD_SMILE_PATH } from './ShieldMascot';
 
 interface KeBenBrandIconProps extends SVGProps<SVGSVGElement> {
     size?: number;
@@ -23,7 +23,7 @@ export function KeBenBrandIcon({ size = 24, strokeWidth, ...props }: KeBenBrandI
             <path d={SHIELD_OUTLINE_PATH} strokeWidth={strokeWidth ?? 44} />
             <g strokeWidth={strokeWidth ?? 42}>
                 <rect x="369" y="398" width="86" height="136" rx="43" />
-                <path d={SHIELD_ONE_EYE_PATH} />
+                <path d={SHIELD_RIGHT_EYE_PATH} />
                 <path d={SHIELD_SMILE_PATH} />
             </g>
         </svg>

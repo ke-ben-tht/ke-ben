@@ -1,37 +1,27 @@
-import { forwardRef, memo, type MouseEventHandler } from 'react';
+import { forwardRef, memo } from 'react';
 
 export const SHIELD_OUTLINE_PATH =
     'M512 188 Q581 293 650 286 Q730 293 799 234 C799 339 793 417 776 496 C742 653 615 771 512 850 C409 771 282 653 248 496 C231 417 225 339 225 234 Q294 293 374 286 Q443 293 512 188 Z';
-export const SHIELD_ONE_EYE_PATH = 'M567 431 L608 398 L608 534';
+export const SHIELD_RIGHT_EYE_PATH = 'M567 431 L608 398 L608 534';
 export const SHIELD_CLOSED_EYES_PATH = 'M368 462 Q412 498 456 462 M568 462 Q612 498 656 462';
 export const SHIELD_SMILE_PATH = 'M394 609 Q512 727 630 609';
 
-export interface KeBenShieldArtworkProps {
+export interface ShieldMascotProps {
     size?: number;
-    mood?: 'happy';
     className?: string;
-    onClick?: () => void;
-    onMouseDown?: MouseEventHandler<HTMLDivElement>;
 }
 
-export const KeBenShieldStatic = memo(
-    forwardRef<HTMLDivElement, KeBenShieldArtworkProps>(
-        function KeBenShieldStatic(
-            { size = 116, mood = 'happy', className, onClick, onMouseDown },
-            ref,
-        ) {
+export const ShieldMascot = memo(
+    forwardRef<HTMLDivElement, ShieldMascotProps>(
+        function ShieldMascot({ size = 116, className }, ref) {
             return (
                 <div
                     ref={ref}
-                    className={className ? `shield-artwork ${className}` : 'shield-artwork'}
-                    data-shield-base-mood={mood}
-                    style={{ width: size, height: size }}
-                    onClick={onClick}
-                    onMouseDown={onMouseDown}
+                    className={className ? `shield-mascot ${className}` : 'shield-mascot'}
                     aria-hidden="true"
                 >
                     <svg
-                        className="shield-artwork-svg"
+                        className="shield-mascot-svg"
                         viewBox="0 0 1024 1024"
                         width={size}
                         height={size}
@@ -65,7 +55,7 @@ export const KeBenShieldStatic = memo(
                                                         strokeLinejoin="round"
                                                     />
                                                     <path
-                                                        d={SHIELD_ONE_EYE_PATH}
+                                                        d={SHIELD_RIGHT_EYE_PATH}
                                                         stroke="currentColor"
                                                         strokeWidth="38"
                                                         strokeLinecap="round"
@@ -73,7 +63,7 @@ export const KeBenShieldStatic = memo(
                                                     />
                                                 </g>
                                             </g>
-                                            <g data-shield-eyes-closed style={{ opacity: 0 }}>
+                                            <g data-shield-eyes-closed>
                                                 <g transform="translate(-512 -466)">
                                                     <path
                                                         d={SHIELD_CLOSED_EYES_PATH}
