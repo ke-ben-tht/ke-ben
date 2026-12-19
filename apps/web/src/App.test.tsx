@@ -3,8 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { apiClient } from './shared/api/client';
+import * as sse from './shared/api/sse';
+import { runViewTransition } from './shared/motion';
 import * as webPush from './shared/notifications/webPush';
-import type { CaseDetail, CaseItem, School, UserProfile } from './shared/types/api';
+import type { CaseDetail, CaseItem, CaseSSEEvent, School, UserProfile } from './shared/types/api';
 
 function jsonResponse(payload: unknown, status = 200): Response {
     return new Response(JSON.stringify(payload), {
@@ -184,7 +186,7 @@ describe('App appearance', () => {
         expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
     });
 
-    it('mounts GradientASCII backdrop across login and register, marks fallback without WebGL2, and unmounts after login', async () => {
+    it('mounts AsciiBackdrop backdrop across login and register, marks fallback without WebGL2, and unmounts after login', async () => {
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
             const url = typeof input === 'string' ? input : input.toString();
             if (url === '/api/auth/login') {
@@ -197,18 +199,18 @@ describe('App appearance', () => {
 
         let initialBackdrop: Element | null = null;
         await waitFor(() => {
-            initialBackdrop = document.querySelector('.intro-backdrop .gradient-ascii-container');
+            initialBackdrop = document.querySelector('.intro-backdrop .ascii-backdrop-container');
             expect(initialBackdrop).toBeInTheDocument();
             expect(initialBackdrop).toHaveAttribute('data-fallback', 'true');
         });
 
         fireEvent.click(await screen.findByRole('button', { name: /Đăng ký bằng mã mời/ }));
         const backToLoginButton = await screen.findByRole('button', { name: 'Đăng nhập' });
-        expect(document.querySelector('.intro-backdrop .gradient-ascii-container')).toBe(initialBackdrop);
+        expect(document.querySelector('.intro-backdrop .ascii-backdrop-container')).toBe(initialBackdrop);
 
         fireEvent.click(backToLoginButton);
         expect(await screen.findByLabelText('Tên đăng nhập')).toBeInTheDocument();
-        expect(document.querySelector('.intro-backdrop .gradient-ascii-container')).toBe(initialBackdrop);
+        expect(document.querySelector('.intro-backdrop .ascii-backdrop-container')).toBe(initialBackdrop);
 
         fireEvent.change(screen.getByLabelText('Tên đăng nhập'), { target: { value: 'thay.nam' } });
         fireEvent.change(screen.getByLabelText('Mật khẩu'), { target: { value: 'matkhau123' } });
@@ -219,7 +221,7 @@ describe('App appearance', () => {
         });
     });
 
-    it('does not mount GradientASCII while restoring an existing session', async () => {
+    it('does not mount AsciiBackdrop while restoring an existing session', async () => {
         apiClient.setToken('pending_token');
         const meRequest = deferred<Response>();
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -236,7 +238,7 @@ describe('App appearance', () => {
         expect(document.querySelector('.shield-runner')).toBeInTheDocument();
         expect(document.querySelector('.shield-runner-body')).toBeInTheDocument();
         expect(document.querySelector('.intro-backdrop')).not.toBeInTheDocument();
-        expect(document.querySelector('.gradient-ascii-container')).not.toBeInTheDocument();
+        expect(document.querySelector('.ascii-backdrop-container')).not.toBeInTheDocument();
 
         meRequest.resolve(jsonResponse(schoolStaffUser));
         expect(await screen.findByText('Thầy Nam')).toBeInTheDocument();
@@ -494,10 +496,10 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
             'counselor',
             'student',
         ]);
-        const schoolSelectInUsers = screen.getByLabelText('Trường học') as HTMLSelectElement;
+        const createPanel = screen.getByRole('region', { name: 'Tạo tài khoản mới' });
+        const schoolSelectInUsers = within(createPanel).getByLabelText('Trường học') as HTMLSelectElement;
         expect(Array.from(schoolSelectInUsers.options).map((opt) => opt.value)).toContain('sch_3');
 
-        const createPanel = screen.getByRole('region', { name: 'Tạo tài khoản mới' });
         fireEvent.change(within(createPanel).getByLabelText('Tên đăng nhập'), {
             target: { value: 'doan.sch1' },
         });
@@ -1631,6 +1633,8 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
         } finally {
             if (originalVisibility) {
                 Object.defineProperty(document, 'visibilityState', originalVisibility);
+            } else {
+                Reflect.deleteProperty(document, 'visibilityState');
             }
         }
     });
@@ -1768,8 +1772,8 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
         }
     });
 
-    it('reacts to runtime reduced-motion toggles and releases WebGL2 resources and context on GradientASCII unmount', async () => {
-        const { GradientASCII } = await import('./shared/components/GradientASCII');
+    it('reacts to runtime reduced-motion toggles and releases WebGL2 resources and context on AsciiBackdrop unmount', async () => {
+        const { AsciiBackdrop } = await import('./shared/components/AsciiBackdrop');
         const reducedMotionMedia = Object.assign(new EventTarget(), { matches: false });
         vi.stubGlobal('matchMedia', () => reducedMotionMedia);
         vi.stubGlobal('WebGL2RenderingContext', function FakeWebGL2() {});
@@ -1870,7 +1874,7 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
             return rafSeq;
         });
 
-        const view = render(<GradientASCII speed={0.5} />);
+        const view = render(<AsciiBackdrop speed={0.5} />);
         expect(requestRafSpy).toHaveBeenCalled();
 
         const rafCountBeforeReduce = requestRafSpy.mock.calls.length;
@@ -1954,5 +1958,466 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
         expect(await screen.findByRole('button', { name: 'Đăng nhập' })).toBeInTheDocument();
         expect(window.sessionStorage.getItem('keben:restorative:cou_1')).toBeNull();
         expect(unsubscribeLocalSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps restoringSession active until async startViewTransition commits user or error without flashing LoginView', async () => {
+        const pendingCallbacks: Array<() => void> = [];
+        const originalStartViewTransition = (
+            document as Document & { startViewTransition?: unknown }
+        ).startViewTransition;
+        Object.defineProperty(document, 'startViewTransition', {
+            configurable: true,
+            value: vi.fn((callback: () => void) => {
+                pendingCallbacks.push(callback);
+                const finished = new Promise<void>((resolve) => {
+                    window.setTimeout(resolve, 0);
+                });
+                return { ready: Promise.resolve(), finished, skipTransition: vi.fn() };
+            }),
+        });
+
+        try {
+            apiClient.setToken('tok_async_vt');
+            vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+                const url = typeof input === 'string' ? input : input.toString();
+                if (url === '/api/me') {
+                    return jsonResponse(schoolStaffUser);
+                }
+                return jsonResponse([]);
+            });
+
+            const first = render(<App />);
+            await waitFor(() => {
+                expect(pendingCallbacks).toHaveLength(1);
+            });
+            await Promise.resolve();
+            expect(screen.getByRole('status')).toHaveTextContent('Đang tải…');
+            expect(document.querySelector('.intro-backdrop')).not.toBeInTheDocument();
+            expect(screen.queryByLabelText('Tên đăng nhập')).not.toBeInTheDocument();
+
+            act(() => {
+                pendingCallbacks.shift()?.();
+            });
+            expect(await screen.findByText('Thầy Nam')).toBeInTheDocument();
+            first.unmount();
+
+            apiClient.setToken('tok_async_vt_503');
+            vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+                const url = typeof input === 'string' ? input : input.toString();
+                if (url === '/api/me') {
+                    return jsonResponse({ error: 'unavailable' }, 503);
+                }
+                return jsonResponse([]);
+            });
+
+            render(<App />);
+            await waitFor(() => {
+                expect(pendingCallbacks).toHaveLength(1);
+            });
+            await Promise.resolve();
+            expect(screen.getByRole('status')).toHaveTextContent('Đang tải…');
+            expect(document.querySelector('.intro-backdrop')).not.toBeInTheDocument();
+
+            act(() => {
+                pendingCallbacks.shift()?.();
+            });
+            expect(await screen.findByText('503')).toBeInTheDocument();
+        } finally {
+            if (originalStartViewTransition === undefined) {
+                Reflect.deleteProperty(document, 'startViewTransition');
+            } else {
+                Object.defineProperty(document, 'startViewTransition', {
+                    configurable: true,
+                    value: originalStartViewTransition,
+                });
+            }
+        }
+    });
+
+    it('skips AsciiBackdrop under reduced motion, avoids sound fetches on login click, and cleans up partial ViewTransition mocks', async () => {
+        const audioCtor = vi.fn();
+        vi.stubGlobal('Audio', audioCtor);
+        vi.stubGlobal('matchMedia', (query: string) => ({
+            media: query,
+            matches: query === '(prefers-reduced-motion: reduce)',
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+        }));
+
+        render(<App />);
+        expect(await screen.findByLabelText('Tên đăng nhập')).toBeInTheDocument();
+        expect(document.querySelector('.intro-backdrop')).toBeInTheDocument();
+        expect(document.querySelector('.ascii-backdrop-container')).not.toBeInTheDocument();
+
+        window.dispatchEvent(new Event('pointerdown'));
+        expect(audioCtor).not.toHaveBeenCalled();
+
+        vi.stubGlobal('matchMedia', (query: string) => ({
+            media: query,
+            matches: query === '(prefers-reduced-motion: no-preference)',
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+        }));
+        const skipTransition = vi.fn();
+        const originalStartViewTransition = (
+            document as Document & { startViewTransition?: unknown }
+        ).startViewTransition;
+        Object.defineProperty(document, 'startViewTransition', {
+            configurable: true,
+            value: vi.fn((callback: () => void) => {
+                callback();
+                return { skipTransition };
+            }),
+        });
+        try {
+            const update = vi.fn();
+            expect(runViewTransition('route', update)).toBe(true);
+            expect(update).toHaveBeenCalledTimes(1);
+            expect(document.documentElement.dataset.transition).toBeUndefined();
+            window.dispatchEvent(new Event('pointerdown'));
+            expect(skipTransition).not.toHaveBeenCalled();
+        } finally {
+            if (originalStartViewTransition === undefined) {
+                Reflect.deleteProperty(document, 'startViewTransition');
+            } else {
+                Object.defineProperty(document, 'startViewTransition', {
+                    configurable: true,
+                    value: originalStartViewTransition,
+                });
+            }
+        }
+    });
+
+    it('skips detail refetch on unchanged school_staff poll and preserves CaseWorkbenchView state across cases -> analytics -> cases switches', async () => {
+        apiClient.setToken('stf_persist_tok');
+        let queueFetches = 0;
+        let detailFetches = 0;
+        let moodFetches = 0;
+        let currentCaseUpdatedAt = caseSch1.updated_at;
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url === '/api/me') return jsonResponse(schoolStaffUser);
+            if (url === '/api/school/cases') {
+                queueFetches += 1;
+                return jsonResponse([
+                    { ...caseSch1, escalated_to_school: true, updated_at: currentCaseUpdatedAt },
+                ]);
+            }
+            if (url === `/api/school/cases/${caseSch1.id}`) {
+                detailFetches += 1;
+                return jsonResponse({
+                    case: { ...caseSch1, escalated_to_school: true, updated_at: currentCaseUpdatedAt },
+                    messages: [],
+                    attachments: [],
+                });
+            }
+            if (url.startsWith('/api/school/mood-summary')) {
+                moodFetches += 1;
+                return jsonResponse({
+                    school_id: 'sch_1',
+                    days: 30,
+                    sufficient_sample: false,
+                    min_students: 10,
+                    unique_students: 2,
+                    daily: [],
+                });
+            }
+            if (url.startsWith('/api/school/heatmap')) {
+                return jsonResponse({
+                    school_id: 'sch_1',
+                    days: 30,
+                    sufficient_sample: false,
+                    min_students: 3,
+                    total_cases: 0,
+                    by_location: [],
+                    by_time_bucket: [],
+                    by_category: [],
+                });
+            }
+            if (url === '/api/school/events') {
+                return new Response(JSON.stringify({ error: 'forbidden' }), {
+                    status: 403,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        render(<App />);
+        const caseRow = await screen.findByText('KB-SCH1-01');
+        fireEvent.click(caseRow);
+        await waitFor(() => expect(detailFetches).toBe(1));
+
+        const searchInput = screen.getByLabelText('Tìm kiếm vụ việc') as HTMLInputElement;
+        fireEvent.change(searchInput, { target: { value: 'KB-SCH1' } });
+        expect(searchInput.value).toBe('KB-SCH1');
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thống kê' }));
+        await waitFor(() => expect(moodFetches).toBe(1));
+
+        fireEvent.click(screen.getByRole('button', { name: /Vụ việc/ }));
+        expect((screen.getByLabelText('Tìm kiếm vụ việc') as HTMLInputElement).value).toBe('KB-SCH1');
+        expect(detailFetches).toBe(1);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thống kê' }));
+        expect(moodFetches).toBe(1);
+
+        vi.useFakeTimers();
+        try {
+            fireEvent.click(screen.getByRole('button', { name: /Vụ việc/ }));
+            const baselineQueueFetches = queueFetches;
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(31_000);
+            });
+            expect(queueFetches).toBeGreaterThan(baselineQueueFetches);
+            expect(detailFetches).toBe(1);
+
+            currentCaseUpdatedAt = '2026-12-03T12:00:00Z';
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(31_000);
+            });
+            expect(detailFetches).toBe(2);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('auto-logs out inactive staff portal sessions on shared computers and resets timer on activity', async () => {
+        apiClient.setToken('staff_idle_tok');
+        let logoutCalled = 0;
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/me') {
+                return jsonResponse({
+                    id: 'usr_staff_idle',
+                    username: 'staff_idle',
+                    name: 'Cán bộ Trường',
+                    role: 'school_staff',
+                    school_id: 'sch_1',
+                    school_name: 'THCS Nguyễn Du',
+                    prefs: {},
+                    status: 'active',
+                });
+            }
+            if (url === '/api/school/cases') {
+                return jsonResponse([]);
+            }
+            if (url === '/api/school/events') {
+                return new Response(JSON.stringify({ error: 'forbidden' }), {
+                    status: 403,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (url === '/api/auth/logout' && method === 'POST') {
+                logoutCalled += 1;
+                return jsonResponse({ status: 'ok' });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        render(<App />);
+        await screen.findByText('Cán bộ Trường');
+
+        let nowMs = Date.now();
+        vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+        nowMs += 10 * 60_000;
+        act(() => {
+            window.dispatchEvent(new Event('pointerdown'));
+        });
+        nowMs += 6 * 60_000;
+        act(() => {
+            window.dispatchEvent(new Event('focus'));
+        });
+        expect(logoutCalled).toBe(0);
+
+        nowMs += 15 * 60_000 + 500;
+        act(() => {
+            window.dispatchEvent(new Event('focus'));
+        });
+
+        await waitFor(() => {
+            expect(logoutCalled).toBe(1);
+        });
+        expect(
+            await screen.findByText(
+                'Phiên làm việc đã tự động đăng xuất do không hoạt động để bảo vệ dữ liệu học sinh.',
+            ),
+        ).toBeInTheDocument();
+    });
+
+    it('counts wheel/scroll/input activity, prevents 15s early auto-logout, shows pre-logout warning banner, and invalidates cached AnalyticsView on case updates', async () => {
+        apiClient.setToken('staff_w6_11_tok');
+        let logoutCalled = 0;
+        let analyticsFetches = 0;
+        let caseStatus = 'new';
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/me') {
+                return jsonResponse({
+                    id: 'usr_staff_w6_11',
+                    username: 'staff_w6_11',
+                    name: 'Cán bộ Kiểm Thử',
+                    role: 'school_staff',
+                    school_id: 'sch_1',
+                    school_name: 'THCS Nguyễn Du',
+                    prefs: {},
+                    status: 'active',
+                });
+            }
+            if (url === '/api/school/cases') {
+                return jsonResponse([
+                    {
+                        id: 'cas_w6_11',
+                        case_code: 'KB-W611',
+                        school_id: 'sch_1',
+                        reporter_anon_code: 'HS-11',
+                        is_witness: false,
+                        category: 'cyberbullying',
+                        imminent_danger: false,
+                        repeated: false,
+                        sleep_or_school_fear: false,
+                        lane: 'yellow',
+                        status: caseStatus,
+                        escalated_to_school: false,
+                        flagged_unreliable: false,
+                        created_at: '2026-12-09T08:00:00Z',
+                        updated_at: '2026-12-09T08:05:00Z',
+                    },
+                ]);
+            }
+            if (url === '/api/school/cases/cas_w6_11') {
+                return jsonResponse({
+                    case: {
+                        id: 'cas_w6_11',
+                        case_code: 'KB-W611',
+                        school_id: 'sch_1',
+                        reporter_anon_code: 'HS-11',
+                        is_witness: false,
+                        category: 'cyberbullying',
+                        imminent_danger: false,
+                        repeated: false,
+                        sleep_or_school_fear: false,
+                        lane: 'yellow',
+                        status: caseStatus,
+                        escalated_to_school: false,
+                        flagged_unreliable: false,
+                        created_at: '2026-12-09T08:00:00Z',
+                        updated_at: '2026-12-09T08:05:00Z',
+                    },
+                    messages: [],
+                    attachments: [],
+                });
+            }
+            if (url.startsWith('/api/school/mood-summary')) {
+                analyticsFetches += 1;
+                return jsonResponse({
+                    school_id: 'sch_1',
+                    days: 14,
+                    min_students: 10,
+                    sufficient_sample: false,
+                    daily: [],
+                });
+            }
+            if (url.startsWith('/api/school/heatmap')) {
+                return jsonResponse({
+                    school_id: 'sch_1',
+                    days: 30,
+                    min_reporters: 3,
+                    sufficient_sample: false,
+                    distinct_reporters: 1,
+                    total_cases: 1,
+                    by_location: [],
+                    by_time_bucket: [],
+                    by_category: [],
+                });
+            }
+            if (url === '/api/school/events') {
+                return new Response(JSON.stringify({ error: 'forbidden' }), {
+                    status: 403,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (url === '/api/auth/logout' && method === 'POST') {
+                logoutCalled += 1;
+                return jsonResponse({ status: 'ok' });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        let emitSchoolSse: ((event: CaseSSEEvent) => void) | null = null;
+        vi.spyOn(sse, 'connectSchoolCaseEvents').mockImplementation((_token, onEvent, onStatus) => {
+            emitSchoolSse = onEvent;
+            onStatus('connected');
+            return () => {};
+        });
+
+        render(<App />);
+        await screen.findByText('Cán bộ Kiểm Thử');
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thống kê' }));
+        await waitFor(() => expect(analyticsFetches).toBe(1));
+
+        fireEvent.click(screen.getByRole('button', { name: /Vụ việc/ }));
+        caseStatus = 'closed';
+        act(() => {
+            emitSchoolSse?.({
+                type: 'case_updated',
+                case_id: 'cas_w6_11',
+                case_code: 'KB-W611',
+                school_id: 'sch_1',
+                lane: 'yellow',
+                created_at: '2026-12-09T09:00:00Z',
+            });
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thống kê' }));
+        await waitFor(() => expect(analyticsFetches).toBe(2));
+
+        vi.useFakeTimers();
+        try {
+            act(() => {
+                vi.advanceTimersByTime(16_000);
+                window.dispatchEvent(new Event('input'));
+            });
+            act(() => {
+                vi.advanceTimersByTime(14_000);
+                window.dispatchEvent(new Event('wheel'));
+            });
+            act(() => {
+                vi.advanceTimersByTime(15 * 60_000 - 14_000);
+            });
+            expect(logoutCalled).toBe(0);
+            expect(
+                screen.getByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+            ).toBeInTheDocument();
+
+            act(() => {
+                window.dispatchEvent(new Event('scroll'));
+            });
+            expect(
+                screen.queryByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+            ).not.toBeInTheDocument();
+
+            act(() => {
+                vi.advanceTimersByTime(14 * 60_000);
+            });
+            expect(
+                screen.getByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+            ).toBeInTheDocument();
+
+            fireEvent.click(screen.getByRole('button', { name: 'Tiếp tục làm việc' }));
+            expect(
+                screen.queryByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+            ).not.toBeInTheDocument();
+            expect(logoutCalled).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
