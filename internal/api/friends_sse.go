@@ -4,38 +4,44 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"hash/maphash"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"keben/internal/store"
 )
 
 const (
-	friendSSEChannelBuffer         = 96
-	initialFriendReplayCap         = 4
-	maxFriendReplayEventsPerUser   = 64
-	friendReplayEventMaxAge        = 5 * time.Minute
-	maxFriendSSEConnectionsPerUser = 8
-	maxFriendSSEConnectionsTotal   = 4096
-	friendReplayShardCount         = 32
-	maxFriendReplayUsersPerShard   = 256
-	maxFriendReplayTotalBytes      = 24 << 20
-	maxFriendReplayBytesPerShard   = maxFriendReplayTotalBytes / friendReplayShardCount
-	maxSSECoalesceFrames           = 16
-	maxSSECoalesceBufCap           = 4 * 1024
-	friendTypingExpiresInMS        = 4500
-	friendTypingCoalesceWindow     = 1500 * time.Millisecond
-	maxTypingCoalesceEntries       = 4096
+	friendSSEChannelBuffer             = 96
+	initialFriendReplayCap             = 4
+	maxFriendReplayEventsPerUser       = 64
+	friendReplayEventMaxAge            = 5 * time.Minute
+	maxFriendSSEConnectionsPerUser     = 8
+	maxFriendSSEConnectionsTotal       = 4096
+	friendReplayShardCount             = 32
+	maxFriendReplayUsersPerShard       = 256
+	maxFriendEvictedWatermarksPerShard = 512
+	maxFriendReplayTotalBytes          = 24 << 20
+	maxFriendReplayBytesPerShard       = maxFriendReplayTotalBytes / friendReplayShardCount
+	maxSSECoalesceFrames               = 16
+	maxSSECoalesceBufCap               = 4 * 1024
+	friendTypingExpiresInMS            = 4500
+	friendTypingCoalesceWindow         = 1500 * time.Millisecond
+	maxTypingCoalesceEntries           = 4096
 )
 
-var sseBatchBufPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 1024))
-	},
-}
+var (
+	friendReplayShardSeed = maphash.MakeSeed()
+	sseBatchBufPool       = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 1024))
+		},
+	}
+)
 
 func borrowSSEBatchBuf() *bytes.Buffer {
 	buf := sseBatchBufPool.Get().(*bytes.Buffer)
@@ -57,12 +63,95 @@ type FriendEvent struct {
 	wireFrame []byte
 }
 
-type friendResyncSSEPayload struct {
-	Type      string `json:"type"`
-	CreatedAt string `json:"created_at"`
+type inlineFriendEventSmall struct {
+	ev  FriendEvent
+	buf [192]byte
 }
 
-func newFriendHubBootNonce() string {
+type inlineFriendEventMedium struct {
+	ev  FriendEvent
+	buf [320]byte
+}
+
+type inlineFriendEventLarge struct {
+	ev  FriendEvent
+	buf [448]byte
+}
+
+func decimalUint64Len(value uint64) int {
+	digits := 1
+	for value >= 10 {
+		value /= 10
+		digits++
+	}
+	return digits
+}
+
+func sseWireFrameExactLen(bootNonce string, seq uint64, safeEventType string, payload []byte) int {
+	total := len("event: \ndata: \n\n") + len(safeEventType) + len(payload)
+	if seq > 0 {
+		total += len("id: \n") + decimalUint64Len(seq)
+		if bootNonce != "" {
+			total += len(bootNonce) + 1
+		}
+	}
+	return total
+}
+
+func appendSSEWireFrameWithBootSeq(dst []byte, bootNonce string, seq uint64, safeEventType string, payload []byte) ([]byte, int, int) {
+	idStart := 0
+	idLen := 0
+	if seq > 0 {
+		dst = append(dst, "id: "...)
+		idStart = len(dst)
+		if bootNonce != "" {
+			dst = append(dst, bootNonce...)
+			dst = append(dst, '-')
+		}
+		dst = strconv.AppendUint(dst, seq, 10)
+		idLen = len(dst) - idStart
+		dst = append(dst, '\n')
+	}
+	dst = append(dst, "event: "...)
+	dst = append(dst, safeEventType...)
+	dst = append(dst, "\ndata: "...)
+	dst = append(dst, payload...)
+	dst = append(dst, "\n\n"...)
+	return dst, idStart, idLen
+}
+
+func newFriendEventWithWireFrame(bootNonce string, seq uint64, safeType string, rawPayload []byte) *FriendEvent {
+	needed := sseWireFrameExactLen(bootNonce, seq, safeType, rawPayload)
+	var ev *FriendEvent
+	var dst []byte
+	switch {
+	case needed <= len(inlineFriendEventSmall{}.buf):
+		holder := new(inlineFriendEventSmall)
+		ev = &holder.ev
+		dst = holder.buf[:0]
+	case needed <= len(inlineFriendEventMedium{}.buf):
+		holder := new(inlineFriendEventMedium)
+		ev = &holder.ev
+		dst = holder.buf[:0]
+	case needed <= len(inlineFriendEventLarge{}.buf):
+		holder := new(inlineFriendEventLarge)
+		ev = &holder.ev
+		dst = holder.buf[:0]
+	default:
+		ev = &FriendEvent{}
+		dst = make([]byte, 0, needed)
+	}
+	wireFrame, idStart, idLen := appendSSEWireFrameWithBootSeq(dst, bootNonce, seq, safeType, rawPayload)
+	if idLen > 0 {
+		ev.ID = unsafe.String(&wireFrame[idStart], idLen)
+	}
+	ev.Seq = seq
+	ev.Type = safeType
+	ev.wireFrame = wireFrame
+	return ev
+}
+
+func newSSEBootNonce() string {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
@@ -87,6 +176,12 @@ func buildFriendSSEWireFrame(eventID, safeEventType string, payload []byte) []by
 	return frame
 }
 
+func buildSSEWireFrameWithBootSeq(bootNonce string, seq uint64, safeEventType string, payload []byte) ([]byte, int, int) {
+	needed := sseWireFrameExactLen(bootNonce, seq, safeEventType, payload)
+	frame := make([]byte, 0, needed)
+	return appendSSEWireFrameWithBootSeq(frame, bootNonce, seq, safeEventType, payload)
+}
+
 func parseFriendLastEventID(raw string) (bootNonce string, seq uint64, hasValue bool, valid bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -104,20 +199,19 @@ func parseFriendLastEventID(raw string) (bootNonce string, seq uint64, hasValue 
 }
 
 func friendReplayShardIndex(userID string) uint32 {
-	var h uint32 = 2166136261
-	for i := 0; i < len(userID); i++ {
-		h ^= uint32(userID[i])
-		h *= 16777619
-	}
-	return h & (friendReplayShardCount - 1)
+	h := maphash.String(friendReplayShardSeed, userID)
+	return uint32(h^(h>>32)) & (friendReplayShardCount - 1)
 }
 
-func friendEventBytes(ev FriendEvent) int64 {
+func friendEventBytes(ev *FriendEvent) int64 {
+	if ev == nil {
+		return 0
+	}
 	return int64(80 + len(ev.ID) + len(ev.Type) + len(ev.wireFrame))
 }
 
 type bufferedFriendEvent struct {
-	event      FriendEvent
+	event      *FriendEvent
 	recordedAt time.Time
 }
 
@@ -163,7 +257,7 @@ func (r *userFriendEventRing) pruneBefore(cutoff time.Time) int64 {
 	return freedBytes
 }
 
-func (r *userFriendEventRing) push(ev FriendEvent, recordedAt time.Time) int64 {
+func (r *userFriendEventRing) push(ev *FriendEvent, recordedAt time.Time) int64 {
 	r.lastActivity = recordedAt
 	if len(r.items) == 0 {
 		r.items = make([]bufferedFriendEvent, initialFriendReplayCap)
@@ -210,20 +304,20 @@ func (r *userFriendEventRing) push(ev FriendEvent, recordedAt time.Time) int64 {
 }
 
 func (r *userFriendEventRing) maxSeq() uint64 {
-	maxVal := r.evictedMaxSeq
+	ringMaxSeq := r.evictedMaxSeq
 	capLen := len(r.items)
 	if r.count > 0 && capLen > 0 {
 		newest := r.items[(r.head+r.count-1)%capLen].event.Seq
-		if newest > maxVal {
-			maxVal = newest
+		if newest > ringMaxSeq {
+			ringMaxSeq = newest
 		}
 	}
-	return maxVal
+	return ringMaxSeq
 }
 
 func (r *userFriendEventRing) clearAndAdvanceEvicted() int64 {
-	if maxVal := r.maxSeq(); maxVal > r.evictedMaxSeq {
-		r.evictedMaxSeq = maxVal
+	if ringMaxSeq := r.maxSeq(); ringMaxSeq > r.evictedMaxSeq {
+		r.evictedMaxSeq = ringMaxSeq
 	}
 	freedBytes := r.totalBytes
 	for i := range r.items {
@@ -236,7 +330,7 @@ func (r *userFriendEventRing) clearAndAdvanceEvicted() int64 {
 	return freedBytes
 }
 
-func (r *userFriendEventRing) replayAfter(lastSeq uint64, cutoff time.Time) ([]FriendEvent, bool, uint64, int64) {
+func (r *userFriendEventRing) replayAfter(lastSeq uint64, cutoff time.Time) ([]*FriendEvent, bool, uint64, int64) {
 	freedBytes := r.pruneBefore(cutoff)
 	if r.evictedMaxSeq > 0 && lastSeq < r.evictedMaxSeq {
 		return nil, true, 0, freedBytes
@@ -258,7 +352,7 @@ func (r *userFriendEventRing) replayAfter(lastSeq uint64, cutoff time.Time) ([]F
 			hi = mid
 		}
 	}
-	out := make([]FriendEvent, 0, r.count-lo)
+	out := make([]*FriendEvent, 0, r.count-lo)
 	for offset := lo; offset < r.count; offset++ {
 		out = append(out, r.items[(r.head+offset)%capLen].event)
 	}
@@ -269,14 +363,23 @@ func (r *userFriendEventRing) replayAfter(lastSeq uint64, cutoff time.Time) ([]F
 	return out, false, lastReplayedSeq, freedBytes
 }
 
+type evictedRingWatermark struct {
+	maxSeq          uint64
+	capacityEvicted bool
+}
+
 type friendReplayShard struct {
-	mu                sync.Mutex
-	rings             map[string]*userFriendEventRing
-	evictedRingMaxSeq uint64
-	totalBytes        int64
-	lruHead           *userFriendEventRing
-	lruTail           *userFriendEventRing
-	_                 [16]byte
+	mu                    sync.Mutex
+	rings                 map[string]*userFriendEventRing
+	evictedRingMaxSeq     uint64
+	evictedOverflowMaxSeq uint64
+	evictedByUser         map[string]evictedRingWatermark
+	evictedOrder          []string
+	evictedOrderHead      int
+	evictedOrderCount     int
+	totalBytes            int64
+	lruHead               *userFriendEventRing
+	lruTail               *userFriendEventRing
 }
 
 func (s *friendReplayShard) unlinkLRULocked(ring *userFriendEventRing) {
@@ -336,13 +439,87 @@ func (s *friendReplayShard) moveToLRUHeadLocked(ring *userFriendEventRing) {
 	ring.inLRU = true
 }
 
-func (s *friendReplayShard) deleteRingLocked(userID string, ring *userFriendEventRing) {
+func (s *friendReplayShard) recordEvictedRingLocked(userID string, ringMaxSeq uint64, capacityEvicted bool) {
+	if ringMaxSeq == 0 {
+		return
+	}
+	if ringMaxSeq > s.evictedRingMaxSeq {
+		s.evictedRingMaxSeq = ringMaxSeq
+	}
+	if s.evictedByUser == nil {
+		s.evictedByUser = make(map[string]evictedRingWatermark, 16)
+	}
+	if prev, exists := s.evictedByUser[userID]; exists {
+		if ringMaxSeq > prev.maxSeq {
+			prev.maxSeq = ringMaxSeq
+		}
+		if capacityEvicted {
+			prev.capacityEvicted = true
+		}
+		s.evictedByUser[userID] = prev
+		return
+	}
+	if len(s.evictedByUser) >= maxFriendEvictedWatermarksPerShard && s.evictedOrderCount > 0 {
+		oldestUserID := s.evictedOrder[s.evictedOrderHead]
+		s.evictedOrder[s.evictedOrderHead] = ""
+		s.evictedOrderHead = (s.evictedOrderHead + 1) % len(s.evictedOrder)
+		s.evictedOrderCount--
+		if evicted, ok := s.evictedByUser[oldestUserID]; ok {
+			delete(s.evictedByUser, oldestUserID)
+			if evicted.maxSeq > s.evictedOverflowMaxSeq {
+				s.evictedOverflowMaxSeq = evicted.maxSeq
+			}
+		}
+	}
+	if len(s.evictedOrder) == 0 {
+		s.evictedOrder = make([]string, 16)
+	} else if s.evictedOrderCount == len(s.evictedOrder) && len(s.evictedOrder) < maxFriendEvictedWatermarksPerShard {
+		nextCap := min(len(s.evictedOrder)*2, maxFriendEvictedWatermarksPerShard)
+		grown := make([]string, nextCap)
+		oldCap := len(s.evictedOrder)
+		for index := 0; index < s.evictedOrderCount; index++ {
+			grown[index] = s.evictedOrder[(s.evictedOrderHead+index)%oldCap]
+		}
+		s.evictedOrder = grown
+		s.evictedOrderHead = 0
+	}
+	tail := (s.evictedOrderHead + s.evictedOrderCount) % len(s.evictedOrder)
+	s.evictedOrder[tail] = userID
+	s.evictedOrderCount++
+	s.evictedByUser[userID] = evictedRingWatermark{
+		maxSeq:          ringMaxSeq,
+		capacityEvicted: capacityEvicted,
+	}
+}
+
+func (s *friendReplayShard) evictedSeqForLocked(userID string) uint64 {
+	watermark := s.evictedOverflowMaxSeq
+	if perUser, ok := s.evictedByUser[userID]; ok && perUser.maxSeq > watermark {
+		watermark = perUser.maxSeq
+	}
+	return watermark
+}
+
+func (s *friendReplayShard) needsResyncForMissingRingLocked(userID string, reqSeq uint64) bool {
+	if s.evictedOverflowMaxSeq > 0 && reqSeq < s.evictedOverflowMaxSeq {
+		return true
+	}
+	if perUser, ok := s.evictedByUser[userID]; ok && perUser.maxSeq > 0 {
+		if reqSeq < perUser.maxSeq {
+			return true
+		}
+		if perUser.capacityEvicted && reqSeq == perUser.maxSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *friendReplayShard) deleteRingLocked(userID string, ring *userFriendEventRing, capacityEvicted bool) {
 	if ring == nil {
 		return
 	}
-	if maxVal := ring.maxSeq(); maxVal > s.evictedRingMaxSeq {
-		s.evictedRingMaxSeq = maxVal
-	}
+	s.recordEvictedRingLocked(userID, ring.maxSeq(), capacityEvicted)
 	s.totalBytes -= ring.totalBytes
 	if s.totalBytes < 0 {
 		s.totalBytes = 0
@@ -360,7 +537,7 @@ func (s *friendReplayShard) evictLocked(cutoff time.Time, protectUserID string, 
 		freed := node.pruneBefore(cutoff)
 		s.totalBytes -= freed
 		if node.count == 0 && node.userID != protectUserID && !node.hasInFlightDelivery() {
-			s.deleteRingLocked(node.userID, node)
+			s.deleteRingLocked(node.userID, node, false)
 		}
 		node = next
 	}
@@ -373,7 +550,7 @@ func (s *friendReplayShard) evictLocked(cutoff time.Time, protectUserID string, 
 			freed := existing.pruneBefore(cutoff)
 			s.totalBytes -= freed
 			if existing.count == 0 && uid != protectUserID && !existing.hasInFlightDelivery() {
-				s.deleteRingLocked(uid, existing)
+				s.deleteRingLocked(uid, existing, false)
 			}
 		}
 		if s.totalBytes < 0 {
@@ -386,7 +563,7 @@ func (s *friendReplayShard) evictLocked(cutoff time.Time, protectUserID string, 
 			(s.totalBytes > maxFriendReplayBytesPerShard && len(s.rings) > 1)); {
 		next := node.lruNext
 		if node.userID != protectUserID && !node.hasInFlightDelivery() {
-			s.deleteRingLocked(node.userID, node)
+			s.deleteRingLocked(node.userID, node, true)
 		}
 		node = next
 	}
@@ -394,38 +571,156 @@ func (s *friendReplayShard) evictLocked(cutoff time.Time, protectUserID string, 
 
 type friendSubscriber struct {
 	hub       *FriendHub
-	id        uint64
 	userID    string
 	tokenHash string
 	mu        sync.Mutex
+	events    chan *FriendEvent
+	notify    chan struct{}
+	overflow  []*FriendEvent
+	inlineBuf [4]*FriendEvent
+	selfSlice [1]*friendSubscriber
+	head      uint16
+	count     uint16
 	closed    bool
 	removed   atomic.Bool
-	events    chan FriendEvent
 }
 
-func (s *friendSubscriber) send(ev FriendEvent) bool {
+type FriendSubscription struct {
+	sub *friendSubscriber
+}
+
+func (sub FriendSubscription) Ready() <-chan struct{} {
+	if sub.sub == nil {
+		return nil
+	}
+	return sub.sub.notify
+}
+
+func (sub FriendSubscription) Drain(dst []*FriendEvent, maxCount int) ([]*FriendEvent, bool) {
+	subscriber := sub.sub
+	if subscriber == nil {
+		return dst, false
+	}
+	subscriber.mu.Lock()
+	if subscriber.count == 0 {
+		stillOpen := !subscriber.closed
+		subscriber.mu.Unlock()
+		return dst, stillOpen
+	}
+	toTake := int(subscriber.count)
+	if maxCount > 0 && toTake > maxCount {
+		toTake = maxCount
+	}
+	if subscriber.overflow == nil {
+		mask := len(subscriber.inlineBuf) - 1
+		head := int(subscriber.head)
+		for range toTake {
+			dst = append(dst, subscriber.inlineBuf[head])
+			subscriber.inlineBuf[head] = nil
+			head = (head + 1) & mask
+		}
+		subscriber.head = uint16(head)
+		subscriber.count -= uint16(toTake)
+	} else {
+		capLen := len(subscriber.overflow)
+		head := int(subscriber.head)
+		for range toTake {
+			dst = append(dst, subscriber.overflow[head])
+			subscriber.overflow[head] = nil
+			head = (head + 1) % capLen
+		}
+		subscriber.head = uint16(head)
+		subscriber.count -= uint16(toTake)
+		if subscriber.count == 0 {
+			subscriber.head = 0
+		}
+	}
+	if subscriber.count > 0 && !subscriber.closed {
+		select {
+		case subscriber.notify <- struct{}{}:
+		default:
+		}
+	}
+	stillHasMoreOrOpen := subscriber.count > 0 || !subscriber.closed
+	subscriber.mu.Unlock()
+	return dst, stillHasMoreOrOpen
+}
+
+func (sub FriendSubscription) Unsubscribe() {
+	if sub.sub != nil && sub.sub.hub != nil {
+		sub.sub.hub.removeSubscriber(sub.sub)
+	}
+}
+
+func (s *friendSubscriber) send(ev *FriendEvent) bool {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return true
 	}
-	select {
-	case s.events <- ev:
-		s.mu.Unlock()
-		return true
-	default:
+	if s.events != nil {
+		select {
+		case s.events <- ev:
+			s.mu.Unlock()
+			return true
+		default:
+			s.closed = true
+			close(s.events)
+			s.mu.Unlock()
+			return false
+		}
+	}
+	if int(s.count) >= friendSSEChannelBuffer {
 		s.closed = true
-		close(s.events)
+		close(s.notify)
 		s.mu.Unlock()
 		return false
 	}
+	if s.overflow == nil && int(s.count) < len(s.inlineBuf) {
+		tail := (int(s.head) + int(s.count)) & (len(s.inlineBuf) - 1)
+		s.inlineBuf[tail] = ev
+		s.count++
+	} else {
+		if s.overflow == nil {
+			s.overflow = make([]*FriendEvent, 8)
+			mask := len(s.inlineBuf) - 1
+			for index := 0; index < int(s.count); index++ {
+				srcIdx := (int(s.head) + index) & mask
+				s.overflow[index] = s.inlineBuf[srcIdx]
+				s.inlineBuf[srcIdx] = nil
+			}
+			s.head = 0
+		} else if int(s.count) == len(s.overflow) {
+			nextCap := min(len(s.overflow)*2, friendSSEChannelBuffer)
+			grown := make([]*FriendEvent, nextCap)
+			oldCap := len(s.overflow)
+			for index := 0; index < int(s.count); index++ {
+				grown[index] = s.overflow[(int(s.head)+index)%oldCap]
+			}
+			s.overflow = grown
+			s.head = 0
+		}
+		tail := (int(s.head) + int(s.count)) % len(s.overflow)
+		s.overflow[tail] = ev
+		s.count++
+	}
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	s.mu.Unlock()
+	return true
 }
 
 func (s *friendSubscriber) close() {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
-		close(s.events)
+		if s.events != nil {
+			close(s.events)
+		} else if s.notify != nil {
+			close(s.notify)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -434,87 +729,93 @@ func (s *friendSubscriber) unsubscribe() {
 	s.hub.removeSubscriber(s)
 }
 
-type friendSubSlot struct {
+type friendSubscriberEntry struct {
 	primary  *friendSubscriber
-	single   [1]*friendSubscriber
 	overflow []*friendSubscriber
 	snapshot []*friendSubscriber
 }
 
-func (slot *friendSubSlot) count() int {
-	if slot == nil || slot.primary == nil {
+func (entry friendSubscriberEntry) count() int {
+	if entry.primary == nil {
 		return 0
 	}
-	return 1 + len(slot.overflow)
+	return 1 + len(entry.overflow)
 }
 
-func (slot *friendSubSlot) add(sub *friendSubscriber) {
-	if slot.primary == nil {
-		slot.primary = sub
-		slot.single[0] = sub
-		slot.snapshot = slot.single[:1:1]
-		return
+func (entry friendSubscriberEntry) add(sub *friendSubscriber) friendSubscriberEntry {
+	if entry.primary == nil {
+		entry.primary = sub
+		entry.snapshot = sub.selfSlice[:1:1]
+		return entry
 	}
-	slot.overflow = append(slot.overflow, sub)
-	next := make([]*friendSubscriber, 0, 1+len(slot.overflow))
-	next = append(next, slot.primary)
-	next = append(next, slot.overflow...)
-	slot.snapshot = next
+	entry.overflow = append(entry.overflow, sub)
+	next := make([]*friendSubscriber, 0, 1+len(entry.overflow))
+	next = append(next, entry.primary)
+	next = append(next, entry.overflow...)
+	entry.snapshot = next
+	return entry
 }
 
-func (slot *friendSubSlot) remove(sub *friendSubscriber) bool {
-	if slot == nil || slot.primary == nil {
-		return false
+func (entry friendSubscriberEntry) remove(sub *friendSubscriber) (friendSubscriberEntry, bool) {
+	if entry.primary == nil {
+		return entry, false
 	}
-	if slot.primary == sub {
-		if len(slot.overflow) == 0 {
-			slot.primary = nil
-			slot.snapshot = nil
-			return true
+	if entry.primary == sub {
+		if len(entry.overflow) == 0 {
+			return friendSubscriberEntry{}, true
 		}
-		lastIdx := len(slot.overflow) - 1
-		slot.primary = slot.overflow[lastIdx]
-		slot.overflow[lastIdx] = nil
-		slot.overflow = slot.overflow[:lastIdx]
-		next := make([]*friendSubscriber, 0, 1+len(slot.overflow))
-		next = append(next, slot.primary)
-		next = append(next, slot.overflow...)
-		slot.snapshot = next
-		return true
+		lastIdx := len(entry.overflow) - 1
+		entry.primary = entry.overflow[lastIdx]
+		entry.overflow[lastIdx] = nil
+		entry.overflow = entry.overflow[:lastIdx]
+		if len(entry.overflow) == 0 {
+			entry.overflow = nil
+			entry.snapshot = entry.primary.selfSlice[:1:1]
+			return entry, true
+		}
+		next := make([]*friendSubscriber, 0, 1+len(entry.overflow))
+		next = append(next, entry.primary)
+		next = append(next, entry.overflow...)
+		entry.snapshot = next
+		return entry, true
 	}
-	for idx, cur := range slot.overflow {
+	for idx, cur := range entry.overflow {
 		if cur == sub {
-			lastIdx := len(slot.overflow) - 1
-			slot.overflow[idx] = slot.overflow[lastIdx]
-			slot.overflow[lastIdx] = nil
-			slot.overflow = slot.overflow[:lastIdx]
-			next := make([]*friendSubscriber, 0, 1+len(slot.overflow))
-			next = append(next, slot.primary)
-			next = append(next, slot.overflow...)
-			slot.snapshot = next
-			return true
+			lastIdx := len(entry.overflow) - 1
+			entry.overflow[idx] = entry.overflow[lastIdx]
+			entry.overflow[lastIdx] = nil
+			entry.overflow = entry.overflow[:lastIdx]
+			if len(entry.overflow) == 0 {
+				entry.overflow = nil
+				entry.snapshot = entry.primary.selfSlice[:1:1]
+				return entry, true
+			}
+			next := make([]*friendSubscriber, 0, 1+len(entry.overflow))
+			next = append(next, entry.primary)
+			next = append(next, entry.overflow...)
+			entry.snapshot = next
+			return entry, true
 		}
 	}
-	return false
+	return entry, false
 }
 
-type friendSubShard struct {
+type friendSubscriberShard struct {
 	mu     sync.RWMutex
 	closed bool
-	slots  map[string]*friendSubSlot
+	slots  map[string]friendSubscriberEntry
 	_      [32]byte
 }
 
 type FriendHub struct {
 	bootNonce    string
 	nextEventSeq atomic.Uint64
-	nextSubID    atomic.Uint64
 	activeCount  atomic.Int64
 	closedAtomic atomic.Bool
 	done         chan struct{}
 	closeOnce    sync.Once
-	userShards   [friendReplayShardCount]friendSubShard
-	tokenShards  [friendReplayShardCount]friendSubShard
+	userShards   [friendReplayShardCount]friendSubscriberShard
+	tokenShards  [friendReplayShardCount]friendSubscriberShard
 	replayShards [friendReplayShardCount]friendReplayShard
 	maxPerUser   int
 	maxTotal     int
@@ -523,7 +824,7 @@ type FriendHub struct {
 
 func NewFriendHub() *FriendHub {
 	hub := &FriendHub{
-		bootNonce:  newFriendHubBootNonce(),
+		bootNonce:  newSSEBootNonce(),
 		done:       make(chan struct{}),
 		maxPerUser: maxFriendSSEConnectionsPerUser,
 		maxTotal:   maxFriendSSEConnectionsTotal,
@@ -531,8 +832,8 @@ func NewFriendHub() *FriendHub {
 	}
 	for i := range hub.replayShards {
 		hub.replayShards[i].rings = make(map[string]*userFriendEventRing, 16)
-		hub.userShards[i].slots = make(map[string]*friendSubSlot, 16)
-		hub.tokenShards[i].slots = make(map[string]*friendSubSlot, 16)
+		hub.userShards[i].slots = make(map[string]friendSubscriberEntry, 16)
+		hub.tokenShards[i].slots = make(map[string]friendSubscriberEntry, 16)
 	}
 	return hub
 }
@@ -589,10 +890,13 @@ func (hub *FriendHub) removeSubscriber(sub *friendSubscriber) {
 	if sub.userID != "" {
 		userShard := &hub.userShards[friendReplayShardIndex(sub.userID)]
 		userShard.mu.Lock()
-		if slot := userShard.slots[sub.userID]; slot != nil {
-			slot.remove(sub)
-			if slot.count() == 0 {
-				delete(userShard.slots, sub.userID)
+		if entry, exists := userShard.slots[sub.userID]; exists {
+			if updated, removed := entry.remove(sub); removed {
+				if updated.count() == 0 {
+					delete(userShard.slots, sub.userID)
+				} else {
+					userShard.slots[sub.userID] = updated
+				}
 			}
 		}
 		userShard.mu.Unlock()
@@ -600,10 +904,13 @@ func (hub *FriendHub) removeSubscriber(sub *friendSubscriber) {
 	if sub.tokenHash != "" {
 		tokenShard := &hub.tokenShards[friendReplayShardIndex(sub.tokenHash)]
 		tokenShard.mu.Lock()
-		if slot := tokenShard.slots[sub.tokenHash]; slot != nil {
-			slot.remove(sub)
-			if slot.count() == 0 {
-				delete(tokenShard.slots, sub.tokenHash)
+		if entry, exists := tokenShard.slots[sub.tokenHash]; exists {
+			if updated, removed := entry.remove(sub); removed {
+				if updated.count() == 0 {
+					delete(tokenShard.slots, sub.tokenHash)
+				} else {
+					tokenShard.slots[sub.tokenHash] = updated
+				}
 			}
 		}
 		tokenShard.mu.Unlock()
@@ -627,27 +934,51 @@ func (hub *FriendHub) tryAcquireConnectionSlot() bool {
 	}
 }
 
+func (hub *FriendHub) SubscribeStream(
+	userID, tokenHash, rawLastEventID string,
+) (FriendSubscription, []*FriendEvent, bool, []byte, uint64, error) {
+	sub, replay, needsResync, resyncFrame, lastReplayedSeq, err := hub.subscribeInternal(userID, tokenHash, rawLastEventID, false)
+	if err != nil {
+		return FriendSubscription{}, nil, false, nil, 0, err
+	}
+	return FriendSubscription{sub: sub}, replay, needsResync, resyncFrame, lastReplayedSeq, nil
+}
+
 func (hub *FriendHub) SubscribeSessionFrom(
 	userID, tokenHash, rawLastEventID string,
-) (<-chan FriendEvent, []FriendEvent, bool, []byte, uint64, func(), error) {
+) (<-chan *FriendEvent, []*FriendEvent, bool, []byte, uint64, func(), error) {
+	sub, replay, needsResync, resyncFrame, lastReplayedSeq, err := hub.subscribeInternal(userID, tokenHash, rawLastEventID, true)
+	if err != nil {
+		return nil, nil, false, nil, 0, func() {}, err
+	}
+	return sub.events, replay, needsResync, resyncFrame, lastReplayedSeq, sub.unsubscribe, nil
+}
+
+func (hub *FriendHub) subscribeInternal(
+	userID, tokenHash, rawLastEventID string,
+	useEventChannel bool,
+) (*friendSubscriber, []*FriendEvent, bool, []byte, uint64, error) {
 	cleanUserID := strings.TrimSpace(userID)
 	cleanTokenHash := strings.TrimSpace(tokenHash)
 
 	if hub.closedAtomic.Load() {
-		return nil, nil, false, nil, 0, func() {}, errHubClosed
+		return nil, nil, false, nil, 0, errHubClosed
 	}
 	if !hub.tryAcquireConnectionSlot() {
-		return nil, nil, false, nil, 0, func() {}, errSSEConnectionLimitReached
+		return nil, nil, false, nil, 0, errSSEConnectionLimitReached
 	}
 
-	subID := hub.nextSubID.Add(1)
 	sub := &friendSubscriber{
 		hub:       hub,
-		id:        subID,
 		userID:    cleanUserID,
 		tokenHash: cleanTokenHash,
-		events:    make(chan FriendEvent, friendSSEChannelBuffer),
 	}
+	if useEventChannel {
+		sub.events = make(chan *FriendEvent, friendSSEChannelBuffer)
+	} else {
+		sub.notify = make(chan struct{}, 1)
+	}
+	sub.selfSlice[0] = sub
 
 	if cleanUserID != "" {
 		userShard := &hub.userShards[friendReplayShardIndex(cleanUserID)]
@@ -655,24 +986,20 @@ func (hub *FriendHub) SubscribeSessionFrom(
 		if userShard.closed || hub.closedAtomic.Load() {
 			userShard.mu.Unlock()
 			hub.activeCount.Add(-1)
-			return nil, nil, false, nil, 0, func() {}, errHubClosed
+			return nil, nil, false, nil, 0, errHubClosed
 		}
-		slot := userShard.slots[cleanUserID]
-		if hub.maxPerUser > 0 && slot.count() >= hub.maxPerUser {
+		entry := userShard.slots[cleanUserID]
+		if hub.maxPerUser > 0 && entry.count() >= hub.maxPerUser {
 			userShard.mu.Unlock()
 			hub.activeCount.Add(-1)
-			return nil, nil, false, nil, 0, func() {}, errSSEConnectionLimitReached
+			return nil, nil, false, nil, 0, errSSEConnectionLimitReached
 		}
-		if slot == nil {
-			slot = &friendSubSlot{}
-			userShard.slots[cleanUserID] = slot
-		}
-		slot.add(sub)
+		userShard.slots[cleanUserID] = entry.add(sub)
 		userShard.mu.Unlock()
 	} else {
 		if hub.closedAtomic.Load() {
 			hub.activeCount.Add(-1)
-			return nil, nil, false, nil, 0, func() {}, errHubClosed
+			return nil, nil, false, nil, 0, errHubClosed
 		}
 	}
 
@@ -682,22 +1009,17 @@ func (hub *FriendHub) SubscribeSessionFrom(
 		if tokenShard.closed || hub.closedAtomic.Load() {
 			tokenShard.mu.Unlock()
 			hub.removeSubscriber(sub)
-			return nil, nil, false, nil, 0, func() {}, errHubClosed
+			return nil, nil, false, nil, 0, errHubClosed
 		}
 		if sub.removed.Load() {
 			tokenShard.mu.Unlock()
-			return sub.events, nil, false, nil, 0, sub.unsubscribe, nil
+			return sub, nil, false, nil, 0, nil
 		}
-		slot := tokenShard.slots[cleanTokenHash]
-		if slot == nil {
-			slot = &friendSubSlot{}
-			tokenShard.slots[cleanTokenHash] = slot
-		}
-		slot.add(sub)
+		tokenShard.slots[cleanTokenHash] = tokenShard.slots[cleanTokenHash].add(sub)
 		tokenShard.mu.Unlock()
 	}
 
-	var replay []FriendEvent
+	var replay []*FriendEvent
 	var needsResync bool
 	var resyncFrame []byte
 	var lastReplayedSeq uint64
@@ -721,9 +1043,9 @@ func (hub *FriendHub) SubscribeSessionFrom(
 					shard.totalBytes = 0
 				}
 				if ring.count == 0 && !ring.hasInFlightDelivery() {
-					shard.deleteRingLocked(cleanUserID, ring)
+					shard.deleteRingLocked(cleanUserID, ring, false)
 				}
-			} else if shard.evictedRingMaxSeq > 0 && reqSeq < shard.evictedRingMaxSeq {
+			} else if shard.needsResyncForMissingRingLocked(cleanUserID, reqSeq) {
 				needsResync = true
 			}
 			shard.mu.Unlock()
@@ -736,10 +1058,10 @@ func (hub *FriendHub) SubscribeSessionFrom(
 		lastReplayedSeq = resyncSeq
 		var stack [128]byte
 		resyncPayload := appendResyncPayloadJSON(stack[:0], "resync", store.FormatTime(hub.currentTime().UTC()))
-		resyncFrame = buildFriendSSEWireFrame(hub.formatEventID(resyncSeq), "resync", resyncPayload)
+		resyncFrame, _, _ = buildSSEWireFrameWithBootSeq(hub.bootNonce, resyncSeq, "resync", resyncPayload)
 	}
 
-	return sub.events, replay, needsResync, resyncFrame, lastReplayedSeq, sub.unsubscribe, nil
+	return sub, replay, needsResync, resyncFrame, lastReplayedSeq, nil
 }
 
 func (hub *FriendHub) DisconnectUser(userID string) {
@@ -749,10 +1071,9 @@ func (hub *FriendHub) DisconnectUser(userID string) {
 	}
 	userShard := &hub.userShards[friendReplayShardIndex(cleanUserID)]
 	userShard.mu.Lock()
-	slot := userShard.slots[cleanUserID]
 	var targets []*friendSubscriber
-	if slot != nil {
-		targets = slot.snapshot
+	if entry, exists := userShard.slots[cleanUserID]; exists {
+		targets = entry.snapshot
 		delete(userShard.slots, cleanUserID)
 	}
 	userShard.mu.Unlock()
@@ -769,10 +1090,9 @@ func (hub *FriendHub) DisconnectToken(tokenHash string) {
 	}
 	tokenShard := &hub.tokenShards[friendReplayShardIndex(cleanHash)]
 	tokenShard.mu.Lock()
-	slot := tokenShard.slots[cleanHash]
 	var targets []*friendSubscriber
-	if slot != nil {
-		targets = slot.snapshot
+	if entry, exists := tokenShard.slots[cleanHash]; exists {
+		targets = entry.snapshot
 		delete(tokenShard.slots, cleanHash)
 	}
 	tokenShard.mu.Unlock()
@@ -840,6 +1160,88 @@ func (hub *FriendHub) PublishToUsers(userIDs []string, eventType string, payload
 	releaseSSEPayloadPooled(bp, buf)
 }
 
+func (hub *FriendHub) PublishFriendMessage(userID string, payload *friendMessageSSEPayload) {
+	cleanUserID := strings.TrimSpace(userID)
+	if hub == nil || cleanUserID == "" || payload == nil || hub.closedAtomic.Load() {
+		return
+	}
+	bp := borrowJSONByteSlice()
+	*bp = appendFriendMessageSSEJSON(*bp, payload)
+	hub.publishRaw(cleanUserID, "friend_message", *bp)
+	releaseJSONByteSlice(bp)
+}
+
+func (hub *FriendHub) PublishFriendReaction(userID string, payload *friendReactionSSEPayload) {
+	cleanUserID := strings.TrimSpace(userID)
+	if hub == nil || cleanUserID == "" || payload == nil || hub.closedAtomic.Load() {
+		return
+	}
+	bp := borrowJSONByteSlice()
+	*bp = appendFriendReactionSSEJSON(*bp, payload)
+	hub.publishRaw(cleanUserID, "friend_reaction", *bp)
+	releaseJSONByteSlice(bp)
+}
+
+func (hub *FriendHub) PublishFriendMessageRecalled(userID string, payload *friendMessageRecalledSSEPayload) {
+	cleanUserID := strings.TrimSpace(userID)
+	if hub == nil || cleanUserID == "" || payload == nil || hub.closedAtomic.Load() {
+		return
+	}
+	bp := borrowJSONByteSlice()
+	*bp = appendFriendMessageRecalledSSEJSON(*bp, payload)
+	hub.publishRaw(cleanUserID, "friend_message_recalled", *bp)
+	releaseJSONByteSlice(bp)
+}
+
+func (hub *FriendHub) PublishFriendshipUpdated(userID string, payload *friendshipUpdatedSSEPayload) {
+	cleanUserID := strings.TrimSpace(userID)
+	if hub == nil || cleanUserID == "" || payload == nil || hub.closedAtomic.Load() {
+		return
+	}
+	bp := borrowJSONByteSlice()
+	*bp = appendFriendshipUpdatedSSEJSON(*bp, payload)
+	hub.publishRaw(cleanUserID, "friendship_updated", *bp)
+	releaseJSONByteSlice(bp)
+}
+
+func (hub *FriendHub) PublishFriendshipUpdatedToUsers(userIDs []string, payload *friendshipUpdatedSSEPayload) {
+	if hub == nil || len(userIDs) == 0 || payload == nil || hub.closedAtomic.Load() {
+		return
+	}
+	bp := borrowJSONByteSlice()
+	*bp = appendFriendshipUpdatedSSEJSON(*bp, payload)
+	for _, userID := range userIDs {
+		cleanUserID := strings.TrimSpace(userID)
+		if cleanUserID == "" {
+			continue
+		}
+		hub.publishRaw(cleanUserID, "friendship_updated", *bp)
+	}
+	releaseJSONByteSlice(bp)
+}
+
+func (hub *FriendHub) PublishFriendTypingEphemeral(userID string, payload *friendTypingSSEPayload) {
+	cleanUserID := strings.TrimSpace(userID)
+	if hub == nil || cleanUserID == "" || payload == nil || hub.closedAtomic.Load() {
+		return
+	}
+	userShard := &hub.userShards[friendReplayShardIndex(cleanUserID)]
+	userShard.mu.RLock()
+	closed := userShard.closed
+	var subs []*friendSubscriber
+	if entry, exists := userShard.slots[cleanUserID]; exists {
+		subs = entry.snapshot
+	}
+	userShard.mu.RUnlock()
+	if closed || len(subs) == 0 {
+		return
+	}
+	var stackBuf [256]byte
+	rawPayload := appendFriendTypingSSEJSON(stackBuf[:0], payload)
+	ev := newFriendEventWithWireFrame("", 0, "friend_typing", rawPayload)
+	hub.fanout(subs, ev)
+}
+
 func (hub *FriendHub) publishRaw(cleanUserID, safeType string, rawPayload []byte) {
 	shardIdx := friendReplayShardIndex(cleanUserID)
 	shard := &hub.replayShards[shardIdx]
@@ -851,13 +1253,7 @@ func (hub *FriendHub) publishRaw(cleanUserID, safeType string, rawPayload []byte
 		return
 	}
 	seq := hub.nextEventSeq.Add(1)
-	eventID := hub.formatEventID(seq)
-	ev := FriendEvent{
-		ID:        eventID,
-		Seq:       seq,
-		Type:      safeType,
-		wireFrame: buildFriendSSEWireFrame(eventID, safeType, rawPayload),
-	}
+	ev := newFriendEventWithWireFrame(hub.bootNonce, seq, safeType, rawPayload)
 
 	now := hub.currentTime()
 	cutoff := now.Add(-friendReplayEventMaxAge)
@@ -868,7 +1264,7 @@ func (hub *FriendHub) publishRaw(cleanUserID, safeType string, rawPayload []byte
 		}
 		ring = &userFriendEventRing{
 			userID:        cleanUserID,
-			evictedMaxSeq: shard.evictedRingMaxSeq,
+			evictedMaxSeq: shard.evictedSeqForLocked(cleanUserID),
 		}
 		ring.deliverTicket.Store(1)
 		shard.rings[cleanUserID] = ring
@@ -887,8 +1283,8 @@ func (hub *FriendHub) publishRaw(cleanUserID, safeType string, rawPayload []byte
 	userShard.mu.RLock()
 	closed := userShard.closed
 	var subs []*friendSubscriber
-	if slot := userShard.slots[cleanUserID]; slot != nil {
-		subs = slot.snapshot
+	if entry, exists := userShard.slots[cleanUserID]; exists {
+		subs = entry.snapshot
 	}
 	userShard.mu.RUnlock()
 	var myTicket uint64
@@ -924,8 +1320,8 @@ func (hub *FriendHub) PublishEphemeral(userID, eventType string, payload any) {
 	userShard.mu.RLock()
 	closed := userShard.closed
 	var subs []*friendSubscriber
-	if slot := userShard.slots[cleanUserID]; slot != nil {
-		subs = slot.snapshot
+	if entry, exists := userShard.slots[cleanUserID]; exists {
+		subs = entry.snapshot
 	}
 	userShard.mu.RUnlock()
 	if closed || len(subs) == 0 {
@@ -937,16 +1333,13 @@ func (hub *FriendHub) PublishEphemeral(userID, eventType string, payload any) {
 		return
 	}
 	safeType := sanitizeSSEFieldValue(eventType)
-	ev := FriendEvent{
-		Type:      safeType,
-		wireFrame: buildFriendSSEWireFrame("", safeType, rawPayload),
-	}
+	ev := newFriendEventWithWireFrame("", 0, safeType, rawPayload)
 	releaseSSEPayloadPooled(bp, buf)
 
 	hub.fanout(subs, ev)
 }
 
-func (hub *FriendHub) fanout(subs []*friendSubscriber, ev FriendEvent) {
+func (hub *FriendHub) fanout(subs []*friendSubscriber, ev *FriendEvent) {
 	var overflowed []*friendSubscriber
 	for _, sub := range subs {
 		if !sub.send(ev) {

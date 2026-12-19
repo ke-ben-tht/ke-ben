@@ -19,6 +19,7 @@ import (
 )
 
 func TestFriendRoutesContractAuthzAndRateLimits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New("")
 	if err != nil {
@@ -39,15 +40,15 @@ func TestFriendRoutesContractAuthzAndRateLimits(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "adm.frndapi", "Admin", "secret123", store.RoleAdmin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, counselorToken, err := st.LoginContext(ctx, "cns.frndapi", "secret123")
+	_, counselorToken, err := st.Login(ctx, "cns.frndapi", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, staffToken, err := st.LoginContext(ctx, "staff.frndapi", "secret123")
+	_, staffToken, err := st.Login(ctx, "staff.frndapi", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, "adm.frndapi", "secret123")
+	_, adminToken, err := st.Login(ctx, "adm.frndapi", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +195,7 @@ func TestFriendRoutesContractAuthzAndRateLimits(t *testing.T) {
 		t.Fatalf("duplicate message within 3s status = %d, want 429", dupRes.Code)
 	}
 
-	for idx := 2; idx <= friendMsgUserBurstLimit; idx++ {
+	for idx := 2; idx <= friendMessageUserBurstLimit; idx++ {
 		res := doReq(http.MethodPost, "/api/friends/"+bobFriendship.FriendshipID+"/messages", aliceToken, map[string]string{"body": fmt.Sprintf("Message %d", idx)})
 		if res.Code != http.StatusCreated {
 			t.Fatalf("burst message %d status = %d, want 201: %s", idx, res.Code, res.Body.String())
@@ -380,6 +381,7 @@ func (s *testFriendSSEStream) waitClosed(t *testing.T, timeout time.Duration) {
 }
 
 func TestFriendReactionsProfanityTypingETagAndSSE(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New("")
 	if err != nil {
@@ -397,11 +399,11 @@ func TestFriendReactionsProfanityTypingETagAndSSE(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "adm.fsse", "Admin", "secret123", store.RoleAdmin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, counselorToken, err := st.LoginContext(ctx, "cns.fsse", "secret123")
+	_, counselorToken, err := st.Login(ctx, "cns.fsse", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, "adm.fsse", "secret123")
+	_, adminToken, err := st.Login(ctx, "adm.fsse", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -745,6 +747,7 @@ func TestFriendReactionsProfanityTypingETagAndSSE(t *testing.T) {
 }
 
 func TestFriendHubConcurrentPublishSeqOrderAndTrimmedDupCheck(t *testing.T) {
+	t.Parallel()
 	hub := NewFriendHub()
 	defer hub.Close()
 
@@ -853,6 +856,7 @@ func TestFriendHubConcurrentPublishSeqOrderAndTrimmedDupCheck(t *testing.T) {
 }
 
 func TestFriendHubResyncAfterShardRingEvictionAndRepublish(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	hub := NewFriendHub()
 	hub.now = func() time.Time { return now }
@@ -928,6 +932,7 @@ func TestFriendHubResyncAfterShardRingEvictionAndRepublish(t *testing.T) {
 }
 
 func TestFriendHubResyncRegressionOffByOneClosedAndBudget(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	hub := NewFriendHub()
 	hub.now = func() time.Time { return now }
@@ -993,6 +998,7 @@ func TestFriendHubResyncRegressionOffByOneClosedAndBudget(t *testing.T) {
 }
 
 func TestFriendMessageRecallHTTPAndSSE(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New("")
 	if err != nil {
@@ -1393,21 +1399,28 @@ func BenchmarkHTTPFriendsSSESubscribePublish(b *testing.B) {
 		uids[i] = fmt.Sprintf("usr_sse_%d", i)
 	}
 
+	var drainBatch [maxSSECoalesceFrames]*FriendEvent
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; b.Loop(); i++ {
 		uid := uids[i&63]
-		ch, _, _, _, _, unsub, err := hub.SubscribeSessionFrom(uid, "tok_bench", "")
+		sub, _, _, _, _, err := hub.SubscribeStream(uid, "tok_bench", "")
 		if err != nil {
 			b.Fatal(err)
 		}
-		hub.Publish(uid, "friend_message", payload)
-		<-ch
-		unsub()
+		hub.PublishFriendMessage(uid, &payload)
+		<-sub.Ready()
+		drained, _ := sub.Drain(drainBatch[:0], maxSSECoalesceFrames)
+		if len(drained) != 1 {
+			b.Fatalf("drained = %d, want 1", len(drained))
+		}
+		drainBatch[0] = nil
+		sub.Unsubscribe()
 	}
 }
 
 func TestHTTPFriendsCrossMessageAndEvasionProfanity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New("")
 	if err != nil {
@@ -1552,7 +1565,8 @@ func BenchmarkHTTPListFriendMessagesAfterIDHit(b *testing.B) {
 	}
 }
 
-func TestFastHTTPJSONMatchesV1Marshal(t *testing.T) {
+func TestHTTPJSONEncodersMatchStdlibMarshal(t *testing.T) {
+	t.Parallel()
 	payloads := []any{
 		&store.FriendMessagesResult{
 			Friendship: store.FriendEntry{
@@ -1591,7 +1605,7 @@ func TestFastHTTPJSONMatchesV1Marshal(t *testing.T) {
 		store.CaseDetail{
 			Case:        store.Case{ID: "cas_1", CaseCode: "KB-1", SchoolID: "sch_1", ReporterAnonCode: "AN-1", Category: "other", Lane: "green", Status: "closed", ClosedAt: "2026-12-10T02:00:00Z", CreatedAt: "2026-12-10T00:00:00Z", UpdatedAt: "2026-12-10T02:00:00Z"},
 			Messages:    []store.CaseMessage{{ID: "cm_1", CaseID: "cas_1", SenderRole: "counselor", Body: "ok", CreatedAt: "2026-12-10T01:00:00Z"}},
-			Attachments: []store.CaseAttachment{{ID: "att_1", CaseID: "cas_1", SHA256Hash: "abc", MimeType: "image/png", SensitiveUnder18: true, CreatedAt: "2026-12-10T01:00:00Z"}},
+			Attachments: []store.CaseAttachment{{ID: "att_1", CaseID: "cas_1", SHA256Hash: "abc", MIMEType: "image/png", SensitiveUnder18: true, CreatedAt: "2026-12-10T01:00:00Z"}},
 		},
 		authResponse{User: store.User{ID: "u1", Role: "student", Status: "active"}, Token: "tok_1"},
 		statusResponse{Status: "ok"},
