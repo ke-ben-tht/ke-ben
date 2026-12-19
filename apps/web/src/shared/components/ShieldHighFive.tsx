@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { SHIELD_OUTLINE_PATH, SHIELD_SMILE_PATH } from './KeBenShieldStatic';
+import { SHIELD_OUTLINE_PATH, SHIELD_SMILE_PATH } from './KeBenShield';
 import './ShieldHighFive.css';
 
 const PAPER_COLORS = ['#238bff', '#ff454e', '#9658ff', '#ffbd0b'];
@@ -7,6 +7,8 @@ const PAPER_COUNT_DESKTOP = 72;
 const PAPER_COUNT_MOBILE = 48;
 const FLIGHT_DURATION_MS = 1900;
 const PARTICLE_STRIDE = 8;
+const MAX_CONFETTI_CANVAS_PIXELS = 1_500_000;
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 
 interface BurstOrigin {
     x: number;
@@ -27,9 +29,18 @@ function ConfettiCanvas({ origin, onDone }: { origin: BurstOrigin; onDone: () =>
             return () => window.clearTimeout(fallbackTimer);
         }
 
+        const reducedMotionQuery =
+            typeof window.matchMedia === 'function' ? window.matchMedia(REDUCED_MOTION_QUERY) : null;
+        if (document.hidden || reducedMotionQuery?.matches) {
+            onDoneRef.current();
+            return;
+        }
+
         const viewportWidth = Math.max(1, window.innerWidth || 1);
         const viewportHeight = Math.max(1, window.innerHeight || 1);
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+        const budgetDpr = Math.sqrt(MAX_CONFETTI_CANVAS_PIXELS / Math.max(1, viewportWidth * viewportHeight));
+        const dpr = Math.max(0.75, Math.min(baseDpr, budgetDpr));
         canvas.width = Math.max(1, Math.round(viewportWidth * dpr));
         canvas.height = Math.max(1, Math.round(viewportHeight * dpr));
 
@@ -58,8 +69,34 @@ function ConfettiCanvas({ origin, onDone }: { origin: BurstOrigin; onDone: () =>
 
         let frameId = 0;
         let startTime = 0;
+        let stopped = false;
+
+        const finishEarly = () => {
+            if (stopped) {
+                return;
+            }
+            stopped = true;
+            if (frameId !== 0) {
+                window.cancelAnimationFrame(frameId);
+                frameId = 0;
+            }
+            context.setTransform(1, 0, 0, 1, 0, 0);
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            onDoneRef.current();
+        };
+
+        const handleVisibilityOrMotion = () => {
+            if (document.hidden || reducedMotionQuery?.matches) {
+                finishEarly();
+            }
+        };
 
         const renderFrame = (timestamp: number) => {
+            frameId = 0;
+            if (stopped || document.hidden || reducedMotionQuery?.matches) {
+                finishEarly();
+                return;
+            }
             if (startTime === 0) startTime = timestamp;
             const elapsed = timestamp - startTime;
             const progress = Math.min(1, elapsed / FLIGHT_DURATION_MS);
@@ -91,26 +128,26 @@ function ConfettiCanvas({ origin, onDone }: { origin: BurstOrigin; onDone: () =>
 
                 let posY: number;
                 if (progress < 0.21) {
-                    const upT = progress / 0.21;
-                    const upEase = 1 - (1 - upT) * (1 - upT);
+                    const riseProgress = progress / 0.21;
+                    const upEase = 1 - (1 - riseProgress) * (1 - riseProgress);
                     posY = origin.y - peakLift * upEase;
                 } else {
-                    const downT = (progress - 0.21) / 0.79;
-                    const downEase = downT * downT;
+                    const fallProgress = (progress - 0.21) / 0.79;
+                    const downEase = fallProgress * fallProgress;
                     posY = origin.y - peakLift + (peakLift + dropY) * downEase;
                 }
 
                 const angle = spinRad * progress;
                 const flutter = Math.cos(phaseRad + progress * Math.PI * 4);
                 const scaleX = flutter >= 0 ? Math.max(0.18, flutter) : Math.min(-0.18, flutter);
-                const cosA = Math.cos(angle);
-                const sinA = Math.sin(angle);
+                const cosAngle = Math.cos(angle);
+                const sinAngle = Math.sin(angle);
 
                 context.setTransform(
-                    dpr * cosA * scaleX,
-                    dpr * sinA * scaleX,
-                    -dpr * sinA,
-                    dpr * cosA,
+                    dpr * cosAngle * scaleX,
+                    dpr * sinAngle * scaleX,
+                    -dpr * sinAngle,
+                    dpr * cosAngle,
                     dpr * posX,
                     dpr * posY,
                 );
@@ -121,45 +158,53 @@ function ConfettiCanvas({ origin, onDone }: { origin: BurstOrigin; onDone: () =>
             if (progress < 1) {
                 frameId = window.requestAnimationFrame(renderFrame);
             } else {
+                stopped = true;
                 onDoneRef.current();
             }
         };
 
+        document.addEventListener('visibilitychange', handleVisibilityOrMotion);
+        reducedMotionQuery?.addEventListener?.('change', handleVisibilityOrMotion);
         frameId = window.requestAnimationFrame(renderFrame);
         return () => {
+            stopped = true;
             if (frameId !== 0) window.cancelAnimationFrame(frameId);
+            document.removeEventListener('visibilitychange', handleVisibilityOrMotion);
+            reducedMotionQuery?.removeEventListener?.('change', handleVisibilityOrMotion);
+            canvas.width = 0;
+            canvas.height = 0;
         };
     }, [origin.x, origin.y]);
 
-    return <canvas ref={canvasRef} className="shf-confetti" aria-hidden="true" />;
+    return <canvas ref={canvasRef} className="shield-high-five-confetti" aria-hidden="true" />;
 }
 
-function Buddy({ right = false }: { right?: boolean }) {
+function ShieldCharacter({ right = false }: { right?: boolean }) {
     return (
         <g transform={right ? 'translate(480 281) scale(-1 1)' : 'translate(160 281)'}>
-            <ellipse className="shf-shadow" cy="120" rx="72" ry="10" fill="currentColor" stroke="none" />
-            <g className="shf-hop">
+            <ellipse className="shield-high-five-shadow" cy="120" rx="72" ry="10" fill="currentColor" stroke="none" />
+            <g className="shield-high-five-hop">
                 <g transform="translate(-20 60)">
-                    <path className="shf-kick" d="M0 0 Q-5 23 -6 53 Q-14 52 -24 54" />
+                    <path className="shield-high-five-kick" d="M0 0 Q-5 23 -6 53 Q-14 52 -24 54" />
                 </g>
                 <g transform="translate(20 60)">
-                    <path className="shf-step" d="M0 0 Q5 23 6 53 Q14 52 24 54" />
+                    <path className="shield-high-five-step" d="M0 0 Q5 23 6 53 Q14 52 24 54" />
                 </g>
                 <g transform="translate(-64 -9)">
-                    <path className="shf-swing" d="M0 0 C-34 7 -47 30 -40 62" />
+                    <path className="shield-high-five-swing" d="M0 0 C-34 7 -47 30 -40 62" />
                 </g>
                 <g transform="translate(64 -9)">
-                    <path className="shf-arm" d="M0 0 C48 -6 76 -40 76 -91" />
+                    <path className="shield-high-five-arm" d="M0 0 C48 -6 76 -40 76 -91" />
                 </g>
-                <g className="shf-lean">
+                <g className="shield-high-five-lean">
                     <g transform="scale(.28) translate(-512 -520)" strokeWidth="40">
                         <path d={SHIELD_OUTLINE_PATH} fill="var(--bg-surface)" />
                         <g transform="translate(15 0)">
-                            <g className="shf-ready" stroke="none" fill="currentColor">
+                            <g className="shield-high-five-ready" stroke="none" fill="currentColor">
                                 <rect x="380" y="402" width="72" height="114" rx="36" />
                                 <rect x="572" y="402" width="72" height="114" rx="36" />
                             </g>
-                            <g className="shf-joy">
+                            <g className="shield-high-five-joy">
                                 <path d="M367 478 Q416 402 465 478" />
                                 <path d="M559 478 Q608 402 657 478" />
                             </g>
@@ -191,11 +236,11 @@ export function ShieldHighFive({ size = 200 }: { size?: number }) {
                 strokeLinecap="round"
                 strokeLinejoin="round"
             >
-                <Buddy />
-                <Buddy right />
+                <ShieldCharacter />
+                <ShieldCharacter right />
                 <g transform="translate(320 125)">
                     <path
-                        className="shf-rays"
+                        className="shield-high-five-rays"
                         d="M0 -40 V-71 M-27 -32 L-46 -54 M27 -32 L46 -54"
                         strokeWidth="10"
                         onAnimationStart={(event) => {

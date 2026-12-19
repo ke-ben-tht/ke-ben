@@ -53,9 +53,9 @@ interface HoldMotionState {
     startTime: number;
     durationMs: number;
     easingKind: HoldEasingKind;
-    animActive: boolean;
-    fillAnim: Animation | null;
-    labelAnim: Animation | null;
+    isAnimating: boolean;
+    fillAnimation: Animation | null;
+    labelAnimation: Animation | null;
     lastProgressText: string;
 }
 
@@ -107,7 +107,7 @@ function formatFillTransforms(progress: number, direction: HoldButtonDirection):
 }
 
 function computeLiveProgress(motionState: HoldMotionState): number {
-    if (!motionState.animActive) {
+    if (!motionState.isAnimating) {
         return motionState.progress;
     }
     if (motionState.durationMs <= 0) {
@@ -130,8 +130,8 @@ function formatReducedCountdown(remainingMs: number): string {
 }
 
 export function HoldButton({
-    children = 'Hold to delete',
-    doneLabel = 'Deleted',
+    children = 'Giữ để xác nhận',
+    doneLabel = 'Đã xác nhận',
     icon = null,
     doneIcon = null,
     backgroundColor = '#27272a',
@@ -184,9 +184,9 @@ export function HoldButton({
         startTime: 0,
         durationMs: 0,
         easingKind: 'linear',
-        animActive: false,
-        fillAnim: null,
-        labelAnim: null,
+        isAnimating: false,
+        fillAnimation: null,
+        labelAnimation: null,
         lastProgressText: '0',
     });
     const onHoldRef = useRef(onHold);
@@ -203,16 +203,16 @@ export function HoldButton({
 
     const cancelFillAnimations = () => {
         const motionState = motionRef.current;
-        if (motionState.fillAnim) {
-            motionState.fillAnim.onfinish = null;
-            motionState.fillAnim.cancel();
-            motionState.fillAnim = null;
+        if (motionState.fillAnimation) {
+            motionState.fillAnimation.onfinish = null;
+            motionState.fillAnimation.cancel();
+            motionState.fillAnimation = null;
         }
-        if (motionState.labelAnim) {
-            motionState.labelAnim.cancel();
-            motionState.labelAnim = null;
+        if (motionState.labelAnimation) {
+            motionState.labelAnimation.cancel();
+            motionState.labelAnimation = null;
         }
-        motionState.animActive = false;
+        motionState.isAnimating = false;
     };
 
     const clearStaticFillTransforms = () => {
@@ -221,19 +221,19 @@ export function HoldButton({
     };
 
     const setStaticFillProgress = (progress: number) => {
-        const fillEl = fillRef.current;
-        const labelEl = labelFillRef.current;
-        if (!fillEl || !labelEl) {
+        const fillElement = fillRef.current;
+        const labelElement = labelFillRef.current;
+        if (!fillElement || !labelElement) {
             return;
         }
         if (prefersReducedMotion()) {
-            fillEl.style.removeProperty('transform');
-            labelEl.style.removeProperty('transform');
+            fillElement.style.removeProperty('transform');
+            labelElement.style.removeProperty('transform');
             return;
         }
         const transforms = formatFillTransforms(progress, direction);
-        fillEl.style.transform = transforms.fill;
-        labelEl.style.transform = transforms.label;
+        fillElement.style.transform = transforms.fill;
+        labelElement.style.transform = transforms.label;
     };
 
     const transitionPhase = (nextPhase: HoldPhase, nextInput: HoldInputKind = null) => {
@@ -321,7 +321,7 @@ export function HoldButton({
                 setReducedMotionRemainingMs(null);
                 if (motionState.lastProgressText !== '0') {
                     motionState.lastProgressText = '0';
-                    clipRef.current?.style.setProperty('--hb-p', '0');
+                    clipRef.current?.style.setProperty('--hold-progress', '0');
                 }
                 return;
             }
@@ -331,7 +331,7 @@ export function HoldButton({
                 const nextProgressText = String(targetProgress);
                 if (nextProgressText !== motionState.lastProgressText) {
                     motionState.lastProgressText = nextProgressText;
-                    clipRef.current?.style.setProperty('--hb-p', nextProgressText);
+                    clipRef.current?.style.setProperty('--hold-progress', nextProgressText);
                 }
                 return;
             }
@@ -339,7 +339,7 @@ export function HoldButton({
             motionState.startTime = performance.now();
             if (motionState.lastProgressText !== '0') {
                 motionState.lastProgressText = '0';
-                clipRef.current?.style.setProperty('--hb-p', '0');
+                clipRef.current?.style.setProperty('--hold-progress', '0');
             }
             setReducedMotionRemainingMs(durationMs);
             const stepIntervalMs = Math.min(REDUCED_MOTION_STEP_MS, Math.max(50, Math.floor(durationMs / 4)));
@@ -358,7 +358,7 @@ export function HoldButton({
                 const nextProgressText = String(Number(steppedProgress.toFixed(3)));
                 if (nextProgressText !== motionState.lastProgressText) {
                     motionState.lastProgressText = nextProgressText;
-                    clipRef.current?.style.setProperty('--hb-p', nextProgressText);
+                    clipRef.current?.style.setProperty('--hold-progress', nextProgressText);
                 }
                 setReducedMotionRemainingMs(remainingMs);
                 if (remainingMs <= 0) {
@@ -376,14 +376,14 @@ export function HoldButton({
         motionState.durationMs = durationMs;
         motionState.easingKind = easingKind;
 
-        const fillEl = fillRef.current;
-        const labelEl = labelFillRef.current;
+        const fillElement = fillRef.current;
+        const labelElement = labelFillRef.current;
         const fromTransforms = formatFillTransforms(liveProgress, direction);
         const toTransforms = formatFillTransforms(targetProgress, direction);
 
         if (durationMs <= 0) {
             motionState.progress = targetProgress;
-            motionState.animActive = false;
+            motionState.isAnimating = false;
             setStaticFillProgress(targetProgress);
             if (targetProgress === 0) {
                 resettingFromDoneRef.current = false;
@@ -393,35 +393,35 @@ export function HoldButton({
             return;
         }
 
-        motionState.animActive = true;
-        if (fillEl && labelEl && typeof fillEl.animate === 'function' && typeof labelEl.animate === 'function') {
-            const animOptions: KeyframeAnimationOptions = {
+        motionState.isAnimating = true;
+        if (fillElement && labelElement && typeof fillElement.animate === 'function' && typeof labelElement.animate === 'function') {
+            const animationOptions: KeyframeAnimationOptions = {
                 duration: durationMs,
                 easing: easingKind === 'linear' ? 'linear' : EASE_OUT_CUBIC_CSS,
                 fill: 'forwards',
             };
-            const fillAnim = fillEl.animate(
+            const fillAnimation = fillElement.animate(
                 [{ transform: fromTransforms.fill }, { transform: toTransforms.fill }],
-                animOptions,
+                animationOptions,
             );
-            const labelAnim = labelEl.animate(
+            const labelAnimation = labelElement.animate(
                 [{ transform: fromTransforms.label }, { transform: toTransforms.label }],
-                animOptions,
+                animationOptions,
             );
-            motionState.fillAnim = fillAnim;
-            motionState.labelAnim = labelAnim;
-            fillAnim.onfinish = () => {
-                if (motionState.fillAnim !== fillAnim) {
+            motionState.fillAnimation = fillAnimation;
+            motionState.labelAnimation = labelAnimation;
+            fillAnimation.onfinish = () => {
+                if (motionState.fillAnimation !== fillAnimation) {
                     return;
                 }
-                motionState.animActive = false;
+                motionState.isAnimating = false;
                 motionState.progress = targetProgress;
                 setStaticFillProgress(targetProgress);
-                fillAnim.onfinish = null;
-                fillAnim.cancel();
-                motionState.labelAnim?.cancel();
-                motionState.fillAnim = null;
-                motionState.labelAnim = null;
+                fillAnimation.onfinish = null;
+                fillAnimation.cancel();
+                motionState.labelAnimation?.cancel();
+                motionState.fillAnimation = null;
+                motionState.labelAnimation = null;
                 if (targetProgress === 0) {
                     resettingFromDoneRef.current = false;
                 } else if (targetProgress === 1) {
@@ -435,7 +435,7 @@ export function HoldButton({
         if (targetProgress === 0) {
             timersRef.current.release = window.setTimeout(() => {
                 timersRef.current.release = 0;
-                motionState.animActive = false;
+                motionState.isAnimating = false;
                 motionState.progress = 0;
                 resettingFromDoneRef.current = false;
             }, durationMs);
@@ -452,7 +452,7 @@ export function HoldButton({
         setStaticFillProgress(1);
         if (prefersReducedMotion()) {
             motionRef.current.lastProgressText = '1';
-            clipRef.current?.style.setProperty('--hb-p', '1');
+            clipRef.current?.style.setProperty('--hold-progress', '1');
         }
         releasePointerCaptureIfHeld();
         setReducedMotionRemainingMs(null);
@@ -487,7 +487,7 @@ export function HoldButton({
             setStaticFillProgress(0);
             if (prefersReducedMotion()) {
                 motionRef.current.lastProgressText = '0';
-                clipRef.current?.style.setProperty('--hb-p', '0');
+                clipRef.current?.style.setProperty('--hold-progress', '0');
             }
         }
         const liveProgress = computeLiveProgress(motionRef.current);
@@ -671,14 +671,14 @@ export function HoldButton({
             window.clearTimeout(activeTimers.release);
             window.clearTimeout(activeTimers.suppressClick);
             window.clearInterval(activeTimers.step);
-            if (motionState.fillAnim) {
-                motionState.fillAnim.onfinish = null;
-                motionState.fillAnim.cancel();
-                motionState.fillAnim = null;
+            if (motionState.fillAnimation) {
+                motionState.fillAnimation.onfinish = null;
+                motionState.fillAnimation.cancel();
+                motionState.fillAnimation = null;
             }
-            if (motionState.labelAnim) {
-                motionState.labelAnim.cancel();
-                motionState.labelAnim = null;
+            if (motionState.labelAnimation) {
+                motionState.labelAnimation.cancel();
+                motionState.labelAnimation = null;
             }
             detachWindowPointerReleaseRef.current?.();
             detachWindowPointerReleaseRef.current = null;
@@ -714,15 +714,15 @@ export function HoldButton({
     );
 
     const customStyles = {
-        '--hb-radius': `${radius}px`,
-        '--hb-bg': backgroundColor,
-        '--hb-fill': fillColor,
-        '--hb-text': textColor,
-        '--hb-fill-text': fillTextColor,
-        '--hb-hold': `${holdTime}ms`,
-        '--hb-release': `${releaseTime}ms`,
-        '--hb-press': pressScale,
-        '--hb-wave': `${wave ? waveAmplitude : 0}px`,
+        '--hold-btn-radius': `${radius}px`,
+        '--hold-btn-bg': backgroundColor,
+        '--hold-btn-fill': fillColor,
+        '--hold-btn-text': textColor,
+        '--hold-btn-fill-text': fillTextColor,
+        '--hold-btn-hold': `${holdTime}ms`,
+        '--hold-btn-release': `${releaseTime}ms`,
+        '--hold-btn-press': pressScale,
+        '--hold-btn-wave': `${wave ? waveAmplitude : 0}px`,
     } as CSSProperties;
 
     return (
@@ -771,7 +771,7 @@ export function HoldButton({
                         {labels}
                     </span>
                     {wave && waveAmplitude > 0 ? (
-                        <span className="hold-button__sheen" aria-hidden="true" />
+                        <span className="hold-button__highlight" aria-hidden="true" />
                     ) : null}
                 </span>
             </span>

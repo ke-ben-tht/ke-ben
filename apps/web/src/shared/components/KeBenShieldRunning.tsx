@@ -1,9 +1,10 @@
+import { useEffect, useRef } from 'react';
 import {
     SHIELD_CLOSED_EYES_PATH,
     SHIELD_ONE_EYE_PATH,
     SHIELD_OUTLINE_PATH,
     SHIELD_SMILE_PATH,
-} from './KeBenShieldStatic';
+} from './KeBenShield';
 import './KeBenShieldRunning.css';
 
 export interface KeBenShieldRunningProps {
@@ -35,8 +36,37 @@ function RunningLeg({ far = false }: { far?: boolean }) {
 }
 
 export function KeBenShieldRunning({ size = 120, className }: KeBenShieldRunningProps) {
+    const runnerRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        const runner = runnerRef.current;
+        if (!runner) {
+            return;
+        }
+        let isIntersecting = true;
+        const syncPaused = () => {
+            runner.classList.toggle('shield-runner--paused', document.hidden || !isIntersecting);
+        };
+        const observer =
+            typeof IntersectionObserver !== 'undefined'
+                ? new IntersectionObserver((entries) => {
+                    isIntersecting = entries.some((entry) => entry.isIntersecting);
+                    syncPaused();
+                })
+                : null;
+        observer?.observe(runner);
+        document.addEventListener('visibilitychange', syncPaused);
+        syncPaused();
+        return () => {
+            observer?.disconnect();
+            document.removeEventListener('visibilitychange', syncPaused);
+            runner.classList.remove('shield-runner--paused');
+        };
+    }, []);
+
     return (
         <div
+            ref={runnerRef}
             className={className ? `shield-runner ${className}` : 'shield-runner'}
             style={{ width: size, height: size }}
             aria-hidden="true"

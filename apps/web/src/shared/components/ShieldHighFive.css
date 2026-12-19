@@ -1,5 +1,5 @@
 .shield-high-five {
-    --shf-cycle: 2.4s both;
+    --shield-high-five-cycle: 2.4s both;
     display: block;
     flex: none;
     pointer-events: none;
@@ -7,63 +7,63 @@
     contain: layout style;
 }
 
-.shf-hop {
+.shield-high-five-hop {
     transform-origin: 0 114px;
     transform: translate(14px, -56px);
-    animation: shf-hop var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-hop var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-lean {
+.shield-high-five-lean {
     transform: rotate(9deg);
-    animation: shf-lean var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-lean var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-arm {
-    animation: shf-lift var(--shf-cycle) ease-in-out;
+.shield-high-five-arm {
+    animation: shield-high-five-lift var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-swing {
+.shield-high-five-swing {
     transform: rotate(56deg);
-    animation: shf-swing var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-swing var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-kick {
+.shield-high-five-kick {
     transform: rotate(58deg);
-    animation: shf-kick var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-kick var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-step {
+.shield-high-five-step {
     transform: rotate(-18deg);
-    animation: shf-step var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-step var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-shadow {
+.shield-high-five-shadow {
     transform: scaleX(.68);
     opacity: .09;
-    animation: shf-shadow var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-shadow var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-ready,
-.shf-joy path {
+.shield-high-five-ready,
+.shield-high-five-joy path {
     transform-box: fill-box;
     transform-origin: center;
 }
 
-.shf-ready {
+.shield-high-five-ready {
     opacity: 0;
-    animation: shf-ready var(--shf-cycle) ease-in-out;
+    animation: shield-high-five-ready var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-joy path {
-    animation: shf-joy var(--shf-cycle) ease-in-out;
+.shield-high-five-joy path {
+    animation: shield-high-five-joy var(--shield-high-five-cycle) ease-in-out;
 }
 
-.shf-rays {
+.shield-high-five-rays {
     opacity: 0;
-    animation: shf-rays 180ms ease-out 552ms forwards;
+    animation: shield-high-five-rays 180ms ease-out 552ms forwards;
 }
 
-@keyframes shf-hop {
+@keyframes shield-high-five-hop {
     0%, 58%, 100% { transform: none; }
     7% { transform: translateX(-15px); }
     14% {
@@ -79,7 +79,7 @@
     51% { transform: scale(.985, 1.025); }
 }
 
-@keyframes shf-lean {
+@keyframes shield-high-five-lean {
     0%, 58%, 100% { transform: rotate(2deg); }
     14% { transform: rotate(-8deg); }
     23%, 28% { transform: rotate(9deg); }
@@ -87,54 +87,54 @@
     52% { transform: rotate(4deg); }
 }
 
-@keyframes shf-lift {
+@keyframes shield-high-five-lift {
     0%, 62%, 100% { transform: rotate(96deg) scale(.7); }
     14%, 42% { transform: rotate(-6deg) scale(.8); }
     23%, 28% { transform: none; }
 }
 
-@keyframes shf-swing {
+@keyframes shield-high-five-swing {
     0%, 58%, 100% { transform: rotate(0); }
     14% { transform: rotate(-12deg); }
     26% { transform: rotate(56deg); }
     46% { transform: rotate(-8deg); }
 }
 
-@keyframes shf-kick {
+@keyframes shield-high-five-kick {
     0%, 14%, 41%, 100% { transform: rotate(0); }
     26% { transform: rotate(58deg); }
 }
 
-@keyframes shf-step {
+@keyframes shield-high-five-step {
     0%, 16%, 41%, 100% { transform: rotate(0); }
     28% { transform: rotate(-18deg); }
 }
 
-@keyframes shf-shadow {
+@keyframes shield-high-five-shadow {
     0%, 14%, 41%, 100% { transform: scaleX(1); opacity: .16; }
     23%, 28% { transform: scaleX(.68); opacity: .09; }
 }
 
-@keyframes shf-ready {
+@keyframes shield-high-five-ready {
     0%, 17%, 70%, 100% { transform: scaleY(1); opacity: 1; }
     20.5%, 63% { transform: scaleY(.22); opacity: 1; }
     21.5%, 62% { transform: scaleY(.14); opacity: 0; }
     67% { transform: scaleY(1.04); opacity: 1; }
 }
 
-@keyframes shf-joy {
+@keyframes shield-high-five-joy {
     0%, 20.5%, 63%, 100% { transform: scale(.6, .2); opacity: 0; }
     21.5%, 62% { transform: scale(.65, .32); opacity: 1; }
     24%, 59% { transform: scale(1); opacity: 1; }
 }
 
-@keyframes shf-rays {
+@keyframes shield-high-five-rays {
     0% { transform: scale(.75); opacity: 1; }
     35% { transform: scale(1); opacity: 1; }
     100% { transform: scale(1.3); opacity: 0; }
 }
 
-.shf-confetti {
+.shield-high-five-confetti {
     position: fixed;
     inset: 0;
     width: 100%;
@@ -148,11 +148,11 @@
         animation: none;
     }
 
-    .shf-rays {
+    .shield-high-five-rays {
         opacity: 1;
     }
 
-    .shf-confetti {
+    .shield-high-five-confetti {
         display: none;
     }
 }

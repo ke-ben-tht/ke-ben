@@ -6,7 +6,7 @@ export interface AuthSubmitButtonProps {
     submitting?: boolean;
     disabled?: boolean;
     className?: string;
-    revealAttr?: boolean;
+    animateReveal?: boolean;
 }
 
 export function AuthSubmitButton({
@@ -15,14 +15,14 @@ export function AuthSubmitButton({
     submitting = false,
     disabled = false,
     className,
-    revealAttr = false,
+    animateReveal = false,
 }: AuthSubmitButtonProps) {
     return (
         <button
             type="submit"
             className={className ? `auth-cta ${className}` : 'auth-cta'}
             disabled={disabled || submitting}
-            data-login-reveal={revealAttr ? '' : undefined}
+            data-login-reveal={animateReveal ? '' : undefined}
         >
             <span>{submitting ? busyLabel : idleLabel}</span>
             {submitting ? (

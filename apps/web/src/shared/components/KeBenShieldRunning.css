@@ -70,6 +70,11 @@
     animation: shield-runner-foot var(--stride) linear var(--phase, 0s) infinite;
 }
 
+.shield-runner--paused,
+.shield-runner--paused * {
+    animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .shield-runner,
     .shield-runner * {

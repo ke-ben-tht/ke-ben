@@ -25,17 +25,20 @@ const TINTED_FAVICONS: Record<string, string> = {
 };
 
 function syncThemeAssets(theme: Theme) {
-    document.documentElement.dataset.theme = theme;
+    if (document.documentElement.dataset.theme !== theme) {
+        document.documentElement.dataset.theme = theme;
+    }
     const favicons = theme === 'dark' ? TINTED_FAVICONS : LIGHT_FAVICONS;
     for (const link of document.querySelectorAll<HTMLLinkElement>('link[data-theme-favicon]')) {
         const key = link.dataset.themeFavicon;
-        if (key && favicons[key]) {
+        if (key && favicons[key] && link.getAttribute('href') !== favicons[key]) {
             link.setAttribute('href', favicons[key]);
         }
     }
     const themeMeta = document.querySelector<HTMLMetaElement>('meta[data-theme-color]');
-    if (themeMeta) {
-        themeMeta.setAttribute('content', theme === 'dark' ? '#121318' : '#f9f7f5');
+    const nextThemeColor = theme === 'dark' ? '#121318' : '#f9f7f5';
+    if (themeMeta && themeMeta.getAttribute('content') !== nextThemeColor) {
+        themeMeta.setAttribute('content', nextThemeColor);
     }
 }
 
@@ -53,13 +56,13 @@ function readTheme(): Theme | null {
 
 function resolveTransitionOrigin(event?: MouseEvent<HTMLButtonElement>) {
     if (event && event.detail > 0 && (event.clientX !== 0 || event.clientY !== 0)) {
-        return { x: event.clientX, y: event.clientY };
+        return { originX: event.clientX, originY: event.clientY };
     }
     const rect = event?.currentTarget?.getBoundingClientRect();
     if (rect && (rect.width > 0 || rect.height > 0)) {
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        return { originX: rect.left + rect.width / 2, originY: rect.top + rect.height / 2 };
     }
-    return { x: Math.max(0, window.innerWidth - 80), y: 30 };
+    return { originX: Math.max(0, window.innerWidth - 80), originY: 30 };
 }
 
 export function useTheme() {
@@ -98,7 +101,6 @@ export function useTheme() {
 
     const commitTheme = useCallback((next: Theme) => {
         setPreference(next);
-        syncThemeAssets(next);
         try {
             window.localStorage.setItem(THEME_KEY, next);
         } catch {
@@ -118,9 +120,12 @@ export function useTheme() {
             return;
         }
 
+        const effectiveDpr = Math.min(window.devicePixelRatio || 1, 2);
+        const physicalViewportPixels =
+            window.innerWidth * window.innerHeight * effectiveDpr * effectiveDpr;
         const useOpacityCrossfade =
             isCoarsePointerDevice() ||
-            window.innerWidth * window.innerHeight > LARGE_VIEWPORT_PIXEL_THRESHOLD;
+            physicalViewportPixels > LARGE_VIEWPORT_PIXEL_THRESHOLD;
 
         if (useOpacityCrossfade) {
             runViewTransition(
@@ -140,10 +145,10 @@ export function useTheme() {
             return;
         }
 
-        const { x, y } = resolveTransitionOrigin(event);
+        const { originX, originY } = resolveTransitionOrigin(event);
         const endRadius = Math.hypot(
-            Math.max(x, window.innerWidth - x),
-            Math.max(y, window.innerHeight - y),
+            Math.max(originX, window.innerWidth - originX),
+            Math.max(originY, window.innerHeight - originY),
         );
         runViewTransition(
             'theme',
@@ -151,7 +156,10 @@ export function useTheme() {
             () => {
                 document.documentElement.animate?.(
                     {
-                        clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`],
+                        clipPath: [
+                            `circle(0px at ${originX}px ${originY}px)`,
+                            `circle(${endRadius}px at ${originX}px ${originY}px)`,
+                        ],
                     },
                     {
                         duration: 420,
