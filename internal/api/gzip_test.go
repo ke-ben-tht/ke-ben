@@ -55,6 +55,7 @@ func gunzipBytes(t *testing.T, compressed []byte) []byte {
 }
 
 func TestGzipMiddlewareBehavior(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -284,8 +285,8 @@ func TestGzipMiddlewareBehavior(t *testing.T) {
 	})
 
 	t.Run("pre-gzipped cached json passes through without double compression", func(t *testing.T) {
-		cacheKey := respCacheKey{route: respRouteCounselorCases, actorID: "cns_gz_test"}
-		cacheVer := respCacheVersion{v0: 1, v1: 1, v2: 1, v3: 1}
+		cacheKey := responseCacheKey{route: cachedRouteCounselorCases, actorID: "cns_gz_test"}
+		cacheVer := responseCacheVersion{v0: 1, v1: 1, v2: 1, v3: 1}
 		loads := 0
 
 		cachedMux := http.NewServeMux()
@@ -384,7 +385,7 @@ func seedHTTPBenchHandler(b *testing.B) (http.Handler, string, string) {
 	if _, _, err := st.AssignCounselorSchools(ctx, counselor.ID, []string{school.ID}); err != nil {
 		b.Fatal(err)
 	}
-	_, cnsToken, err := st.LoginContext(ctx, "http_bench_cns", "pass1234")
+	_, cnsToken, err := st.Login(ctx, "http_bench_cns", "pass1234")
 	if err != nil {
 		b.Fatal(err)
 	}

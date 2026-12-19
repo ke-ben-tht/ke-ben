@@ -91,14 +91,14 @@ var gzipResponseWriterPool = sync.Pool{
 }
 
 type gzipResponseWriter struct {
-	w          http.ResponseWriter
-	gz         *gzip.Writer
-	mode       gzipMode
-	statusCode int
-	wroteHdr   bool
-	hijacked   bool
-	pendingLen int
-	pending    [gzipMinBytes]byte
+	w           http.ResponseWriter
+	gz          *gzip.Writer
+	mode        gzipMode
+	statusCode  int
+	wroteHeader bool
+	hijacked    bool
+	pendingLen  int
+	pending     [gzipMinBytes]byte
 }
 
 func (g *gzipResponseWriter) Header() http.Header {
@@ -128,7 +128,7 @@ func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (g *gzipResponseWriter) writeBufferedResponse(status int, body []byte) bool {
-	if g.wroteHdr || g.hijacked {
+	if g.wroteHeader || g.hijacked {
 		return false
 	}
 	if status < 200 || status == http.StatusNoContent || status == http.StatusNotModified {
@@ -156,10 +156,10 @@ func (g *gzipResponseWriter) writeBufferedResponse(status int, body []byte) bool
 		return false
 	}
 
-	headers["Content-Encoding"] = headerValContentEncodingGzip
+	headers["Content-Encoding"] = headerContentEncodingGzip
 	addVaryAcceptEncoding(headers)
 	headers["Content-Length"] = contentLengthHeader(compBuf.Len())
-	g.wroteHdr = true
+	g.wroteHeader = true
 	g.statusCode = status
 	g.mode = gzipModePassthrough
 	g.w.WriteHeader(status)
@@ -169,10 +169,10 @@ func (g *gzipResponseWriter) writeBufferedResponse(status int, body []byte) bool
 }
 
 func (g *gzipResponseWriter) WriteHeader(status int) {
-	if g.wroteHdr {
+	if g.wroteHeader {
 		return
 	}
-	g.wroteHdr = true
+	g.wroteHeader = true
 	g.statusCode = status
 
 	if status < 200 || status == http.StatusNoContent || status == http.StatusNotModified {
@@ -195,9 +195,9 @@ func (g *gzipResponseWriter) WriteHeader(status int) {
 		return
 	}
 
-	if clStr := firstHeaderValue(headers, "Content-Length"); clStr != "" {
-		if cl, err := strconv.Atoi(clStr); err == nil {
-			if cl < gzipMinBytes {
+	if contentLengthRaw := firstHeaderValue(headers, "Content-Length"); contentLengthRaw != "" {
+		if contentLength, err := strconv.Atoi(contentLengthRaw); err == nil {
+			if contentLength < gzipMinBytes {
 				g.mode = gzipModePassthrough
 				g.w.WriteHeader(status)
 				return
@@ -215,7 +215,7 @@ func (g *gzipResponseWriter) WriteHeader(status int) {
 func (g *gzipResponseWriter) startCompression() {
 	headers := g.w.Header()
 	delete(headers, "Content-Length")
-	headers["Content-Encoding"] = headerValContentEncodingGzip
+	headers["Content-Encoding"] = headerContentEncodingGzip
 	addVaryAcceptEncoding(headers)
 	g.mode = gzipModeCompressing
 	g.gz = borrowGzipWriter(g.w)
@@ -223,7 +223,7 @@ func (g *gzipResponseWriter) startCompression() {
 }
 
 func (g *gzipResponseWriter) Write(p []byte) (int, error) {
-	if !g.wroteHdr {
+	if !g.wroteHeader {
 		g.WriteHeader(http.StatusOK)
 	}
 	switch g.mode {
@@ -294,7 +294,7 @@ func (g *gzipResponseWriter) Flush() {
 	if g.hijacked {
 		return
 	}
-	if !g.wroteHdr {
+	if !g.wroteHeader {
 		g.WriteHeader(http.StatusOK)
 	}
 	if g.mode == gzipModeBuffering {
@@ -323,21 +323,21 @@ func (g *gzipResponseWriter) finish() {
 	g.w = nil
 	g.mode = gzipModeUndecided
 	g.statusCode = 0
-	g.wroteHdr = false
+	g.wroteHeader = false
 	g.hijacked = false
 	g.pendingLen = 0
 	gzipResponseWriterPool.Put(g)
 }
 
 func containsASCIIFold(haystack, lowerNeedle string) bool {
-	nLen := len(lowerNeedle)
-	if nLen == 0 {
+	needleLen := len(lowerNeedle)
+	if needleLen == 0 {
 		return true
 	}
-	if len(haystack) < nLen {
+	if len(haystack) < needleLen {
 		return false
 	}
-	limit := len(haystack) - nLen
+	limit := len(haystack) - needleLen
 	firstLower := lowerNeedle[0]
 	firstUpper := firstLower
 	if firstLower >= 'a' && firstLower <= 'z' {
@@ -349,7 +349,7 @@ func containsASCIIFold(haystack, lowerNeedle string) bool {
 			continue
 		}
 		matched := true
-		for j := 1; j < nLen; j++ {
+		for j := 1; j < needleLen; j++ {
 			b := haystack[i+j]
 			if b >= 'A' && b <= 'Z' {
 				b += 'a' - 'A'
@@ -379,6 +379,86 @@ func isSSERequest(req *http.Request) bool {
 	return false
 }
 
+func isSinglePathSegment(s string) bool {
+	return s != "" && strings.IndexByte(s, '/') < 0
+}
+
+func isSelfGzipAPIPath(path string) bool {
+	switch path {
+	case "/healthz",
+		"/api/me",
+		"/api/counselor/cases",
+		"/api/counselor/schools",
+		"/api/cases",
+		"/api/school/cases",
+		"/api/school/heatmap",
+		"/api/school/mood-summary",
+		"/api/friends",
+		"/api/friends/lookup",
+		"/api/checkins",
+		"/api/assessments/who5",
+		"/api/admin/schools",
+		"/api/admin/invites",
+		"/api/admin/users":
+		return true
+	}
+	if strings.HasPrefix(path, "/api/friends/") && strings.HasSuffix(path, "/messages") {
+		mid := path[len("/api/friends/") : len(path)-len("/messages")]
+		return isSinglePathSegment(mid)
+	}
+	if strings.HasPrefix(path, "/api/cases/") {
+		id := path[len("/api/cases/"):]
+		return id != "events" && isSinglePathSegment(id)
+	}
+	if strings.HasPrefix(path, "/api/counselor/cases/") {
+		return isSinglePathSegment(path[len("/api/counselor/cases/"):])
+	}
+	if strings.HasPrefix(path, "/api/school/cases/") {
+		return isSinglePathSegment(path[len("/api/school/cases/"):])
+	}
+	return false
+}
+
+func writeDirectGzipResponse(w http.ResponseWriter, status int, body []byte) bool {
+	if status < 200 || status == http.StatusNoContent || status == http.StatusNotModified {
+		return false
+	}
+	if len(body) < gzipMinBytes {
+		return false
+	}
+	headers := w.Header()
+	if firstHeaderValue(headers, "Content-Encoding") != "" {
+		return false
+	}
+	if len(body) <= maxBufferedGzipBytes {
+		compBuf := borrowGzipBuf()
+		gz := borrowGzipWriter(compBuf)
+		_, writeErr := gz.Write(body)
+		closeErr := gz.Close()
+		releaseGzipWriter(gz)
+		if writeErr != nil || closeErr != nil {
+			releaseGzipBuf(compBuf)
+			return false
+		}
+		headers["Content-Encoding"] = headerContentEncodingGzip
+		addVaryAcceptEncoding(headers)
+		headers["Content-Length"] = contentLengthHeader(compBuf.Len())
+		w.WriteHeader(status)
+		_, _ = w.Write(compBuf.Bytes())
+		releaseGzipBuf(compBuf)
+		return true
+	}
+	delete(headers, "Content-Length")
+	headers["Content-Encoding"] = headerContentEncodingGzip
+	addVaryAcceptEncoding(headers)
+	gz := borrowGzipWriter(w)
+	w.WriteHeader(status)
+	_, _ = gz.Write(body)
+	_ = gz.Close()
+	releaseGzipWriter(gz)
+	return true
+}
+
 func shouldBypassGzipPath(path string) bool {
 	switch path {
 	case "/healthz", "/api/me", "/api/auth/logout", "/api/me/passcode/verify":
@@ -389,7 +469,8 @@ func shouldBypassGzipPath(path string) bool {
 
 func (h *Handler) withGzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method == http.MethodHead ||
+		if (req.Method == http.MethodGet && isSelfGzipAPIPath(req.URL.Path)) ||
+			req.Method == http.MethodHead ||
 			firstHeaderValue(req.Header, "Upgrade") != "" ||
 			shouldBypassGzipPath(req.URL.Path) ||
 			isSSERequest(req) ||
@@ -397,26 +478,26 @@ func (h *Handler) withGzip(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
-		grw := gzipResponseWriterPool.Get().(*gzipResponseWriter)
-		grw.w = w
-		grw.gz = nil
-		grw.mode = gzipModeUndecided
-		grw.statusCode = 0
-		grw.wroteHdr = false
-		grw.hijacked = false
-		grw.pendingLen = 0
+		gzipWriter := gzipResponseWriterPool.Get().(*gzipResponseWriter)
+		gzipWriter.w = w
+		gzipWriter.gz = nil
+		gzipWriter.mode = gzipModeUndecided
+		gzipWriter.statusCode = 0
+		gzipWriter.wroteHeader = false
+		gzipWriter.hijacked = false
+		gzipWriter.pendingLen = 0
 
 		completed := false
 		defer func() {
 			if completed {
-				grw.finish()
+				gzipWriter.finish()
 			} else {
-				grw.w = nil
-				grw.gz = nil
+				gzipWriter.w = nil
+				gzipWriter.gz = nil
 			}
 		}()
 
-		next.ServeHTTP(grw, req)
+		next.ServeHTTP(gzipWriter, req)
 		completed = true
 	})
 }
@@ -425,6 +506,12 @@ func acceptsGzip(req *http.Request) bool {
 	values := req.Header["Accept-Encoding"]
 	if len(values) == 0 {
 		return false
+	}
+	if len(values) == 1 {
+		switch values[0] {
+		case "gzip", "gzip, deflate", "gzip, deflate, br", "gzip, deflate, br, zstd", "br, gzip, deflate":
+			return true
+		}
 	}
 	matched := false
 	for _, raw := range values {
@@ -481,8 +568,8 @@ func parseQualityParam(params string) (float64, bool) {
 			if eq < 0 || strings.TrimSpace(item[:eq]) != item[:1] {
 				continue
 			}
-			valStr := strings.TrimSpace(item[eq+1:])
-			q, err := strconv.ParseFloat(valStr, 64)
+			qualityStr := strings.TrimSpace(item[eq+1:])
+			q, err := strconv.ParseFloat(qualityStr, 64)
 			if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q < 0 || q > 1 {
 				return 0, false
 			}
@@ -521,7 +608,7 @@ func isCompressibleContentType(contentType string) bool {
 func addVaryAcceptEncoding(headers http.Header) {
 	existing := headers["Vary"]
 	if len(existing) == 0 {
-		headers["Vary"] = headerValVaryAcceptEncoding
+		headers["Vary"] = headerVaryAcceptEncoding
 		return
 	}
 	for _, raw := range existing {
