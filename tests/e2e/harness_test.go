@@ -1,4 +1,4 @@
-package keben_e2e
+package e2e
 
 import (
 	"bufio"
@@ -44,7 +44,12 @@ func TestMain(m *testing.M) {
 	}
 
 	kebenBinPath = filepath.Join(binDir, "keben")
-	buildCmd := exec.Command("go", "build", "-o", kebenBinPath, "./cmd/server")
+	buildArgs := []string{"build"}
+	if strings.TrimSpace(os.Getenv("KEBEN_E2E_RACE")) == "1" {
+		buildArgs = append(buildArgs, "-race")
+	}
+	buildArgs = append(buildArgs, "-o", kebenBinPath, "./cmd/server")
+	buildCmd := exec.Command("go", buildArgs...)
 	buildCmd.Dir = serverRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(binDir)
@@ -181,16 +186,17 @@ type apiCaseAttachment struct {
 	CaseID           string `json:"case_id"`
 	SHA256Hash       string `json:"sha256_hash"`
 	FilePath         string `json:"file_path,omitempty"`
-	MimeType         string `json:"mime_type,omitempty"`
+	MIMEType         string `json:"mime_type,omitempty"`
 	MetadataNote     string `json:"metadata_note,omitempty"`
 	SensitiveUnder18 bool   `json:"sensitive_under_18"`
 	CreatedAt        string `json:"created_at"`
 }
 
 type apiCaseDetail struct {
-	Case        apiCase             `json:"case"`
-	Messages    []apiCaseMessage    `json:"messages"`
-	Attachments []apiCaseAttachment `json:"attachments"`
+	Case            apiCase             `json:"case"`
+	Messages        []apiCaseMessage    `json:"messages"`
+	HasMoreMessages bool                `json:"has_more_messages,omitempty"`
+	Attachments     []apiCaseAttachment `json:"attachments"`
 }
 
 type counselorCasePatchRequest struct {
@@ -423,7 +429,7 @@ func (m *mockWebhookServer) WaitForEvents(t *testing.T, count int, timeout time.
 		}
 		select {
 		case <-m.notifyCh:
-		case <-time.After(minDuration(remaining, 50*time.Millisecond)):
+		case <-time.After(min(remaining, 50*time.Millisecond)):
 		}
 	}
 }
@@ -466,18 +472,54 @@ type geminiScriptedResponse struct {
 type geminiGate struct {
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
+}
+
+func (g *geminiGate) closeRelease() {
+	g.once.Do(func() {
+		close(g.release)
+	})
+}
+
+type geminiBarrier struct {
+	target      int
+	mu          sync.Mutex
+	count       int
+	reached     chan struct{}
+	release     chan struct{}
+	reachedOnce sync.Once
+	releaseOnce sync.Once
+}
+
+func (b *geminiBarrier) arrive() {
+	b.mu.Lock()
+	b.count++
+	shouldSignal := b.count >= b.target
+	b.mu.Unlock()
+	if shouldSignal {
+		b.reachedOnce.Do(func() {
+			close(b.reached)
+		})
+	}
+}
+
+func (b *geminiBarrier) closeRelease() {
+	b.releaseOnce.Do(func() {
+		close(b.release)
+	})
 }
 
 type mockGeminiServer struct {
 	server *httptest.Server
 	URL    string
 
-	mu           sync.Mutex
-	defaultReply string
-	queue        []geminiScriptedResponse
-	requests     []capturedGeminiRequest
-	schemaErrors []string
-	activeGate   *geminiGate
+	mu            sync.Mutex
+	defaultReply  string
+	queue         []geminiScriptedResponse
+	requests      []capturedGeminiRequest
+	schemaErrors  []string
+	activeGate    *geminiGate
+	activeBarrier *geminiBarrier
 }
 
 func newMockGeminiServer(t *testing.T) *mockGeminiServer {
@@ -517,11 +559,11 @@ func newMockGeminiServer(t *testing.T) *mockGeminiServer {
 			return
 		}
 
-		sysPrompt := ""
+		systemPrompt := ""
 		if reqPayload.SystemInstruction == nil || len(reqPayload.SystemInstruction.Parts) == 0 || strings.TrimSpace(reqPayload.SystemInstruction.Parts[0].Text) == "" {
 			m.recordSchemaError("missing systemInstruction.parts[0].text")
 		} else {
-			sysPrompt = reqPayload.SystemInstruction.Parts[0].Text
+			systemPrompt = reqPayload.SystemInstruction.Parts[0].Text
 		}
 		if len(reqPayload.Contents) == 0 {
 			m.recordSchemaError("empty contents")
@@ -544,12 +586,13 @@ func newMockGeminiServer(t *testing.T) *mockGeminiServer {
 			Path:         r.URL.Path,
 			Model:        modelPart,
 			APIKey:       apiKey,
-			SystemPrompt: sysPrompt,
+			SystemPrompt: systemPrompt,
 			Contents:     reqPayload.Contents,
 			Raw:          reqPayload,
 		})
 		gate := m.activeGate
 		m.activeGate = nil
+		barrier := m.activeBarrier
 
 		resp := geminiScriptedResponse{
 			statusCode: http.StatusOK,
@@ -560,6 +603,15 @@ func newMockGeminiServer(t *testing.T) *mockGeminiServer {
 			m.queue = m.queue[1:]
 		}
 		m.mu.Unlock()
+
+		if barrier != nil {
+			barrier.arrive()
+			select {
+			case <-barrier.release:
+			case <-r.Context().Done():
+				return
+			}
+		}
 
 		if gate != nil {
 			close(gate.entered)
@@ -601,8 +653,26 @@ func newMockGeminiServer(t *testing.T) *mockGeminiServer {
 		_ = json.NewEncoder(w).Encode(out)
 	}))
 	m.URL = m.server.URL
-	t.Cleanup(m.server.Close)
+	t.Cleanup(func() {
+		m.releaseBlocked()
+		m.server.Close()
+	})
 	return m
+}
+
+func (m *mockGeminiServer) releaseBlocked() {
+	m.mu.Lock()
+	gate := m.activeGate
+	m.activeGate = nil
+	barrier := m.activeBarrier
+	m.activeBarrier = nil
+	m.mu.Unlock()
+	if gate != nil {
+		gate.closeRelease()
+	}
+	if barrier != nil {
+		barrier.closeRelease()
+	}
 }
 
 func (m *mockGeminiServer) recordSchemaError(msg string) {
@@ -640,6 +710,25 @@ func (m *mockGeminiServer) SetBlockingGate() (entered <-chan struct{}, release c
 	return g.entered, g.release
 }
 
+func (m *mockGeminiServer) SetBarrier(target int) (reached <-chan struct{}, release func()) {
+	b := &geminiBarrier{
+		target:  target,
+		reached: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	m.mu.Lock()
+	m.activeBarrier = b
+	m.mu.Unlock()
+	return b.reached, func() {
+		m.mu.Lock()
+		if m.activeBarrier == b {
+			m.activeBarrier = nil
+		}
+		m.mu.Unlock()
+		b.closeRelease()
+	}
+}
+
 func (m *mockGeminiServer) CallCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -669,9 +758,19 @@ type envConfig struct {
 	disableWebhook    bool
 	trustedProxies    string
 	trustedProxiesSet bool
+	extraEnv          map[string]string
 }
 
 type envOption func(*envConfig)
+
+func withEnv(key, value string) envOption {
+	return func(c *envConfig) {
+		if c.extraEnv == nil {
+			c.extraEnv = make(map[string]string)
+		}
+		c.extraEnv[key] = value
+	}
+}
 
 func withEmptyGeminiKey() envOption {
 	return func(c *envConfig) { c.emptyGeminiKey = true }
@@ -743,11 +842,16 @@ func newTestEnvWithDataDir(t *testing.T, dataDir string, opts ...envOption) *e2e
 		opt(&cfg)
 	}
 
+	transport := &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     30 * time.Second,
+	}
 	env := &e2eEnv{
 		DataDir:    dataDir,
 		Gemini:     newMockGeminiServer(t),
 		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
 	}
 	if !cfg.disableWebhook {
 		env.Webhook = newMockWebhookServer(t, cfg.webhookFailFirst)
@@ -756,25 +860,12 @@ func newTestEnvWithDataDir(t *testing.T, dataDir string, opts ...envOption) *e2e
 	env.StartServer(t)
 	t.Cleanup(func() {
 		env.StopServer()
+		transport.CloseIdleConnections()
 		if errs := env.Gemini.SchemaErrors(); len(errs) > 0 {
 			t.Errorf("mock Gemini observed schema errors: %v", errs)
 		}
 	})
 	return env
-}
-
-func freeLoopbackPort(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("allocate free port: %v", err)
-	}
-	defer ln.Close()
-	_, port, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		t.Fatalf("split host port: %v", err)
-	}
-	return port
 }
 
 func (e *e2eEnv) StartServer(t *testing.T) {
@@ -785,14 +876,11 @@ func (e *e2eEnv) StartServer(t *testing.T) {
 		t.Fatalf("server already running")
 	}
 
-	port := freeLoopbackPort(t)
-	e.Port = port
-	e.BaseURL = "http://127.0.0.1:" + port
-
 	cmd := exec.Command(kebenBinPath, "serve")
 	envVars := filteredBaseEnv()
 	envVars = append(envVars,
-		"PORT="+port,
+		"HOST=127.0.0.1",
+		"PORT=0",
 		"DATA_DIR="+e.DataDir,
 		"GEMINI_MODEL="+e.cfg.geminiModel,
 		"GEMINI_BASE_URL="+e.Gemini.URL,
@@ -810,10 +898,17 @@ func (e *e2eEnv) StartServer(t *testing.T) {
 	if e.cfg.trustedProxiesSet {
 		envVars = append(envVars, "TRUSTED_PROXIES="+e.cfg.trustedProxies)
 	}
+	for k, v := range e.cfg.extraEnv {
+		envVars = append(envVars, k+"="+v)
+	}
 	cmd.Env = envVars
 
 	logBuf := &syncBuffer{}
-	cmd.Stdout = logBuf
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		e.mu.Unlock()
+		t.Fatalf("create keben server stdout pipe: %v", err)
+	}
 	cmd.Stderr = logBuf
 
 	if err := cmd.Start(); err != nil {
@@ -821,8 +916,33 @@ func (e *e2eEnv) StartServer(t *testing.T) {
 		t.Fatalf("start keben server: %v", err)
 	}
 
+	listenAddrCh := make(chan string, 1)
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		scanner := bufio.NewScanner(stdoutPipe)
+		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		sentAddr := false
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			_, _ = logBuf.Write(line)
+			_, _ = logBuf.Write([]byte{'\n'})
+			if !sentAddr && bytes.Contains(line, []byte(`"server listening"`)) {
+				var entry struct {
+					Msg  string `json:"msg"`
+					Addr string `json:"addr"`
+				}
+				if json.Unmarshal(line, &entry) == nil && entry.Msg == "server listening" && entry.Addr != "" {
+					sentAddr = true
+					listenAddrCh <- entry.Addr
+				}
+			}
+		}
+	}()
+
 	waitCh := make(chan error, 1)
 	go func() {
+		<-stdoutDone
 		waitCh <- cmd.Wait()
 	}()
 
@@ -831,17 +951,31 @@ func (e *e2eEnv) StartServer(t *testing.T) {
 	e.waitDone = waitCh
 	e.mu.Unlock()
 
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		select {
-		case err := <-waitCh:
-			e.mu.Lock()
-			e.serverCmd = nil
-			e.mu.Unlock()
-			t.Fatalf("keben server exited prematurely: %v\nlogs:\n%s", err, logBuf.String())
-		default:
-		}
+	var listenAddr string
+	select {
+	case listenAddr = <-listenAddrCh:
+	case err := <-waitCh:
+		e.mu.Lock()
+		e.serverCmd = nil
+		e.mu.Unlock()
+		t.Fatalf("keben server exited prematurely: %v\nlogs:\n%s", err, logBuf.String())
+	case <-time.After(10 * time.Second):
+		e.StopServer()
+		t.Fatalf("timed out waiting for keben server listening log\nlogs:\n%s", logBuf.String())
+	}
 
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		e.StopServer()
+		t.Fatalf("parse server listening addr %q: %v", listenAddr, err)
+	}
+	e.mu.Lock()
+	e.Port = port
+	e.BaseURL = "http://" + listenAddr
+	e.mu.Unlock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
 		resp, err := e.httpClient.Get(e.BaseURL + "/healthz")
 		if err == nil {
 			_ = resp.Body.Close()
@@ -849,11 +983,19 @@ func (e *e2eEnv) StartServer(t *testing.T) {
 				return
 			}
 		}
+		select {
+		case waitErr := <-waitCh:
+			e.mu.Lock()
+			e.serverCmd = nil
+			e.mu.Unlock()
+			t.Fatalf("keben server exited before /healthz succeeded: %v\nlogs:\n%s", waitErr, logBuf.String())
+		default:
+		}
 		if time.Now().After(deadline) {
 			e.StopServer()
 			t.Fatalf("timed out waiting for /healthz on %s\nlogs:\n%s", e.BaseURL, logBuf.String())
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -889,19 +1031,29 @@ func (e *e2eEnv) RestartServer(t *testing.T) {
 
 func filteredBaseEnv() []string {
 	skip := map[string]bool{
-		"PORT":                  true,
-		"DATA_DIR":              true,
-		"RED_ALERT_WEBHOOK_URL": true,
-		"GEMINI_API_KEY":        true,
-		"GEMINI_MODEL":          true,
-		"GEMINI_BASE_URL":       true,
-		"TRUSTED_PROXIES":       true,
-		"KEBEN_WEB_HOST":        true,
-		"PASSKEY_ORIGINS":       true,
-		"WEBPUSH_ALLOWED_HOSTS": true,
-		"VAPID_PUBLIC_KEY":      true,
-		"VAPID_PRIVATE_KEY":     true,
-		"VAPID_SUBJECT":         true,
+		"HOST":                       true,
+		"PORT":                       true,
+		"DATA_DIR":                   true,
+		"MAX_CONNS":                  true,
+		"GOMEMLIMIT":                 true,
+		"RED_ALERT_WEBHOOK_URL":      true,
+		"GEMINI_API_KEY":             true,
+		"GEMINI_MODEL":               true,
+		"GEMINI_BASE_URL":            true,
+		"TRUSTED_PROXIES":            true,
+		"KEBEN_WEB_HOST":             true,
+		"KEBEN_API_HOST":             true,
+		"KEBEN_LANDING_HOST":         true,
+		"PASSKEY_ORIGINS":            true,
+		"WEBPUSH_ALLOWED_HOSTS":      true,
+		"VAPID_PUBLIC_KEY":           true,
+		"VAPID_PRIVATE_KEY":          true,
+		"VAPID_SUBJECT":              true,
+		"LOGIN_IP_RATE_LIMIT":        true,
+		"REGISTER_IP_RATE_LIMIT":     true,
+		"AI_TURN_IP_RATE_LIMIT":      true,
+		"CASE_MSG_IP_RATE_LIMIT":     true,
+		"AUTH_INVALID_IP_RATE_LIMIT": true,
 	}
 	var out []string
 	for _, kv := range os.Environ() {
@@ -1211,37 +1363,37 @@ type multipartFilePart struct {
 func (e *e2eEnv) doMultipart(t *testing.T, path, token string, fields map[string]string, files []multipartFilePart, respOut any) (int, []byte) {
 	t.Helper()
 	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	for k, v := range fields {
-		if err := mw.WriteField(k, v); err != nil {
-			t.Fatalf("write multipart field %s: %v", k, err)
+	multipartWriter := multipart.NewWriter(&buf)
+	for key, value := range fields {
+		if err := multipartWriter.WriteField(key, value); err != nil {
+			t.Fatalf("write multipart field %s: %v", key, err)
 		}
 	}
-	for _, f := range files {
-		fieldName := f.FieldName
+	for _, filePart := range files {
+		fieldName := filePart.FieldName
 		if fieldName == "" {
 			fieldName = "file"
 		}
-		fileName := f.FileName
+		fileName := filePart.FileName
 		if fileName == "" {
 			fileName = "evidence.bin"
 		}
-		ct := f.ContentType
-		if ct == "" {
-			ct = "application/octet-stream"
+		contentType := filePart.ContentType
+		if contentType == "" {
+			contentType = "application/octet-stream"
 		}
-		h := make(textproto.MIMEHeader)
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, fileName))
-		h.Set("Content-Type", ct)
-		part, err := mw.CreatePart(h)
+		partHeader := make(textproto.MIMEHeader)
+		partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, fileName))
+		partHeader.Set("Content-Type", contentType)
+		part, err := multipartWriter.CreatePart(partHeader)
 		if err != nil {
 			t.Fatalf("create multipart file part: %v", err)
 		}
-		if _, err := part.Write(f.Data); err != nil {
+		if _, err := part.Write(filePart.Data); err != nil {
 			t.Fatalf("write multipart file bytes: %v", err)
 		}
 	}
-	if err := mw.Close(); err != nil {
+	if err := multipartWriter.Close(); err != nil {
 		t.Fatalf("close multipart writer: %v", err)
 	}
 
@@ -1249,7 +1401,78 @@ func (e *e2eEnv) doMultipart(t *testing.T, path, token string, fields map[string
 	if err != nil {
 		t.Fatalf("new multipart request %s: %v", path, err)
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Content-Type", multipartWriter.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("multipart POST %s failed: %v", path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read multipart response %s: %v", path, err)
+	}
+	if respOut != nil && len(raw) > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := json.Unmarshal(raw, respOut); err != nil {
+			t.Fatalf("unmarshal multipart response %s (status=%d): %v\nbody=%s", path, resp.StatusCode, err, string(raw))
+		}
+	}
+	return resp.StatusCode, raw
+}
+
+type orderedMultipartPart struct {
+	FieldName string
+	Value     string
+	File      *multipartFilePart
+}
+
+func (e *e2eEnv) doMultipartOrdered(t *testing.T, path, token string, parts []orderedMultipartPart, respOut any) (int, []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	multipartWriter := multipart.NewWriter(&buf)
+	for _, item := range parts {
+		if item.File != nil {
+			filePart := *item.File
+			fieldName := filePart.FieldName
+			if fieldName == "" {
+				fieldName = "file"
+			}
+			fileName := filePart.FileName
+			if fileName == "" {
+				fileName = "evidence.bin"
+			}
+			contentType := filePart.ContentType
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			partHeader := make(textproto.MIMEHeader)
+			partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, fileName))
+			partHeader.Set("Content-Type", contentType)
+			part, err := multipartWriter.CreatePart(partHeader)
+			if err != nil {
+				t.Fatalf("create multipart file part: %v", err)
+			}
+			if _, err := part.Write(filePart.Data); err != nil {
+				t.Fatalf("write multipart file bytes: %v", err)
+			}
+			continue
+		}
+		if err := multipartWriter.WriteField(item.FieldName, item.Value); err != nil {
+			t.Fatalf("write multipart field %s: %v", item.FieldName, err)
+		}
+	}
+	if err := multipartWriter.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, e.BaseURL+path, &buf)
+	if err != nil {
+		t.Fatalf("new multipart request %s: %v", path, err)
+	}
+	req.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -1307,13 +1530,13 @@ func (e *e2eEnv) openCaseSSE(t *testing.T, path, token string) *sseClient {
 		cancel()
 		t.Fatalf("SSE stream expected 200, got %d: %s", resp.StatusCode, string(raw))
 	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+	if contentType := resp.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "text/event-stream") {
 		_ = resp.Body.Close()
 		cancel()
-		t.Fatalf("expected text/event-stream Content-Type, got %q", ct)
+		t.Fatalf("expected text/event-stream Content-Type, got %q", contentType)
 	}
 
-	sc := &sseClient{
+	streamClient := &sseClient{
 		cancel: cancel,
 		resp:   resp,
 		events: make(chan apiCaseEvent, 64),
@@ -1323,7 +1546,7 @@ func (e *e2eEnv) openCaseSSE(t *testing.T, path, token string) *sseClient {
 	connectedCh := make(chan struct{}, 1)
 
 	go func() {
-		defer close(sc.closed)
+		defer close(streamClient.closed)
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 		var eventType, dataLine string
@@ -1332,13 +1555,17 @@ func (e *e2eEnv) openCaseSSE(t *testing.T, path, token string) *sseClient {
 			line := scanner.Text()
 			if line == "" {
 				if dataLine != "" {
-					var ev apiCaseEvent
-					if err := json.Unmarshal([]byte(dataLine), &ev); err == nil {
-						if ev.Type == "" {
-							ev.Type = eventType
+					var event apiCaseEvent
+					if err := json.Unmarshal([]byte(dataLine), &event); err == nil {
+						if event.Type == "" {
+							event.Type = eventType
 						}
-						ev.Raw = dataLine
-						sc.events <- ev
+						event.Raw = dataLine
+						select {
+						case streamClient.events <- event:
+						case <-ctx.Done():
+							return
+						}
 					}
 				}
 				eventType = ""
@@ -1352,29 +1579,29 @@ func (e *e2eEnv) openCaseSSE(t *testing.T, path, token string) *sseClient {
 				}
 				continue
 			}
-			if v, ok := strings.CutPrefix(line, "event:"); ok {
-				eventType = strings.TrimSpace(v)
-			} else if v, ok := strings.CutPrefix(line, "data:"); ok {
-				dataLine = strings.TrimSpace(v)
+			if value, ok := strings.CutPrefix(line, "event:"); ok {
+				eventType = strings.TrimSpace(value)
+			} else if value, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLine = strings.TrimSpace(value)
 			}
 		}
 		if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
-			sc.errCh <- err
+			streamClient.errCh <- err
 		}
 	}()
 
 	select {
 	case <-connectedCh:
-	case err := <-sc.errCh:
-		sc.Close()
+	case err := <-streamClient.errCh:
+		streamClient.Close()
 		t.Fatalf("SSE read error before connected frame: %v", err)
 	case <-time.After(5 * time.Second):
-		sc.Close()
+		streamClient.Close()
 		t.Fatalf("timed out waiting for SSE ': connected' frame")
 	}
 
-	t.Cleanup(sc.Close)
-	return sc
+	t.Cleanup(streamClient.Close)
+	return streamClient
 }
 
 func (s *sseClient) Close() {
@@ -1388,6 +1615,16 @@ func (s *sseClient) Close() {
 	})
 }
 
+func (s *sseClient) WaitClosed(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-s.closed:
+		return
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for SSE stream to close", timeout)
+	}
+}
+
 func (s *sseClient) WaitEvent(t *testing.T, timeout time.Duration, pred func(apiCaseEvent) bool) apiCaseEvent {
 	t.Helper()
 	deadline := time.After(timeout)
@@ -1399,6 +1636,17 @@ func (s *sseClient) WaitEvent(t *testing.T, timeout time.Duration, pred func(api
 			}
 		case err := <-s.errCh:
 			t.Fatalf("SSE stream error while waiting for event: %v", err)
+		case <-s.closed:
+			for {
+				select {
+				case ev := <-s.events:
+					if pred == nil || pred(ev) {
+						return ev
+					}
+				default:
+					t.Fatalf("SSE stream closed before receiving matching event")
+				}
+			}
 		case <-deadline:
 			t.Fatalf("timed out after %v waiting for matching SSE event", timeout)
 		}
@@ -1413,6 +1661,17 @@ func (s *sseClient) AssertNoEvent(t *testing.T, wait time.Duration, pred func(ap
 		case ev := <-s.events:
 			if pred == nil || pred(ev) {
 				t.Fatalf("unexpected SSE event received: %+v", ev)
+			}
+		case <-s.closed:
+			for {
+				select {
+				case ev := <-s.events:
+					if pred == nil || pred(ev) {
+						t.Fatalf("unexpected SSE event received before close: %+v", ev)
+					}
+				default:
+					return
+				}
 			}
 		case <-deadline:
 			return
@@ -1483,21 +1742,21 @@ func assertStatus(t *testing.T, got, want int, raw []byte, contextMsg string) {
 func assertNoSensitiveMediaStored(t *testing.T, dataDir string, forbiddenRaw []byte) {
 	t.Helper()
 
-	evDir := filepath.Join(dataDir, "evidence")
-	if _, err := os.Stat(evDir); err == nil {
-		if walkErr := filepath.WalkDir(evDir, func(path string, d os.DirEntry, err error) error {
+	evidenceDir := filepath.Join(dataDir, "evidence")
+	if _, err := os.Stat(evidenceDir); err == nil {
+		if walkErr := filepath.WalkDir(evidenceDir, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if !d.IsDir() {
-				t.Fatalf("expected zero files in %s, found %s", evDir, path)
+			if !entry.IsDir() {
+				t.Fatalf("expected zero files in %s, found %s", evidenceDir, path)
 			}
 			return nil
 		}); walkErr != nil {
-			t.Fatalf("walk evidence dir %s: %v", evDir, walkErr)
+			t.Fatalf("walk evidence dir %s: %v", evidenceDir, walkErr)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stat evidence dir %s: %v", evDir, err)
+		t.Fatalf("stat evidence dir %s: %v", evidenceDir, err)
 	}
 
 	if len(forbiddenRaw) == 0 {
@@ -1550,12 +1809,4 @@ func parseRFC3339(t *testing.T, ts string) time.Time {
 	return time.Time{}
 }
 
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func strPtr(s string) *string { return &s }
-func boolPtr(b bool) *bool    { return &b }
+func ptr[T any](value T) *T { return &value }
