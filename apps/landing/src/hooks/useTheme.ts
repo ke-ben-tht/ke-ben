@@ -1,7 +1,8 @@
-import { useCallback, useLayoutEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 
 const THEME_KEY = 'keben_web_theme';
-const DARK_SCHEME = '(prefers-color-scheme: dark)';
+const DARK_COLOR_SCHEME_QUERY = '(prefers-color-scheme: dark)';
+const THEME_TRANSITION_CLASS = 'theme-transition-ready';
 
 type Theme = 'light' | 'dark';
 
@@ -13,7 +14,7 @@ const LIGHT_FAVICONS: Record<string, string> = {
     ico: '/favicon.ico',
 };
 
-const TINTED_FAVICONS: Record<string, string> = {
+const DARK_FAVICONS: Record<string, string> = {
     svg: '/favicon-tinted.svg',
     '96': '/favicon-tinted-96x96.png',
     '32': '/favicon-tinted-32x32.png',
@@ -22,29 +23,36 @@ const TINTED_FAVICONS: Record<string, string> = {
 };
 
 function syncThemeAssets(theme: Theme): void {
-    if (document.documentElement.dataset.theme !== theme) {
-        document.documentElement.dataset.theme = theme;
+    const root = document.documentElement;
+    if (root.dataset.theme !== theme) {
+        root.dataset.theme = theme;
     }
-    const favicons = theme === 'dark' ? TINTED_FAVICONS : LIGHT_FAVICONS;
+    if (root.style.colorScheme !== theme) {
+        root.style.colorScheme = theme;
+    }
+    if (root.style.backgroundColor !== '') {
+        root.style.backgroundColor = '';
+    }
+    const favicons = theme === 'dark' ? DARK_FAVICONS : LIGHT_FAVICONS;
     for (const link of document.querySelectorAll<HTMLLinkElement>('link[data-theme-favicon]')) {
         const key = link.dataset.themeFavicon;
-        const nextHref = key ? favicons[key] : undefined;
-        if (nextHref && link.getAttribute('href') !== nextHref) {
-            link.setAttribute('href', nextHref);
+        const faviconHref = key ? favicons[key] : undefined;
+        if (faviconHref && link.getAttribute('href') !== faviconHref) {
+            link.setAttribute('href', faviconHref);
         }
     }
-    const themeMeta = document.querySelector<HTMLMetaElement>('meta[data-theme-color]');
+    const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[data-theme-color]');
     const nextColor = theme === 'dark' ? '#121318' : '#f9f7f5';
-    if (themeMeta && themeMeta.getAttribute('content') !== nextColor) {
-        themeMeta.setAttribute('content', nextColor);
+    if (themeColorMeta && themeColorMeta.getAttribute('content') !== nextColor) {
+        themeColorMeta.setAttribute('content', nextColor);
     }
 }
 
 function readStoredTheme(): Theme | null {
     try {
-        const saved = window.localStorage.getItem(THEME_KEY);
-        if (saved === 'light' || saved === 'dark') {
-            return saved;
+        const storedTheme = window.localStorage.getItem(THEME_KEY);
+        if (storedTheme === 'light' || storedTheme === 'dark') {
+            return storedTheme;
         }
     } catch {
         return null;
@@ -54,7 +62,7 @@ function readStoredTheme(): Theme | null {
 
 function readSystemTheme(): Theme {
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-        return window.matchMedia(DARK_SCHEME)?.matches ? 'dark' : 'light';
+        return window.matchMedia(DARK_COLOR_SCHEME_QUERY)?.matches ? 'dark' : 'light';
     }
     return 'light';
 }
@@ -64,11 +72,29 @@ export function useTheme() {
     const [systemTheme, setSystemTheme] = useState<Theme>(readSystemTheme);
     const theme = preference ?? systemTheme;
 
+    useEffect(() => {
+        if (typeof window === 'undefined') {
+            return;
+        }
+        let innerFrameId = 0;
+        const outerFrameId = window.requestAnimationFrame(() => {
+            innerFrameId = window.requestAnimationFrame(() => {
+                document.documentElement.classList.add(THEME_TRANSITION_CLASS);
+            });
+        });
+        return () => {
+            window.cancelAnimationFrame(outerFrameId);
+            if (innerFrameId) {
+                window.cancelAnimationFrame(innerFrameId);
+            }
+        };
+    }, []);
+
     useLayoutEffect(() => {
         if (preference || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
             return;
         }
-        const media = window.matchMedia(DARK_SCHEME);
+        const media = window.matchMedia(DARK_COLOR_SCHEME_QUERY);
         if (!media) {
             return;
         }
@@ -87,10 +113,11 @@ export function useTheme() {
     const isDark = theme === 'dark';
 
     const toggleTheme = useCallback(() => {
-        const next: Theme = isDark ? 'light' : 'dark';
-        setPreference(next);
+        document.documentElement.classList.add(THEME_TRANSITION_CLASS);
+        const nextTheme: Theme = isDark ? 'light' : 'dark';
+        setPreference(nextTheme);
         try {
-            window.localStorage.setItem(THEME_KEY, next);
+            window.localStorage.setItem(THEME_KEY, nextTheme);
         } catch {
             return;
         }
