@@ -1,23 +1,28 @@
 package safety
 
 import (
+	"math/bits"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 type collapsedPassResult struct {
-	plainAcc       []string
-	plainStr       []string
+	plainAccented  []string
+	plainStripped  []string
 	plainHashes    []uint32
 	plainCommas    []int
+	plainSentences []int
+	plainClauses   []int
 	plainHasSlowTu bool
 	plainHasTelex  bool
 	plainHasVNI    bool
-	symAcc         []string
-	symStr         []string
+	symbolAccented []string
+	symbolStripped []string
 	symHashes      []uint32
 	symCommas      []int
+	symSentences   []int
+	symClauses     []int
 	symLeetMask    []bool
 	symHasSlowTu   bool
 	symHasTelex    bool
@@ -26,26 +31,29 @@ type collapsedPassResult struct {
 }
 
 type collapseScanState struct {
-	accBuf            []byte
-	strBuf            []byte
-	accToks           []string
-	strToks           []string
-	hashes            []uint32
-	commaBreaks       []int
-	leetIdxs          []int
-	tokAccStart       int
-	tokStrStart       int
-	tokHasCombining   bool
-	tokHadLeetSym     bool
-	tokHasDigit       bool
-	tokHasNonASCII    bool
-	hasSlowTu         bool
-	hasTelex          bool
-	hasVNI            bool
-	lastSpace         bool
-	inWord            bool
-	sawSpaceAfterTok  bool
-	trailingInlineSep bool
+	accentedBuf        []byte
+	strippedBuf        []byte
+	accentedTokens     []string
+	strippedTokens     []string
+	hashes             []uint32
+	commaBreaks        []int
+	sentenceBreaks     []int
+	clauseBreaks       []int
+	leetIdxs           []int
+	tokenAccentedStart int
+	tokenStrippedStart int
+	combMask           uint8
+	tokHasCombining    bool
+	tokHadLeetSym      bool
+	tokHasDigit        bool
+	tokHasNonASCII     bool
+	hasSlowTu          bool
+	hasTelex           bool
+	hasVNI             bool
+	lastSpace          bool
+	inWord             bool
+	sawSpaceAfterTok   bool
+	trailingInlineSep  bool
 }
 
 func (st *collapseScanState) flushToken(ws *scanWorkspace, needAccented bool) {
@@ -53,20 +61,20 @@ func (st *collapseScanState) flushToken(ws *scanWorkspace, needAccented bool) {
 		return
 	}
 	if needAccented {
-		accTok := unsafeBytesToString(st.accBuf[st.tokAccStart:])
+		accTok := unsafeBytesToString(st.accentedBuf[st.tokenAccentedStart:])
 		if st.tokHasCombining {
 			accTok = composeVietnameseNFCInto(ws, accTok)
 		}
-		st.accToks = append(st.accToks, accTok)
+		st.accentedTokens = append(st.accentedTokens, accTok)
 		if !st.hasSlowTu && len(accTok) >= 4 && len(accTok) <= 6 && accTok[0] == 't' && isAccentedSlowTu(accTok) {
 			st.hasSlowTu = true
 		}
-		st.tokAccStart = len(st.accBuf)
+		st.tokenAccentedStart = len(st.accentedBuf)
 	}
-	strTok := unsafeBytesToString(st.strBuf[st.tokStrStart:])
-	st.strToks = append(st.strToks, strTok)
+	strTok := unsafeBytesToString(st.strippedBuf[st.tokenStrippedStart:])
+	st.strippedTokens = append(st.strippedTokens, strTok)
 	st.hashes = append(st.hashes, hashAutomatonToken(strTok))
-	st.tokStrStart = len(st.strBuf)
+	st.tokenStrippedStart = len(st.strippedBuf)
 	if st.tokHasDigit {
 		if !st.hasVNI && tokenMayBeVNI(strTok) {
 			st.hasVNI = true
@@ -75,32 +83,40 @@ func (st *collapseScanState) flushToken(ws *scanWorkspace, needAccented bool) {
 		st.hasTelex = true
 	}
 	if st.tokHadLeetSym {
-		st.leetIdxs = append(st.leetIdxs, len(st.strToks)-1)
+		st.leetIdxs = append(st.leetIdxs, len(st.strippedTokens)-1)
 		st.tokHadLeetSym = false
 	}
+	st.combMask = 0
 	st.tokHasCombining = false
 	st.tokHasDigit = false
 	st.tokHasNonASCII = false
 	st.lastSpace = true
 }
 
-func (st *collapseScanState) appendSentenceBreak(ws *scanWorkspace, needAccented bool) {
+func (st *collapseScanState) appendSentenceBreak(ws *scanWorkspace, needAccented, trackClauseBreaks bool) {
 	st.flushToken(ws, needAccented)
-	if needAccented {
-		st.accToks = append(st.accToks, "_brk_")
+	tokCount := len(st.strippedTokens)
+	if tokCount > 0 {
+		if n := len(st.sentenceBreaks); n == 0 || st.sentenceBreaks[n-1] != tokCount {
+			st.sentenceBreaks = append(st.sentenceBreaks, tokCount)
+		}
+		if trackClauseBreaks {
+			if n := len(st.clauseBreaks); n == 0 || st.clauseBreaks[n-1] != tokCount {
+				st.clauseBreaks = append(st.clauseBreaks, tokCount)
+			}
+		}
 	}
-	st.strToks = append(st.strToks, "_brk_")
-	st.hashes = append(st.hashes, 0)
 	st.inWord = false
 	st.sawSpaceAfterTok = false
 	st.trailingInlineSep = false
 }
 
 func (st *collapseScanState) appendASCIIByte(b byte, needAccented bool) {
+	st.combMask = 0
 	if needAccented {
-		st.accBuf = append(st.accBuf, b)
+		st.accentedBuf = append(st.accentedBuf, b)
 	}
-	st.strBuf = append(st.strBuf, b)
+	st.strippedBuf = append(st.strippedBuf, b)
 	if b >= '0' && b <= '9' {
 		st.tokHasDigit = true
 	}
@@ -116,11 +132,12 @@ func (st *collapseScanState) appendSeparator(ws *scanWorkspace, r rune, needAcce
 	st.flushToken(ws, needAccented)
 	st.trailingInlineSep = false
 	if keepSentenceBreaks && r == ',' {
-		tokCount := len(st.strToks)
+		tokCount := len(st.strippedTokens)
 		if n := len(st.commaBreaks); n == 0 || st.commaBreaks[n-1] != tokCount {
 			st.commaBreaks = append(st.commaBreaks, tokCount)
 		}
-	} else if trackClauseBreaks && len(st.strToks) > 0 {
+	}
+	if trackClauseBreaks && len(st.strippedTokens) > 0 {
 		recordBreak := false
 		if hadTrailingInlineSep {
 			recordBreak = true
@@ -132,9 +149,9 @@ func (st *collapseScanState) appendSeparator(ws *scanWorkspace, r rune, needAcce
 			recordBreak = true
 		}
 		if recordBreak {
-			tokCount := len(st.strToks)
-			if n := len(st.commaBreaks); n == 0 || st.commaBreaks[n-1] != tokCount {
-				st.commaBreaks = append(st.commaBreaks, tokCount)
+			tokCount := len(st.strippedTokens)
+			if n := len(st.clauseBreaks); n == 0 || st.clauseBreaks[n-1] != tokCount {
+				st.clauseBreaks = append(st.clauseBreaks, tokCount)
 			}
 		}
 	}
@@ -145,7 +162,7 @@ func (st *collapseScanState) buildLeetMask(ws *scanWorkspace) []bool {
 	if len(st.leetIdxs) == 0 {
 		return nil
 	}
-	mask := ws.allocArenaLeetMask(len(st.strToks), nil)
+	mask := ws.allocArenaLeetMask(len(st.strippedTokens), nil)
 	for _, idx := range st.leetIdxs {
 		if idx < len(mask) {
 			mask[idx] = true
@@ -154,7 +171,7 @@ func (st *collapseScanState) buildLeetMask(ws *scanWorkspace) []bool {
 	return mask
 }
 
-func initDivergedSymState(ws *scanWorkspace, primary *collapseScanState, rawLen int, needAccented bool, leetBuf []int) collapseScanState {
+func initDivergedSymbolState(ws *scanWorkspace, primary *collapseScanState, rawLen int, needAccented bool, leetBuf []int) collapseScanState {
 	if cap(ws.symStrBuf) < rawLen {
 		ws.symStrBuf = make([]byte, 0, rawLen)
 	}
@@ -162,27 +179,30 @@ func initDivergedSymState(ws *scanWorkspace, primary *collapseScanState, rawLen 
 		ws.symAccBuf = make([]byte, 0, rawLen)
 	}
 	sym := collapseScanState{
-		strBuf:            append(ws.symStrBuf[:0], primary.strBuf[primary.tokStrStart:]...),
-		strToks:           append(ws.symStrToks[:0], primary.strToks...),
-		hashes:            append(ws.symHashes[:0], primary.hashes...),
-		commaBreaks:       append(ws.symCommas[:0], primary.commaBreaks...),
-		leetIdxs:          leetBuf,
-		tokStrStart:       0,
-		tokHasCombining:   primary.tokHasCombining,
-		tokHasDigit:       primary.tokHasDigit,
-		tokHasNonASCII:    primary.tokHasNonASCII,
-		hasSlowTu:         primary.hasSlowTu,
-		hasTelex:          primary.hasTelex,
-		hasVNI:            primary.hasVNI,
-		lastSpace:         primary.lastSpace,
-		inWord:            primary.inWord,
-		sawSpaceAfterTok:  primary.sawSpaceAfterTok,
-		trailingInlineSep: primary.trailingInlineSep,
+		strippedBuf:        append(ws.symStrBuf[:0], primary.strippedBuf[primary.tokenStrippedStart:]...),
+		strippedTokens:     append(ws.symStrToks[:0], primary.strippedTokens...),
+		hashes:             append(ws.symHashes[:0], primary.hashes...),
+		commaBreaks:        append(ws.symCommas[:0], primary.commaBreaks...),
+		sentenceBreaks:     append(ws.symSentences[:0], primary.sentenceBreaks...),
+		clauseBreaks:       append(ws.symClauses[:0], primary.clauseBreaks...),
+		leetIdxs:           leetBuf,
+		tokenStrippedStart: 0,
+		combMask:           primary.combMask,
+		tokHasCombining:    primary.tokHasCombining,
+		tokHasDigit:        primary.tokHasDigit,
+		tokHasNonASCII:     primary.tokHasNonASCII,
+		hasSlowTu:          primary.hasSlowTu,
+		hasTelex:           primary.hasTelex,
+		hasVNI:             primary.hasVNI,
+		lastSpace:          primary.lastSpace,
+		inWord:             primary.inWord,
+		sawSpaceAfterTok:   primary.sawSpaceAfterTok,
+		trailingInlineSep:  primary.trailingInlineSep,
 	}
 	if needAccented {
-		sym.accBuf = append(ws.symAccBuf[:0], primary.accBuf[primary.tokAccStart:]...)
-		sym.accToks = append(ws.symAccToks[:0], primary.accToks...)
-		sym.tokAccStart = 0
+		sym.accentedBuf = append(ws.symAccBuf[:0], primary.accentedBuf[primary.tokenAccentedStart:]...)
+		sym.accentedTokens = append(ws.symAccToks[:0], primary.accentedTokens...)
+		sym.tokenAccentedStart = 0
 	}
 	return sym
 }
@@ -196,11 +216,11 @@ func collapseObfuscatedWordsSinglePass(
 	trackClauseBreaks bool,
 ) collapsedPassResult {
 	ws.usedCold = true
-	if len(ws.collapseAccToks) > ws.dirtyColAccToks {
-		ws.dirtyColAccToks = len(ws.collapseAccToks)
+	if len(ws.collapseAccToks) > ws.dirtyCollapseAccentedTokens {
+		ws.dirtyCollapseAccentedTokens = len(ws.collapseAccToks)
 	}
-	if len(ws.collapseStrToks) > ws.dirtyColStrToks {
-		ws.dirtyColStrToks = len(ws.collapseStrToks)
+	if len(ws.collapseStrToks) > ws.dirtyCollapseStrippedTokens {
+		ws.dirtyCollapseStrippedTokens = len(ws.collapseStrToks)
 	}
 	if len(ws.symAccToks) > ws.dirtySymAccToks {
 		ws.dirtySymAccToks = len(ws.symAccToks)
@@ -214,8 +234,13 @@ func collapseObfuscatedWordsSinglePass(
 	ws.collapseStrToks = ws.collapseStrToks[:0]
 	ws.collapseHashes = ws.collapseHashes[:0]
 	ws.collapseCommas = ws.collapseCommas[:0]
+	ws.collapseSentences = ws.collapseSentences[:0]
+	ws.collapseClauses = ws.collapseClauses[:0]
 	ws.collapseLeetIdxs = ws.collapseLeetIdxs[:0]
 	ws.symHashes = ws.symHashes[:0]
+	ws.symCommas = ws.symCommas[:0]
+	ws.symSentences = ws.symSentences[:0]
+	ws.symClauses = ws.symClauses[:0]
 	ws.symLeetIdxs = ws.symLeetIdxs[:0]
 	if cap(ws.collapseStrBuf) < len(raw) {
 		ws.collapseStrBuf = make([]byte, 0, len(raw))
@@ -225,14 +250,16 @@ func collapseObfuscatedWordsSinglePass(
 	}
 
 	primary := collapseScanState{
-		accBuf:      ws.collapseAccBuf,
-		strBuf:      ws.collapseStrBuf,
-		accToks:     ws.collapseAccToks,
-		strToks:     ws.collapseStrToks,
-		hashes:      ws.collapseHashes,
-		commaBreaks: ws.collapseCommas,
-		leetIdxs:    ws.collapseLeetIdxs,
-		lastSpace:   true,
+		accentedBuf:    ws.collapseAccBuf,
+		strippedBuf:    ws.collapseStrBuf,
+		accentedTokens: ws.collapseAccToks,
+		strippedTokens: ws.collapseStrToks,
+		hashes:         ws.collapseHashes,
+		commaBreaks:    ws.collapseCommas,
+		sentenceBreaks: ws.collapseSentences,
+		clauseBreaks:   ws.collapseClauses,
+		leetIdxs:       ws.collapseLeetIdxs,
+		lastSpace:      true,
 	}
 
 	var sym collapseScanState
@@ -270,14 +297,14 @@ func collapseObfuscatedWordsSinglePass(
 				primaryFlanked := isIntraWordFlankedSep(raw, bytePos, r, primary.inWord)
 				if !primaryFlanked {
 					if keepSentenceBreaks && isSentenceBreakRune(raw, curPos, r) {
-						primary.appendSentenceBreak(ws, needAccented)
+						primary.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 					} else {
 						primary.appendSeparator(ws, r, needAccented, keepSentenceBreaks, trackClauseBreaks)
 					}
 				}
 				if symDiverged && !isIntraWordFlankedSep(raw, bytePos, r, sym.inWord) {
 					if keepSentenceBreaks && isSentenceBreakRune(raw, curPos, r) {
-						sym.appendSentenceBreak(ws, needAccented)
+						sym.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 					} else {
 						sym.appendSeparator(ws, r, needAccented, keepSentenceBreaks, trackClauseBreaks)
 					}
@@ -285,9 +312,9 @@ func collapseObfuscatedWordsSinglePass(
 				continue
 			}
 			if keepSentenceBreaks && isSentenceBreakRune(raw, curPos, r) {
-				primary.appendSentenceBreak(ws, needAccented)
+				primary.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 				if symDiverged {
-					sym.appendSentenceBreak(ws, needAccented)
+					sym.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 				}
 				continue
 			}
@@ -313,7 +340,7 @@ func collapseObfuscatedWordsSinglePass(
 					primary.tokHadLeetSym = true
 				} else {
 					if !symDiverged {
-						sym = initDivergedSymState(ws, &primary, len(raw), needAccented, ws.symLeetIdxs[:0])
+						sym = initDivergedSymbolState(ws, &primary, len(raw), needAccented, ws.symLeetIdxs[:0])
 						symDiverged = true
 					}
 					primary.appendSeparator(ws, r, needAccented, keepSentenceBreaks, trackClauseBreaks)
@@ -334,12 +361,13 @@ func collapseObfuscatedWordsSinglePass(
 			bytePos += vSize
 			if needAccented {
 				if entry.utf8Len == 2 {
-					primary.accBuf = append(primary.accBuf, entry.utf8Bytes[0], entry.utf8Bytes[1])
+					primary.accentedBuf = append(primary.accentedBuf, entry.utf8Bytes[0], entry.utf8Bytes[1])
 				} else {
-					primary.accBuf = append(primary.accBuf, entry.utf8Bytes[0], entry.utf8Bytes[1], entry.utf8Bytes[2])
+					primary.accentedBuf = append(primary.accentedBuf, entry.utf8Bytes[0], entry.utf8Bytes[1], entry.utf8Bytes[2])
 				}
 			}
-			primary.strBuf = append(primary.strBuf, entry.stripped)
+			primary.strippedBuf = append(primary.strippedBuf, entry.stripped)
+			primary.combMask = 0
 			primary.tokHasNonASCII = true
 			primary.lastSpace = false
 			primary.inWord = true
@@ -348,12 +376,13 @@ func collapseObfuscatedWordsSinglePass(
 			if symDiverged {
 				if needAccented {
 					if entry.utf8Len == 2 {
-						sym.accBuf = append(sym.accBuf, entry.utf8Bytes[0], entry.utf8Bytes[1])
+						sym.accentedBuf = append(sym.accentedBuf, entry.utf8Bytes[0], entry.utf8Bytes[1])
 					} else {
-						sym.accBuf = append(sym.accBuf, entry.utf8Bytes[0], entry.utf8Bytes[1], entry.utf8Bytes[2])
+						sym.accentedBuf = append(sym.accentedBuf, entry.utf8Bytes[0], entry.utf8Bytes[1], entry.utf8Bytes[2])
 					}
 				}
-				sym.strBuf = append(sym.strBuf, entry.stripped)
+				sym.strippedBuf = append(sym.strippedBuf, entry.stripped)
+				sym.combMask = 0
 				sym.tokHasNonASCII = true
 				sym.lastSpace = false
 				sym.inWord = true
@@ -379,14 +408,14 @@ func collapseObfuscatedWordsSinglePass(
 		if isIntraWordDelimRune(r) || isPictographObfSepRune(r) {
 			if !isIntraWordFlankedSep(raw, bytePos, r, primary.inWord) {
 				if keepSentenceBreaks && isSentenceBreakRune(raw, curPos, r) {
-					primary.appendSentenceBreak(ws, needAccented)
+					primary.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 				} else {
 					primary.appendSeparator(ws, r, needAccented, keepSentenceBreaks, trackClauseBreaks)
 				}
 			}
 			if symDiverged && !isIntraWordFlankedSep(raw, bytePos, r, sym.inWord) {
 				if keepSentenceBreaks && isSentenceBreakRune(raw, curPos, r) {
-					sym.appendSentenceBreak(ws, needAccented)
+					sym.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 				} else {
 					sym.appendSeparator(ws, r, needAccented, keepSentenceBreaks, trackClauseBreaks)
 				}
@@ -395,9 +424,9 @@ func collapseObfuscatedWordsSinglePass(
 		}
 
 		if keepSentenceBreaks && isSentenceBreakRune(raw, curPos, r) {
-			primary.appendSentenceBreak(ws, needAccented)
+			primary.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 			if symDiverged {
-				sym.appendSentenceBreak(ws, needAccented)
+				sym.appendSentenceBreak(ws, needAccented, trackClauseBreaks)
 			}
 			continue
 		}
@@ -424,7 +453,7 @@ func collapseObfuscatedWordsSinglePass(
 				primary.tokHadLeetSym = true
 			} else {
 				if !symDiverged {
-					sym = initDivergedSymState(ws, &primary, len(raw), needAccented, ws.symLeetIdxs[:0])
+					sym = initDivergedSymbolState(ws, &primary, len(raw), needAccented, ws.symLeetIdxs[:0])
 					symDiverged = true
 				}
 				primary.appendSeparator(ws, r, needAccented, keepSentenceBreaks, trackClauseBreaks)
@@ -456,16 +485,18 @@ func collapseObfuscatedWordsSinglePass(
 		}
 
 		if unicode.Is(unicode.Mn, r) {
-			if isVietnameseCombiningMark(r) {
-				if primary.inWord && needAccented {
+			if bit := vietnameseCombiningMarkBit(r); bit != 0 {
+				if primary.inWord && needAccented && primary.combMask&bit == 0 {
+					primary.combMask |= bit
 					primary.tokHasCombining = true
 					primary.tokHasNonASCII = true
-					primary.accBuf = utf8.AppendRune(primary.accBuf, r)
+					primary.accentedBuf = utf8.AppendRune(primary.accentedBuf, r)
 				}
-				if symDiverged && sym.inWord && needAccented {
+				if symDiverged && sym.inWord && needAccented && sym.combMask&bit == 0 {
+					sym.combMask |= bit
 					sym.tokHasCombining = true
 					sym.tokHasNonASCII = true
-					sym.accBuf = utf8.AppendRune(sym.accBuf, r)
+					sym.accentedBuf = utf8.AppendRune(sym.accentedBuf, r)
 				}
 			}
 			continue
@@ -475,9 +506,10 @@ func collapseObfuscatedWordsSinglePass(
 		strRune := StripVietnameseRune(r)
 		if unicode.IsLetter(strRune) || unicode.IsDigit(strRune) {
 			if needAccented {
-				primary.accBuf = utf8.AppendRune(primary.accBuf, accRune)
+				primary.accentedBuf = utf8.AppendRune(primary.accentedBuf, accRune)
 			}
-			primary.strBuf = utf8.AppendRune(primary.strBuf, strRune)
+			primary.strippedBuf = utf8.AppendRune(primary.strippedBuf, strRune)
+			primary.combMask = 0
 			primary.tokHasNonASCII = true
 			primary.lastSpace = false
 			primary.inWord = true
@@ -485,9 +517,10 @@ func collapseObfuscatedWordsSinglePass(
 			primary.trailingInlineSep = false
 			if symDiverged {
 				if needAccented {
-					sym.accBuf = utf8.AppendRune(sym.accBuf, accRune)
+					sym.accentedBuf = utf8.AppendRune(sym.accentedBuf, accRune)
 				}
-				sym.strBuf = utf8.AppendRune(sym.strBuf, strRune)
+				sym.strippedBuf = utf8.AppendRune(sym.strippedBuf, strRune)
+				sym.combMask = 0
 				sym.tokHasNonASCII = true
 				sym.lastSpace = false
 				sym.inWord = true
@@ -503,40 +536,48 @@ func collapseObfuscatedWordsSinglePass(
 	}
 
 	primary.flushToken(ws, needAccented)
-	ws.collapseAccBuf = primary.accBuf
-	ws.collapseStrBuf = primary.strBuf
-	ws.collapseAccToks = primary.accToks
-	ws.collapseStrToks = primary.strToks
+	ws.collapseAccBuf = primary.accentedBuf
+	ws.collapseStrBuf = primary.strippedBuf
+	ws.collapseAccToks = primary.accentedTokens
+	ws.collapseStrToks = primary.strippedTokens
 	ws.collapseHashes = primary.hashes
 	ws.collapseCommas = primary.commaBreaks
+	ws.collapseSentences = primary.sentenceBreaks
+	ws.collapseClauses = primary.clauseBreaks
 	ws.collapseLeetIdxs = primary.leetIdxs
 
 	if !wantPlain {
 		return collapsedPassResult{
-			symAcc:       primary.accToks,
-			symStr:       primary.strToks,
-			symHashes:    primary.hashes,
-			symCommas:    primary.commaBreaks,
-			symLeetMask:  primary.buildLeetMask(ws),
-			symHasSlowTu: primary.hasSlowTu,
-			symHasTelex:  primary.hasTelex,
-			symHasVNI:    primary.hasVNI,
-			symMapped:    len(primary.leetIdxs) > 0,
+			symbolAccented: primary.accentedTokens,
+			symbolStripped: primary.strippedTokens,
+			symHashes:      primary.hashes,
+			symCommas:      primary.commaBreaks,
+			symSentences:   primary.sentenceBreaks,
+			symClauses:     primary.clauseBreaks,
+			symLeetMask:    primary.buildLeetMask(ws),
+			symHasSlowTu:   primary.hasSlowTu,
+			symHasTelex:    primary.hasTelex,
+			symHasVNI:      primary.hasVNI,
+			symMapped:      len(primary.leetIdxs) > 0,
 		}
 	}
 	if !symDiverged {
 		return collapsedPassResult{
-			plainAcc:       primary.accToks,
-			plainStr:       primary.strToks,
+			plainAccented:  primary.accentedTokens,
+			plainStripped:  primary.strippedTokens,
 			plainHashes:    primary.hashes,
 			plainCommas:    primary.commaBreaks,
+			plainSentences: primary.sentenceBreaks,
+			plainClauses:   primary.clauseBreaks,
 			plainHasSlowTu: primary.hasSlowTu,
 			plainHasTelex:  primary.hasTelex,
 			plainHasVNI:    primary.hasVNI,
-			symAcc:         primary.accToks,
-			symStr:         primary.strToks,
+			symbolAccented: primary.accentedTokens,
+			symbolStripped: primary.strippedTokens,
 			symHashes:      primary.hashes,
 			symCommas:      primary.commaBreaks,
+			symSentences:   primary.sentenceBreaks,
+			symClauses:     primary.clauseBreaks,
 			symHasSlowTu:   primary.hasSlowTu,
 			symHasTelex:    primary.hasTelex,
 			symHasVNI:      primary.hasVNI,
@@ -544,25 +585,31 @@ func collapseObfuscatedWordsSinglePass(
 	}
 
 	sym.flushToken(ws, needAccented)
-	ws.symAccBuf = sym.accBuf
-	ws.symStrBuf = sym.strBuf
-	ws.symAccToks = sym.accToks
-	ws.symStrToks = sym.strToks
+	ws.symAccBuf = sym.accentedBuf
+	ws.symStrBuf = sym.strippedBuf
+	ws.symAccToks = sym.accentedTokens
+	ws.symStrToks = sym.strippedTokens
 	ws.symHashes = sym.hashes
 	ws.symCommas = sym.commaBreaks
+	ws.symSentences = sym.sentenceBreaks
+	ws.symClauses = sym.clauseBreaks
 	ws.symLeetIdxs = sym.leetIdxs
 	return collapsedPassResult{
-		plainAcc:       primary.accToks,
-		plainStr:       primary.strToks,
+		plainAccented:  primary.accentedTokens,
+		plainStripped:  primary.strippedTokens,
 		plainHashes:    primary.hashes,
 		plainCommas:    primary.commaBreaks,
+		plainSentences: primary.sentenceBreaks,
+		plainClauses:   primary.clauseBreaks,
 		plainHasSlowTu: primary.hasSlowTu,
 		plainHasTelex:  primary.hasTelex,
 		plainHasVNI:    primary.hasVNI,
-		symAcc:         sym.accToks,
-		symStr:         sym.strToks,
+		symbolAccented: sym.accentedTokens,
+		symbolStripped: sym.strippedTokens,
 		symHashes:      sym.hashes,
 		symCommas:      sym.commaBreaks,
+		symSentences:   sym.sentenceBreaks,
+		symClauses:     sym.clauseBreaks,
 		symLeetMask:    sym.buildLeetMask(ws),
 		symHasSlowTu:   sym.hasSlowTu,
 		symHasTelex:    sym.hasTelex,
@@ -629,7 +676,7 @@ func decodeMixedLeetTokens(ws *scanWorkspace, accTokens, strTokens []string, bas
 			outHashes[idx] = hashAutomatonToken(decoded)
 		}
 		outLeetMask[idx] = true
-		if !res.changedStretched && tokenIsStretched(decoded) {
+		if !res.changedStretched && (tokenIsStretched(decoded) || hasAdjacentDuplicateByte(decoded)) {
 			res.changedStretched = true
 		}
 		if !res.changedTelex && tokenMayBeTelexForOrigin(decoded, idx < len(accTokens) && accTokens[idx] != tok) {
@@ -666,17 +713,18 @@ func decodeMixedLeetTokenInto(ws *scanWorkspace, token string, oneMapping rune) 
 
 func decodeMixedLeetTokenInfoInto(ws *scanWorkspace, token string, oneMapping rune) (string, bool, bool) {
 	var stackBuf [64]byte
-	out, changed, hasOne := decodeMixedLeetBytes(token, oneMapping, stackBuf[:0])
+	out, changed, hasOne, _ := decodeMixedLeetBytes(token, oneMapping, stackBuf[:0])
 	if !changed {
 		return token, false, false
 	}
 	return ws.appendArenaString(out), true, hasOne
 }
 
-func decodeMixedLeetBytes(token string, oneMapping rune, dst []byte) ([]byte, bool, bool) {
+func decodeMixedLeetBytes(token string, oneMapping rune, dst []byte) ([]byte, bool, bool, bool) {
 	hasLetter := false
 	hasLeetDigit := false
 	hasOne := false
+	hasNonLeetDigit := false
 	allASCII := true
 	n := len(token)
 	for i := 0; i < n; i++ {
@@ -687,16 +735,20 @@ func decodeMixedLeetBytes(token string, oneMapping rune, dst []byte) ([]byte, bo
 		}
 		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
 			hasLetter = true
-		} else if ch >= '0' && ch <= '8' && ch != '2' && ch != '6' {
-			hasLeetDigit = true
-			if ch == '1' {
-				hasOne = true
+		} else if ch >= '0' && ch <= '9' {
+			if ch == '2' || ch == '6' || ch == '9' {
+				hasNonLeetDigit = true
+			} else {
+				hasLeetDigit = true
+				if ch == '1' {
+					hasOne = true
+				}
 			}
 		}
 	}
 	if allASCII {
 		if !hasLetter || !hasLeetDigit {
-			return nil, false, false
+			return nil, false, false, false
 		}
 		buf := dst[:0]
 		if cap(buf) < n {
@@ -723,24 +775,29 @@ func decodeMixedLeetBytes(token string, oneMapping rune, dst []byte) ([]byte, bo
 			}
 			buf = append(buf, ch)
 		}
-		return buf, true, hasOne
+		return buf, true, hasOne, hasNonLeetDigit
 	}
 
 	hasLetter = false
 	hasLeetDigit = false
 	hasOne = false
+	hasNonLeetDigit = false
 	for _, r := range token {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= utf8.RuneSelf && unicode.IsLetter(r)) {
 			hasLetter = true
-		} else if isLeetDigit(r) {
-			hasLeetDigit = true
-			if r == '1' {
-				hasOne = true
+		} else if r >= '0' && r <= '9' {
+			if r == '2' || r == '6' || r == '9' {
+				hasNonLeetDigit = true
+			} else {
+				hasLeetDigit = true
+				if r == '1' {
+					hasOne = true
+				}
 			}
 		}
 	}
 	if !hasLetter || !hasLeetDigit {
-		return nil, false, false
+		return nil, false, false, false
 	}
 
 	buf := dst[:0]
@@ -767,7 +824,7 @@ func decodeMixedLeetBytes(token string, oneMapping rune, dst []byte) ([]byte, bo
 			buf = utf8.AppendRune(buf, r)
 		}
 	}
-	return buf, true, hasOne
+	return buf, true, hasOne, hasNonLeetDigit
 }
 
 type squashResult struct {
@@ -908,6 +965,15 @@ func squashTokenRepeatsInto(ws *scanWorkspace, token string, maxRepeat int) (str
 	return ws.appendArenaString(out), true
 }
 
+func isBenignDoubleLetterASCII(token string) bool {
+	switch token {
+	case "sheet", "shiite", "noll", "doddy", "pedee", "cannot", "will":
+		return true
+	default:
+		return false
+	}
+}
+
 func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, bool) {
 	tokenLen := len(token)
 	if tokenLen <= maxRepeat {
@@ -952,7 +1018,7 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 		}
 	}
 	if allASCII {
-		if !needsRewrite {
+		if !needsRewrite || (maxRepeat == 1 && isBenignDoubleLetterASCII(token)) {
 			return nil, false
 		}
 		buf := dst[:0]
@@ -1028,12 +1094,15 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 				if r == prevRune {
 					sameRunLen++
 				} else {
-					prevRune = r
 					sameRunLen = 1
 				}
-				if sameRunLen > maxRepeat || (baseRunLen >= 3 && baseRunLen > maxRepeat) {
+				if sameRunLen > maxRepeat || (baseRunLen >= 3 && baseRunLen > maxRepeat) ||
+					(maxRepeat == 1 && baseRunLen == 2 && r != prevRune && (r >= utf8.RuneSelf || prevRune >= utf8.RuneSelf) && !(isVietnameseHornU(prevRune) && r == 'u')) {
 					needsRewrite = true
 					break
+				}
+				if r != prevRune {
+					prevRune = r
 				}
 			} else {
 				if isLetter {
@@ -1056,12 +1125,15 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 			if r == prevRune {
 				sameRunLen++
 			} else {
-				prevRune = r
 				sameRunLen = 1
 			}
-			if sameRunLen > maxRepeat || (baseRunLen >= 3 && baseRunLen > maxRepeat) {
+			if sameRunLen > maxRepeat || (baseRunLen >= 3 && baseRunLen > maxRepeat) ||
+				(maxRepeat == 1 && baseRunLen == 2 && r != prevRune && (r >= utf8.RuneSelf || prevRune >= utf8.RuneSelf) && !(isVietnameseHornU(prevRune) && r == 'u')) {
 				needsRewrite = true
 				break
+			}
+			if r != prevRune {
+				prevRune = r
 			}
 		} else {
 			if isLetter {
@@ -1110,6 +1182,7 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 		bytePos += size
 		runCount := 1
 		allSame := true
+		lastRuneInRun := firstRune
 		var accentedRune rune
 		accentedHasTone := false
 		if firstRune >= utf8.RuneSelf {
@@ -1143,6 +1216,7 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 			if nextRune != firstRune {
 				allSame = false
 			}
+			lastRuneInRun = nextRune
 			if nextRune >= utf8.RuneSelf {
 				_, tone, ok := lookupVietnameseVowelTone(nextRune)
 				nextHasTone := ok && tone != 0
@@ -1162,6 +1236,14 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 			}
 			continue
 		}
+		if runCount == 2 {
+			if maxRepeat == 1 && accentedRune != 0 && !(isVietnameseHornU(firstRune) && lastRuneInRun == 'u') {
+				buf = utf8.AppendRune(buf, accentedRune)
+			} else {
+				buf = append(buf, token[runStart:runEnd]...)
+			}
+			continue
+		}
 		if runCount < 3 || runCount <= maxRepeat {
 			buf = append(buf, token[runStart:runEnd]...)
 			continue
@@ -1174,10 +1256,10 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 		if maxRepeat >= 2 {
 			var secondaryRune rune
 			for scan := runStart; scan < runEnd; {
-				sr, ss := utf8.DecodeRuneInString(token[scan:])
-				scan += ss
-				if sr != primary {
-					secondaryRune = sr
+				scanRune, scanSize := utf8.DecodeRuneInString(token[scan:])
+				scan += scanSize
+				if scanRune != primary {
+					secondaryRune = scanRune
 					break
 				}
 			}
@@ -1193,16 +1275,18 @@ func squashTokenRepeatsBytes(token string, maxRepeat int, dst []byte) ([]byte, b
 }
 
 type joinedRunResult struct {
-	accented     []string
-	stripped     []string
-	hashes       []uint32
-	commaBreaks  []int
-	clauseBreaks []int
-	leetMask     []bool
-	hasSlowTu    bool
+	accented                []string
+	stripped                []string
+	hashes                  []uint32
+	commaBreaks             []int
+	sentenceBreaks          []int
+	clauseBreaks            []int
+	leetMask                []bool
+	hasSlowTu               bool
+	hasUnaccentedSplitTuVan bool
 }
 
-func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, commaBreaks, clauseBreaks []int, baseLeetMask []bool, decodeLeet bool, oneMapping rune) joinedRunResult {
+func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, commaBreaks, sentenceBreaks, clauseBreaks []int, baseLeetMask []bool, decodeLeet bool, oneMapping rune) joinedRunResult {
 	n := len(stripped)
 	hasAccented := len(accented) == n
 	hasHashes := len(baseHashes) == n
@@ -1219,6 +1303,10 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 	if len(commaBreaks) > 0 {
 		outCommas = ws.reserveArenaCommas(len(commaBreaks))
 	}
+	var outSentences []int
+	if len(sentenceBreaks) > 0 {
+		outSentences = ws.reserveArenaSentences(len(sentenceBreaks))
+	}
 	var outClauses []int
 	if len(clauseBreaks) > 0 {
 		outClauses = ws.reserveArenaCommas(len(clauseBreaks))
@@ -1233,6 +1321,13 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 			outCommas = append(outCommas, 0)
 		}
 		commaCursor++
+	}
+	sentenceCursor := 0
+	for sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] <= 0 {
+		if sentenceBreaks[sentenceCursor] == 0 {
+			outSentences = append(outSentences, 0)
+		}
+		sentenceCursor++
 	}
 	clauseCursor := 0
 	for clauseCursor < len(clauseBreaks) && clauseBreaks[clauseCursor] <= 0 {
@@ -1256,6 +1351,16 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 			}
 			commaCursor++
 		}
+		for sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] < idx {
+			sentenceCursor++
+		}
+		if sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] == idx {
+			outIdx := len(outStr)
+			if outIdx > 0 && (len(outSentences) == 0 || outSentences[len(outSentences)-1] != outIdx) {
+				outSentences = append(outSentences, outIdx)
+			}
+			sentenceCursor++
+		}
 		for clauseCursor < len(clauseBreaks) && clauseBreaks[clauseCursor] < idx {
 			clauseCursor++
 		}
@@ -1271,6 +1376,9 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 			letterCount := 0
 			for end < n && isSingleObfCharToken(stripped[end]) {
 				if end > idx && commaCursor < len(commaBreaks) && commaBreaks[commaCursor] == end {
+					break
+				}
+				if end > idx && sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] == end {
 					break
 				}
 				if isSingleLetterToken(stripped[end]) {
@@ -1358,19 +1466,20 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 		}
 	}
 	return joinedRunResult{
-		accented:     outAcc,
-		stripped:     outStr,
-		hashes:       outHashes,
-		commaBreaks:  outCommas,
-		clauseBreaks: outClauses,
-		leetMask:     outLeetMask,
-		hasSlowTu:    hasSlowTu,
+		accented:       outAcc,
+		stripped:       outStr,
+		hashes:         outHashes,
+		commaBreaks:    outCommas,
+		sentenceBreaks: outSentences,
+		clauseBreaks:   outClauses,
+		leetMask:       outLeetMask,
+		hasSlowTu:      hasSlowTu,
 	}
 }
 
 func isSingleObfCharToken(tok string) bool {
 	r, size := utf8.DecodeRuneInString(tok)
-	return size == len(tok) && (unicode.IsLetter(r) || isLeetDigit(r))
+	return size == len(tok) && (unicode.IsLetter(r) || (r >= '0' && r <= '9'))
 }
 
 func hasSingleObfCharRunInTokens(tokens []string) bool {
@@ -1395,19 +1504,17 @@ func hasSingleObfCharRunInTokens(tokens []string) bool {
 
 func hasStretchedToken(tokens []string) bool {
 	for _, tok := range tokens {
-		var prev rune
-		run := 0
-		for _, r := range tok {
-			isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= utf8.RuneSelf && unicode.IsLetter(r))
-			if r == prev && isLetter {
-				run++
-				if run >= 3 || (run >= 2 && r >= utf8.RuneSelf) {
-					return true
-				}
-			} else {
-				prev = r
-				run = 1
-			}
+		if tokenIsStretched(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAdjacentDuplicateLetterInTokens(tokens []string) bool {
+	for _, tok := range tokens {
+		if hasAdjacentDuplicateByte(tok) {
+			return true
 		}
 	}
 	return false
@@ -1699,7 +1806,40 @@ func buildJoinedShortAccented(
 	return unsafeBytesToString(accJoin), true
 }
 
-func findShortTokenJoinAt(
+func hasOnlyIntraWordSepGap(raw string, spans []uint64, pos int) bool {
+	if raw == "" || pos+1 >= len(spans) {
+		return false
+	}
+	gapStart := tokenSpanEnd(spans[pos])
+	gapEnd := tokenSpanStart(spans[pos+1])
+	if gapEnd <= gapStart || gapEnd > len(raw) {
+		return false
+	}
+	sawSep := false
+	for _, r := range raw[gapStart:gapEnd] {
+		if isIgnoredInvisibleRune(r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			return false
+		}
+		if isIntraWordObfuscationSep(r) || isIntraWordDelimRune(r) || isPictographObfSepRune(r) {
+			sawSep = true
+			continue
+		}
+		return false
+	}
+	return sawSep
+}
+
+func hasShortSplitJoinableGap(raw string, spans []uint64, pos int, allowSepJoin bool) bool {
+	if hasOnlyWhitespaceGap(raw, spans, pos) {
+		return true
+	}
+	return allowSepJoin && hasOnlyIntraWordSepGap(raw, spans, pos)
+}
+
+func findShortTokenJoinAtPrefixed(
 	raw string,
 	spans []uint64,
 	stripped []string,
@@ -1707,43 +1847,21 @@ func findShortTokenJoinAt(
 	keys []uint64,
 	commaBreaks []int,
 	commaCursor int,
+	sentenceBreaks []int,
+	sentenceCursor int,
 	lazyAcc accentedView,
 	checkNonLower bool,
+	allowSepJoin bool,
 	prefixSet *splitStringSet,
 	wordSet *splitStringSet,
 	startIdx int,
+	firstPiece string,
+	firstKey uint64,
+	isFirstKh bool,
 	strStack *[16]byte,
 	accStack *[64]byte,
 ) (int, string, string, bool) {
 	n := len(stripped)
-	firstTok := stripped[startIdx]
-	isFirstKh := isRawKhTeencodeSpan(raw, spans, stripped, startIdx)
-	var firstPiece string
-	var firstHash uint32
-	var firstKey uint64
-	if isFirstKh {
-		firstPiece = "kh"
-		firstHash = shortPieceHashKh
-		firstKey = shortPieceKeyKh
-	} else {
-		firstPiece = firstTok
-		if len(firstPiece) == 0 || len(firstPiece) >= maxShortJoinLen {
-			return -1, "", "", false
-		}
-		if checkNonLower && !isAllASCIILower(firstPiece) {
-			return -1, "", "", false
-		}
-		if len(hashes) == n && len(keys) == n {
-			firstHash = hashes[startIdx]
-			firstKey = keys[startIdx]
-		} else {
-			firstHash, firstKey = hashAndKeyToken(firstPiece)
-		}
-	}
-	if prefixSet.lookup(firstPiece, firstHash, firstKey) == 0 {
-		return -1, "", "", false
-	}
-
 	haveKeys := len(hashes) == n && len(keys) == n
 	maxPieces := min(maxShortJoinPieces, n-startIdx)
 	strJoin := append(strStack[:0], firstPiece...)
@@ -1758,17 +1876,24 @@ func findShortTokenJoinAt(
 
 	bestEnd := -1
 	bestStrLen := 0
-	var bestAccStack [64]byte
-	bestAccLen := 0
 	bestHasAcc := false
 
 	for endIdx := startIdx + 1; endIdx < startIdx+maxPieces; endIdx++ {
-		for cb := commaCursor; cb < len(commaBreaks) && commaBreaks[cb] <= endIdx; cb++ {
-			if commaBreaks[cb] == endIdx {
-				maxPieces = endIdx - startIdx
+		if len(commaBreaks) > 0 {
+			for cb := commaCursor; cb < len(commaBreaks) && commaBreaks[cb] <= endIdx; cb++ {
+				if commaBreaks[cb] == endIdx {
+					maxPieces = endIdx - startIdx
+				}
 			}
 		}
-		if endIdx-startIdx >= maxPieces || !hasOnlyWhitespaceGap(raw, spans, endIdx-1) {
+		if len(sentenceBreaks) > 0 {
+			for sb := sentenceCursor; sb < len(sentenceBreaks) && sentenceBreaks[sb] <= endIdx; sb++ {
+				if sentenceBreaks[sb] == endIdx {
+					maxPieces = endIdx - startIdx
+				}
+			}
+		}
+		if endIdx-startIdx >= maxPieces || !hasShortSplitJoinableGap(raw, spans, endIdx-1, allowSepJoin) {
 			break
 		}
 		nextTok := stripped[endIdx]
@@ -1819,7 +1944,10 @@ func findShortTokenJoinAt(
 			joinedHash, joinedKey = hashAndKeyToken(joinedStr)
 		}
 
-		targetFlags := wordSet.lookup(joinedStr, joinedHash, joinedKey)
+		var targetFlags uint8
+		if wordSet.mayContain(joinedHash) {
+			targetFlags = wordSet.lookupSlow(joinedStr, joinedHash, joinedKey)
+		}
 		if targetFlags != 0 && hasShortPiece {
 			valid := true
 			if targetFlags&splitWordNeedNoVowelPiece != 0 && !hasNoVowelPiece {
@@ -1835,13 +1963,12 @@ func findShortTokenJoinAt(
 					valid = false
 				}
 			}
-			var candidateAcc string
 			if valid && anyAccented {
 				if targetFlags&splitWordVN == 0 {
 					valid = false
 				} else {
-					var accOK bool
-					candidateAcc, accOK = buildJoinedShortAccented(raw, spans, stripped, lazyAcc, startIdx, endIdx, accStack)
+					var tmpAccStack [64]byte
+					candidateAcc, accOK := buildJoinedShortAccented(raw, spans, stripped, lazyAcc, startIdx, endIdx, &tmpAccStack)
 					if !accOK || !isValidAccentedVietnameseSyllable(candidateAcc) {
 						valid = false
 					} else if targetFlags&splitWordGuardDoan != 0 && !strings.HasPrefix(candidateAcc, "đ") {
@@ -1855,15 +1982,10 @@ func findShortTokenJoinAt(
 				bestEnd = endIdx
 				bestStrLen = len(strJoin)
 				bestHasAcc = anyAccented
-				if anyAccented {
-					bestAccLen = copy(bestAccStack[:], candidateAcc)
-				} else {
-					bestAccLen = 0
-				}
 			}
 		}
 
-		if endIdx+1 < startIdx+maxPieces && prefixSet.lookup(joinedStr, joinedHash, joinedKey) == 0 {
+		if endIdx+1 < startIdx+maxPieces && (!prefixSet.mayContain(joinedHash) || prefixSet.lookupSlow(joinedStr, joinedHash, joinedKey) == 0) {
 			break
 		}
 	}
@@ -1873,13 +1995,13 @@ func findShortTokenJoinAt(
 	}
 	joinedStr := unsafeBytesToString(strStack[:bestStrLen])
 	if bestHasAcc {
-		copy(accStack[:bestAccLen], bestAccStack[:bestAccLen])
-		return bestEnd, joinedStr, unsafeBytesToString(accStack[:bestAccLen]), true
+		joinedAcc, _ := buildJoinedShortAccented(raw, spans, stripped, lazyAcc, startIdx, bestEnd, accStack)
+		return bestEnd, joinedStr, joinedAcc, true
 	}
 	return bestEnd, joinedStr, joinedStr, true
 }
 
-func appendArenaStr(ws *scanWorkspace, text string) string {
+func appendArenaString(ws *scanWorkspace, text string) string {
 	if ws == nil {
 		return strings.Clone(text)
 	}
@@ -1891,37 +2013,153 @@ func appendArenaStr(ws *scanWorkspace, text string) string {
 func tryJoinShortSplitTokens(
 	ws *scanWorkspace,
 	raw string,
-	views TokenViews,
+	views *TokenViews,
 	lazyAcc accentedView,
 	prefixSet *splitStringSet,
 	wordSet *splitStringSet,
 ) (joinedRunResult, bool) {
 	stripped := views.Stripped
 	n := len(stripped)
-	if n < 2 {
+	if n < 2 || !views.hasShortPiece {
 		return joinedRunResult{}, false
 	}
 	commaBreaks := views.CommaBreaks
+	sentenceBreaks := views.SentenceBreaks
 	spans := ws.tokSpans
 	hashes := ws.strHashes
 	keys := ws.strKeys
 	checkNonLower := views.hasNonLowerInStripped
+	allowSepJoin := views.HasObfuscationSeparator
+
+	haveKeys := len(hashes) == n && len(keys) == n
 
 	var strStack [16]byte
-	var accStack [64]byte
+	accStack := &ws.pruneAuxBuf
 
 	firstJoinIdx := -1
 	firstEndIdx := -1
 	var firstJoinedStr string
 	var firstJoinedAcc string
 	commaCursor := 0
+	sentenceCursor := 0
+	shortPieceMask := views.shortPieceMask
+	nextShortIdx := 0
+	segEnd := -1
 	for idx := 0; idx+1 < n; idx++ {
+		if !allowSepJoin {
+			if idx > segEnd {
+				segEnd = idx
+				for segEnd+1 < n && hasOnlyWhitespaceGap(raw, spans, segEnd) {
+					segEnd++
+				}
+			}
+			if idx == segEnd {
+				continue
+			}
+		}
+		if idx < 64 {
+			if rem := shortPieceMask >> uint(idx); rem != 0 {
+				nextShortIdx = idx + bits.TrailingZeros64(rem)
+			} else if n <= 64 {
+				break
+			} else {
+				if nextShortIdx < 64 {
+					nextShortIdx = 64
+				}
+				for nextShortIdx < n {
+					tok := stripped[nextShortIdx]
+					tokLen := len(tok)
+					if tokLen <= 2 {
+						if !checkNonLower || (tokLen > 0 && tok[0] >= 'a' && tok[0] <= 'z' && (tokLen == 1 || (tok[1] >= 'a' && tok[1] <= 'z'))) {
+							break
+						}
+					} else if tokLen == 5 && tok[0] == 'k' && tok == "khong" && isRawKhTeencodeSpan(raw, spans, stripped, nextShortIdx) {
+						break
+					}
+					nextShortIdx++
+				}
+			}
+		} else {
+			if nextShortIdx < idx {
+				nextShortIdx = idx
+			}
+			for nextShortIdx < n {
+				tok := stripped[nextShortIdx]
+				tokLen := len(tok)
+				if tokLen <= 2 {
+					if !checkNonLower || (tokLen > 0 && tok[0] >= 'a' && tok[0] <= 'z' && (tokLen == 1 || (tok[1] >= 'a' && tok[1] <= 'z'))) {
+						break
+					}
+				} else if tokLen == 5 && tok[0] == 'k' && tok == "khong" && isRawKhTeencodeSpan(raw, spans, stripped, nextShortIdx) {
+					break
+				}
+				nextShortIdx++
+			}
+		}
+		if nextShortIdx == n {
+			break
+		}
+		if !allowSepJoin && nextShortIdx > segEnd {
+			idx = segEnd
+			continue
+		}
+		if nextShortIdx >= idx+maxShortJoinPieces {
+			continue
+		}
+		firstTok := stripped[idx]
+		if len(firstTok) >= maxShortJoinLen {
+			continue
+		}
+		isFirstKh := len(firstTok) == 5 && firstTok[0] == 'k' && firstTok == "khong" && isRawKhTeencodeSpan(raw, spans, stripped, idx)
+		firstPiece := firstTok
+		var firstHash uint32
+		var firstKey uint64
+		if isFirstKh {
+			firstPiece = "kh"
+			firstHash = shortPieceHashKh
+			firstKey = shortPieceKeyKh
+		} else if haveKeys {
+			firstHash = hashes[idx]
+			firstKey = keys[idx]
+		} else {
+			firstHash, firstKey = hashAndKeyToken(firstPiece)
+		}
+		if !prefixSet.mayContain(firstHash) {
+			continue
+		}
+		if haveKeys {
+			secondTok := stripped[idx+1]
+			secondLen := len(secondTok)
+			var secondKey uint64
+			if secondLen == 5 && secondTok[0] == 'k' && secondTok == "khong" && isRawKhTeencodeSpan(raw, spans, stripped, idx+1) {
+				secondLen = 2
+				secondKey = shortPieceKeyKh
+			} else {
+				secondKey = keys[idx+1]
+			}
+			pairLen := len(firstPiece) + secondLen
+			if pairLen > maxShortJoinLen {
+				continue
+			}
+			if pairLen <= 8 {
+				h2 := hashWord64(firstKey|(secondKey<<(uint(len(firstPiece))*8)), pairLen)
+				if !wordSet.mayContain(h2) && !prefixSet.mayContain(h2) {
+					continue
+				}
+			}
+		}
+		if prefixSet.lookupSlow(firstPiece, firstHash, firstKey) == 0 {
+			continue
+		}
 		for commaCursor < len(commaBreaks) && commaBreaks[commaCursor] <= idx {
 			commaCursor++
 		}
-		if endIdx, joinedStr, joinedAcc, ok := findShortTokenJoinAt(
-			raw, spans, stripped, hashes, keys, commaBreaks, commaCursor, lazyAcc, checkNonLower,
-			prefixSet, wordSet, idx, &strStack, &accStack,
+		for sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] <= idx {
+			sentenceCursor++
+		}
+		if endIdx, joinedStr, joinedAcc, ok := findShortTokenJoinAtPrefixed(
+			raw, spans, stripped, hashes, keys, commaBreaks, commaCursor, sentenceBreaks, sentenceCursor, lazyAcc, checkNonLower, allowSepJoin,
+			prefixSet, wordSet, idx, firstPiece, firstKey, isFirstKh, &strStack, accStack,
 		); ok {
 			firstJoinIdx = idx
 			firstEndIdx = endIdx
@@ -1935,13 +2173,14 @@ func tryJoinShortSplitTokens(
 	}
 
 	ws.usedCold = true
-	if len(ws.deobfTokArena) > ws.dirtyDeobfToks {
-		ws.dirtyDeobfToks = len(ws.deobfTokArena)
+	if len(ws.deobfTokenArena) > ws.dirtyDeobfToks {
+		ws.dirtyDeobfToks = len(ws.deobfTokenArena)
 	}
 	ws.deobfByteArena = ws.deobfByteArena[:0]
-	ws.deobfTokArena = ws.deobfTokArena[:0]
+	ws.deobfTokenArena = ws.deobfTokenArena[:0]
 	ws.deobfHashArena = ws.deobfHashArena[:0]
 	ws.deobfCommaArena = ws.deobfCommaArena[:0]
+	ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
 
 	needAccented := views.HasNonASCII
 	outStr := ws.reserveArenaTokens(n)
@@ -1954,6 +2193,10 @@ func tryJoinShortSplitTokens(
 	if len(commaBreaks) > 0 {
 		outCommas = ws.reserveArenaCommas(len(commaBreaks))
 	}
+	var outSentences []int
+	if len(sentenceBreaks) > 0 {
+		outSentences = ws.reserveArenaSentences(len(sentenceBreaks))
+	}
 
 	commaCursor = 0
 	for commaCursor < len(commaBreaks) && commaBreaks[commaCursor] <= 0 {
@@ -1962,10 +2205,19 @@ func tryJoinShortSplitTokens(
 		}
 		commaCursor++
 	}
+	sentenceCursor = 0
+	for sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] <= 0 {
+		if sentenceBreaks[sentenceCursor] == 0 {
+			outSentences = append(outSentences, 0)
+		}
+		sentenceCursor++
+	}
 
 	var tokBuf [128]byte
 	prevWasSlowTu := false
 	hasSlowTu := false
+	prevWasUnaccentedJoinedTu := false
+	hasUnaccentedSplitTuVan := false
 
 	for idx := 0; idx < n; {
 		for commaCursor < len(commaBreaks) && commaBreaks[commaCursor] < idx {
@@ -1976,7 +2228,22 @@ func tryJoinShortSplitTokens(
 			if len(outCommas) == 0 || outCommas[len(outCommas)-1] != outIdx {
 				outCommas = append(outCommas, outIdx)
 			}
+			prevWasUnaccentedJoinedTu = false
 			commaCursor++
+		}
+		for sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] < idx {
+			sentenceCursor++
+		}
+		if sentenceCursor < len(sentenceBreaks) && sentenceBreaks[sentenceCursor] == idx {
+			outIdx := len(outStr)
+			if outIdx > 0 && (len(outSentences) == 0 || outSentences[len(outSentences)-1] != outIdx) {
+				outSentences = append(outSentences, outIdx)
+			}
+			prevWasUnaccentedJoinedTu = false
+			sentenceCursor++
+		}
+		if prevWasUnaccentedJoinedTu && idx > 0 && !hasShortSplitJoinableGap(raw, spans, idx-1, allowSepJoin) {
+			prevWasUnaccentedJoinedTu = false
 		}
 
 		var endIdx int
@@ -1985,19 +2252,43 @@ func tryJoinShortSplitTokens(
 		if idx == firstJoinIdx {
 			endIdx, joinedStr, joinedAcc, matchedJoin = firstEndIdx, firstJoinedStr, firstJoinedAcc, true
 		} else if idx > firstJoinIdx && idx+1 < n {
-			endIdx, joinedStr, joinedAcc, matchedJoin = findShortTokenJoinAt(
-				raw, spans, stripped, hashes, keys, commaBreaks, commaCursor, lazyAcc, checkNonLower,
-				prefixSet, wordSet, idx, &strStack, &accStack,
-			)
+			nextFirst := stripped[idx]
+			if len(nextFirst) < maxShortJoinLen {
+				isNextFirstKh := len(nextFirst) == 5 && nextFirst[0] == 'k' && nextFirst == "khong" && isRawKhTeencodeSpan(raw, spans, stripped, idx)
+				piece := nextFirst
+				var h uint32
+				var k uint64
+				if isNextFirstKh {
+					piece = "kh"
+					h = shortPieceHashKh
+					k = shortPieceKeyKh
+				} else if haveKeys {
+					h = hashes[idx]
+					k = keys[idx]
+				} else {
+					h, k = hashAndKeyToken(piece)
+				}
+				if prefixSet.mayContain(h) && prefixSet.lookupSlow(piece, h, k) != 0 {
+					endIdx, joinedStr, joinedAcc, matchedJoin = findShortTokenJoinAtPrefixed(
+						raw, spans, stripped, hashes, keys, commaBreaks, commaCursor, sentenceBreaks, sentenceCursor, lazyAcc, checkNonLower, allowSepJoin,
+						prefixSet, wordSet, idx, piece, k, isNextFirstKh, &strStack, accStack,
+					)
+				}
+			}
 		}
 		if matchedJoin {
-			arenaStr := appendArenaStr(ws, joinedStr)
+			isUnaccentedJoin := joinedAcc == joinedStr
+			if prevWasUnaccentedJoinedTu && isUnaccentedJoin && joinedStr == "van" {
+				hasUnaccentedSplitTuVan = true
+			}
+			prevWasUnaccentedJoinedTu = isUnaccentedJoin && joinedStr == "tu"
+			arenaStr := appendArenaString(ws, joinedStr)
 			outStr = append(outStr, arenaStr)
 			outHashes = append(outHashes, hashAutomatonToken(arenaStr))
 			if needAccented {
 				arenaAcc := arenaStr
 				if joinedAcc != joinedStr {
-					arenaAcc = appendArenaStr(ws, joinedAcc)
+					arenaAcc = appendArenaString(ws, joinedAcc)
 				}
 				outAcc = append(outAcc, arenaAcc)
 				if len(arenaAcc) >= 4 && len(arenaAcc) <= 6 && arenaAcc[0] == 't' && isAccentedSlowTu(arenaAcc) {
@@ -2012,6 +2303,7 @@ func tryJoinShortSplitTokens(
 			idx = endIdx + 1
 			continue
 		}
+		prevWasUnaccentedJoinedTu = false
 
 		strTok := stripped[idx]
 		outStr = append(outStr, strTok)
@@ -2025,7 +2317,7 @@ func tryJoinShortSplitTokens(
 			if accTok == strTok {
 				accTok = strTok
 			} else if len(spans) == n && spans[idx]&tokSpanNeedsAccDecode != 0 {
-				accTok = appendArenaStr(ws, accTok)
+				accTok = appendArenaString(ws, accTok)
 			}
 			outAcc = append(outAcc, accTok)
 			if len(accTok) >= 4 && len(accTok) <= 6 && accTok[0] == 't' && isAccentedSlowTu(accTok) {
@@ -2041,10 +2333,12 @@ func tryJoinShortSplitTokens(
 	}
 
 	return joinedRunResult{
-		accented:    outAcc,
-		stripped:    outStr,
-		hashes:      outHashes,
-		commaBreaks: outCommas,
-		hasSlowTu:   hasSlowTu,
+		accented:                outAcc,
+		stripped:                outStr,
+		hashes:                  outHashes,
+		commaBreaks:             outCommas,
+		sentenceBreaks:          outSentences,
+		hasSlowTu:               hasSlowTu,
+		hasUnaccentedSplitTuVan: hasUnaccentedSplitTuVan,
 	}, true
 }
