@@ -17,15 +17,6 @@ func stripVNBaseRuneByte(r rune) byte {
 	return byte(StripVietnameseRune(r))
 }
 
-func isTelexPair(prev, curr rune) bool {
-	return prev >= 'a' && prev <= 'z' && curr >= 'a' && curr <= 'z' &&
-		telexPrevMaskByCurr[curr-'a']&(uint32(1)<<(prev-'a')) != 0
-}
-
-func isTelexEndingRune(r rune) bool {
-	return r >= 'a' && r <= 'z' && telexEndingMask&(uint32(1)<<(r-'a')) != 0
-}
-
 func isASCIIVowel(ch byte) bool {
 	return ch >= 'a' && ch <= 'z' && asciiVowelMask&(uint32(1)<<(ch-'a')) != 0
 }
@@ -37,16 +28,41 @@ func isValidVietnameseInitial(r rune) bool {
 	return invalidVNInitMask&(uint32(1)<<(r-'a')) == 0
 }
 
-func circumflexVowelBit(b byte) uint8 {
-	switch b {
-	case 'a':
-		return 1
-	case 'e':
-		return 2
-	case 'o':
-		return 4
+func isTelexShapeKeyByte(ch byte) bool {
+	return ch == 'w' || ch == 'a' || ch == 'e' || ch == 'o'
+}
+
+func isTrailingTelexToneTail(tail string, canTrailD bool) bool {
+	switch len(tail) {
+	case 0:
+		return true
+	case 1:
+		return isTelexShapeKeyByte(tail[0]) || (canTrailD && tail[0] == 'd')
+	case 2:
+		if !canTrailD {
+			return false
+		}
+		return (tail[0] == 'd' && isTelexShapeKeyByte(tail[1])) ||
+			(tail[1] == 'd' && isTelexShapeKeyByte(tail[0]))
 	default:
-		return 0
+		return false
+	}
+}
+
+func isTrailingTelexDTail(tail string, tone int) bool {
+	switch len(tail) {
+	case 0:
+		return true
+	case 1:
+		return isTelexShapeKeyByte(tail[0]) || (tone == 0 && telexToneCode(tail[0]) != 0)
+	case 2:
+		if tone != 0 {
+			return false
+		}
+		return (telexToneCode(tail[0]) != 0 && isTelexShapeKeyByte(tail[1])) ||
+			(isTelexShapeKeyByte(tail[0]) && telexToneCode(tail[1]) != 0)
+	default:
+		return false
 	}
 }
 
@@ -100,17 +116,24 @@ func decodeMixedUTF8VietnameseInto(ws *scanWorkspace, accTok string, useVNI, nee
 				return "", "", false
 			}
 			if !useVNI {
+				canTrailD := !leadD && outLen > 0 && outRunes[0] == 'd'
 				if seenVowel && tone == 0 {
 					if parsedTone := telexToneCode(ch); parsedTone != 0 {
-						nextIdx := idx + 1
 						isAdj := outLen > 0 && isBaseVowel(outRunes[outLen-1])
-						isTrail := nextIdx == len(work) || (nextIdx+1 == len(work) && work[nextIdx] == 'w')
+						isTrail := isTrailingTelexToneTail(work[idx+1:], canTrailD)
 						if isAdj || isTrail {
 							tone = parsedTone
 							changed = true
 							continue
 						}
 					}
+				}
+				if ch == 'd' && canTrailD && seenVowel && isTrailingTelexDTail(work[idx+1:], tone) {
+					copy(outRunes[:outLen-1], outRunes[1:outLen])
+					outLen--
+					leadD = true
+					changed = true
+					continue
 				}
 				if ch == 'w' && outLen > 0 {
 					if applyTelexW(outRunes[:outLen], idx >= len(work)-2) {
@@ -135,7 +158,8 @@ func decodeMixedUTF8VietnameseInto(ws *scanWorkspace, accTok string, useVNI, nee
 					}
 				}
 				if seenVowel && (ch == 'a' || ch == 'e' || ch == 'o') &&
-					(idx+1 == len(work) || (idx+2 == len(work) && tone == 0 && telexToneCode(work[idx+1]) != 0)) {
+					(idx+1 == len(work) ||
+						(idx+2 == len(work) && ((tone == 0 && telexToneCode(work[idx+1]) != 0) || (canTrailD && work[idx+1] == 'd')))) {
 					if applyTelexCircumflex(outRunes[:outLen], ch) {
 						changed = true
 						continue
@@ -352,7 +376,7 @@ func buildCommonEnglishTelexBloom() [8]uint64 {
 		"after", "air", "angry", "area", "as", "auto", "avatar",
 		"baba", "bar", "barn", "base", "basic", "bear", "beat", "been", "beer", "before", "best", "beta", "better", "bird", "bonus", "book", "born", "boss", "bow", "box", "boys", "burn", "bus", "buys",
 		"cafe", "camera", "car", "card", "care", "case", "cast", "chair", "chest", "coffee", "combo", "cool", "core", "corn", "cost", "cow", "cuts",
-		"dada", "dark", "data", "days", "dead", "deal", "dear", "deep", "demo", "discord", "dix", "docs", "does", "door", "dust",
+		"dad", "dada", "dark", "data", "days", "dead", "deal", "dear", "deed", "deep", "demo", "did", "discord", "dix", "docs", "does", "door", "dud", "dust",
 		"ear", "east", "effect", "effort", "error", "ever", "every", "exam", "exit", "extra",
 		"facebook", "gaga", "gas", "gear", "gift", "girl", "goes", "good", "google", "guess", "guys",
 		"haha", "hair", "half", "hard", "harm", "has", "head", "hear", "heat", "hehe", "her", "here", "hihi", "his", "hoho", "hood", "horn", "host", "hour", "how", "huhu", "hurt",
@@ -392,7 +416,7 @@ func isCommonEnglishTelexWordSwitch(tok string) bool {
 	case "after", "air", "angry", "area", "as", "auto", "avatar",
 		"baba", "bar", "barn", "base", "basic", "bear", "beat", "been", "beer", "before", "best", "beta", "better", "bird", "bonus", "book", "born", "boss", "bow", "box", "boys", "burn", "bus", "buys",
 		"cafe", "camera", "car", "card", "care", "case", "cast", "chair", "chest", "coffee", "combo", "cool", "core", "corn", "cost", "cow", "cuts",
-		"dada", "dark", "data", "days", "dead", "deal", "dear", "deep", "demo", "discord", "dix", "docs", "does", "door", "dust",
+		"dad", "dada", "dark", "data", "days", "dead", "deal", "dear", "deed", "deep", "demo", "did", "discord", "dix", "docs", "does", "door", "dud", "dust",
 		"ear", "east", "effect", "effort", "error", "ever", "every", "exam", "exit", "extra",
 		"facebook", "gaga", "gas", "gear", "gift", "girl", "goes", "good", "google", "guess", "guys",
 		"haha", "hair", "half", "hard", "harm", "has", "head", "hear", "heat", "hehe", "her", "here", "hihi", "his", "hoho", "hood", "horn", "host", "hour", "how", "huhu", "hurt",
@@ -693,16 +717,24 @@ func decodeTelexBytes(tok string, accDst, strDst []byte, needAccented bool) ([]b
 
 	for i := 0; i < len(work); i++ {
 		ch := work[i]
+		canTrailD := !leadD && outLen > 0 && outRunes[0] == 'd'
 		if seenVowel && tone == 0 {
 			if parsedTone := telexToneCode(ch); parsedTone != 0 {
 				isAdjacentToVowel := outLen > 0 && isBaseVowel(outRunes[outLen-1])
-				isTrailing := i == len(work)-1 || (i == len(work)-2 && work[len(work)-1] == 'w')
+				isTrailing := isTrailingTelexToneTail(work[i+1:], canTrailD)
 				if isAdjacentToVowel || isTrailing {
 					tone = parsedTone
 					changed = true
 					continue
 				}
 			}
+		}
+		if ch == 'd' && canTrailD && seenVowel && isTrailingTelexDTail(work[i+1:], tone) {
+			copy(outRunes[:outLen-1], outRunes[1:outLen])
+			outLen--
+			leadD = true
+			changed = true
+			continue
 		}
 		if ch == 'w' && outLen > 0 {
 			if applied := applyTelexW(outRunes[:outLen], i >= len(work)-2); applied {
@@ -728,8 +760,9 @@ func decodeTelexBytes(tok string, accDst, strDst []byte, needAccented bool) ([]b
 				continue
 			}
 		}
-		if seenVowel && tone == 0 && (ch == 'a' || ch == 'e' || ch == 'o') &&
-			(i == len(work)-1 || (i == len(work)-2 && telexToneCode(work[len(work)-1]) != 0)) {
+		if seenVowel && (ch == 'a' || ch == 'e' || ch == 'o') &&
+			(i == len(work)-1 ||
+				(i == len(work)-2 && ((tone == 0 && telexToneCode(work[len(work)-1]) != 0) || (canTrailD && work[len(work)-1] == 'd')))) {
 			if applyTelexCircumflex(outRunes[:outLen], ch) {
 				changed = true
 				continue
