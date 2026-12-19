@@ -59,6 +59,7 @@ private struct ExportedVaultPDFFile: Identifiable {
 }
 
 private func removeTemporaryExportedPDF(_ url: URL) {
+    EvidenceVaultStore.unregisterActiveTemporaryArtifact(url)
     Task.detached(priority: .utility) {
         try? FileManager.default.removeItem(at: url)
     }
@@ -108,6 +109,8 @@ struct EvidenceVaultView: View {
     @State private var unlockErrorPulse = 0
     @State private var unlockSuccessPulse = 0
     @State private var showsForgotPINAlert = false
+    @State private var showsMasterKeyResetConfirm = false
+    @State private var isResettingMissingKeyVault = false
 
     @State private var revealedItemIDs: Set<UUID> = []
     @State private var searchQuery = ""
@@ -433,6 +436,18 @@ struct EvidenceVaultView: View {
                     : "Mã PIN Két chỉ được lưu mã hóa trên thiết bị này nên không thể khôi phục từ xa. Nếu thiết bị có sinh trắc học, hãy bật lại trong Cài đặt máy để mở Két."
             )
         }
+        .confirmationDialog(
+            "Xóa dữ liệu Két không thể giải mã?",
+            isPresented: $showsMasterKeyResetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Xóa dữ liệu cũ và khởi tạo lại Két", role: .destructive) {
+                Task { await resetVaultAfterMissingMasterKey() }
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Khóa giải mã cũ trên thiết bị không còn nên các tệp mã hóa cũ không thể mở lại. Khởi tạo lại sẽ xóa toàn bộ tệp lỗi để bạn có thể tiếp tục dùng Két.")
+        }
     }
 
     private var lockedContent: some View {
@@ -492,7 +507,8 @@ struct EvidenceVaultView: View {
                             VStack(spacing: 12) {
                                 SecureField("Mã PIN Két", text: $pinInput)
                                     .keyboardType(.numberPad)
-                                    .textContentType(.password)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
                                     .focused($isPINFocused)
                                     .disabled(isUnlockingPIN || isUnlockingBiometrics || pinLockoutNotice != nil)
                                     .padding(.horizontal, 14)
@@ -521,7 +537,7 @@ struct EvidenceVaultView: View {
                                             Button("Mở khóa") {
                                                 Task { await unlockWithPIN() }
                                             }
-                                            .fontWeight(.semibold)
+                                            .font(AppTheme.bodySemibold)
                                             .disabled(
                                                 isUnlockingPIN
                                                     || isUnlockingBiometrics
@@ -599,22 +615,38 @@ struct EvidenceVaultView: View {
                             retryAccessibilityVerb: "thử lại"
                         )
                     } else if let unlockError {
-                        NoticeBanner(
-                            symbol: "exclamationmark.triangle.fill",
-                            tint: AppTheme.statusCritical,
-                            text: unlockError
-                        )
+                        VStack(spacing: 10) {
+                            NoticeBanner(
+                                symbol: "exclamationmark.triangle.fill",
+                                tint: AppTheme.statusCritical,
+                                text: unlockError
+                            )
+                            if vault.isMasterKeyMissingRecoveryAvailable {
+                                Button(role: .destructive) {
+                                    showsMasterKeyResetConfirm = true
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        if isResettingMissingKeyVault {
+                                            ProgressView()
+                                                .accessibilityHidden(true)
+                                        }
+                                        Text(isResettingMissingKeyVault ? "Đang khởi tạo lại…" : "Xóa dữ liệu lỗi & khởi tạo lại Két")
+                                    }
+                                    .font(AppTheme.action)
+                                    .frame(maxWidth: .infinity, minHeight: AppLayout.secondaryButtonMinHeight)
+                                    .appButtonContentPadding()
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .disabled(isResettingMissingKeyVault || isUnlockingPIN || isUnlockingBiometrics)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, AppLayout.pageHorizontal)
                 .padding(.vertical, 24)
                 .frame(maxWidth: 460)
                 .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .center)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    isPINFocused = false
-                    AppTheme.dismissKeyboard()
-                }
             }
             .scrollDismissesKeyboard(.interactively)
         }
@@ -908,6 +940,25 @@ struct EvidenceVaultView: View {
         pinLockoutNotice = nil
     }
 
+    private func resetVaultAfterMissingMasterKey() async {
+        guard !isResettingMissingKeyVault, vault.isMasterKeyMissingRecoveryAvailable else { return }
+        isResettingMissingKeyVault = true
+        defer { isResettingMissingKeyVault = false }
+        do {
+            try await vault.resetOrphanedVaultAfterMissingMasterKeyAsync()
+            pinInput = ""
+            unlockError = nil
+            unlockSuccessPulse += 1
+        } catch is CancellationError {
+            return
+        } catch {
+            let message = error.localizedDescription
+            unlockError = message
+            unlockErrorPulse += 1
+            AccessibilityNotification.Announcement(message).post()
+        }
+    }
+
     private func unlockWithBiometrics() async {
         guard !isUnlockingBiometrics else { return }
         isUnlockingBiometrics = true
@@ -1048,7 +1099,8 @@ private struct VaultPINSetupForm: View {
 
             SecureField("Tạo mã PIN (4–12 số)", text: $newPIN)
                 .keyboardType(.numberPad)
-                .textContentType(.newPassword)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
                 .focused($focusedField, equals: .pin)
                 .disabled(isCreatingPIN)
                 .padding(.horizontal, 14)
@@ -1068,7 +1120,8 @@ private struct VaultPINSetupForm: View {
 
             SecureField("Nhập lại mã PIN", text: $confirmPIN)
                 .keyboardType(.numberPad)
-                .textContentType(.newPassword)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
                 .focused($focusedField, equals: .confirm)
                 .disabled(isCreatingPIN)
                 .padding(.horizontal, 14)
@@ -1320,7 +1373,7 @@ private struct VaultItemCard: View, Equatable {
 
     var body: some View {
         let thumbnailShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let previewImage = thumbnailImage ?? blurredThumbnailImage
+        let previewImage = (isRevealed && !isSelecting ? thumbnailImage : nil) ?? blurredThumbnailImage
         let formattedDate = VaultFormatters.displayDate(item.createdAt)
 
         ZStack(alignment: .topTrailing) {
@@ -1455,42 +1508,60 @@ private struct VaultItemCard: View, Equatable {
         .task(id: item.id) {
             loadFailed = false
             let cachedBlur = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
-            let cachedClear = vault.cachedThumbnail(for: item.id, maxDimension: 420)
+            let cachedClear = (isRevealed && !isSelecting)
+                ? vault.cachedThumbnail(for: item.id, maxDimension: 420)
+                : nil
+            thumbnailImage = cachedClear
             if let cachedBlur {
                 blurredThumbnailImage = cachedBlur
-                thumbnailImage = cachedClear
                 return
             }
             blurredThumbnailImage = nil
-            thumbnailImage = cachedClear
             do {
                 let blurred = try await vault.blurredThumbnailImageAsync(for: item, maxDimension: 420)
                 guard !Task.isCancelled else { return }
-                let clear = vault.cachedThumbnail(for: item.id, maxDimension: 420)
                 if let blurred {
                     blurredThumbnailImage = blurred
-                    thumbnailImage = clear
-                } else if let clear {
-                    thumbnailImage = clear
-                } else if !item.isVideo {
+                    if isRevealed && !isSelecting && thumbnailImage == nil {
+                        thumbnailImage = vault.cachedThumbnail(for: item.id, maxDimension: 420)
+                    }
+                } else if !item.isVideo && thumbnailImage == nil {
                     loadFailed = true
                 }
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                loadFailed = true
+                if thumbnailImage == nil {
+                    loadFailed = true
+                }
             }
         }
-        .task(id: isRevealed) {
-            guard isRevealed, thumbnailImage == nil else { return }
+        .task(id: "\(item.id.uuidString)-\(isRevealed)-\(isSelecting)") {
+            guard isRevealed, !isSelecting else {
+                thumbnailImage = nil
+                return
+            }
+            guard thumbnailImage == nil else { return }
             if let cached = vault.cachedThumbnail(for: item.id, maxDimension: 420) {
                 thumbnailImage = cached
                 return
             }
             if let loaded = try? await vault.thumbnailImageAsync(for: item, maxDimension: 420),
-               !Task.isCancelled {
+               !Task.isCancelled,
+               isRevealed,
+               !isSelecting {
                 thumbnailImage = loaded
+            }
+        }
+        .onChange(of: isRevealed) { _, revealed in
+            if !revealed {
+                thumbnailImage = nil
+            }
+        }
+        .onChange(of: isSelecting) { _, selecting in
+            if selecting {
+                thumbnailImage = nil
             }
         }
         .onChange(of: vault.isUnlocked) { _, unlocked in
@@ -2236,7 +2307,7 @@ private struct VaultItemDetailSheet: View {
                                     VideoPlayer(player: videoPlayer)
                                         .frame(height: 260)
                                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                } else if let displayImage = fullImage ?? blurredPreviewImage {
+                                } else if let displayImage = (isRevealed ? fullImage : nil) ?? blurredPreviewImage {
                                     ProtectedEvidenceImage(
                                         image: displayImage,
                                         isRevealed: isRevealed && fullImage != nil,
@@ -2246,6 +2317,7 @@ private struct VaultItemDetailSheet: View {
                                         maxRevealedHeight: 340,
                                         cornerRadius: 16
                                     )
+                                    .accessibilityHidden(true)
                                 } else if activeItem.isVideo {
                                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                                         .fill(AppTheme.pillTrackBackground)
@@ -2611,17 +2683,38 @@ private struct VaultItemDetailSheet: View {
         .task(id: item.id) {
             loadFailed = false
             let previewDimension = item.isVideo ? EvidenceVaultStore.persistedVideoPosterDimension : 1200
-            blurredPreviewImage = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
-            if let cached = vault.cachedThumbnail(for: item.id, maxDimension: previewDimension) {
-                fullImage = cached
-                if blurredPreviewImage == nil {
-                    blurredPreviewImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-                        EvidenceVaultStore.makeBlurredImage(from: cached)
-                    }
-                }
+            let cachedBlur = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
+            let cachedClear = isRevealed ? vault.cachedThumbnail(for: item.id, maxDimension: previewDimension) : nil
+            fullImage = cachedClear
+            if let cachedBlur {
+                blurredPreviewImage = cachedBlur
                 return
             }
-            fullImage = nil
+            blurredPreviewImage = nil
+            do {
+                let blurred = try await vault.blurredThumbnailImageAsync(for: item, maxDimension: 420)
+                guard !Task.isCancelled else { return }
+                if let blurred {
+                    blurredPreviewImage = blurred
+                } else if !item.isVideo && fullImage == nil {
+                    loadFailed = true
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                if fullImage == nil {
+                    loadFailed = true
+                }
+            }
+        }
+        .task(id: "\(item.id.uuidString)-\(isRevealed)") {
+            guard isRevealed, fullImage == nil else { return }
+            let previewDimension = item.isVideo ? EvidenceVaultStore.persistedVideoPosterDimension : 1200
+            if let cached = vault.cachedThumbnail(for: item.id, maxDimension: previewDimension) {
+                fullImage = cached
+                return
+            }
             do {
                 let preview = try await vault.thumbnailImageAsync(for: item, maxDimension: previewDimension)
                 guard !Task.isCancelled else { return }
@@ -2632,19 +2725,22 @@ private struct VaultItemDetailSheet: View {
                             EvidenceVaultStore.makeBlurredImage(from: preview)
                         }
                     }
-                } else if !item.isVideo {
+                } else if !item.isVideo && blurredPreviewImage == nil {
                     loadFailed = true
                 }
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                loadFailed = true
+                if blurredPreviewImage == nil {
+                    loadFailed = true
+                }
             }
         }
         .onChange(of: isRevealed) { _, revealed in
             if !revealed {
                 stopAndCleanVideo()
+                fullImage = nil
             }
         }
         .onChange(of: isTabVisible) { _, visible in
@@ -2660,6 +2756,8 @@ private struct VaultItemDetailSheet: View {
         .onChange(of: vault.isUnlocked) { _, unlocked in
             if !unlocked {
                 stopAndCleanVideo()
+                fullImage = nil
+                blurredPreviewImage = nil
                 exportPDFTask?.cancel()
                 exportPDFTask = nil
                 isExportingPDF = false
@@ -3281,44 +3379,66 @@ private struct SendVaultItemToCaseSheet: View {
         defer { isUploading = false }
 
         do {
-            var uploadData = try await vault.decryptedImageDataAsync(for: item)
-            var uploadMime = item.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            var uploadFilename = item.filename
-            var uploadSHA256 = item.sha256Hash
-
-            if !item.isVideo
-                && (!VaultImageSupport.allowedImageMimeTypes.contains(uploadMime)
-                    || uploadData.count > VaultImageSupport.maxServerUploadBytes) {
-                let sourceData = uploadData
-                let transcodedResult: (data: Data, sha256: String)? = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-                    guard let transcoded = VaultImageSupport.transcodeToJPEGData(
-                        from: sourceData,
-                        maxBytes: VaultImageSupport.maxServerUploadBytes
-                    ) else {
-                        return nil
-                    }
-                    return (transcoded, EvidenceVaultStore.sha256Hex(for: transcoded))
-                }
-                guard !Task.isCancelled else { return }
-                if let transcodedResult {
-                    uploadData = transcodedResult.data
-                    uploadMime = "image/jpeg"
-                    uploadFilename = "bang-chung.jpg"
-                    uploadSHA256 = transcodedResult.sha256
-                } else {
-                    metadataOnlyCandidate = .oversized(caseItem)
-                    return
-                }
-            }
-
-            if uploadData.count > VaultImageSupport.maxServerUploadBytes {
-                metadataOnlyCandidate = .oversized(caseItem)
-                return
-            }
             let note = EvidenceVaultStore.cappedUnicodeScalars(
                 item.combinedMetadataNote,
                 maxCount: EvidenceVaultStore.maxMetadataNoteScalars
             )
+            var uploadMime = item.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var uploadFilename = item.filename
+            var uploadSHA256 = item.sha256Hash
+
+            if item.isVideo {
+                let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
+                guard !Task.isCancelled else { return }
+                if estimatedBytes > VaultImageSupport.maxServerUploadBytes {
+                    metadataOnlyCandidate = .oversized(caseItem)
+                    return
+                }
+                let uploadFileURL = try await vault.temporaryUploadFileURLAsync(for: item)
+                defer { removeTemporaryExportedPDF(uploadFileURL) }
+                let actualBytes = (try? uploadFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? estimatedBytes
+                if actualBytes > VaultImageSupport.maxServerUploadBytes {
+                    metadataOnlyCandidate = .oversized(caseItem)
+                    return
+                }
+                _ = try await app.authorized { auth in
+                    try await app.api.uploadCaseAttachmentMultipart(
+                        caseID: caseItem.id,
+                        fileURL: uploadFileURL,
+                        filename: uploadFilename,
+                        mimeType: uploadMime,
+                        metadataNote: note,
+                        sha256Hash: uploadSHA256,
+                        sensitiveUnder18: false,
+                        for: auth
+                    )
+                }
+                app.invalidateCasesCache()
+                onAttached(caseItem.case_code)
+                dismiss()
+                return
+            }
+
+            let decryptedData = try await vault.decryptedImageDataAsync(for: item)
+            let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
+                CaseEvidenceSupport.prepareVaultImageForUpload(
+                    data: decryptedData,
+                    mimeType: item.mimeType,
+                    filename: item.filename,
+                    sha256Hash: item.sha256Hash
+                )
+            }
+            guard !Task.isCancelled else { return }
+            guard let preparedImage,
+                  let uploadData = preparedImage.uploadData,
+                  !uploadData.isEmpty,
+                  uploadData.count <= VaultImageSupport.maxServerUploadBytes else {
+                metadataOnlyCandidate = .oversized(caseItem)
+                return
+            }
+            uploadMime = preparedImage.mimeType
+            uploadFilename = preparedImage.filename
+            uploadSHA256 = preparedImage.sha256Hash
             _ = try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMultipart(
                     caseID: caseItem.id,
@@ -3630,6 +3750,8 @@ struct VaultEvidencePickerSheet: View {
     @State private var unlockErrorPulse = 0
     @State private var unlockSuccessPulse = 0
     @State private var showsForgotPINAlert = false
+    @State private var showsMasterKeyResetConfirm = false
+    @State private var isResettingMissingKeyVault = false
 
     var body: some View {
         NavigationStack {
@@ -3713,6 +3835,18 @@ struct VaultEvidencePickerSheet: View {
                     : "Mã PIN Két chỉ được lưu mã hóa trên thiết bị này nên không thể khôi phục từ xa. Nếu thiết bị có sinh trắc học, hãy bật lại trong Cài đặt máy để mở Két."
             )
         }
+        .confirmationDialog(
+            "Xóa dữ liệu Két không thể giải mã?",
+            isPresented: $showsMasterKeyResetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Xóa dữ liệu cũ và khởi tạo lại Két", role: .destructive) {
+                Task { await resetVaultAfterMissingMasterKey() }
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Khóa giải mã cũ trên thiết bị không còn nên các tệp mã hóa cũ không thể mở lại. Khởi tạo lại sẽ xóa toàn bộ tệp lỗi để bạn có thể tiếp tục dùng Két.")
+        }
     }
 
     private var lockedPickerView: some View {
@@ -3753,7 +3887,8 @@ struct VaultEvidencePickerSheet: View {
                     VStack(spacing: 12) {
                         SecureField("Mã PIN Két", text: $pinInput)
                             .keyboardType(.numberPad)
-                            .textContentType(.password)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
                             .focused($isPINFocused)
                             .disabled(isUnlockingPIN || isUnlockingBiometrics || pinLockoutNotice != nil)
                             .padding(.horizontal, 14)
@@ -3782,7 +3917,7 @@ struct VaultEvidencePickerSheet: View {
                                     Button("Mở khóa") {
                                         Task { await unlockWithPIN() }
                                     }
-                                    .fontWeight(.semibold)
+                                    .font(AppTheme.bodySemibold)
                                     .disabled(
                                         isUnlockingPIN
                                             || isUnlockingBiometrics
@@ -3858,23 +3993,37 @@ struct VaultEvidencePickerSheet: View {
                         retryAccessibilityVerb: "thử lại"
                     )
                 } else if let unlockError {
-                    NoticeBanner(
-                        symbol: "exclamationmark.triangle.fill",
-                        tint: AppTheme.statusCritical,
-                        text: unlockError
-                    )
+                    VStack(spacing: 10) {
+                        NoticeBanner(
+                            symbol: "exclamationmark.triangle.fill",
+                            tint: AppTheme.statusCritical,
+                            text: unlockError
+                        )
+                        if vault.isMasterKeyMissingRecoveryAvailable {
+                            Button(role: .destructive) {
+                                showsMasterKeyResetConfirm = true
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isResettingMissingKeyVault {
+                                        ProgressView()
+                                            .accessibilityHidden(true)
+                                    }
+                                    Text(isResettingMissingKeyVault ? "Đang khởi tạo lại…" : "Xóa dữ liệu lỗi & khởi tạo lại Két")
+                                }
+                                .font(AppTheme.action)
+                                .frame(maxWidth: .infinity, minHeight: AppLayout.secondaryButtonMinHeight)
+                                .appButtonContentPadding()
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .disabled(isResettingMissingKeyVault || isUnlockingPIN || isUnlockingBiometrics)
+                        }
+                    }
                 }
             }
             .padding(20)
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if isPINFocused {
-                    isPINFocused = false
-                    AppTheme.dismissKeyboard()
-                }
-            }
         }
         .scrollDismissesKeyboard(.interactively)
     }
@@ -3913,6 +4062,25 @@ struct VaultEvidencePickerSheet: View {
         pinLockoutTask?.cancel()
         pinLockoutTask = nil
         pinLockoutNotice = nil
+    }
+
+    private func resetVaultAfterMissingMasterKey() async {
+        guard !isResettingMissingKeyVault, vault.isMasterKeyMissingRecoveryAvailable else { return }
+        isResettingMissingKeyVault = true
+        defer { isResettingMissingKeyVault = false }
+        do {
+            try await vault.resetOrphanedVaultAfterMissingMasterKeyAsync()
+            pinInput = ""
+            unlockError = nil
+            unlockSuccessPulse += 1
+        } catch is CancellationError {
+            return
+        } catch {
+            let message = error.localizedDescription
+            unlockError = message
+            unlockErrorPulse += 1
+            AccessibilityNotification.Announcement(message).post()
+        }
     }
 
     private func unlockWithBiometrics() async {
@@ -4226,11 +4394,12 @@ private struct SendVaultEvidenceToCaseSheet: View {
         defer { isUploading = false }
 
         do {
-            let compiled = try await vault.exportPackagePDFDataAsync(items: items)
+            let compiled = try await vault.exportPackagePDFFileForUploadAsync(items: items)
+            defer { removeTemporaryExportedPDF(compiled.fileURL) }
             guard !Task.isCancelled else { return }
 
-            if compiled.data.count > VaultImageSupport.maxServerUploadBytes {
-                metadataCandidate = .oversized(caseItem, byteCount: compiled.data.count, sha256: compiled.sha256)
+            if compiled.byteCount > VaultImageSupport.maxServerUploadBytes {
+                metadataCandidate = .oversized(caseItem, byteCount: compiled.byteCount, sha256: compiled.sha256)
                 return
             }
 
@@ -4238,7 +4407,7 @@ private struct SendVaultEvidenceToCaseSheet: View {
             _ = try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMultipart(
                     caseID: caseItem.id,
-                    fileData: compiled.data,
+                    fileURL: compiled.fileURL,
                     filename: compiled.filename,
                     mimeType: "application/pdf",
                     metadataNote: summary,

@@ -2,10 +2,12 @@ import AVFoundation
 import CommonCrypto
 import CoreImage
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import LocalAuthentication
 import Observation
+import os
 import Security
 import UIKit
 import UniformTypeIdentifiers
@@ -49,6 +51,16 @@ enum BiometricUnlockResult: Equatable, Sendable {
     case failed(String)
 }
 
+struct BiometricEvaluationOutcome: Equatable, Sendable {
+    let result: BiometricUnlockResult
+    let domainState: Data?
+
+    init(result: BiometricUnlockResult, domainState: Data? = nil) {
+        self.result = result
+        self.domainState = domainState
+    }
+}
+
 enum PINUnlockResult: Equatable, Sendable {
     case unlocked
     case invalidPIN
@@ -66,6 +78,7 @@ enum VaultError: LocalizedError, Equatable, Sendable {
     case invalidPINFormat
     case keychainFailure(OSStatus)
     case corruptedData
+    case masterKeyMissing
     case invalidPath
     case nothingToExport
     case fileMissing
@@ -88,6 +101,8 @@ enum VaultError: LocalizedError, Equatable, Sendable {
             return "Không thể truy cập vùng bảo mật thiết bị (mã \(status))."
         case .corruptedData:
             return "Không thể giải mã dữ liệu trong Két."
+        case .masterKeyMissing:
+            return "Không tìm thấy khóa giải mã của Két bằng chứng trên thiết bị này."
         case .invalidPath:
             return "Đường dẫn tệp không hợp lệ."
         case .nothingToExport:
@@ -104,19 +119,28 @@ struct StoredPINThrottleRecord: Codable, Equatable, Sendable {
     let recordedUptime: TimeInterval?
     let lockedUntilUptime: TimeInterval?
     let bootDate: Date?
+    let bootSessionUUID: String?
+    let accumulatedElapsedSeconds: TimeInterval?
+    let trustedLockedUntil: Date?
 
     init(
         failedAttempts: Int,
         lockedUntil: Date?,
         recordedUptime: TimeInterval? = nil,
         lockedUntilUptime: TimeInterval? = nil,
-        bootDate: Date? = nil
+        bootDate: Date? = nil,
+        bootSessionUUID: String? = nil,
+        accumulatedElapsedSeconds: TimeInterval? = nil,
+        trustedLockedUntil: Date? = nil
     ) {
         self.failedAttempts = failedAttempts
         self.lockedUntil = lockedUntil
         self.recordedUptime = recordedUptime
         self.lockedUntilUptime = lockedUntilUptime
         self.bootDate = bootDate
+        self.bootSessionUUID = bootSessionUUID
+        self.accumulatedElapsedSeconds = accumulatedElapsedSeconds
+        self.trustedLockedUntil = trustedLockedUntil
     }
 }
 
@@ -139,10 +163,53 @@ struct StoredPINRecord: Codable, Equatable, Sendable {
     }
 }
 
+enum VaultBlobDomain: Sendable, Equatable {
+    case manifest
+    case item(UUID)
+    case thumbnail(UUID)
+    case blurredThumbnail(UUID)
+
+    var associatedData: Data {
+        var aad = Data("KBV3:".utf8)
+        switch self {
+        case .manifest:
+            aad.append(contentsOf: "manifest".utf8)
+        case .item(let itemID):
+            aad.append(contentsOf: "item:".utf8)
+            withUnsafeBytes(of: itemID.uuid) { aad.append(contentsOf: $0) }
+        case .thumbnail(let itemID):
+            aad.append(contentsOf: "thumb:".utf8)
+            withUnsafeBytes(of: itemID.uuid) { aad.append(contentsOf: $0) }
+        case .blurredThumbnail(let itemID):
+            aad.append(contentsOf: "blur:".utf8)
+            withUnsafeBytes(of: itemID.uuid) { aad.append(contentsOf: $0) }
+        }
+        return aad
+    }
+}
+
+struct ExportedPDFUploadPackage: Sendable {
+    let fileURL: URL
+    let byteCount: Int
+    let sha256: String
+    let filename: String
+}
+
 protocol VaultKeychainBacking: Sendable {
     func loadItem(service: String, account: String) throws -> Data?
     func saveItem(data: Data, service: String, account: String) throws
+    func addItemIfAbsent(data: Data, service: String, account: String) throws -> Bool
     func deleteItem(service: String, account: String) throws
+}
+
+extension VaultKeychainBacking {
+    func addItemIfAbsent(data: Data, service: String, account: String) throws -> Bool {
+        if try loadItem(service: service, account: account) != nil {
+            return false
+        }
+        try saveItem(data: data, service: service, account: account)
+        return true
+    }
 }
 
 struct SystemVaultKeychainBacking: VaultKeychainBacking {
@@ -151,6 +218,7 @@ struct SystemVaultKeychainBacking: VaultKeychainBacking {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -169,7 +237,8 @@ struct SystemVaultKeychainBacking: VaultKeychainBacking {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -190,11 +259,31 @@ struct SystemVaultKeychainBacking: VaultKeychainBacking {
         }
     }
 
+    func addItemIfAbsent(data: Data, service: String, account: String) throws -> Bool {
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        if status == errSecSuccess {
+            return true
+        }
+        if status == errSecDuplicateItem {
+            return false
+        }
+        throw VaultError.keychainFailure(status)
+    }
+
     func deleteItem(service: String, account: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -324,8 +413,8 @@ private final class CachedThumbnailBox: NSObject {
 private final class ThumbnailCacheEvictionDelegate: NSObject, NSCacheDelegate {
     var onEvict: (@Sendable (UUID, String) -> Void)?
 
-    func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject obj: Any) {
-        guard let box = obj as? CachedThumbnailBox else { return }
+    func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject object: Any) {
+        guard let box = object as? CachedThumbnailBox else { return }
         onEvict?(box.itemID, box.keyString)
     }
 }
@@ -340,6 +429,38 @@ private final class SharedImageLoad {
         self.task = task
         self.waiters = waiters
         self.shouldCacheClear = shouldCacheClear
+    }
+}
+
+@MainActor
+private final class SharedMasterKeyLoad {
+    let task: Task<SymmetricKey, Error>
+    var waiters: Int
+
+    init(task: Task<SymmetricKey, Error>, waiters: Int = 1) {
+        self.task = task
+        self.waiters = waiters
+    }
+}
+
+private final class ActiveTemporaryArtifactRegistry: @unchecked Sendable {
+    static let shared = ActiveTemporaryArtifactRegistry()
+
+    private let lock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    func register(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        lock.withLock { _ = $0.insert(path) }
+    }
+
+    func unregister(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        lock.withLock { _ = $0.remove(path) }
+    }
+
+    func contains(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        return lock.withLock { $0.contains(path) }
     }
 }
 
@@ -370,6 +491,10 @@ final class EvidenceVaultStore {
     nonisolated private static let blurredThumbnailDimension = 64
     nonisolated private static let blurredThumbnailRadius: CGFloat = 6
     nonisolated static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    nonisolated static let minPBKDF2SaltLength = 16
+    nonisolated static let minPBKDF2Iterations = 10_000
+    nonisolated static let maxPBKDF2Iterations = 2_000_000
+    nonisolated private static let maxTrustedRebootDowntime: TimeInterval = 60
     nonisolated private static let pbkdf2DigestLength = 32
     nonisolated private static let allowedVideoExtensions: Set<String> = [
         "mp4", "mov", "m4v", "webm", "3gp", "mkv"
@@ -381,14 +506,19 @@ final class EvidenceVaultStore {
     private static let pinThrottleAccountPrefix = "vault.pin.throttle.v1"
     private static let sharedPasscodeAccountPrefix = "vault.sharedpasscode.v1"
     private static let sharedPasscodeThrottleAccountPrefix = "vault.sharedpasscode.throttle.v1"
+    private static let pinBiometryDomainAccountPrefix = "vault.biometry.domain.pin.v1"
+    private static let sharedPasscodeBiometryDomainAccountPrefix = "vault.biometry.domain.shared.v1"
+    nonisolated private static let fallbackMockBiometryDomainState = Data("keben.mock.biometry.domain.v1".utf8)
     nonisolated private static let manifestFilename = "manifest.enc"
     nonisolated private static let itemsSubdir = "items"
+    @MainActor private static var hasCompletedLaunchTemporarySweep = false
 
     private(set) var isUnlocked = false
     private(set) var items: [VaultItem] = []
     private(set) var hasPIN = false
     private(set) var hasSharedPasscode = false
     private(set) var hasExistingVaultData = false
+    private(set) var isMasterKeyMissingRecoveryAvailable = false
 
     @ObservationIgnored private let fileManager: FileManager
     @ObservationIgnored private let userScopeIdentifier: String?
@@ -399,11 +529,17 @@ final class EvidenceVaultStore {
     @ObservationIgnored private let pinThrottleAccount: String
     @ObservationIgnored private let sharedPasscodeAccount: String
     @ObservationIgnored private let sharedPasscodeThrottleAccount: String
+    @ObservationIgnored private let pinBiometryDomainAccount: String
+    @ObservationIgnored private let sharedPasscodeBiometryDomainAccount: String
     @ObservationIgnored private let biometricsAvailableProvider: @Sendable () -> Bool
-    @ObservationIgnored private let biometricEvaluator: @Sendable (String) async -> BiometricUnlockResult
+    @ObservationIgnored private let biometricEvaluationHandler: @Sendable (String) async -> BiometricEvaluationOutcome
+    @ObservationIgnored private let biometryDomainStateProvider: @Sendable () -> Data?
     @ObservationIgnored private let nowProvider: @Sendable () -> Date
     @ObservationIgnored private let uptimeProvider: @Sendable () -> TimeInterval
+    @ObservationIgnored private let bootSessionUUIDProvider: @Sendable () -> String?
+    @ObservationIgnored private var trustedServerClockAnchor: (serverDate: Date, uptime: TimeInterval, bootSessionUUID: String?)?
     @ObservationIgnored private var cachedMasterKey: SymmetricKey?
+    @ObservationIgnored private var inFlightMasterKeyLoad: SharedMasterKeyLoad?
     @ObservationIgnored private let thumbnailCache: NSCache<NSString, CachedThumbnailBox> = {
         let cache = NSCache<NSString, CachedThumbnailBox>()
         cache.countLimit = 160
@@ -416,6 +552,7 @@ final class EvidenceVaultStore {
     @ObservationIgnored private var isMutatingManifest = false
     @ObservationIgnored private var manifestMutationWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var unlockEpoch = 0
+    @ObservationIgnored private var verifiedMissingMasterKeyRecoveryEpoch: Int?
     @ObservationIgnored private var inFlightThumbnailTasks: [NSString: SharedImageLoad] = [:]
     @ObservationIgnored private var inFlightBlurredTasks: [NSString: SharedImageLoad] = [:]
     @ObservationIgnored private var cachedKeysByItemID: [UUID: Set<NSString>] = [:]
@@ -441,18 +578,50 @@ final class EvidenceVaultStore {
         rootURL: URL? = nil,
         keychain: any VaultKeychainBacking = SystemVaultKeychainBacking(),
         biometricsAvailable: (@Sendable () -> Bool)? = nil,
-        biometricEvaluator: @escaping @Sendable (String) async -> BiometricUnlockResult = EvidenceVaultStore.evaluateBiometricPolicy,
+        biometricEvaluator: (@Sendable (String) async -> BiometricUnlockResult)? = nil,
+        biometricOutcomeEvaluator: (@Sendable (String) async -> BiometricEvaluationOutcome)? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         uptimeProvider: @escaping @Sendable () -> TimeInterval = EvidenceVaultStore.defaultMonotonicUptime,
-        deferInitialProbe: Bool = false
+        bootSessionUUIDProvider: @escaping @Sendable () -> String? = EvidenceVaultStore.defaultBootSessionUUID,
+        deferInitialProbe: Bool = false,
+        biometryDomainStateProvider: (@Sendable () -> Data?)? = nil
     ) {
         self.fileManager = fileManager
         self.keychain = keychain
         self.usesCustomBiometricsProvider = biometricsAvailable != nil
-        self.biometricsAvailableProvider = biometricsAvailable ?? EvidenceVaultStore.defaultCanUseBiometrics
-        self.biometricEvaluator = biometricEvaluator
+        let resolvedBiometricsAvailable = biometricsAvailable ?? EvidenceVaultStore.defaultCanUseBiometrics
+        self.biometricsAvailableProvider = resolvedBiometricsAvailable
+        let resolvedDomainProvider: @Sendable () -> Data?
+        if let biometryDomainStateProvider {
+            resolvedDomainProvider = biometryDomainStateProvider
+        } else if biometricsAvailable == nil {
+            resolvedDomainProvider = EvidenceVaultStore.currentBiometryDomainState
+        } else {
+            resolvedDomainProvider = {
+                resolvedBiometricsAvailable() ? EvidenceVaultStore.fallbackMockBiometryDomainState : nil
+            }
+        }
+        self.biometryDomainStateProvider = resolvedDomainProvider
+        if let biometricOutcomeEvaluator {
+            self.biometricEvaluationHandler = biometricOutcomeEvaluator
+        } else if let biometricEvaluator {
+            self.biometricEvaluationHandler = { reason in
+                let result = await biometricEvaluator(reason)
+                let state = result == .unlocked ? resolvedDomainProvider() : nil
+                return BiometricEvaluationOutcome(result: result, domainState: state)
+            }
+        } else if biometryDomainStateProvider != nil || biometricsAvailable != nil {
+            self.biometricEvaluationHandler = { reason in
+                let outcome = await EvidenceVaultStore.evaluateBiometricPolicyWithDomainState(reason: reason)
+                let state = outcome.result == .unlocked ? resolvedDomainProvider() : nil
+                return BiometricEvaluationOutcome(result: outcome.result, domainState: state)
+            }
+        } else {
+            self.biometricEvaluationHandler = EvidenceVaultStore.evaluateBiometricPolicyWithDomainState
+        }
         self.nowProvider = nowProvider
         self.uptimeProvider = uptimeProvider
+        self.bootSessionUUIDProvider = bootSessionUUIDProvider
 
         let cleanScope = Self.sanitizedScope(userScope)
         self.userScopeIdentifier = cleanScope
@@ -462,12 +631,16 @@ final class EvidenceVaultStore {
             self.pinThrottleAccount = "\(Self.pinThrottleAccountPrefix).\(cleanScope)"
             self.sharedPasscodeAccount = "\(Self.sharedPasscodeAccountPrefix).\(cleanScope)"
             self.sharedPasscodeThrottleAccount = "\(Self.sharedPasscodeThrottleAccountPrefix).\(cleanScope)"
+            self.pinBiometryDomainAccount = "\(Self.pinBiometryDomainAccountPrefix).\(cleanScope)"
+            self.sharedPasscodeBiometryDomainAccount = "\(Self.sharedPasscodeBiometryDomainAccountPrefix).\(cleanScope)"
         } else {
             self.masterKeyAccount = Self.masterKeyAccountPrefix
             self.pinAccount = Self.pinAccountPrefix
             self.pinThrottleAccount = Self.pinThrottleAccountPrefix
             self.sharedPasscodeAccount = Self.sharedPasscodeAccountPrefix
             self.sharedPasscodeThrottleAccount = Self.sharedPasscodeThrottleAccountPrefix
+            self.pinBiometryDomainAccount = Self.pinBiometryDomainAccountPrefix
+            self.sharedPasscodeBiometryDomainAccount = Self.sharedPasscodeBiometryDomainAccountPrefix
         }
 
         if let rootURL {
@@ -482,9 +655,22 @@ final class EvidenceVaultStore {
                 self.rootURL = baseDir
             }
         }
+        var initialProbeHitInteractionNotAllowed = false
         if !deferInitialProbe {
-            self.hasPIN = (try? loadPINRecord(account: self.pinAccount)) != nil
-            self.hasSharedPasscode = (try? loadPINRecord(account: self.sharedPasscodeAccount)) != nil
+            do {
+                self.hasPIN = try loadPINRecord(account: self.pinAccount) != nil
+            } catch VaultError.keychainFailure(let status) where status == errSecInteractionNotAllowed {
+                initialProbeHitInteractionNotAllowed = true
+            } catch {
+                self.hasPIN = false
+            }
+            do {
+                self.hasSharedPasscode = try loadPINRecord(account: self.sharedPasscodeAccount) != nil
+            } catch VaultError.keychainFailure(let status) where status == errSecInteractionNotAllowed {
+                initialProbeHitInteractionNotAllowed = true
+            } catch {
+                self.hasSharedPasscode = false
+            }
             self.hasExistingVaultData = Self.hasExistingProtectedVaultData(at: self.rootURL, using: fileManager)
         }
         self.thumbnailCacheDelegate.onEvict = { [weak self] itemID, keyString in
@@ -503,7 +689,7 @@ final class EvidenceVaultStore {
             }
         }
         if !deferInitialProbe {
-            self.hasCompletedInitialProbe = true
+            self.hasCompletedInitialProbe = !initialProbeHitInteractionNotAllowed
             refreshBiometryState()
         }
     }
@@ -660,10 +846,29 @@ final class EvidenceVaultStore {
 
         let task = Task<Void, Never> { [weak self] in
             let probed = await Task.detached(priority: .userInitiated) {
-                let pinPresent = (try? targetKeychain.loadItem(service: Self.keychainService, account: targetPinAccount))
-                    .flatMap { try? SharedJSONCodec.persistence.decode(StoredPINRecord.self, from: $0) } != nil
-                let sharedPresent = (try? targetKeychain.loadItem(service: Self.keychainService, account: targetSharedAccount))
-                    .flatMap { try? SharedJSONCodec.persistence.decode(StoredPINRecord.self, from: $0) } != nil
+                var interactionNotAllowed = false
+                var pinPresent = false
+                do {
+                    if let rawPIN = try targetKeychain.loadItem(service: Self.keychainService, account: targetPinAccount),
+                       (try? SharedJSONCodec.persistence.decode(StoredPINRecord.self, from: rawPIN)) != nil {
+                        pinPresent = true
+                    }
+                } catch VaultError.keychainFailure(let status) where status == errSecInteractionNotAllowed {
+                    interactionNotAllowed = true
+                } catch {
+                }
+
+                var sharedPresent = false
+                do {
+                    if let rawShared = try targetKeychain.loadItem(service: Self.keychainService, account: targetSharedAccount),
+                       (try? SharedJSONCodec.persistence.decode(StoredPINRecord.self, from: rawShared)) != nil {
+                        sharedPresent = true
+                    }
+                } catch VaultError.keychainFailure(let status) where status == errSecInteractionNotAllowed {
+                    interactionNotAllowed = true
+                } catch {
+                }
+
                 let vaultDataPresent = Self.hasExistingProtectedVaultData(at: targetRootURL)
                 let canUseBio: Bool
                 let bioType: LABiometryType
@@ -675,7 +880,7 @@ final class EvidenceVaultStore {
                     canUseBio = Self.canEvaluateBiometrics(in: context)
                     bioType = context.biometryType
                 }
-                return (pinPresent, sharedPresent, vaultDataPresent, canUseBio, bioType)
+                return (pinPresent, sharedPresent, interactionNotAllowed, vaultDataPresent, canUseBio, bioType)
             }.value
 
             guard let self else { return }
@@ -684,10 +889,12 @@ final class EvidenceVaultStore {
                 if self.sharedPasscodeEpoch == sharedEpochAtStart {
                     self.hasSharedPasscode = self.hasSharedPasscode || probed.1
                 }
-                self.hasExistingVaultData = self.hasExistingVaultData || probed.2
-                self.cachedSystemCanUseBiometrics = probed.3
-                self.cachedBiometryType = probed.4
-                self.hasCompletedInitialProbe = true
+                self.hasExistingVaultData = self.hasExistingVaultData || probed.3
+                self.cachedSystemCanUseBiometrics = probed.4
+                self.cachedBiometryType = probed.5
+                if !probed.2 {
+                    self.hasCompletedInitialProbe = true
+                }
             }
             self.initialHydrationTask = nil
         }
@@ -810,9 +1017,13 @@ final class EvidenceVaultStore {
 
     func lock() {
         unlockEpoch &+= 1
+        verifiedMissingMasterKeyRecoveryEpoch = nil
+        isMasterKeyMissingRecoveryAvailable = false
         isUnlocked = false
         replaceItems([])
         cachedMasterKey = nil
+        inFlightMasterKeyLoad?.task.cancel()
+        inFlightMasterKeyLoad = nil
         pendingPINRemovalTokenID = nil
         for shared in inFlightThumbnailTasks.values {
             shared.task.cancel()
@@ -826,11 +1037,53 @@ final class EvidenceVaultStore {
         Task.detached(priority: .utility) {
             Self.sharedCIContext.clearCaches()
         }
-        cleanupTemporaryArtifacts(olderThan: 0)
+        cleanupTemporaryFiles(
+            olderThan: 0,
+            includeMediaTemps: true,
+            includeActive: false,
+            includeActiveVideoPlayback: true
+        )
     }
 
     func purgeAllTemporaryArtifacts() {
-        cleanupTemporaryFiles(olderThan: 0, includeMediaTemps: true)
+        cleanupTemporaryFiles(
+            olderThan: 0,
+            includeMediaTemps: true,
+            includeActive: true,
+            includeActiveVideoPlayback: true
+        )
+    }
+
+    nonisolated static func purgeOrphanedTemporaryArtifacts(
+        in directory: URL = FileManager.default.temporaryDirectory
+    ) {
+        performCleanupTemporaryFiles(
+            in: directory,
+            olderThan: 0,
+            includeMediaTemps: true,
+            includeActive: false,
+            includeActiveVideoPlayback: false
+        )
+    }
+
+    @MainActor
+    static func purgeOrphanedTemporaryArtifactsOnLaunchIfNeeded(
+        isProtectedDataAvailable: Bool = UIApplication.shared.isProtectedDataAvailable
+    ) {
+        guard !hasCompletedLaunchTemporarySweep, isProtectedDataAvailable else { return }
+        hasCompletedLaunchTemporarySweep = true
+        let directory = FileManager.default.temporaryDirectory
+        Task.detached(priority: .utility) {
+            Self.purgeOrphanedTemporaryArtifacts(in: directory)
+        }
+    }
+
+    nonisolated static func registerActiveTemporaryArtifact(_ url: URL) {
+        ActiveTemporaryArtifactRegistry.shared.register(url)
+    }
+
+    nonisolated static func unregisterActiveTemporaryArtifact(_ url: URL) {
+        ActiveTemporaryArtifactRegistry.shared.unregister(url)
     }
 
     func waitForPendingCleanup() async {
@@ -850,45 +1103,156 @@ final class EvidenceVaultStore {
         lockoutRemainingSeconds(account: sharedPasscodeThrottleAccount)
     }
 
+    func reconcileTrustedServerDate(_ serverDate: Date) {
+        let rawUptime = uptimeProvider()
+        let safeUptime = rawUptime.isFinite ? max(0, rawUptime) : 0
+        let currentBootUUID = bootSessionUUIDProvider()
+        if let existing = trustedServerClockAnchor,
+           existing.serverDate > serverDate,
+           existing.bootSessionUUID == currentBootUUID,
+           safeUptime >= existing.uptime {
+            return
+        }
+        trustedServerClockAnchor = (serverDate: serverDate, uptime: safeUptime, bootSessionUUID: currentBootUUID)
+        expireTrustedLockoutIfNeeded(account: pinThrottleAccount, trustedNow: serverDate)
+        expireTrustedLockoutIfNeeded(account: sharedPasscodeThrottleAccount, trustedNow: serverDate)
+    }
+
+    private func currentTrustedServerDate(uptime: TimeInterval, bootSessionUUID: String?) -> Date? {
+        guard let anchor = trustedServerClockAnchor else { return nil }
+        if let anchorBoot = anchor.bootSessionUUID,
+           let currentBoot = bootSessionUUID,
+           !anchorBoot.isEmpty,
+           !currentBoot.isEmpty {
+            guard anchorBoot == currentBoot, uptime >= anchor.uptime else {
+                return nil
+            }
+            return anchor.serverDate.addingTimeInterval(max(0, uptime - anchor.uptime))
+        }
+        guard uptime >= anchor.uptime else { return nil }
+        return anchor.serverDate.addingTimeInterval(max(0, uptime - anchor.uptime))
+    }
+
+    private func expireTrustedLockoutIfNeeded(account: String, trustedNow: Date) {
+        guard let throttle = try? loadPINThrottleRecord(account: account),
+              throttle.lockedUntil != nil || throttle.lockedUntilUptime != nil || throttle.trustedLockedUntil != nil,
+              let trustedLockedUntil = throttle.trustedLockedUntil,
+              trustedNow >= trustedLockedUntil else {
+            return
+        }
+        clearExpiredLockout(account: account, preservingFailedAttempts: throttle.failedAttempts)
+    }
+
     private func lockoutRemainingSeconds(account: String) -> Int {
         guard let throttle = try? loadPINThrottleRecord(account: account),
-              throttle.lockedUntil != nil || throttle.lockedUntilUptime != nil else {
+              throttle.lockedUntil != nil || throttle.lockedUntilUptime != nil || throttle.trustedLockedUntil != nil else {
             return 0
         }
         let now = nowProvider()
-        let uptime = uptimeProvider()
+        let rawUptime = uptimeProvider()
+        let uptime = rawUptime.isFinite ? max(0, rawUptime) : 0
+        let currentBootUUID = bootSessionUUIDProvider()
         let maxDuration = min(
             Self.lockoutDuration(forFailures: throttle.failedAttempts) ?? Self.maxLockoutDuration,
             Self.maxLockoutDuration
         )
 
+        if let trustedNow = currentTrustedServerDate(uptime: uptime, bootSessionUUID: currentBootUUID),
+           let trustedLockedUntil = throttle.trustedLockedUntil,
+           trustedNow >= trustedLockedUntil {
+            clearExpiredLockout(account: account, preservingFailedAttempts: throttle.failedAttempts)
+            return 0
+        }
+
         let remaining: TimeInterval
+        var updatedCheckpoint: StoredPINThrottleRecord?
+
         if let lockedUntilUptime = throttle.lockedUntilUptime {
-            let recordedUptime = throttle.recordedUptime ?? max(0, lockedUntilUptime - maxDuration)
-            if uptime >= recordedUptime {
-                remaining = min(max(0, lockedUntilUptime - uptime), maxDuration)
-            } else if let lockedUntil = throttle.lockedUntil {
-                remaining = min(max(0, lockedUntil.timeIntervalSince(now)), maxDuration)
+            let priorAccumulated = min(maxDuration, max(0, throttle.accumulatedElapsedSeconds ?? 0))
+            let recordedUptime = max(0, throttle.recordedUptime ?? max(0, lockedUntilUptime - maxDuration))
+            let didReboot: Bool
+            if let storedBootUUID = throttle.bootSessionUUID,
+               let currentBootUUID,
+               !storedBootUUID.isEmpty,
+               !currentBootUUID.isEmpty {
+                didReboot = (storedBootUUID != currentBootUUID) || (uptime < recordedUptime)
             } else {
-                remaining = 0
+                didReboot = uptime < recordedUptime
+            }
+
+            let totalElapsed: TimeInterval
+            if didReboot {
+                totalElapsed = min(maxDuration, priorAccumulated + uptime)
+            } else {
+                let delta = max(0, uptime - recordedUptime)
+                totalElapsed = min(maxDuration, priorAccumulated + delta)
+            }
+            remaining = min(max(0, maxDuration - totalElapsed), maxDuration)
+
+            if remaining > 0 && (didReboot || totalElapsed - priorAccumulated >= 1) {
+                updatedCheckpoint = StoredPINThrottleRecord(
+                    failedAttempts: throttle.failedAttempts,
+                    lockedUntil: throttle.lockedUntil,
+                    recordedUptime: uptime,
+                    lockedUntilUptime: uptime + remaining,
+                    bootDate: nil,
+                    bootSessionUUID: currentBootUUID ?? throttle.bootSessionUUID,
+                    accumulatedElapsedSeconds: totalElapsed,
+                    trustedLockedUntil: throttle.trustedLockedUntil
+                )
             }
         } else if let lockedUntil = throttle.lockedUntil {
-            remaining = min(max(0, lockedUntil.timeIntervalSince(now)), maxDuration)
+            let wallDelta = lockedUntil.timeIntervalSince(now)
+            remaining = wallDelta.isFinite ? min(max(0, wallDelta), maxDuration) : maxDuration
         } else {
             remaining = 0
         }
-        return remaining > 0 ? Int(ceil(remaining)) : 0
+
+        if remaining > 0 {
+            if let updatedCheckpoint,
+               let encoded = try? VaultFormattingAndCodec.shared.encodeISO(updatedCheckpoint) {
+                try? keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
+            }
+            return Int(ceil(remaining))
+        }
+        clearExpiredLockout(account: account, preservingFailedAttempts: throttle.failedAttempts)
+        return 0
+    }
+
+    private func clearExpiredLockout(account: String, preservingFailedAttempts failedAttempts: Int) {
+        let clearedRecord = StoredPINThrottleRecord(
+            failedAttempts: failedAttempts,
+            lockedUntil: nil,
+            recordedUptime: nil,
+            lockedUntilUptime: nil,
+            bootDate: nil,
+            bootSessionUUID: nil,
+            accumulatedElapsedSeconds: nil,
+            trustedLockedUntil: nil
+        )
+        if let encoded = try? VaultFormattingAndCodec.shared.encodeISO(clearedRecord) {
+            try? keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
+        }
     }
 
     func authenticateBiometrics(
         reason: String = "Xác thực để xem thông tin riêng tư trên thiết bị."
     ) async -> BiometricUnlockResult {
-        let outcome = await biometricEvaluator(reason)
-        if case .unlocked = outcome {
-            resetPINThrottle(account: pinThrottleAccount)
+        let evaluation = await biometricEvaluationHandler(reason)
+        switch evaluation.result {
+        case .unlocked:
+            guard verifyBiometryDomainState(
+                forAccount: sharedPasscodeBiometryDomainAccount,
+                evaluatedState: evaluation.domainState,
+                requiresExistingEnrollment: hasSharedPasscode
+            ) else {
+                return .failed("Sinh trắc học trên thiết bị đã thay đổi. Vui lòng nhập mã khóa để xác nhận lại.")
+            }
             resetPINThrottle(account: sharedPasscodeThrottleAccount)
+            return .unlocked
+        case .cancelled, .unavailable, .failed:
+            return evaluation.result
         }
-        return outcome
     }
 
     private func sessionPasscodeMAC(for cleanPasscode: String) -> Data {
@@ -905,6 +1269,7 @@ final class EvidenceVaultStore {
             account: sharedPasscodeAccount,
             throttleAccount: sharedPasscodeThrottleAccount
         )
+        recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
         syncedSharedPasscodeSessionMAC = sessionPasscodeMAC(for: clean)
         sharedPasscodeEpoch &+= 1
         hasSharedPasscode = true
@@ -919,32 +1284,22 @@ final class EvidenceVaultStore {
         if hasSharedPasscode,
            let syncedMAC = syncedSharedPasscodeSessionMAC,
            Self.constantTimeEqual(syncedMAC, candidateMAC) {
+            recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
             return
         }
         if let existingRecord = try? loadPINRecord(account: sharedPasscodeAccount) {
-            let matchesExisting = await Self.runDetachedCancellable(priority: .userInitiated) { () -> Bool in
-                switch existingRecord.algorithm {
-                case .pbkdf2SHA256:
-                    guard let candidate = try? Self.derivePBKDF2SHA256(
-                        pin: clean,
-                        salt: existingRecord.salt,
-                        iterations: existingRecord.iterations
-                    ) else {
-                        return false
-                    }
-                    return Self.constantTimeEqual(candidate, existingRecord.digest)
-                case .legacySHA256Loop, nil:
-                    let candidate = Self.deriveLegacySHA256Loop(
-                        pin: clean,
-                        salt: existingRecord.salt,
-                        iterations: existingRecord.iterations
-                    )
-                    return Self.constantTimeEqual(candidate, existingRecord.digest)
-                }
+            let epochAtStart = sharedPasscodeEpoch
+            let verification = await Self.runDetachedCancellable(priority: .userInitiated) { () -> (matched: Bool, needsUpgrade: Bool) in
+                (try? Self.verifyPINRecord(existingRecord, against: clean)) ?? (false, false)
             }
-            guard !Task.isCancelled else { return }
-            if matchesExisting {
+            guard !Task.isCancelled, sharedPasscodeEpoch == epochAtStart else { return }
+            if verification.matched {
+                if verification.needsUpgrade {
+                    try await syncSharedPasscodeAsync(clean)
+                    return
+                }
                 resetPINThrottle(account: sharedPasscodeThrottleAccount)
+                recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
                 syncedSharedPasscodeSessionMAC = candidateMAC
                 sharedPasscodeEpoch &+= 1
                 hasSharedPasscode = true
@@ -956,6 +1311,7 @@ final class EvidenceVaultStore {
 
     func clearSharedPasscode() {
         try? keychain.deleteItem(service: Self.keychainService, account: sharedPasscodeAccount)
+        try? keychain.deleteItem(service: Self.keychainService, account: sharedPasscodeBiometryDomainAccount)
         resetPINThrottle(account: sharedPasscodeThrottleAccount)
         syncedSharedPasscodeSessionMAC = nil
         sharedPasscodeEpoch &+= 1
@@ -972,35 +1328,33 @@ final class EvidenceVaultStore {
         guard clean.count == 4, let record = try? loadPINRecord(account: sharedPasscodeAccount) else {
             return false
         }
-        let matched = await Self.runDetachedCancellable(priority: .userInitiated) { () -> Bool in
-            switch record.algorithm {
-            case .pbkdf2SHA256:
-                guard let candidate = try? Self.derivePBKDF2SHA256(
-                    pin: clean,
-                    salt: record.salt,
-                    iterations: record.iterations
-                ) else {
-                    return false
-                }
-                return Self.constantTimeEqual(candidate, record.digest)
-            case .legacySHA256Loop, nil:
-                let candidate = Self.deriveLegacySHA256Loop(
-                    pin: clean,
-                    salt: record.salt,
-                    iterations: record.iterations
-                )
-                return Self.constantTimeEqual(candidate, record.digest)
-            }
+        let epochAtStart = sharedPasscodeEpoch
+        let verification = await Self.runDetachedCancellable(priority: .userInitiated) { () -> (matched: Bool, needsUpgrade: Bool) in
+            (try? Self.verifyPINRecord(record, against: clean)) ?? (false, false)
         }
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, sharedPasscodeEpoch == epochAtStart else {
             return false
         }
-        guard matched else {
+        guard verification.matched else {
             recordFailedPINAttempt(account: sharedPasscodeThrottleAccount)
             return false
         }
         resetPINThrottle(account: sharedPasscodeThrottleAccount)
+        if verification.needsUpgrade {
+            try? await persistRecordAsync(
+                pin: clean,
+                account: sharedPasscodeAccount,
+                throttleAccount: sharedPasscodeThrottleAccount
+            )
+            if sharedPasscodeEpoch != epochAtStart {
+                if !hasSharedPasscode {
+                    try? keychain.deleteItem(service: Self.keychainService, account: sharedPasscodeAccount)
+                }
+                return false
+            }
+        }
         syncedSharedPasscodeSessionMAC = sessionPasscodeMAC(for: clean)
+        recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
         return true
     }
 
@@ -1061,14 +1415,49 @@ final class EvidenceVaultStore {
         }
     }
 
+    private func recordCurrentBiometryDomainState(forAccount account: String) {
+        guard let state = biometryDomainStateProvider(), !state.isEmpty else { return }
+        try? keychain.saveItem(data: state, service: Self.keychainService, account: account)
+    }
+
+    private func verifyBiometryDomainState(
+        forAccount account: String,
+        evaluatedState: Data?,
+        requiresExistingEnrollment: Bool
+    ) -> Bool {
+        guard let currentState = evaluatedState, !currentState.isEmpty else {
+            return false
+        }
+        do {
+            if let storedState = try keychain.loadItem(service: Self.keychainService, account: account) {
+                return Self.constantTimeEqual(storedState, currentState)
+            }
+            guard !requiresExistingEnrollment else {
+                return false
+            }
+            try keychain.saveItem(data: currentState, service: Self.keychainService, account: account)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func unlockWithBiometrics(reason: String = "Mở khóa Két bằng chứng riêng tư trên thiết bị.") async -> BiometricUnlockResult {
         let epochAtStart = unlockEpoch
-        let outcome = await biometricEvaluator(reason)
+        let evaluation = await biometricEvaluationHandler(reason)
         guard unlockEpoch == epochAtStart else {
             return .cancelled
         }
-        switch outcome {
+        switch evaluation.result {
         case .unlocked:
+            let requiresEnrollment = hasPIN || hasExistingProtectedVaultData()
+            guard verifyBiometryDomainState(
+                forAccount: pinBiometryDomainAccount,
+                evaluatedState: evaluation.domainState,
+                requiresExistingEnrollment: requiresEnrollment
+            ) else {
+                return .failed("Sinh trắc học trên thiết bị đã thay đổi. Vui lòng mở khóa bằng mã PIN để xác nhận lại.")
+            }
             do {
                 try await completeUnlockAsync(expectedEpoch: epochAtStart)
                 resetPINThrottle()
@@ -1079,7 +1468,7 @@ final class EvidenceVaultStore {
                 return .failed(error.localizedDescription)
             }
         case .cancelled, .unavailable, .failed:
-            return outcome
+            return evaluation.result
         }
     }
 
@@ -1088,6 +1477,7 @@ final class EvidenceVaultStore {
         guard verifyPIN(pin) else { return false }
         do {
             try completeUnlock()
+            recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
             return true
         } catch {
             return false
@@ -1104,6 +1494,7 @@ final class EvidenceVaultStore {
         case .matched:
             do {
                 try await completeUnlockAsync(expectedEpoch: epochAtStart)
+                recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
                 return .unlocked
             } catch VaultError.locked {
                 return .cancelled
@@ -1227,12 +1618,14 @@ final class EvidenceVaultStore {
         let encoded = try SharedJSONCodec.encodeOnMainActor(record)
         try keychain.saveItem(data: encoded, service: Self.keychainService, account: pinAccount)
         resetPINThrottle(account: pinThrottleAccount)
+        recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
         pendingPINRemovalTokenID = nil
         hasPIN = true
     }
 
     private func persistPINAsync(_ pin: String) async throws {
         try await persistRecordAsync(pin: pin, account: pinAccount, throttleAccount: pinThrottleAccount)
+        recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
         pendingPINRemovalTokenID = nil
         hasPIN = true
     }
@@ -1270,33 +1663,15 @@ final class EvidenceVaultStore {
         guard !clean.isEmpty, let record = try? loadPINRecord() else {
             return false
         }
-        let matched: Bool
-        var needsUpgrade = false
-        switch record.algorithm {
-        case .pbkdf2SHA256:
-            guard let candidate = try? Self.derivePBKDF2SHA256(
-                pin: clean,
-                salt: record.salt,
-                iterations: record.iterations
-            ) else {
-                return false
-            }
-            matched = Self.constantTimeEqual(candidate, record.digest)
-        case .legacySHA256Loop, nil:
-            let candidate = Self.deriveLegacySHA256Loop(
-                pin: clean,
-                salt: record.salt,
-                iterations: record.iterations
-            )
-            matched = Self.constantTimeEqual(candidate, record.digest)
-            needsUpgrade = matched
+        guard let verification = try? Self.verifyPINRecord(record, against: clean) else {
+            return false
         }
-        guard matched else {
+        guard verification.matched else {
             recordFailedPINAttempt()
             return false
         }
         resetPINThrottle()
-        if needsUpgrade {
+        if verification.needsUpgrade {
             try? persistPIN(clean)
         }
         return true
@@ -1336,25 +1711,10 @@ final class EvidenceVaultStore {
             return .failure(VaultError.corruptedData)
         }
         let derivationResult = await Self.runDetachedCancellable(priority: .userInitiated) { () -> Result<(matched: Bool, needsUpgrade: Bool), Error> in
-            switch record.algorithm {
-            case .pbkdf2SHA256:
-                do {
-                    let candidate = try Self.derivePBKDF2SHA256(
-                        pin: clean,
-                        salt: record.salt,
-                        iterations: record.iterations
-                    )
-                    return .success((Self.constantTimeEqual(candidate, record.digest), false))
-                } catch {
-                    return .failure(error)
-                }
-            case .legacySHA256Loop, nil:
-                let candidate = Self.deriveLegacySHA256Loop(
-                    pin: clean,
-                    salt: record.salt,
-                    iterations: record.iterations
-                )
-                return .success((Self.constantTimeEqual(candidate, record.digest), true))
+            do {
+                return .success(try Self.verifyPINRecord(record, against: clean))
+            } catch {
+                return .failure(error)
             }
         }
         guard !Task.isCancelled else {
@@ -1456,6 +1816,7 @@ final class EvidenceVaultStore {
         pendingPINRemovalTokenID = nil
         try keychain.deleteItem(service: Self.keychainService, account: pinAccount)
         resetPINThrottle(account: pinThrottleAccount)
+        recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
         hasPIN = false
     }
 
@@ -1486,18 +1847,28 @@ final class EvidenceVaultStore {
         let current = (try? loadPINThrottleRecord(account: targetAccount))?.failedAttempts ?? 0
         let nextAttempts = current + 1
         let now = nowProvider()
-        let uptime = uptimeProvider()
+        let rawUptime = uptimeProvider()
+        let uptime = rawUptime.isFinite ? max(0, rawUptime) : 0
+        let currentBootUUID = bootSessionUUIDProvider()
         let duration = Self.lockoutDuration(forFailures: nextAttempts)
         let lockedUntil = duration.map { now.addingTimeInterval($0) }
         let recordedUptime = duration != nil ? uptime : nil
         let lockedUntilUptime = duration.map { uptime + $0 }
-        let bootDate = duration != nil ? now.addingTimeInterval(-uptime) : nil
+        let bootSessionUUID = duration != nil ? currentBootUUID : nil
+        let accumulatedElapsedSeconds: TimeInterval? = duration != nil ? 0 : nil
+        let trustedLockedUntil = duration.flatMap { lockoutSeconds in
+            currentTrustedServerDate(uptime: uptime, bootSessionUUID: currentBootUUID)?
+                .addingTimeInterval(lockoutSeconds)
+        }
         let record = StoredPINThrottleRecord(
             failedAttempts: nextAttempts,
             lockedUntil: lockedUntil,
             recordedUptime: recordedUptime,
             lockedUntilUptime: lockedUntilUptime,
-            bootDate: bootDate
+            bootDate: nil,
+            bootSessionUUID: bootSessionUUID,
+            accumulatedElapsedSeconds: accumulatedElapsedSeconds,
+            trustedLockedUntil: trustedLockedUntil
         )
         if let encoded = try? VaultFormattingAndCodec.shared.encodeISO(record) {
             try? keychain.saveItem(data: encoded, service: Self.keychainService, account: targetAccount)
@@ -1591,29 +1962,36 @@ final class EvidenceVaultStore {
         let cleanFilename = Self.sanitizedFilename(filename, fallbackID: itemID, mimeType: cleanMime)
         let isVideo = effectiveMime.lowercased().hasPrefix("video/")
 
-        if isVideo || imageData.count > Self.defaultChunkedBlobSize {
-            try Self.encryptDataChunked(
-                imageData,
-                to: destinationURL,
-                using: key,
-                itemID: itemID
-            )
-        } else {
-            let encryptedBlob = try Self.encrypt(data: imageData, using: key)
-            try encryptedBlob.write(to: destinationURL, options: [.atomic, .completeFileProtection])
-        }
+        do {
+            if isVideo || imageData.count > Self.defaultChunkedBlobSize {
+                try Self.encryptDataChunked(
+                    imageData,
+                    to: destinationURL,
+                    using: key,
+                    itemID: itemID
+                )
+            } else {
+                let encryptedBlob = try Self.encrypt(data: imageData, using: key, domain: .item(itemID))
+                try encryptedBlob.write(to: destinationURL, options: [.atomic, .completeFileProtection])
+            }
 
-        if !isVideo,
-           let thumbnailImage = Self.downscaledThumbnail(from: imageData, maxDimension: Self.persistedThumbnailDimension) {
-            if let thumbnailJPEG = thumbnailImage.jpegData(compressionQuality: 0.78),
-               let encryptedThumb = try? Self.encrypt(data: thumbnailJPEG, using: key) {
-                try? encryptedThumb.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+            if !isVideo,
+               let thumbnailImage = Self.downscaledThumbnail(from: imageData, maxDimension: Self.persistedThumbnailDimension) {
+                if let thumbnailJPEG = thumbnailImage.jpegData(compressionQuality: 0.78),
+                   let encryptedThumb = try? Self.encrypt(data: thumbnailJPEG, using: key, domain: .thumbnail(itemID)) {
+                    try? encryptedThumb.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+                }
+                if let blurredImage = Self.makeBlurredImage(from: thumbnailImage),
+                   let blurredJPEG = blurredImage.jpegData(compressionQuality: 0.72),
+                   let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key, domain: .blurredThumbnail(itemID)) {
+                    try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
+                }
             }
-            if let blurredImage = Self.makeBlurredImage(from: thumbnailImage),
-               let blurredJPEG = blurredImage.jpegData(compressionQuality: 0.72),
-               let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key) {
-                try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
-            }
+        } catch {
+            try? fileManager.removeItem(at: destinationURL)
+            try? fileManager.removeItem(at: thumbURL)
+            try? fileManager.removeItem(at: blurURL)
+            throw error
         }
 
         let item = VaultItem(
@@ -1710,60 +2088,75 @@ final class EvidenceVaultStore {
 
         let epochAtStart = unlockEpoch
         let vaultRoot = rootURL
-        let existingKey = cachedMasterKey
-        let keychainBacking = keychain
-        let keyAccount = masterKeyAccount
+        let key = try await loadOrCreateMasterKeyAsync()
+        try Task.checkCancellation()
+        guard isUnlocked, unlockEpoch == epochAtStart else { throw VaultError.locked }
 
-        let writeOutcome: (key: SymmetricKey, blurred: UIImage?) = try await Self.runDetachedCancellable(priority: .userInitiated) {
-            try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
-            let key = try Self.loadOrCreateMasterKeyOffMain(
-                cached: existingKey,
-                keychain: keychainBacking,
-                service: Self.keychainService,
-                account: keyAccount
-            )
-            if isVideo || imageData.count > Self.defaultChunkedBlobSize {
-                try Self.encryptDataChunked(
-                    imageData,
-                    to: destinationURL,
-                    using: key,
-                    itemID: itemID
-                )
-            } else {
-                let encryptedBlob = try Self.encrypt(data: imageData, using: key)
-                try encryptedBlob.write(to: destinationURL, options: [.atomic, .completeFileProtection])
-            }
+        let blurredImage: UIImage?
+        do {
+            blurredImage = try await Self.runDetachedCancellable(priority: .userInitiated) {
+                do {
+                    try Task.checkCancellation()
+                    try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
+                    if isVideo || imageData.count > Self.defaultChunkedBlobSize {
+                        try Self.encryptDataChunked(
+                            imageData,
+                            to: destinationURL,
+                            using: key,
+                            itemID: itemID
+                        )
+                    } else {
+                        let encryptedBlob = try Self.encrypt(data: imageData, using: key, domain: .item(itemID))
+                        try encryptedBlob.write(to: destinationURL, options: [.atomic, .completeFileProtection])
+                    }
+                    try Task.checkCancellation()
 
-            let thumbnailImage: UIImage?
-            if isVideo {
-                if let precomputedThumbnail {
-                    thumbnailImage = precomputedThumbnail
-                } else {
-                    thumbnailImage = await Self.videoThumbnail(
-                        fromData: imageData,
-                        fileExtension: fileExtension,
-                        maxDimension: Self.persistedVideoPosterDimension
-                    )
+                    let thumbnailImage: UIImage?
+                    if isVideo {
+                        if let precomputedThumbnail {
+                            thumbnailImage = precomputedThumbnail
+                        } else {
+                            thumbnailImage = await Self.videoThumbnail(
+                                fromData: imageData,
+                                fileExtension: fileExtension,
+                                maxDimension: Self.persistedVideoPosterDimension
+                            )
+                        }
+                    } else {
+                        thumbnailImage = Self.downscaledThumbnail(
+                            from: imageData,
+                            maxDimension: Self.persistedThumbnailDimension
+                        )
+                    }
+                    try Task.checkCancellation()
+
+                    if let thumbnailImage,
+                       let thumbnailJPEG = thumbnailImage.jpegData(compressionQuality: 0.78),
+                       let encryptedThumb = try? Self.encrypt(data: thumbnailJPEG, using: key, domain: .thumbnail(itemID)) {
+                        try? encryptedThumb.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+                    }
+                    let blurred = thumbnailImage.flatMap { Self.makeBlurredImage(from: $0) }
+                    if let blurred,
+                       let blurredJPEG = blurred.jpegData(compressionQuality: 0.72),
+                       let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key, domain: .blurredThumbnail(itemID)) {
+                        try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
+                    }
+                    try Task.checkCancellation()
+                    return blurred
+                } catch {
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    try? FileManager.default.removeItem(at: thumbURL)
+                    try? FileManager.default.removeItem(at: blurURL)
+                    throw error
                 }
-            } else {
-                thumbnailImage = Self.downscaledThumbnail(
-                    from: imageData,
-                    maxDimension: Self.persistedThumbnailDimension
-                )
             }
-
-            if let thumbnailImage,
-               let thumbnailJPEG = thumbnailImage.jpegData(compressionQuality: 0.78),
-               let encryptedThumb = try? Self.encrypt(data: thumbnailJPEG, using: key) {
-                try? encryptedThumb.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+        } catch {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: destinationURL)
+                try? FileManager.default.removeItem(at: thumbURL)
+                try? FileManager.default.removeItem(at: blurURL)
             }
-            let blurredImage = thumbnailImage.flatMap { Self.makeBlurredImage(from: $0) }
-            if let blurredImage,
-               let blurredJPEG = blurredImage.jpegData(compressionQuality: 0.72),
-               let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key) {
-                try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
-            }
-            return (key, blurredImage)
+            throw error
         }
 
         guard isUnlocked, unlockEpoch == epochAtStart else {
@@ -1789,8 +2182,8 @@ final class EvidenceVaultStore {
 
         return try await commitAddedItemAsync(
             item: item,
-            key: writeOutcome.key,
-            blurredImage: writeOutcome.blurred,
+            key: key,
+            blurredImage: blurredImage,
             epochAtStart: epochAtStart,
             vaultRoot: vaultRoot,
             destinationURL: destinationURL,
@@ -1877,52 +2270,67 @@ final class EvidenceVaultStore {
 
         let epochAtStart = unlockEpoch
         let vaultRoot = rootURL
-        let existingKey = cachedMasterKey
-        let keychainBacking = keychain
-        let keyAccount = masterKeyAccount
+        let key = try await loadOrCreateMasterKeyAsync()
+        try Task.checkCancellation()
+        guard isUnlocked, unlockEpoch == epochAtStart else { throw VaultError.locked }
 
-        let writeOutcome: (key: SymmetricKey, blurred: UIImage?) = try await Self.runDetachedCancellable(priority: .userInitiated) {
-            try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
-            let key = try Self.loadOrCreateMasterKeyOffMain(
-                cached: existingKey,
-                keychain: keychainBacking,
-                service: Self.keychainService,
-                account: keyAccount
-            )
-            try Self.encryptFileChunked(
-                from: fileURL,
-                to: destinationURL,
-                using: key,
-                itemID: itemID
-            )
+        let blurredImage: UIImage?
+        do {
+            blurredImage = try await Self.runDetachedCancellable(priority: .userInitiated) {
+                do {
+                    try Task.checkCancellation()
+                    try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
+                    try Self.encryptFileChunked(
+                        from: fileURL,
+                        to: destinationURL,
+                        using: key,
+                        itemID: itemID
+                    )
+                    try Task.checkCancellation()
 
-            let thumbnailImage: UIImage?
-            if let precomputedThumbnail {
-                thumbnailImage = precomputedThumbnail
-            } else if isVideo {
-                thumbnailImage = await Self.videoThumbnail(
-                    fromFileAt: fileURL,
-                    maxDimension: Self.persistedVideoPosterDimension
-                )
-            } else {
-                thumbnailImage = Self.downscaledThumbnail(
-                    fromFileAt: fileURL,
-                    maxDimension: Self.persistedThumbnailDimension
-                )
-            }
+                    let thumbnailImage: UIImage?
+                    if let precomputedThumbnail {
+                        thumbnailImage = precomputedThumbnail
+                    } else if isVideo {
+                        thumbnailImage = await Self.videoThumbnail(
+                            fromFileAt: fileURL,
+                            maxDimension: Self.persistedVideoPosterDimension
+                        )
+                    } else {
+                        thumbnailImage = Self.downscaledThumbnail(
+                            fromFileAt: fileURL,
+                            maxDimension: Self.persistedThumbnailDimension
+                        )
+                    }
+                    try Task.checkCancellation()
 
-            if let thumbnailImage,
-               let thumbnailJPEG = thumbnailImage.jpegData(compressionQuality: 0.78),
-               let encryptedThumb = try? Self.encrypt(data: thumbnailJPEG, using: key) {
-                try? encryptedThumb.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+                    if let thumbnailImage,
+                       let thumbnailJPEG = thumbnailImage.jpegData(compressionQuality: 0.78),
+                       let encryptedThumb = try? Self.encrypt(data: thumbnailJPEG, using: key, domain: .thumbnail(itemID)) {
+                        try? encryptedThumb.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+                    }
+                    let blurred = thumbnailImage.flatMap { Self.makeBlurredImage(from: $0) }
+                    if let blurred,
+                       let blurredJPEG = blurred.jpegData(compressionQuality: 0.72),
+                       let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key, domain: .blurredThumbnail(itemID)) {
+                        try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
+                    }
+                    try Task.checkCancellation()
+                    return blurred
+                } catch {
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    try? FileManager.default.removeItem(at: thumbURL)
+                    try? FileManager.default.removeItem(at: blurURL)
+                    throw error
+                }
             }
-            let blurredImage = thumbnailImage.flatMap { Self.makeBlurredImage(from: $0) }
-            if let blurredImage,
-               let blurredJPEG = blurredImage.jpegData(compressionQuality: 0.72),
-               let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key) {
-                try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
+        } catch {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: destinationURL)
+                try? FileManager.default.removeItem(at: thumbURL)
+                try? FileManager.default.removeItem(at: blurURL)
             }
-            return (key, blurredImage)
+            throw error
         }
 
         guard isUnlocked, unlockEpoch == epochAtStart else {
@@ -1948,8 +2356,8 @@ final class EvidenceVaultStore {
 
         return try await commitAddedItemAsync(
             item: item,
-            key: writeOutcome.key,
-            blurredImage: writeOutcome.blurred,
+            key: key,
+            blurredImage: blurredImage,
             epochAtStart: epochAtStart,
             vaultRoot: vaultRoot,
             destinationURL: destinationURL,
@@ -2029,6 +2437,8 @@ final class EvidenceVaultStore {
         guard isUnlocked else { throw VaultError.locked }
         let fileURL = try resolvedURL(forRelativePath: item.encryptedImageRelPath)
         let key = try await loadOrCreateMasterKeyAsync()
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
         let itemID = item.id
         return try await Self.runDetachedCancellable(priority: .userInitiated) {
             try Task.checkCancellation()
@@ -2039,6 +2449,104 @@ final class EvidenceVaultStore {
             try Task.checkCancellation()
             return try Self.decrypt(data: encrypted, using: key, itemID: itemID)
         }
+    }
+
+    func estimatedPlaintextByteCountAsync(for item: VaultItem) async throws -> Int {
+        guard isUnlocked else { throw VaultError.locked }
+        let fileURL = try resolvedURL(forRelativePath: item.encryptedImageRelPath)
+        return try await Self.runDetachedCancellable(priority: .userInitiated) {
+            try Task.checkCancellation()
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                throw VaultError.fileMissing
+            }
+            return try Self.estimatedPlaintextByteCount(at: fileURL)
+        }
+    }
+
+    func temporaryUploadFileURLAsync(for item: VaultItem) async throws -> URL {
+        guard isUnlocked else { throw VaultError.locked }
+        let sourceURL = try resolvedURL(forRelativePath: item.encryptedImageRelPath)
+        let key = try await loadOrCreateMasterKeyAsync()
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
+        let tempURL = fileManager.temporaryDirectory
+            .appendingPathComponent("keben-upload-\(UUID().uuidString).bin")
+        Self.registerActiveTemporaryArtifact(tempURL)
+        let itemID = item.id
+        do {
+            try await Self.runDetachedCancellable(priority: .userInitiated) {
+                try Task.checkCancellation()
+                guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+                    throw VaultError.fileMissing
+                }
+                try Self.decryptFileToFile(
+                    from: sourceURL,
+                    to: tempURL,
+                    using: key,
+                    itemID: itemID
+                )
+            }
+        } catch {
+            Self.unregisterActiveTemporaryArtifact(tempURL)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+            throw error
+        }
+        if Task.isCancelled || !isUnlocked {
+            let cancelled = Task.isCancelled
+            Self.unregisterActiveTemporaryArtifact(tempURL)
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }.value
+            throw cancelled ? CancellationError() : VaultError.locked
+        }
+        return tempURL
+    }
+
+    nonisolated static func estimatedPlaintextByteCount(at encryptedFileURL: URL) throws -> Int {
+        let values = try encryptedFileURL.resourceValues(forKeys: [.fileSizeKey])
+        guard let fileSize = values.fileSize, fileSize > 0 else {
+            return 0
+        }
+        let handle = try FileHandle(forReadingFrom: encryptedFileURL)
+        defer { try? handle.close() }
+        guard let header = try handle.read(upToCount: chunkedHeaderLength) else {
+            return 0
+        }
+        if header.count >= chunkedHeaderLength, header.prefix(chunkedBlobMagic.count) == chunkedBlobMagic {
+            var cursor = header.index(header.startIndex, offsetBy: chunkedBlobMagic.count + chunkedNonceLength)
+            let chunkSize = try readUInt32BigEndian(from: header, at: &cursor)
+            let chunkCount = try readUInt32BigEndian(from: header, at: &cursor)
+            let minChunkRecordSize = UInt64(4 + 1 + chunkedTagLength)
+            let payloadRegion = UInt64(fileSize - chunkedHeaderLength)
+            let maxPossibleChunks = payloadRegion / minChunkRecordSize
+            guard chunkSize > 0,
+                  Int(chunkSize) <= maxChunkedBlobSize,
+                  chunkCount > 0,
+                  UInt64(chunkCount) <= maxPossibleChunks else {
+                throw VaultError.corruptedData
+            }
+            let perChunkOverhead = UInt64(4 + chunkedTagLength)
+            let (chunksOverhead, mulOverflow) = UInt64(chunkCount).multipliedReportingOverflow(by: perChunkOverhead)
+            let (totalOverhead, addOverflow) = UInt64(chunkedHeaderLength).addingReportingOverflow(chunksOverhead)
+            guard !mulOverflow, !addOverflow, totalOverhead <= UInt64(fileSize) else {
+                throw VaultError.corruptedData
+            }
+            return Int(UInt64(fileSize) - totalOverhead)
+        }
+        if header.count >= sealedBlobMagic.count, header.prefix(sealedBlobMagic.count) == sealedBlobMagic {
+            let minSize = sealedBlobMagic.count + chunkedNonceLength + chunkedTagLength
+            guard fileSize >= minSize else {
+                throw VaultError.corruptedData
+            }
+            return fileSize - minSize
+        }
+        let minLegacySize = chunkedNonceLength + chunkedTagLength
+        guard fileSize >= minLegacySize else {
+            throw VaultError.corruptedData
+        }
+        return fileSize - minLegacySize
     }
 
     func cachedThumbnail(for itemID: UUID, maxDimension: Int) -> UIImage? {
@@ -2246,7 +2754,7 @@ final class EvidenceVaultStore {
                    let thumbURL,
                    FileManager.default.fileExists(atPath: thumbURL.path),
                    let encryptedThumb = try? Data(contentsOf: thumbURL),
-                   let decryptedThumb = try? Self.decrypt(data: encryptedThumb, using: key),
+                   let decryptedThumb = try? Self.decrypt(data: encryptedThumb, using: key, domain: .thumbnail(itemID)),
                    let decodedThumb = Self.downscaledThumbnail(from: decryptedThumb, maxDimension: maxDimension) {
                     return decodedThumb
                 }
@@ -2260,7 +2768,11 @@ final class EvidenceVaultStore {
                     let tempURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("keben-vthumb-\(UUID().uuidString)")
                         .appendingPathExtension(ext)
-                    defer { try? FileManager.default.removeItem(at: tempURL) }
+                    Self.registerActiveTemporaryArtifact(tempURL)
+                    defer {
+                        Self.unregisterActiveTemporaryArtifact(tempURL)
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
                     try Self.decryptFileToFile(
                         from: fileURL,
                         to: tempURL,
@@ -2320,13 +2832,14 @@ final class EvidenceVaultStore {
             return postKeyLookup.image
         }
 
+        let itemID = item.id
         let blurTask = Task<UIImage?, Error> { [weak self] in
             if let blurURL {
                 let persistedBlurred: UIImage? = try await Self.runDetachedCancellable(priority: .userInitiated) {
                     try Task.checkCancellation()
                     guard FileManager.default.fileExists(atPath: blurURL.path),
                           let encrypted = try? Data(contentsOf: blurURL),
-                          let decrypted = try? Self.decrypt(data: encrypted, using: key),
+                          let decrypted = try? Self.decrypt(data: encrypted, using: key, domain: .blurredThumbnail(itemID)),
                           let decoded = UIImage(data: decrypted) else {
                         return nil
                     }
@@ -2356,7 +2869,7 @@ final class EvidenceVaultStore {
                 }
                 if let blurURL,
                    let blurredJPEG = blurred.jpegData(compressionQuality: 0.72),
-                   let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key) {
+                   let encryptedBlur = try? Self.encrypt(data: blurredJPEG, using: key, domain: .blurredThumbnail(itemID)) {
                     try? encryptedBlur.write(to: blurURL, options: [.atomic, .completeFileProtection])
                 }
                 return blurred
@@ -2599,30 +3112,42 @@ final class EvidenceVaultStore {
         guard item.isVideo else { throw VaultError.emptyMedia }
         let sourceURL = try resolvedURL(forRelativePath: item.encryptedImageRelPath)
         let key = try await loadOrCreateMasterKeyAsync()
-        guard !Task.isCancelled, isUnlocked else { throw VaultError.locked }
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
         let rawExt = URL(fileURLWithPath: item.filename).pathExtension
         let ext = Self.sanitizedVideoExtension(rawExt)
         let tempURL = fileManager.temporaryDirectory
             .appendingPathComponent("keben-vplay-\(UUID().uuidString)")
             .appendingPathExtension(ext)
+        Self.registerActiveTemporaryArtifact(tempURL)
         let itemID = item.id
-        try await Self.runDetachedCancellable(priority: .userInitiated) {
-            try Task.checkCancellation()
-            guard FileManager.default.fileExists(atPath: sourceURL.path) else {
-                throw VaultError.fileMissing
+        do {
+            try await Self.runDetachedCancellable(priority: .userInitiated) {
+                try Task.checkCancellation()
+                guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+                    throw VaultError.fileMissing
+                }
+                try Self.decryptFileToFile(
+                    from: sourceURL,
+                    to: tempURL,
+                    using: key,
+                    itemID: itemID
+                )
             }
-            try Self.decryptFileToFile(
-                from: sourceURL,
-                to: tempURL,
-                using: key,
-                itemID: itemID
-            )
+        } catch {
+            Self.unregisterActiveTemporaryArtifact(tempURL)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+            throw error
         }
-        guard !Task.isCancelled, isUnlocked else {
+        if Task.isCancelled || !isUnlocked {
+            let cancelled = Task.isCancelled
+            Self.unregisterActiveTemporaryArtifact(tempURL)
             await Task.detached(priority: .utility) {
                 try? FileManager.default.removeItem(at: tempURL)
             }.value
-            throw VaultError.locked
+            throw cancelled ? CancellationError() : VaultError.locked
         }
         return tempURL
     }
@@ -2632,74 +3157,133 @@ final class EvidenceVaultStore {
         guard !selectedItems.isEmpty else { throw VaultError.nothingToExport }
 
         let key = try await loadOrCreateMasterKeyAsync()
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
         let vaultRoot = rootURL
         let tempDir = fileManager.temporaryDirectory
         await Task.detached(priority: .utility) {
-            Self.performCleanupTemporaryFiles(in: tempDir, olderThan: 0, includeMediaTemps: false)
+            Self.performCleanupTemporaryFiles(
+                in: tempDir,
+                olderThan: 0,
+                includeMediaTemps: false,
+                includeActive: false
+            )
         }.value
-        guard !Task.isCancelled, isUnlocked else { throw VaultError.locked }
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
         let exportDate = Date()
         let uniqueSuffix = String(UUID().uuidString.prefix(8)).lowercased()
         let filename = "KeBen-BangChung-\(VaultFormattingAndCodec.shared.formatSlug(exportDate))-\(uniqueSuffix).pdf"
         let outURL = tempDir.appendingPathComponent(filename)
+        Self.registerActiveTemporaryArtifact(outURL)
 
-        try await Self.writePackagePDFAsync(
-            to: outURL,
-            items: selectedItems,
-            exportDate: exportDate,
-            rootURL: vaultRoot,
-            masterKey: key
-        )
-        guard !Task.isCancelled, isUnlocked else {
+        do {
+            try await Self.writePackagePDFAsync(
+                to: outURL,
+                items: selectedItems,
+                exportDate: exportDate,
+                rootURL: vaultRoot,
+                masterKey: key
+            )
+        } catch {
+            Self.unregisterActiveTemporaryArtifact(outURL)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: outURL)
+            }
+            throw error
+        }
+        if Task.isCancelled || !isUnlocked {
+            let cancelled = Task.isCancelled
+            Self.unregisterActiveTemporaryArtifact(outURL)
             await Task.detached(priority: .utility) {
                 try? FileManager.default.removeItem(at: outURL)
             }.value
-            throw VaultError.locked
+            throw cancelled ? CancellationError() : VaultError.locked
         }
         return outURL
     }
 
-    func exportPackagePDFDataAsync(items selectedItems: [VaultItem]) async throws -> (data: Data, sha256: String, filename: String) {
+    func exportPackagePDFFileForUploadAsync(items selectedItems: [VaultItem]) async throws -> ExportedPDFUploadPackage {
         guard isUnlocked else { throw VaultError.locked }
         guard !selectedItems.isEmpty else { throw VaultError.nothingToExport }
 
         let key = try await loadOrCreateMasterKeyAsync()
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
         let vaultRoot = rootURL
+        let tempDir = fileManager.temporaryDirectory
         let exportDate = Date()
         let uniqueSuffix = String(UUID().uuidString.prefix(8)).lowercased()
         let filename = "KeBen-BangChung-\(VaultFormattingAndCodec.shared.formatSlug(exportDate))-\(uniqueSuffix).pdf"
+        let outURL = tempDir.appendingPathComponent(".\(filename)")
+        Self.registerActiveTemporaryArtifact(outURL)
 
-        let pdfData = await Self.renderPackagePDFDataAsync(
-            items: selectedItems,
-            exportDate: exportDate,
-            rootURL: vaultRoot,
-            masterKey: key
-        )
-        guard !Task.isCancelled, isUnlocked else { throw VaultError.locked }
-        let sha256 = await Self.runDetachedCancellable(priority: .userInitiated) {
-            Self.sha256Hex(for: pdfData)
+        do {
+            try await Self.writePackagePDFAsync(
+                to: outURL,
+                items: selectedItems,
+                exportDate: exportDate,
+                rootURL: vaultRoot,
+                masterKey: key
+            )
+            try Task.checkCancellation()
+            guard isUnlocked else { throw VaultError.locked }
+            let digestResult = try await Self.runDetachedCancellable(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try Self.sha256Hex(forFileAt: outURL)
+            }
+            try Task.checkCancellation()
+            guard isUnlocked else { throw VaultError.locked }
+            return ExportedPDFUploadPackage(
+                fileURL: outURL,
+                byteCount: digestResult.byteCount,
+                sha256: digestResult.sha256Hex,
+                filename: filename
+            )
+        } catch {
+            Self.unregisterActiveTemporaryArtifact(outURL)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: outURL)
+            }
+            throw error
         }
-        guard !Task.isCancelled, isUnlocked else { throw VaultError.locked }
-        return (pdfData, sha256, filename)
+    }
+
+    func exportPackagePDFDataAsync(items selectedItems: [VaultItem]) async throws -> (data: Data, sha256: String, filename: String) {
+        let package = try await exportPackagePDFFileForUploadAsync(items: selectedItems)
+        defer {
+            Self.unregisterActiveTemporaryArtifact(package.fileURL)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: package.fileURL)
+            }
+        }
+        let pdfData = try await Self.runDetachedCancellable(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try Data(contentsOf: package.fileURL)
+        }
+        try Task.checkCancellation()
+        guard isUnlocked else { throw VaultError.locked }
+        return (pdfData, package.sha256, package.filename)
     }
 
     nonisolated private static func preparedPDFJPEGData(
-        from imageData: Data,
+        from source: CGImageSource,
+        rawData: Data?,
         mimeType: String,
         maxDimension: Int = 1200
     ) -> Data? {
-        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
         let primaryIndex = CGImageSourceGetPrimaryImageIndex(source)
         let isJPEGSource = mimeType.lowercased() == "image/jpeg" ||
             (CGImageSourceGetType(source) as String?) == UTType.jpeg.identifier
         if isJPEGSource,
-           imageData.count <= 1_500_000,
+           let rawData,
+           rawData.count <= 1_500_000,
            let properties = CGImageSourceCopyPropertiesAtIndex(source, primaryIndex, nil) as? [CFString: Any] {
             let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
             let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
             let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
             if orientation == 1 && width > 0 && height > 0 && max(width, height) <= maxDimension {
-                return imageData
+                return rawData
             }
         }
         let options: [CFString: Any] = [
@@ -2714,12 +3298,40 @@ final class EvidenceVaultStore {
         return UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.78)
     }
 
-    nonisolated private static func collectFallbackVideoPosters(
+    nonisolated private static func preparedPDFJPEGData(
+        from imageData: Data,
+        mimeType: String,
+        maxDimension: Int = 1200
+    ) -> Data? {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
+        return preparedPDFJPEGData(
+            from: source,
+            rawData: imageData,
+            mimeType: mimeType,
+            maxDimension: maxDimension
+        )
+    }
+
+    nonisolated private static func preparedPDFJPEGData(
+        fromFileAt fileURL: URL,
+        mimeType: String,
+        maxDimension: Int = 1200
+    ) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        return preparedPDFJPEGData(
+            from: source,
+            rawData: nil,
+            mimeType: mimeType,
+            maxDimension: maxDimension
+        )
+    }
+
+    nonisolated private static func collectFallbackVideoPosterURLs(
         items selectedItems: [VaultItem],
         rootURL: URL,
         masterKey: SymmetricKey
-    ) async -> [UUID: Data] {
-        var posters: [UUID: Data] = [:]
+    ) async -> [UUID: URL] {
+        var posterURLs: [UUID: URL] = [:]
         for item in selectedItems where item.isVideo {
             if Task.isCancelled {
                 break
@@ -2736,31 +3348,51 @@ final class EvidenceVaultStore {
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("keben-vthumb-\(UUID().uuidString)")
                 .appendingPathExtension(ext)
-            defer { try? FileManager.default.removeItem(at: tempURL) }
+            registerActiveTemporaryArtifact(tempURL)
+            defer {
+                unregisterActiveTemporaryArtifact(tempURL)
+                try? FileManager.default.removeItem(at: tempURL)
+            }
             do {
                 try decryptFileToFile(from: sourceURL, to: tempURL, using: masterKey, itemID: item.id)
                 if let thumb = await videoThumbnail(fromFileAt: tempURL, maxDimension: persistedVideoPosterDimension),
                    let jpegData = thumb.jpegData(compressionQuality: 0.78) {
-                    posters[item.id] = jpegData
+                    let posterURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("keben-vthumb-\(UUID().uuidString).jpg")
+                    registerActiveTemporaryArtifact(posterURL)
+                    do {
+                        try jpegData.write(to: posterURL, options: [.atomic, .completeFileProtection])
+                        posterURLs[item.id] = posterURL
+                    } catch {
+                        unregisterActiveTemporaryArtifact(posterURL)
+                        try? FileManager.default.removeItem(at: posterURL)
+                    }
                 }
             } catch {
                 continue
             }
         }
-        return posters
+        return posterURLs
+    }
+
+    nonisolated private static func cleanupFallbackPosterURLs(_ posterURLs: [UUID: URL]) {
+        for posterURL in posterURLs.values {
+            unregisterActiveTemporaryArtifact(posterURL)
+            try? FileManager.default.removeItem(at: posterURL)
+        }
     }
 
     nonisolated private static func loadLazyPDFImageData(
         for item: VaultItem,
         rootURL: URL,
         masterKey: SymmetricKey,
-        fallbackVideoPosters: [UUID: Data]
+        fallbackVideoPosterURLs: [UUID: URL]
     ) -> Data? {
         if item.isVideo {
             if let thumbURL = try? resolvedURL(forRelativePath: thumbnailRelativePath(for: item.id), rootURL: rootURL),
                FileManager.default.fileExists(atPath: thumbURL.path),
                let encryptedThumb = try? Data(contentsOf: thumbURL),
-               let decryptedThumb = try? decrypt(data: encryptedThumb, using: masterKey),
+               let decryptedThumb = try? decrypt(data: encryptedThumb, using: masterKey, domain: .thumbnail(item.id)),
                let persistedJPEG = preparedPDFJPEGData(
                    from: decryptedThumb,
                    mimeType: "image/jpeg",
@@ -2768,13 +3400,37 @@ final class EvidenceVaultStore {
                ) {
                 return persistedJPEG
             }
-            return fallbackVideoPosters[item.id]
-        }
-
-        guard let imageData = try? decryptItemData(item: item, rootURL: rootURL, masterKey: masterKey) else {
+            if let posterURL = fallbackVideoPosterURLs[item.id] {
+                return try? Data(contentsOf: posterURL)
+            }
             return nil
         }
-        return preparedPDFJPEGData(from: imageData, mimeType: item.mimeType, maxDimension: 1200)
+
+        guard let fileURL = try? resolvedURL(forRelativePath: item.encryptedImageRelPath, rootURL: rootURL) else {
+            return nil
+        }
+        let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if fileSize > 2 * 1_048_576 {
+            let tempImageURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("keben-pdfimg-\(UUID().uuidString).tmp")
+            registerActiveTemporaryArtifact(tempImageURL)
+            defer {
+                unregisterActiveTemporaryArtifact(tempImageURL)
+                try? FileManager.default.removeItem(at: tempImageURL)
+            }
+            do {
+                try decryptFileToFile(from: fileURL, to: tempImageURL, using: masterKey, itemID: item.id)
+                return preparedPDFJPEGData(fromFileAt: tempImageURL, mimeType: item.mimeType, maxDimension: 1200)
+            } catch {
+                return nil
+            }
+        }
+        return autoreleasepool {
+            guard let imageData = try? decryptItemData(item: item, rootURL: rootURL, masterKey: masterKey) else {
+                return nil
+            }
+            return preparedPDFJPEGData(from: imageData, mimeType: item.mimeType, maxDimension: 1200)
+        }
     }
 
     nonisolated private static func writePackagePDFAsync(
@@ -2784,11 +3440,14 @@ final class EvidenceVaultStore {
         rootURL: URL,
         masterKey: SymmetricKey
     ) async throws {
-        let fallbackVideoPosters = await collectFallbackVideoPosters(
+        let fallbackVideoPosterURLs = await collectFallbackVideoPosterURLs(
             items: selectedItems,
             rootURL: rootURL,
             masterKey: masterKey
         )
+        defer {
+            cleanupFallbackPosterURLs(fallbackVideoPosterURLs)
+        }
         try Task.checkCancellation()
         try await runDetachedCancellable(priority: .userInitiated) {
             try Task.checkCancellation()
@@ -2815,7 +3474,7 @@ final class EvidenceVaultStore {
                         exportDate: exportDate,
                         rootURL: rootURL,
                         masterKey: masterKey,
-                        fallbackVideoPosters: fallbackVideoPosters
+                        fallbackVideoPosterURLs: fallbackVideoPosterURLs
                     )
                 }
                 if wasCancelled || Task.isCancelled {
@@ -2831,35 +3490,6 @@ final class EvidenceVaultStore {
             } catch {
                 try? manager.removeItem(at: stagingURL)
                 throw error
-            }
-        }
-    }
-
-    nonisolated private static func renderPackagePDFDataAsync(
-        items selectedItems: [VaultItem],
-        exportDate: Date,
-        rootURL: URL,
-        masterKey: SymmetricKey
-    ) async -> Data {
-        let fallbackVideoPosters = await collectFallbackVideoPosters(
-            items: selectedItems,
-            rootURL: rootURL,
-            masterKey: masterKey
-        )
-
-        return await runDetachedCancellable(priority: .userInitiated) {
-            let pageBounds = CGRect(x: 0, y: 0, width: 595.2, height: 841.8)
-            let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
-            return renderer.pdfData { ctx in
-                _ = drawPackagePDF(
-                    context: ctx,
-                    pageBounds: pageBounds,
-                    items: selectedItems,
-                    exportDate: exportDate,
-                    rootURL: rootURL,
-                    masterKey: masterKey,
-                    fallbackVideoPosters: fallbackVideoPosters
-                )
             }
         }
     }
@@ -2882,7 +3512,7 @@ final class EvidenceVaultStore {
         exportDate: Date,
         rootURL: URL,
         masterKey: SymmetricKey,
-        fallbackVideoPosters: [UUID: Data]
+        fallbackVideoPosterURLs: [UUID: URL]
     ) -> Bool {
         let margin: CGFloat = 40
         let contentWidth = pageBounds.width - margin * 2
@@ -2976,6 +3606,9 @@ final class EvidenceVaultStore {
 
         drawText("DANH SÁCH MÃ BĂM SHA-256", font: sectionFont, color: titleColor, spacingAfter: 8)
         for (index, item) in selectedItems.enumerated() {
+            if Task.isCancelled {
+                return true
+            }
             let summaryLine = "\(index + 1). \(item.filename) · \(codec.formatPDFDate(item.createdAt))"
             drawText(summaryLine, font: boldBodyFont, color: titleColor, spacingAfter: 2)
             drawText("SHA-256: \(item.sha256Hash)", font: hashFont, color: secondaryColor, spacingAfter: 8)
@@ -3015,7 +3648,7 @@ final class EvidenceVaultStore {
                         for: item,
                         rootURL: rootURL,
                         masterKey: masterKey,
-                        fallbackVideoPosters: fallbackVideoPosters
+                        fallbackVideoPosterURLs: fallbackVideoPosterURLs
                     ),
                        let thumb = UIImage(data: thumbData),
                        thumb.size.width > 0,
@@ -3037,7 +3670,7 @@ final class EvidenceVaultStore {
                     for: item,
                     rootURL: rootURL,
                     masterKey: masterKey,
-                    fallbackVideoPosters: fallbackVideoPosters
+                    fallbackVideoPosterURLs: fallbackVideoPosterURLs
                 ),
                           let image = UIImage(data: jpegData),
                           image.size.width > 0,
@@ -3134,12 +3767,16 @@ final class EvidenceVaultStore {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("keben-vthumb-\(UUID().uuidString)")
             .appendingPathExtension(ext)
+        registerActiveTemporaryArtifact(tempURL)
+        defer {
+            unregisterActiveTemporaryArtifact(tempURL)
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         do {
             try data.write(to: tempURL, options: [.atomic, .completeFileProtection])
         } catch {
             return nil
         }
-        defer { try? FileManager.default.removeItem(at: tempURL) }
         return await videoThumbnail(fromFileAt: tempURL, maxDimension: maxDimension)
     }
 
@@ -3153,10 +3790,19 @@ final class EvidenceVaultStore {
 
     private func completeUnlock() throws {
         try ensureVaultDirectories()
-        let key = try loadOrCreateMasterKey()
+        let key: SymmetricKey
+        do {
+            key = try loadOrCreateMasterKey()
+        } catch VaultError.masterKeyMissing {
+            verifiedMissingMasterKeyRecoveryEpoch = unlockEpoch
+            isMasterKeyMissingRecoveryAvailable = true
+            throw VaultError.masterKeyMissing
+        }
         let loaded = try loadManifest(using: key)
         replaceItems(loaded.sorted { $0.createdAt > $1.createdAt })
         hasExistingVaultData = hasExistingProtectedVaultData()
+        verifiedMissingMasterKeyRecoveryEpoch = nil
+        isMasterKeyMissingRecoveryAvailable = false
         isUnlocked = true
     }
 
@@ -3167,29 +3813,121 @@ final class EvidenceVaultStore {
         guard unlockEpoch == epochAtStart else {
             throw VaultError.locked
         }
-        let vaultRoot = rootURL
-        let existingKey = cachedMasterKey
-        let keychainBacking = keychain
-        let keyAccount = masterKeyAccount
-        let outcome: (key: SymmetricKey, items: [VaultItem]) = try await Self.runDetachedCancellable(priority: .userInitiated) {
-            try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
-            let key = try Self.loadOrCreateMasterKeyOffMain(
-                cached: existingKey,
-                keychain: keychainBacking,
-                service: Self.keychainService,
-                account: keyAccount
-            )
-            let loaded = try Self.loadManifestOffMain(rootURL: vaultRoot, key: key)
-            let sorted = loaded.sorted { $0.createdAt > $1.createdAt }
-            return (key, sorted)
+        let key: SymmetricKey
+        do {
+            key = try await loadOrCreateMasterKeyAsync()
+        } catch VaultError.masterKeyMissing {
+            if unlockEpoch == epochAtStart {
+                verifiedMissingMasterKeyRecoveryEpoch = epochAtStart
+                isMasterKeyMissingRecoveryAvailable = true
+            }
+            throw VaultError.masterKeyMissing
         }
         guard unlockEpoch == epochAtStart else {
             throw VaultError.locked
         }
-        cachedMasterKey = outcome.key
-        replaceItems(outcome.items)
+        let vaultRoot = rootURL
+        let sorted: [VaultItem] = try await Self.runDetachedCancellable(priority: .userInitiated) {
+            try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
+            let loaded = try Self.loadManifestOffMain(rootURL: vaultRoot, key: key)
+            Self.pruneOrphanedItemFilesOffMain(at: vaultRoot, referencedItems: loaded)
+            return loaded.sorted { $0.createdAt > $1.createdAt }
+        }
+        guard unlockEpoch == epochAtStart else {
+            throw VaultError.locked
+        }
+        cachedMasterKey = key
+        replaceItems(sorted)
         hasExistingVaultData = hasExistingProtectedVaultData()
+        verifiedMissingMasterKeyRecoveryEpoch = nil
+        isMasterKeyMissingRecoveryAvailable = false
         isUnlocked = true
+    }
+
+    func resetOrphanedVaultAfterMissingMasterKeyAsync() async throws {
+        guard isMasterKeyMissingRecoveryAvailable,
+              verifiedMissingMasterKeyRecoveryEpoch == unlockEpoch else {
+            throw VaultError.locked
+        }
+        let epochAtStart = unlockEpoch
+        await acquireManifestMutationSlot()
+        defer { releaseManifestMutationSlot() }
+        guard isMasterKeyMissingRecoveryAvailable,
+              verifiedMissingMasterKeyRecoveryEpoch == epochAtStart,
+              unlockEpoch == epochAtStart else {
+            throw VaultError.locked
+        }
+        let keychainBacking = keychain
+        let service = Self.keychainService
+        let account = masterKeyAccount
+        let vaultRoot = rootURL
+        let freshKey: SymmetricKey = try await Self.runDetachedCancellable(priority: .userInitiated) {
+            if try keychainBacking.loadItem(service: service, account: account) != nil {
+                throw VaultError.locked
+            }
+            let manager = FileManager.default
+            if manager.fileExists(atPath: vaultRoot.path) {
+                try manager.removeItem(at: vaultRoot)
+            }
+            try Self.ensureVaultDirectoriesOffMain(at: vaultRoot, using: manager)
+            return try Self.loadOrCreateMasterKeyOffMain(
+                cached: nil,
+                keychain: keychainBacking,
+                service: service,
+                account: account,
+                rootURL: vaultRoot,
+                fileManager: manager
+            )
+        }
+        guard unlockEpoch == epochAtStart else {
+            throw VaultError.locked
+        }
+        cachedMasterKey = freshKey
+        replaceItems([])
+        clearThumbnailCache()
+        hasExistingVaultData = false
+        verifiedMissingMasterKeyRecoveryEpoch = nil
+        isMasterKeyMissingRecoveryAvailable = false
+        isUnlocked = true
+    }
+
+    nonisolated private static func pruneOrphanedItemFilesOffMain(
+        at rootURL: URL,
+        referencedItems: [VaultItem],
+        using manager: FileManager = .default
+    ) {
+        let itemsDir = rootURL.appendingPathComponent(Self.itemsSubdir, isDirectory: true)
+        guard let entries = try? manager.contentsOfDirectory(atPath: itemsDir.path) else {
+            return
+        }
+        let manifestExists = manager.fileExists(atPath: rootURL.appendingPathComponent(Self.manifestFilename).path)
+        var referencedFilenames: Set<String> = []
+        if manifestExists {
+            referencedFilenames.reserveCapacity(referencedItems.count * 3)
+            for item in referencedItems {
+                let itemIDString = item.id.uuidString
+                referencedFilenames.insert("\(itemIDString).enc")
+                referencedFilenames.insert("\(itemIDString).thumb.enc")
+                referencedFilenames.insert("\(itemIDString).blur.enc")
+                let relFilename = URL(fileURLWithPath: item.encryptedImageRelPath).lastPathComponent
+                if !relFilename.isEmpty {
+                    referencedFilenames.insert(relFilename)
+                }
+            }
+        }
+        for filename in entries {
+            let fileURL = itemsDir.appendingPathComponent(filename)
+            if filename.hasPrefix(".") && filename.lowercased().hasSuffix(".tmp") {
+                try? manager.removeItem(at: fileURL)
+                continue
+            }
+            if manifestExists,
+               !filename.hasPrefix("."),
+               filename.lowercased().hasSuffix(".enc"),
+               !referencedFilenames.contains(filename) {
+                try? manager.removeItem(at: fileURL)
+            }
+        }
     }
 
     private func ensureVaultDirectories() throws {
@@ -3203,8 +3941,8 @@ final class EvidenceVaultStore {
         let dirAttributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.complete
         ]
-        var isDir: ObjCBool = false
-        if !manager.fileExists(atPath: rootURL.path, isDirectory: &isDir) {
+        var isDirectory: ObjCBool = false
+        if !manager.fileExists(atPath: rootURL.path, isDirectory: &isDirectory) {
             try manager.createDirectory(
                 at: rootURL,
                 withIntermediateDirectories: true,
@@ -3270,7 +4008,7 @@ final class EvidenceVaultStore {
             return []
         }
         let encrypted = try Data(contentsOf: manifestURL)
-        let plaintext = try Self.decrypt(data: encrypted, using: key)
+        let plaintext = try Self.decrypt(data: encrypted, using: key, domain: .manifest)
         guard let decoded = try? VaultFormattingAndCodec.shared.decodeISO([VaultItem].self, from: plaintext) else {
             throw VaultError.corruptedData
         }
@@ -3287,7 +4025,7 @@ final class EvidenceVaultStore {
         key: SymmetricKey
     ) throws {
         let plaintext = try VaultFormattingAndCodec.shared.encodeISO(manifestItems)
-        let encrypted = try Self.encrypt(data: plaintext, using: key)
+        let encrypted = try Self.encrypt(data: plaintext, using: key, domain: .manifest)
         let manifestURL = rootURL.appendingPathComponent(Self.manifestFilename)
         try encrypted.write(to: manifestURL, options: [.atomic, .completeFileProtection])
     }
@@ -3297,27 +4035,75 @@ final class EvidenceVaultStore {
             cached: cachedMasterKey,
             keychain: keychain,
             service: Self.keychainService,
-            account: masterKeyAccount
+            account: masterKeyAccount,
+            rootURL: rootURL,
+            fileManager: fileManager
         )
         cachedMasterKey = key
         return key
     }
 
     private func loadOrCreateMasterKeyAsync() async throws -> SymmetricKey {
+        try Task.checkCancellation()
         if let cachedMasterKey {
             return cachedMasterKey
         }
         let epochAtStart = unlockEpoch
-        let keychainBacking = keychain
-        let keyAccount = masterKeyAccount
-        let key = try await Self.runDetachedCancellable(priority: .userInitiated) {
-            try Self.loadOrCreateMasterKeyOffMain(
-                cached: nil,
-                keychain: keychainBacking,
-                service: Self.keychainService,
-                account: keyAccount
-            )
+        let shared: SharedMasterKeyLoad
+        if let existing = inFlightMasterKeyLoad {
+            existing.waiters += 1
+            shared = existing
+        } else {
+            let keychainBacking = keychain
+            let keyAccount = masterKeyAccount
+            let targetRootURL = rootURL
+            let loadTask = Task<SymmetricKey, Error>.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try Self.loadOrCreateMasterKeyOffMain(
+                    cached: nil,
+                    keychain: keychainBacking,
+                    service: Self.keychainService,
+                    account: keyAccount,
+                    rootURL: targetRootURL
+                )
+            }
+            let created = SharedMasterKeyLoad(task: loadTask, waiters: 1)
+            inFlightMasterKeyLoad = created
+            shared = created
         }
+
+        let waiterFlag = WaiterReleaseFlag()
+        let releaseWaiter: @MainActor () -> Void = { [weak self] in
+            guard waiterFlag.markReleased() else { return }
+            shared.waiters = max(0, shared.waiters - 1)
+            if shared.waiters == 0 {
+                shared.task.cancel()
+                if let self, self.inFlightMasterKeyLoad === shared {
+                    self.inFlightMasterKeyLoad = nil
+                }
+            }
+        }
+        defer { releaseWaiter() }
+
+        let key: SymmetricKey
+        do {
+            key = try await withTaskCancellationHandler {
+                try await shared.task.value
+            } onCancel: {
+                Task { @MainActor in
+                    releaseWaiter()
+                }
+            }
+        } catch {
+            if inFlightMasterKeyLoad === shared {
+                inFlightMasterKeyLoad = nil
+            }
+            throw error
+        }
+        if inFlightMasterKeyLoad === shared {
+            inFlightMasterKeyLoad = nil
+        }
+        try Task.checkCancellation()
         if isUnlocked && unlockEpoch == epochAtStart {
             cachedMasterKey = key
         }
@@ -3328,7 +4114,9 @@ final class EvidenceVaultStore {
         cached: SymmetricKey?,
         keychain: any VaultKeychainBacking,
         service: String,
-        account: String
+        account: String,
+        rootURL: URL,
+        fileManager: FileManager = .default
     ) throws -> SymmetricKey {
         if let cached {
             return cached
@@ -3337,17 +4125,28 @@ final class EvidenceVaultStore {
             guard existing.count == 32 else { throw VaultError.corruptedData }
             return SymmetricKey(data: existing)
         }
+        if hasExistingProtectedVaultData(at: rootURL, using: fileManager) {
+            throw VaultError.masterKeyMissing
+        }
         let freshKey = SymmetricKey(size: .bits256)
         let raw = freshKey.withUnsafeBytes { Data($0) }
-        try keychain.saveItem(data: raw, service: service, account: account)
-        return freshKey
+        let inserted = try keychain.addItemIfAbsent(data: raw, service: service, account: account)
+        if inserted {
+            return freshKey
+        }
+        guard let winning = try keychain.loadItem(service: service, account: account),
+              winning.count == 32 else {
+            throw VaultError.corruptedData
+        }
+        return SymmetricKey(data: winning)
     }
 
-    private func cleanupTemporaryArtifacts(olderThan age: TimeInterval = 60) {
-        cleanupTemporaryFiles(olderThan: age, includeMediaTemps: true)
-    }
-
-    private func cleanupTemporaryFiles(olderThan age: TimeInterval, includeMediaTemps: Bool) {
+    private func cleanupTemporaryFiles(
+        olderThan age: TimeInterval,
+        includeMediaTemps: Bool,
+        includeActive: Bool = false,
+        includeActiveVideoPlayback: Bool = false
+    ) {
         let directory = fileManager.temporaryDirectory
         let previousCleanup = cleanupTask
         cleanupTask = Task.detached(priority: .utility) {
@@ -3355,7 +4154,9 @@ final class EvidenceVaultStore {
             Self.performCleanupTemporaryFiles(
                 in: directory,
                 olderThan: age,
-                includeMediaTemps: includeMediaTemps
+                includeMediaTemps: includeMediaTemps,
+                includeActive: includeActive,
+                includeActiveVideoPlayback: includeActiveVideoPlayback
             )
         }
     }
@@ -3363,7 +4164,9 @@ final class EvidenceVaultStore {
     nonisolated private static func performCleanupTemporaryFiles(
         in directory: URL,
         olderThan age: TimeInterval,
-        includeMediaTemps: Bool
+        includeMediaTemps: Bool,
+        includeActive: Bool = true,
+        includeActiveVideoPlayback: Bool = true
     ) {
         let manager = FileManager.default
         guard let files = try? manager.contentsOfDirectory(
@@ -3385,8 +4188,17 @@ final class EvidenceVaultStore {
                 name.hasPrefix("keben-vthumb-")
                     || name.hasPrefix(".keben-vthumb-")
                     || name.hasPrefix("keben-picked-")
+                    || name.hasPrefix("keben-pdfimg-")
+                    || name.hasPrefix(".keben-pdfimg-")
+                    || name.hasPrefix("keben-upload-")
+                    || name.hasPrefix(".keben-upload-")
             )
             guard isExportedPDF || isVideoPlaybackTemp || isMediaTemp else { continue }
+
+            let canDeleteActive = includeActive || (includeActiveVideoPlayback && isVideoPlaybackTemp)
+            if !canDeleteActive && ActiveTemporaryArtifactRegistry.shared.contains(file) {
+                continue
+            }
 
             if age > 0 && !isVideoPlaybackTemp {
                 let values = try? file.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
@@ -3396,10 +4208,14 @@ final class EvidenceVaultStore {
                 }
             }
             try? manager.removeItem(at: file)
+            if canDeleteActive {
+                ActiveTemporaryArtifactRegistry.shared.unregister(file)
+            }
         }
     }
 
     nonisolated static let chunkedBlobMagic = Data([0x4B, 0x42, 0x56, 0x32])
+    nonisolated static let sealedBlobMagic = Data([0x4B, 0x42, 0x56, 0x33])
     nonisolated static let defaultChunkedBlobSize = 1_048_576
     nonisolated private static let maxChunkedBlobSize = 4 * 1_048_576
     nonisolated private static let chunkedNonceLength = 12
@@ -3415,6 +4231,21 @@ final class EvidenceVaultStore {
         return combined
     }
 
+    nonisolated static func encrypt(
+        data: Data,
+        using key: SymmetricKey,
+        domain: VaultBlobDomain
+    ) throws -> Data {
+        let sealed = try AES.GCM.seal(data, using: key, authenticating: domain.associatedData)
+        guard let combined = sealed.combined else {
+            throw VaultError.corruptedData
+        }
+        var output = Data(capacity: sealedBlobMagic.count + combined.count)
+        output.append(sealedBlobMagic)
+        output.append(combined)
+        return output
+    }
+
     nonisolated private static func decryptV1(data: Data, using key: SymmetricKey) throws -> Data {
         do {
             let box = try AES.GCM.SealedBox(combined: data)
@@ -3424,8 +4255,30 @@ final class EvidenceVaultStore {
         }
     }
 
-    nonisolated static func decrypt(data: Data, using key: SymmetricKey, itemID: UUID? = nil) throws -> Data {
-        if let itemID,
+    nonisolated private static func decryptDomainSealed(
+        data: Data,
+        using key: SymmetricKey,
+        domain: VaultBlobDomain
+    ) throws -> Data {
+        guard data.count > sealedBlobMagic.count,
+              data.prefix(sealedBlobMagic.count) == sealedBlobMagic else {
+            throw VaultError.corruptedData
+        }
+        do {
+            let payload = data.dropFirst(sealedBlobMagic.count)
+            let box = try AES.GCM.SealedBox(combined: payload)
+            return try AES.GCM.open(box, using: key, authenticating: domain.associatedData)
+        } catch {
+            throw VaultError.corruptedData
+        }
+    }
+
+    nonisolated static func decrypt(
+        data: Data,
+        using key: SymmetricKey,
+        domain: VaultBlobDomain
+    ) throws -> Data {
+        if case .item(let itemID) = domain,
            data.count >= chunkedHeaderLength,
            data.prefix(chunkedBlobMagic.count) == chunkedBlobMagic {
             do {
@@ -3438,6 +4291,24 @@ final class EvidenceVaultStore {
                 }
                 throw VaultError.corruptedData
             }
+        }
+        if data.count > sealedBlobMagic.count,
+           data.prefix(sealedBlobMagic.count) == sealedBlobMagic {
+            do {
+                return try decryptDomainSealed(data: data, using: key, domain: domain)
+            } catch {
+                if let legacyPlaintext = try? decryptV1(data: data, using: key) {
+                    return legacyPlaintext
+                }
+                throw VaultError.corruptedData
+            }
+        }
+        return try decryptV1(data: data, using: key)
+    }
+
+    nonisolated static func decrypt(data: Data, using key: SymmetricKey, itemID: UUID? = nil) throws -> Data {
+        if let itemID {
+            return try decrypt(data: data, using: key, domain: .item(itemID))
         }
         return try decryptV1(data: data, using: key)
     }
@@ -3580,6 +4451,8 @@ final class EvidenceVaultStore {
         let stagingURL = destinationURL
             .deletingLastPathComponent()
             .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
+        registerActiveTemporaryArtifact(stagingURL)
+        defer { unregisterActiveTemporaryArtifact(stagingURL) }
         guard manager.createFile(
             atPath: stagingURL.path,
             contents: nil,
@@ -3671,6 +4544,8 @@ final class EvidenceVaultStore {
         let stagingURL = destinationURL
             .deletingLastPathComponent()
             .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
+        registerActiveTemporaryArtifact(stagingURL)
+        defer { unregisterActiveTemporaryArtifact(stagingURL) }
         guard manager.createFile(
             atPath: stagingURL.path,
             contents: nil,
@@ -3862,7 +4737,8 @@ final class EvidenceVaultStore {
         from sourceURL: URL,
         to destinationURL: URL,
         using key: SymmetricKey,
-        itemID: UUID
+        itemID: UUID,
+        synchronizeDestination: Bool = false
     ) throws {
         let manager = FileManager.default
         let sourceHandle = try FileHandle(forReadingFrom: sourceURL)
@@ -3882,7 +4758,7 @@ final class EvidenceVaultStore {
             isSourceClosed = true
             let encrypted = try Data(contentsOf: sourceURL)
             try Task.checkCancellation()
-            let plaintext = try decryptV1(data: encrypted, using: key)
+            let plaintext = try decrypt(data: encrypted, using: key, domain: .item(itemID))
             try Task.checkCancellation()
             try plaintext.write(to: destinationURL, options: [.atomic, .completeFileProtection])
             return
@@ -3902,15 +4778,23 @@ final class EvidenceVaultStore {
         let chunkSize = try readUInt32BigEndian(from: headerRemainder, at: &headerCursor)
         let chunkCount = try readUInt32BigEndian(from: headerRemainder, at: &headerCursor)
 
+        let fileSize = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let minChunkRecordSize = UInt64(4 + 1 + chunkedTagLength)
+        let maxPossibleChunks = fileSize >= chunkedHeaderLength
+            ? UInt64(fileSize - chunkedHeaderLength) / minChunkRecordSize
+            : 0
         guard chunkSize > 0,
               Int(chunkSize) <= maxChunkedBlobSize,
-              chunkCount > 0 else {
+              chunkCount > 0,
+              UInt64(chunkCount) <= maxPossibleChunks else {
             throw VaultError.corruptedData
         }
 
         let stagingURL = destinationURL
             .deletingLastPathComponent()
             .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
+        registerActiveTemporaryArtifact(stagingURL)
+        defer { unregisterActiveTemporaryArtifact(stagingURL) }
         guard manager.createFile(
             atPath: stagingURL.path,
             contents: nil,
@@ -3966,7 +4850,9 @@ final class EvidenceVaultStore {
                 throw VaultError.corruptedData
             }
 
-            try destinationHandle.synchronize()
+            if synchronizeDestination {
+                try destinationHandle.synchronize()
+            }
             try destinationHandle.close()
             isDestinationClosed = true
 
@@ -3990,8 +4876,8 @@ final class EvidenceVaultStore {
 
     private static func randomBytes(count: Int) throws -> Data {
         var bytes = Data(count: count)
-        let status = bytes.withUnsafeMutableBytes { ptr in
-            guard let base = ptr.baseAddress else { return errSecParam }
+        let status = bytes.withUnsafeMutableBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return errSecParam }
             return SecRandomCopyBytes(kSecRandomDefault, count, base)
         }
         guard status == errSecSuccess else {
@@ -4000,30 +4886,65 @@ final class EvidenceVaultStore {
         return bytes
     }
 
+    nonisolated private static func verifyPINRecord(
+        _ record: StoredPINRecord,
+        against cleanPIN: String
+    ) throws -> (matched: Bool, needsUpgrade: Bool) {
+        guard record.digest.count == pbkdf2DigestLength else {
+            throw VaultError.corruptedData
+        }
+        switch record.algorithm {
+        case .pbkdf2SHA256:
+            let candidate = try derivePBKDF2SHA256(
+                pin: cleanPIN,
+                salt: record.salt,
+                iterations: record.iterations
+            )
+            let matched = constantTimeEqual(candidate, record.digest)
+            return (matched, matched && record.iterations < pinHashIterations)
+        case .legacySHA256Loop, nil:
+            guard !record.salt.isEmpty,
+                  record.iterations >= 1,
+                  record.iterations <= maxPBKDF2Iterations else {
+                throw VaultError.corruptedData
+            }
+            let candidate = deriveLegacySHA256Loop(
+                pin: cleanPIN,
+                salt: record.salt,
+                iterations: record.iterations
+            )
+            let matched = constantTimeEqual(candidate, record.digest)
+            return (matched, matched)
+        }
+    }
+
     nonisolated static func derivePBKDF2SHA256(pin: String, salt: Data, iterations: Int) throws -> Data {
+        guard salt.count >= minPBKDF2SaltLength,
+              iterations >= minPBKDF2Iterations,
+              iterations <= maxPBKDF2Iterations,
+              let iterationCount = UInt32(exactly: iterations) else {
+            throw VaultError.corruptedData
+        }
         let passwordData = Data(pin.utf8)
         var derived = Data(count: pbkdf2DigestLength)
-        var emptySaltByte: UInt8 = 0
         let status: Int32 = derived.withUnsafeMutableBytes { derivedBytes in
             salt.withUnsafeBytes { saltBytes in
                 passwordData.withUnsafeBytes { passwordBytes in
-                    let pwPtr = passwordBytes.bindMemory(to: Int8.self).baseAddress
-                    let saltPtr = saltBytes.bindMemory(to: UInt8.self).baseAddress
-                    let outPtr = derivedBytes.bindMemory(to: UInt8.self).baseAddress
-                    guard let outPtr else { return Int32(kCCParamError) }
-                    return withUnsafePointer(to: &emptySaltByte) { fallbackSaltPtr in
-                        CCKeyDerivationPBKDF(
-                            CCPBKDFAlgorithm(kCCPBKDF2),
-                            pwPtr,
-                            passwordData.count,
-                            salt.isEmpty ? fallbackSaltPtr : saltPtr,
-                            salt.count,
-                            CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                            UInt32(max(1, iterations)),
-                            outPtr,
-                            pbkdf2DigestLength
-                        )
-                    }
+                    let passwordPointer = passwordBytes.bindMemory(to: Int8.self).baseAddress
+                    let saltPointer = saltBytes.bindMemory(to: UInt8.self).baseAddress
+                    let outputPointer = derivedBytes.bindMemory(to: UInt8.self).baseAddress
+                    guard let saltPointer, let outputPointer else { return Int32(kCCParamError) }
+                    return CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passwordPointer,
+                        passwordData.count,
+                        saltPointer,
+                        salt.count,
+                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                        iterationCount,
+                        outputPointer,
+                        pbkdf2DigestLength
+                    )
                 }
             }
         }
@@ -4139,21 +5060,66 @@ final class EvidenceVaultStore {
             : .unavailable("Thiết bị chưa bật sinh trắc học.")
     }
 
-    nonisolated static func evaluateBiometricPolicy(reason: String) async -> BiometricUnlockResult {
+    nonisolated static func defaultBootSessionUUID() -> String? {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else {
+            return nil
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
+            return nil
+        }
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        let value = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    nonisolated static func currentBiometryDomainState() -> Data? {
         let context = LAContext()
         var authError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
-            return biometricErrorResult(for: authError, duringEvaluation: false)
+            return nil
+        }
+        return context.evaluatedPolicyDomainState
+    }
+
+    private struct UncheckedLAContextBox: @unchecked Sendable {
+        let context: LAContext
+    }
+
+    nonisolated static func evaluateBiometricPolicyWithDomainState(reason: String) async -> BiometricEvaluationOutcome {
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
+            return BiometricEvaluationOutcome(
+                result: biometricErrorResult(for: authError, duringEvaluation: false),
+                domainState: nil
+            )
         }
 
+        let contextBox = UncheckedLAContextBox(context: context)
         return await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
+            contextBox.context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
                 if success {
-                    continuation.resume(returning: .unlocked)
+                    continuation.resume(
+                        returning: BiometricEvaluationOutcome(
+                            result: .unlocked,
+                            domainState: contextBox.context.evaluatedPolicyDomainState
+                        )
+                    )
                     return
                 }
-                continuation.resume(returning: biometricErrorResult(for: error, duringEvaluation: true))
+                continuation.resume(
+                    returning: BiometricEvaluationOutcome(
+                        result: biometricErrorResult(for: error, duringEvaluation: true),
+                        domainState: nil
+                    )
+                )
             }
         }
+    }
+
+    nonisolated static func evaluateBiometricPolicy(reason: String) async -> BiometricUnlockResult {
+        await evaluateBiometricPolicyWithDomainState(reason: reason).result
     }
 }
