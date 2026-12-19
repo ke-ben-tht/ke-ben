@@ -10,6 +10,8 @@ struct ProfileSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @ScaledMetric(relativeTo: .title3) private var qrActionIconWidth: CGFloat = 26
+    @ScaledMetric(relativeTo: .body) private var desktopNoticeIconWidth: CGFloat = 24
 
     @State private var showsQRCode = false
     @State private var showsQRScanner = false
@@ -274,7 +276,7 @@ struct ProfileSheet: View {
                     Image(systemName: "qrcode")
                         .font(.title3.weight(.medium))
                         .foregroundStyle(AppTheme.accentText)
-                        .frame(width: 26)
+                        .frame(minWidth: qrActionIconWidth)
                         .accessibilityHidden(true)
 
                     Text(showsQRCode ? "Ẩn mã QR" : "Hiện mã QR")
@@ -367,7 +369,7 @@ struct ProfileSheet: View {
             Image(systemName: "laptopcomputer")
                 .font(.body.weight(.medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 24)
+                .frame(minWidth: desktopNoticeIconWidth)
                 .accessibilityHidden(true)
 
             Text("Máy tính không hỗ trợ quét QR; chỉ hiển thị mã để điện thoại quét.")
