@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 )
 
 func TestFriendCodeUniquenessAndLegacyBackfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 
@@ -83,9 +85,9 @@ func TestFriendCodeUniquenessAndLegacyBackfill(t *testing.T) {
 	if authed.FriendCode != stu1.FriendCode {
 		t.Fatalf("AuthenticateToken friend_code = %q, want %q", authed.FriendCode, stu1.FriendCode)
 	}
-	loggedIn, _, err := st.LoginContext(ctx, "stu.frnd3", "secret123")
+	loggedIn, _, err := st.Login(ctx, "stu.frnd3", "secret123")
 	if err != nil {
-		t.Fatalf("LoginContext(managedStu) error = %v", err)
+		t.Fatalf("Login(managedStu) error = %v", err)
 	}
 	if loggedIn.ID != managedStu.ID || !strings.HasPrefix(loggedIn.FriendCode, friendCodePrefix) || loggedIn.FriendCode == loggedIn.AnonCode {
 		t.Fatalf("unexpected managed student login user = %+v", loggedIn)
@@ -118,11 +120,11 @@ func TestFriendCodeUniquenessAndLegacyBackfill(t *testing.T) {
 	}
 	defer func() { _ = reopened.Close() }()
 
-	backfilled1, _, err := reopened.LoginContext(ctx, "stu.frnd1", "secret123")
+	backfilled1, _, err := reopened.Login(ctx, "stu.frnd1", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	backfilled2, _, err := reopened.LoginContext(ctx, "stu.frnd2", "secret123")
+	backfilled2, _, err := reopened.Login(ctx, "stu.frnd2", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +140,7 @@ func TestFriendCodeUniquenessAndLegacyBackfill(t *testing.T) {
 }
 
 func TestFriendLifecycleLookupMessagesAndCascade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -393,6 +396,7 @@ func TestFriendLifecycleLookupMessagesAndCascade(t *testing.T) {
 }
 
 func TestFriendsQuotaExcludesDisabledAndIncomingAndCapsAccepted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -425,38 +429,43 @@ func TestFriendsQuotaExcludesDisabledAndIncomingAndCapsAccepted(t *testing.T) {
 	}
 
 	nowStr := FormatTime(time.Now().UTC())
-	for i := range maxFriendshipsPerUser {
-		peerID := fmt.Sprintf("usr_in_%03d", i)
-		if _, err := st.DB().ExecContext(
-			ctx,
-			`INSERT INTO users (id, username, name, pass_hash, role, school_id, anon_code, friend_code, prefs_json, status, created_at)
-			 VALUES (?, ?, '', 'x', ?, ?, ?, ?, '{}', ?, ?)`,
-			peerID,
-			fmt.Sprintf("in.stu.%03d", i),
-			RoleStudent,
-			target.SchoolID,
-			fmt.Sprintf("KB-IN%04d", i),
-			fmt.Sprintf("FR-IN%04d", i),
-			UserStatusActive,
-			nowStr,
-		); err != nil {
-			t.Fatal(err)
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := range maxFriendshipsPerUser {
+			peerID := fmt.Sprintf("usr_in_%03d", i)
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO users (id, username, name, pass_hash, role, school_id, anon_code, friend_code, prefs_json, status, created_at)
+				 VALUES (?, ?, '', 'x', ?, ?, ?, ?, '{}', ?, ?)`,
+				peerID,
+				fmt.Sprintf("in.stu.%03d", i),
+				RoleStudent,
+				target.SchoolID,
+				fmt.Sprintf("KB-IN%04d", i),
+				fmt.Sprintf("FR-IN%04d", i),
+				UserStatusActive,
+				nowStr,
+			); execErr != nil {
+				return execErr
+			}
+			lowID, highID := canonicalUserPair(target.ID, peerID)
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at, accepted_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+				fmt.Sprintf("frd_in_%03d", i),
+				lowID,
+				highID,
+				peerID,
+				FriendshipStatusPending,
+				nowStr,
+				nowStr,
+			); execErr != nil {
+				return execErr
+			}
 		}
-		lowID, highID := canonicalUserPair(target.ID, peerID)
-		if _, err := st.DB().ExecContext(
-			ctx,
-			`INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at, accepted_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
-			fmt.Sprintf("frd_in_%03d", i),
-			lowID,
-			highID,
-			peerID,
-			FriendshipStatusPending,
-			nowStr,
-			nowStr,
-		); err != nil {
-			t.Fatal(err)
-		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	if _, _, err := st.SendFriendRequest(ctx, extraPeer, target.FriendCode); !errors.Is(err, ErrValidation) {
@@ -497,6 +506,7 @@ func TestFriendsQuotaExcludesDisabledAndIncomingAndCapsAccepted(t *testing.T) {
 }
 
 func TestSendFriendMessageMonotonicTimestamp(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -541,6 +551,7 @@ func TestSendFriendMessageMonotonicTimestamp(t *testing.T) {
 }
 
 func TestFriendReactionsPaginationProfanityAndCacheIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -935,6 +946,7 @@ func TestFriendReactionsPaginationProfanityAndCacheIsolation(t *testing.T) {
 }
 
 func TestFriendPairCacheColdFriendsListInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -970,7 +982,7 @@ func TestFriendPairCacheColdFriendsListInvalidation(t *testing.T) {
 		t.Fatalf("cold lookup = %+v err=%v, want relation=none", res, err)
 	}
 	lowID, highID := canonicalUserPair(alice.ID, bob.ID)
-	snapExt, ok := st.syncExternalStamp(domAuth | domFriend)
+	snapExt, ok := st.syncExternalStamp(cacheDomainAuth | cacheDomainFriend)
 	if !ok {
 		t.Fatal("expected cacheable stamp")
 	}
@@ -1028,6 +1040,7 @@ func TestFriendPairCacheColdFriendsListInvalidation(t *testing.T) {
 }
 
 func TestFriendMessageRecallWindowPreviewReactionsAndCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -1225,6 +1238,7 @@ func TestFriendMessageRecallWindowPreviewReactionsAndCache(t *testing.T) {
 }
 
 func TestSendFriendMessageCrossMessageProfanityAndRecallIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -1320,7 +1334,8 @@ func TestSendFriendMessageCrossMessageProfanityAndRecallIsolation(t *testing.T) 
 }
 
 func TestFriendsListBytesAndScopedVersionOverflow(t *testing.T) {
-	rc := newStoreReadCache(nil)
+	t.Parallel()
+	rc := newStoreReadCache()
 	entries := []FriendEntry{
 		{FriendshipID: "f1", FriendCode: "F1", DisplayName: "Alice", Status: FriendshipStatusAccepted},
 		{FriendshipID: "f2", FriendCode: "F2", DisplayName: "Bob", Status: FriendshipStatusAccepted},
@@ -1335,7 +1350,7 @@ func TestFriendsListBytesAndScopedVersionOverflow(t *testing.T) {
 		t.Fatalf("expected positive friendsListBytes, got %d", initialBytes)
 	}
 	for i := 0; i < 16; i++ {
-		rc.bumpUserFriendVersions(nil, fmt.Sprintf("stu_%d", i))
+		rc.bumpUserFriendVersions(fmt.Sprintf("stu_%d", i))
 	}
 	for i := 0; i < 16; i++ {
 		uid := fmt.Sprintf("stu_%d", i)
@@ -1362,6 +1377,7 @@ func TestFriendsListBytesAndScopedVersionOverflow(t *testing.T) {
 }
 
 func TestFriendshipMsgVersionNoGlobalFlushPast4096(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -1389,7 +1405,7 @@ func TestFriendshipMsgVersionNoGlobalFlushPast4096(t *testing.T) {
 
 	const totalBumps = 6000
 	for i := 0; i < totalBumps; i++ {
-		st.readCache.bumpFriendshipMsgVersion(st, fmt.Sprintf("frd_cold_%d", i))
+		st.readCache.bumpFriendshipMsgVersion(fmt.Sprintf("frd_cold_%d", i))
 	}
 
 	if got := st.friendGen.Load(); got != friendGenBefore {
@@ -1405,7 +1421,7 @@ func TestFriendshipMsgVersionNoGlobalFlushPast4096(t *testing.T) {
 		limit:        50,
 	}
 	staleVer := st.readCache.getFriendshipMsgVer(staleKey.friendshipID)
-	st.readCache.bumpFriendshipMsgVersion(st, staleKey.friendshipID)
+	st.readCache.bumpFriendshipMsgVersion(staleKey.friendshipID)
 	st.readCache.putFriendMessages(staleKey, extGen, authGen, friendGenBefore, staleVer, FriendMessagesResult{
 		Friendship: FriendEntry{FriendshipID: staleKey.friendshipID, Status: FriendshipStatusAccepted},
 		Messages:   []FriendMessage{{ID: "msg_old", FriendshipID: staleKey.friendshipID, Body: "stale"}},
