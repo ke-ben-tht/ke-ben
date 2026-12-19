@@ -1,14 +1,15 @@
-const STATIC_CACHE_NAME = 'keben-static-v2';
+const STATIC_CACHE_NAME = 'keben-static-v3';
 const MAX_STATIC_CACHE_ENTRIES = 80;
 const PRECACHE_SOUND_URLS = [
-    '/sounds/notify.wav',
-    '/sounds/pop.wav',
-    '/sounds/send.wav',
-    '/sounds/urgent.wav',
+    '/sounds/notify.mp3',
+    '/sounds/pop.mp3',
+    '/sounds/send.mp3',
+    '/sounds/urgent.mp3',
 ];
 const PRECACHE_SOUND_URL_SET = new Set(PRECACHE_SOUND_URLS);
 const RUNTIME_STATIC_PREFIXES = [
     '/sounds/',
+    '/theme-init.js',
     '/favicon',
     '/android-chrome-',
     '/apple-touch-icon',
@@ -138,7 +139,6 @@ self.addEventListener('fetch', (event) => {
         pathname === '/' ||
         pathname.endsWith('.html') ||
         pathname === '/sw.js' ||
-        pathname === '/theme-init.js' ||
         pathname === '/site.webmanifest' ||
         pathname.startsWith('/api/') ||
         pathname === '/healthz'
