@@ -10,9 +10,12 @@
                 ? 'dark'
                 : 'light';
     }
-    document.documentElement.dataset.theme = theme;
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme;
+    root.style.backgroundColor = theme === 'dark' ? '#121318' : '#f9f7f5';
     if (theme === 'dark') {
-        const tinted = {
+        const darkFavicons = {
             svg: '/favicon-tinted.svg',
             96: '/favicon-tinted-96x96.png',
             32: '/favicon-tinted-32x32.png',
@@ -20,11 +23,15 @@
             ico: '/favicon-tinted.ico',
         };
         const links = document.querySelectorAll('link[data-theme-favicon]');
-        for (let idx = 0; idx < links.length; idx += 1) {
-            const next = tinted[links[idx].getAttribute('data-theme-favicon')];
-            if (next) links[idx].setAttribute('href', next);
+        for (let index = 0; index < links.length; index += 1) {
+            const faviconHref = darkFavicons[links[index].getAttribute('data-theme-favicon')];
+            if (faviconHref) {
+                links[index].setAttribute('href', faviconHref);
+            }
         }
-        const themeMeta = document.querySelector('meta[data-theme-color]');
-        if (themeMeta) themeMeta.setAttribute('content', '#121318');
+        const themeColorMeta = document.querySelector('meta[data-theme-color]');
+        if (themeColorMeta) {
+            themeColorMeta.setAttribute('content', '#121318');
+        }
     }
 })();
