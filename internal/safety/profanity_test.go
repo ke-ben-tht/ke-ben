@@ -2,6 +2,7 @@ package safety
 
 import (
 	"testing"
+	"unicode"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -776,8 +777,8 @@ func TestContainsProfanityFalsePositiveGuardsAndDecoders(t *testing.T) {
 
 	for _, rg := range [][2]rune{{0x2600, 0x27BF}, {0xFE00, 0xFE0F}, {0x1F1E6, 0x1F1FF}, {0x1F300, 0x1FAFF}} {
 		for r := rg[0]; r <= rg[1]; r++ {
-			if !isFastNFKCNormalRune(r) {
-				t.Fatalf("expected isFastNFKCNormalRune(U+%04X) = true", r)
+			if !isKnownNFKCNormalRune(r) {
+				t.Fatalf("expected isKnownNFKCNormalRune(U+%04X) = true", r)
 			}
 			s := string(r)
 			if !norm.NFKC.IsNormalString(s) || norm.NFKC.PropertiesString(s).CCC() != 0 {
@@ -787,7 +788,7 @@ func TestContainsProfanityFalsePositiveGuardsAndDecoders(t *testing.T) {
 	}
 }
 
-func TestProfanityAuditRegressions(t *testing.T) {
+func TestProfanityContextGuardRegressions(t *testing.T) {
 	mustBlock := []string{
 		"lò\u0302n",
 		"lồ\u0301n",
@@ -889,7 +890,7 @@ func BenchmarkContainsProfanitySafeVietnameseAlphanumeric(b *testing.B) {
 	}
 }
 
-func TestAuditProfanityBypassRegressions(t *testing.T) {
+func TestProfanityEvasionBypassRegressions(t *testing.T) {
 	mustBlock := []string{
 		"**đồ sh*t**",
 		"**cái l*n**",
@@ -924,7 +925,7 @@ func TestAuditProfanityBypassRegressions(t *testing.T) {
 	}
 }
 
-func TestProfanityLogicBugRegressions(t *testing.T) {
+func TestProfanityDelimiterAndSplitEdgeCases(t *testing.T) {
 	mustBlock := []string{
 		"x000c 1o",
 		"đix",
@@ -987,6 +988,222 @@ func TestProfanityLogicBugRegressions(t *testing.T) {
 	for _, msg := range mustAllow {
 		if ContainsProfanity(msg) {
 			t.Fatalf("expected ContainsProfanity(%q) = false", msg)
+		}
+	}
+}
+
+func TestProfanityBenignVietnameseAndVocabInvariants(t *testing.T) {
+	mustAllow := []string{
+		"Mình thốt lên vì bất ngờ",
+		"Mẹ mua cái thớt mới",
+		"chủ thớt ơi",
+		"trái thốt nốt",
+		"Lớp mình đi làm tình nguyện",
+		"Nhóm mình làm tình huống môn GDCD",
+		"Lớp tổ chức trò chơi tập thể",
+		"Chúng mình tham gia chơi tập thể vui lắm",
+		"tui ngu day",
+		"no ngu roi",
+		"tui ngu ngon lam",
+	}
+	for _, msg := range mustAllow {
+		if ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = false", msg)
+		}
+	}
+
+	mustBlock := []string{
+		"stupid thot",
+		"làm tình",
+		"gạ chơi tập thể",
+		"tụi ngu",
+		"nó ngu quá",
+		"no ngu qua",
+	}
+	for _, msg := range mustBlock {
+		if !ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = true", msg)
+		}
+	}
+
+	uncondSet := make(map[string]struct{}, len(profanityUnconditionalWords))
+	for _, word := range profanityUnconditionalWords {
+		if _, dup := uncondSet[word]; dup {
+			t.Errorf("duplicate profanityUnconditionalWords entry %q", word)
+		}
+		uncondSet[word] = struct{}{}
+	}
+
+	accSet := make(map[string]struct{}, len(profanityAccentedStrictWords))
+	for _, word := range profanityAccentedStrictWords {
+		if _, dup := accSet[word]; dup {
+			t.Errorf("duplicate profanityAccentedStrictWords entry %q", word)
+		}
+		accSet[word] = struct{}{}
+		views := TokenizeViews(word)
+		if len(views.Stripped) == 1 {
+			stripped := views.Stripped[0]
+			if _, shadowed := uncondSet[stripped]; shadowed {
+				t.Errorf("profanityAccentedStrictWords entry %q is shadowed by profanityUnconditionalWords[%q]", word, stripped)
+			}
+		}
+	}
+
+	censorSet := make(map[string]struct{}, len(censoredProfanityTargets))
+	for _, target := range censoredProfanityTargets {
+		if _, dup := censorSet[target.word]; dup {
+			t.Errorf("duplicate censoredProfanityTargets entry %q", target.word)
+		}
+		censorSet[target.word] = struct{}{}
+	}
+
+	guardedSet := make(map[string]struct{}, len(profanityGuardedPhrases))
+	for _, phrase := range profanityGuardedPhrases {
+		if _, dup := guardedSet[phrase]; dup {
+			t.Errorf("duplicate profanityGuardedPhrases entry %q", phrase)
+		}
+		guardedSet[phrase] = struct{}{}
+	}
+
+	strictSet := make(map[string]struct{}, len(profanityStrictPhrases))
+	for _, phrase := range profanityStrictPhrases {
+		if _, dup := strictSet[phrase]; dup {
+			t.Errorf("duplicate profanityStrictPhrases entry %q", phrase)
+		}
+		if _, overlap := guardedSet[phrase]; overlap {
+			t.Errorf("profanityStrictPhrases entry %q overlaps profanityGuardedPhrases", phrase)
+		}
+		strictSet[phrase] = struct{}{}
+	}
+}
+
+func TestWave5SplitDuocUTF8AndGapBitParity(t *testing.T) {
+	mustBlock := []string{
+		"đk m",
+		"đc m",
+		"đk mm",
+		"đc mm",
+		"ĐK m",
+		"ĐC mm",
+		"Đk m",
+		"Đc m",
+		"dk m",
+		"dc m",
+		"dk mm",
+		"dc mm",
+		"d 1 t",
+		"l 0 n",
+		"c 4 c",
+		"sh 1 t",
+		"bi 7 ch",
+		"con c a c",
+		"vãi l o n",
+		"cái l ồ n",
+		"đầu b u ồ i",
+		"mẹ đk m",
+	}
+	for _, msg := range mustBlock {
+		if !ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = true", msg)
+		}
+	}
+
+	mustAllow := []string{
+		"đk lớp học thêm",
+		"đc rồi bạn ơi",
+		"em đc điểm cao môn toán",
+		"đk tham gia câu lạc bộ",
+		"mình thử thở 4-4-6 cùng bạn nhé",
+		"mình mua 6 quả táo ở chợ",
+		"Hôm nay lớp 10a học lúc 7h, còn 15p nữa vào tiết kiểm tra",
+	}
+	for _, msg := range mustAllow {
+		if ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = false", msg)
+		}
+	}
+
+	refWhitespaceGap := func(raw string, spans []uint64, pos int) bool {
+		if raw == "" || pos+1 >= len(spans) {
+			return true
+		}
+		gapStart := tokenSpanEnd(spans[pos])
+		gapEnd := tokenSpanStart(spans[pos+1])
+		if gapEnd < gapStart || gapEnd > len(raw) {
+			return false
+		}
+		for _, r := range raw[gapStart:gapEnd] {
+			if unicode.IsSpace(r) || isIgnoredInvisibleRune(r) {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+
+	gapSamples := []string{
+		"Hôm nay ở lớp các bạn nói chuyện vui lắm",
+		"a   b\tc\nd\r\ne",
+		"a , b, c. d; e: f! g? h",
+		"4-4-6 và 4-4-a và a - b",
+		"a \u200b b và a\u200b b và a \u0301 b",
+		"Chào bạn 😊 hôm nay cố gắng học bài nhé ❤️🔥✨",
+		"Em học lớp 10a sáng nay 7h, còn 15p nữa kiểm tra 45p!",
+		"a\u00a0b\u2028c",
+		"đk m và t u. v an",
+		", leading punct and trailing punct.",
+	}
+	for _, raw := range gapSamples {
+		for _, needAcc := range []bool{false, true} {
+			ws := acquireWorkspace()
+			var normalized string
+			if needAcc {
+				_, normalized = tokenizeCore(ws, raw, true, true, false)
+			} else {
+				_, normalized = tokenizeAndNormalizeIntoWorkspace(ws, raw, false, true)
+			}
+			for pos := 0; pos < len(ws.tokSpans); pos++ {
+				got := hasOnlyWhitespaceGap(normalized, ws.tokSpans, pos)
+				want := refWhitespaceGap(normalized, ws.tokSpans, pos)
+				if got != want {
+					t.Errorf("gap bit mismatch needAcc=%v raw=%q pos=%d: got=%v want=%v", needAcc, raw, pos, got, want)
+				}
+			}
+			releaseWorkspace(ws)
+		}
+	}
+}
+
+func TestWave7NewlineClauseBreakProfanity(t *testing.T) {
+	mustBlock := []string{
+		"bạn n.g.u\nhôm nay",
+		"bạn n.g.u\r\nhôm nay",
+		"bạn n.g.u\u2028hôm nay",
+		"giáo dục\ntình d.ụ.c",
+		"giáo dục\r\ntình d.ụ.c",
+		"làm t.ì.n.h\nnguyện",
+		"làm t.ì.n.h\u2029nguyện",
+	}
+	for _, msg := range mustBlock {
+		if !ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = true", msg)
+		}
+		if IsSafeNickname(msg) {
+			t.Errorf("expected IsSafeNickname(%q) = false", msg)
+		}
+		if !AnalyzeModelReply(msg) {
+			t.Errorf("expected AnalyzeModelReply(%q) = true", msg)
+		}
+	}
+
+	mustAllow := []string{
+		"giáo dục tình dục học đường",
+		"làm tình nguyện viên ở trường",
+		"bạn n.g.u quá muộn hôm nay",
+	}
+	for _, msg := range mustAllow {
+		if ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = false", msg)
 		}
 	}
 }

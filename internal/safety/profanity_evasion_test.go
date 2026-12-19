@@ -664,15 +664,15 @@ func TestContainsFriendMessagesProfanity(t *testing.T) {
 			t.Fatalf("expected ContainsFriendMessagesProfanity(%q, %v) = true", tc.curr, tc.recent)
 		}
 		if !ContainsProfanity(tc.curr) {
-			if !CanFriendMessageTriggerCrossProfanity(tc.curr) {
-				t.Fatalf("expected CanFriendMessageTriggerCrossProfanity(%q) = true", tc.curr)
+			if !CanTriggerCrossMessageProfanity(tc.curr) {
+				t.Fatalf("expected CanTriggerCrossMessageProfanity(%q) = true", tc.curr)
 			}
 			desc := make([]string, len(tc.recent))
 			for i := range tc.recent {
 				desc[i] = tc.recent[len(tc.recent)-1-i]
 			}
-			if !ContainsFriendMessagesCrossProfanityDesc(tc.curr, desc) {
-				t.Fatalf("expected ContainsFriendMessagesCrossProfanityDesc(%q, %v) = true", tc.curr, desc)
+			if !ContainsCrossMessageProfanityDescending(tc.curr, desc) {
+				t.Fatalf("expected ContainsCrossMessageProfanityDescending(%q, %v) = true", tc.curr, desc)
 			}
 		}
 	}
@@ -704,14 +704,14 @@ func TestContainsFriendMessagesProfanity(t *testing.T) {
 		for i := range tc.recent {
 			desc[i] = tc.recent[len(tc.recent)-1-i]
 		}
-		if ContainsFriendMessagesCrossProfanityDesc(tc.curr, desc) {
-			t.Fatalf("unexpected ContainsFriendMessagesCrossProfanityDesc(%q, %v) = true", tc.curr, desc)
+		if ContainsCrossMessageProfanityDescending(tc.curr, desc) {
+			t.Fatalf("unexpected ContainsCrossMessageProfanityDescending(%q, %v) = true", tc.curr, desc)
 		}
 	}
-	if CanFriendMessageTriggerCrossProfanity("kỳ này thi cuối kỳ khó quá") {
+	if CanTriggerCrossMessageProfanity("kỳ này thi cuối kỳ khó quá") {
 		t.Fatalf("expected >3 token sentence not to trigger cross-message check")
 	}
-	if CanFriendMessageTriggerCrossProfanity("😊😊") {
+	if CanTriggerCrossMessageProfanity("😊😊") {
 		t.Fatalf("expected noise-only message not to trigger cross-message check")
 	}
 }
@@ -900,7 +900,7 @@ func TestProfanityUnicodeDashAndHomoglyphRegressions(t *testing.T) {
 	}
 }
 
-func TestProfanityAlgorithmicAuditRegressions(t *testing.T) {
+func TestProfanityBoundaryAndSplitRegressions(t *testing.T) {
 	mustBlock := []string{
 		"đồ vô văn hoá",
 		"moẹ",
@@ -972,11 +972,11 @@ func TestProfanityAlgorithmicAuditRegressions(t *testing.T) {
 	safePunctViews, _ := tokenizeAndNormalizeIntoWorkspace(ws, "chào bạn! hôm nay bạn khỏe không?", false, false)
 	singlePunctViews, _ := tokenizeAndNormalizeIntoWorkspace(ws, "s h i! t", false, false)
 	releaseWorkspace(ws)
-	if safePunctViews.hasSpacedSym {
-		t.Errorf("expected hasSpacedSym=false for multi-letter words before !/?")
+	if safePunctViews.hasSpacedSymbol {
+		t.Errorf("expected hasSpacedSymbol=false for multi-letter words before !/?")
 	}
-	if !singlePunctViews.hasSpacedSym {
-		t.Errorf("expected hasSpacedSym=true for single-letter word before !")
+	if !singlePunctViews.hasSpacedSymbol {
+		t.Errorf("expected hasSpacedSymbol=true for single-letter word before !")
 	}
 
 	if !ContainsFriendMessagesProfanity("ck", []string{"f", "*"}) {
@@ -990,5 +990,151 @@ func TestProfanityAlgorithmicAuditRegressions(t *testing.T) {
 	}
 	if !ContainsFriendMessagesProfanity("l", []string{"xạo"}) {
 		t.Errorf("expected cross-message short phrase profanity to be detected")
+	}
+}
+
+func TestProfanityWave2EvasionAndAdversarialScaleRegressions(t *testing.T) {
+	mustBlock := []string{
+		"loồn",
+		"lồon",
+		"điịt",
+		"địit",
+		"cặac",
+		"caặc",
+		"đụu",
+		"cuứt",
+		"buồoi",
+		"l\u2028ồ\u2028n",
+		"f\vu\vc\vk",
+		"đ\fị\ft",
+		"l⭐ồ⭐n",
+		"f★u★c★k",
+		"đ◆ị◆t",
+		"₫ịt",
+		"fⓤcⓚ",
+		"cặ¢",
+		"l o o f n",
+		"d d i t j",
+		"c a w c j",
+		"b u o o i f",
+		"d d e o s",
+		"d i 5 t",
+		"l o 6 2 n",
+		"d 9 i 5 t",
+		"sh11t",
+		"l00n",
+		"c44c",
+		"d11t",
+		"fuuck",
+		"biitch",
+		"shiit",
+		"*hi du m*",
+		"*note bắc k*",
+		"*a ăn c**",
+		"*a chó d*",
+		"*a s*c v*t*",
+		"ditjd",
+		"ditdj",
+		"deosd",
+		"deods",
+		"dujd",
+		"dudj",
+		"dixd",
+		"lonfo",
+		"sh 1 t",
+		"ch 1 ch",
+		"bu 0 i",
+		"l 0n",
+		"l0 n",
+		"d 1t",
+		"d1 t",
+		"c 4c",
+		"c4 c",
+		"dk m",
+		"dc m",
+		"dk mm",
+		"dc mm",
+		"lo" + strings.Repeat("\u0302\u0300", 5000) + "n",
+		strings.Repeat("a * ", 1000) + "l * n",
+	}
+	for _, msg := range mustBlock {
+		if !ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = true", msg)
+		}
+	}
+
+	mustAllow := []string{
+		"cứu",
+		"lưu",
+		"tựu",
+		"mưu",
+		"a clean sheet of paper",
+		"read a book",
+		"feel better",
+		"cái xoong",
+		"*bác kỹ* lắm nhé",
+		"*cái lọ* trên bàn",
+		"did you see dad",
+		"dead wood",
+		"good deed",
+		"đi 7 giờ",
+		"đề 0 điểm",
+		"nô 1",
+		"dk ma",
+		"dc roi",
+		"5 dm",
+		"1 mm",
+		strings.Repeat("a * ", 1000),
+	}
+	var uniqueSymbols strings.Builder
+	for i := 0; i < 300; i++ {
+		uniqueSymbols.WriteString("px")
+		uniqueSymbols.WriteByte(byte('0' + (i/100)%10))
+		uniqueSymbols.WriteByte(byte('0' + (i/10)%10))
+		uniqueSymbols.WriteByte(byte('0' + i%10))
+		uniqueSymbols.WriteString(" * ")
+	}
+	mustAllow = append(mustAllow, uniqueSymbols.String())
+	for _, msg := range mustAllow {
+		if ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = false", msg)
+		}
+	}
+
+	crossBlock := []struct {
+		recent []string
+		curr   string
+	}{
+		{[]string{"l", "?"}, "n"},
+		{[]string{"l*"}, "n"},
+		{[]string{"f*"}, "ck"},
+		{[]string{"l0"}, "n"},
+		{[]string{"d1"}, "t"},
+		{[]string{"c4"}, "c"},
+		{[]string{"dk"}, "m"},
+		{[]string{"dc"}, "m"},
+		{[]string{"dk"}, "mm"},
+		{[]string{"dc"}, "mm"},
+	}
+	for _, tc := range crossBlock {
+		if !ContainsFriendMessagesProfanity(tc.curr, tc.recent) {
+			t.Errorf("expected ContainsFriendMessagesProfanity(%q, %v) = true", tc.curr, tc.recent)
+		}
+	}
+
+	crossAllow := []struct {
+		recent []string
+		curr   string
+	}{
+		{[]string{"đi", "ck"}, "?"},
+		{[]string{"đề"}, "0"},
+		{[]string{"đi"}, "7"},
+		{[]string{"dk"}, "ma"},
+		{[]string{"dc"}, "ma"},
+	}
+	for _, tc := range crossAllow {
+		if ContainsFriendMessagesProfanity(tc.curr, tc.recent) {
+			t.Errorf("expected ContainsFriendMessagesProfanity(%q, %v) = false", tc.curr, tc.recent)
+		}
 	}
 }
