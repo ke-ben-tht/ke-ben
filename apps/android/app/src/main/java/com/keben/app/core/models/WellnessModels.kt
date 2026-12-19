@@ -71,6 +71,7 @@ data class Who5Assessment(
     val createdAt: String,
 )
 
+@Immutable
 @Serializable
 data class Who5Result(
     val assessment: Who5Assessment,
@@ -78,6 +79,40 @@ data class Who5Result(
     val suggestCounselor: Boolean,
     @SerialName("guidance_note")
     val guidanceNote: String,
+    @SerialName("previous_total_score")
+    val previousTotalScore: Int? = null,
+    @SerialName("previous_created_at")
+    val previousCreatedAt: String? = null,
+    @SerialName("score_delta")
+    val scoreDelta: Int? = null,
+    val deteriorated: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class Who5AnalysisResult(
+    @SerialName("assessment_id")
+    val assessmentId: String,
+    val source: String = "fallback",
+    val tone: String = "balanced",
+    val headline: String,
+    val summary: String,
+    @SerialName("chat_opener")
+    val chatOpener: String,
+    @SerialName("suggest_counselor")
+    val suggestCounselor: Boolean = false,
+    @SerialName("previous_total_score")
+    val previousTotalScore: Int? = null,
+    @SerialName("previous_created_at")
+    val previousCreatedAt: String? = null,
+    @SerialName("score_delta")
+    val scoreDelta: Int? = null,
+)
+
+@Immutable
+data class Who5ChatHandoff(
+    val assessmentId: String,
+    val openerMessage: String,
 )
 
 @Serializable
@@ -95,6 +130,8 @@ data class AiTurnRequest(
     val flow: String? = null,
     @SerialName("ai_nickname")
     val aiNickname: String? = null,
+    @SerialName("who5_assessment_id")
+    val who5AssessmentId: String? = null,
 )
 
 @Serializable

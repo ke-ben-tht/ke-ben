@@ -28,12 +28,12 @@ data class UserPreferences(
     val discreetNotifications: Boolean? = null,
 ) {
     val effectiveQuickReportLabel: String
-        get() = quickReportLabel?.trim { character -> character.isWhitespace() }
+        get() = quickReportLabel?.trim()
             .orEmpty()
             .ifEmpty { "Nói ra ngay" }
 
-    val effectiveAINickname: String
-        get() = aiNickname?.trim { character -> character.isWhitespace() }
+    val effectiveAiNickname: String
+        get() = aiNickname?.trim()
             .orEmpty()
             .ifEmpty { "Bạn đồng hành" }
 
@@ -104,7 +104,7 @@ data class UserProfile(
 )
 
 @Serializable
-data class AuthRes(
+data class AuthResponse(
     val user: UserProfile,
     val token: String,
 )

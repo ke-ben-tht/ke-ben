@@ -325,8 +325,9 @@ object StaffPortalHelpers {
 
     private val secureRandom = SecureRandom()
     private val combiningDiacriticsRegex = Regex("[\\u0300-\\u036f]+")
-    private val csvFormulaPrefixRegex = Regex("^[\\t\\r\\n ]*[=+\\-@\\t\\r]")
-    private val csvNeedsQuotingRegex = Regex("[\",\\n\\r]")
+    private val csvFormulaPrefixRegex =
+        Regex("^[\\s\\u0000-\\u001f\\u200b-\\u200f\\u2028\\u2029\\u2060\\ufeff]*[=+\\-@|\\t\\r]")
+    private val csvNeedsQuotingRegex = Regex("[\",;\\t\\n\\r]")
     private val dateOnlyRegex = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$")
     private val shortDateFormatter: DateTimeFormatter =
         DateTimeFormatter.ofPattern("dd/MM/yyyy", Locale.ROOT)
@@ -372,10 +373,10 @@ object StaffPortalHelpers {
         ),
     )
 
-    fun isWebPortalRole(role: String): Boolean =
+    fun isStaffPortalRole(role: String): Boolean =
         role == roleCounselor || role == roleSchoolStaff || role == roleAdmin
 
-    fun isWebResponderRole(role: String): Boolean =
+    fun isCaseResponderRole(role: String): Boolean =
         role == roleCounselor || role == roleSchoolStaff
 
     fun allowedCaseTransitions(status: CaseStatus): List<CaseStatus> = when (status) {
