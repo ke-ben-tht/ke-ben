@@ -9,7 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.keben.app.BuildConfig
 import com.keben.app.core.design.AppAppearance
-import com.keben.app.core.models.AuthRes
+import com.keben.app.core.models.AuthResponse
 import com.keben.app.core.models.AuthSession
 import com.keben.app.core.models.CaseItem
 import com.keben.app.core.models.CaseSseEvent
@@ -37,11 +37,13 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -329,6 +331,7 @@ class AppState internal constructor(
     val caseChatDrafts: MutableMap<String, String> = ConcurrentHashMap()
 
     private var sessionTaskJob: CompletableJob = SupervisorJob(backgroundScope.coroutineContext[Job])
+    private var sensitiveSessionTaskJob: CompletableJob = SupervisorJob(sessionTaskJob)
 
     private val _signingIn = MutableStateFlow(false)
     val signingIn: StateFlow<Boolean> = _signingIn.asStateFlow()
@@ -471,10 +474,6 @@ class AppState internal constructor(
         setErrorMessage(message = null, isNetworkError = false)
     }
 
-    fun clearErrorMessage() {
-        clearError()
-    }
-
     fun setPendingReportConfirmation(confirmation: PendingReportConfirmation?) {
         _pendingReportConfirmation.value = confirmation
     }
@@ -493,7 +492,7 @@ class AppState internal constructor(
         _pendingReportConfirmation.value = null
     }
 
-    fun consumeReportConfirmation(caseId: String? = null): PendingReportConfirmation? =
+    fun consumePendingReportConfirmation(caseId: String? = null): PendingReportConfirmation? =
         synchronized(stateLock) {
             val current = _pendingReportConfirmation.value ?: return null
             if (caseId == null || current.caseId == caseId) {
@@ -503,9 +502,6 @@ class AppState internal constructor(
                 null
             }
         }
-
-    fun consumePendingReportConfirmation(caseId: String): PendingReportConfirmation? =
-        consumeReportConfirmation(caseId = caseId)
 
     fun reloadPendingKeystoreSessionIfNeeded(): Boolean {
         val shouldAttempt = synchronized(stateLock) {
@@ -738,16 +734,27 @@ class AppState internal constructor(
         }
     }
 
+    fun canPersistSensitiveDraft(expectedUserId: String?): Boolean =
+        expectedUserId != null &&
+            _session.value?.userId == expectedUserId &&
+            (_isPasscodeUnlocked.value || !_lastLockWasManual.value)
+
     fun lockPasscodeSession(manual: Boolean = true) {
-        synchronized(stateLock) {
+        val sensitiveTasksToCancel = synchronized(stateLock) {
             _lastLockWasManual.value = manual
             _isPasscodeUnlocked.value = false
             _passcodeLockEpoch.value += 1
             if (manual) {
                 friendChatDrafts.clear()
                 caseChatDrafts.clear()
+                val previousSensitiveTasks = sensitiveSessionTaskJob
+                sensitiveSessionTaskJob = SupervisorJob(sessionTaskJob)
+                previousSensitiveTasks
+            } else {
+                null
             }
         }
+        sensitiveTasksToCancel?.cancel()
         notifications.setPasscodeLocked(true)
     }
 
@@ -761,6 +768,20 @@ class AppState internal constructor(
                 return Job().apply { cancel() }
             }
             sessionTaskJob
+        }
+        return backgroundScope.launch(context + parentJob, block = block)
+    }
+
+    fun launchSensitiveSessionTask(
+        context: CoroutineContext = EmptyCoroutineContext,
+        expectedUserId: String? = null,
+        block: suspend CoroutineScope.() -> Unit,
+    ): Job {
+        val parentJob = synchronized(stateLock) {
+            if (expectedUserId != null && _session.value?.userId != expectedUserId) {
+                return Job().apply { cancel() }
+            }
+            sensitiveSessionTaskJob
         }
         return backgroundScope.launch(context + parentJob, block = block)
     }
@@ -1257,11 +1278,18 @@ class AppState internal constructor(
             pendingFriendReconcileJob = null
             val caseJobs = detachRealtimeCaseJobsLocked()
             val inFlightCases = invalidateCasesCacheLocked()
-            Triple(reconcile, inFlightCases, caseJobs)
+            val tasksToCancel = sessionTaskJob
+            CloseCleanupSnapshot(
+                reconcileJob = reconcile,
+                inFlightCases = inFlightCases,
+                realtimeCaseJobs = caseJobs,
+                sessionTasks = tasksToCancel,
+            )
         }
-        cleanup.first?.cancel()
-        cleanup.second?.cancel()
-        for (job in cleanup.third) {
+        cleanup.reconcileJob?.cancel()
+        cleanup.inFlightCases?.cancel()
+        cleanup.sessionTasks.cancel()
+        for (job in cleanup.realtimeCaseJobs) {
             job.cancel()
         }
         friendRealtime.close()
@@ -1272,7 +1300,7 @@ class AppState internal constructor(
 
     private suspend fun authenticate(
         fallbackUsername: String,
-        operation: suspend () -> AuthRes,
+        operation: suspend () -> AuthResponse,
     ) {
         val started = synchronized(stateLock) {
             if (_signingIn.value || _session.value != null) {
@@ -1290,30 +1318,33 @@ class AppState internal constructor(
 
         try {
             val authResponse = operation()
+            currentCoroutineContext().ensureActive()
             val nextSession = makeSession(
                 user = authResponse.user,
                 fallbackUsername = fallbackUsername,
                 token = authResponse.token,
                 serverHost = defaultHost,
             )
-            val nextEpoch = synchronized(stateLock) {
-                sessionMutationEpoch += 1L
-                _session.value = nextSession
-                markAuthoritativeProfileSyncedLocked(nextSession.userId)
-                _sessionPendingKeystoreUnlock.value = false
-                _lastLockWasManual.value = false
-                _isPasscodeUnlocked.value = false
-                sessionMutationEpoch
-            }
-            withContext(ioDispatcher) {
-                persistSessionIfEpochMatches(nextSession, nextEpoch)
-            }
-            val stillCurrent = synchronized(stateLock) {
-                sessionMutationEpoch == nextEpoch && _session.value == nextSession
-            }
-            if (stillCurrent) {
-                notifications.setPasscodeLocked(true)
-                notifications.bindSession(nextSession)
+            withContext(NonCancellable) {
+                val nextEpoch = synchronized(stateLock) {
+                    sessionMutationEpoch += 1L
+                    _session.value = nextSession
+                    markAuthoritativeProfileSyncedLocked(nextSession.userId)
+                    _sessionPendingKeystoreUnlock.value = false
+                    _lastLockWasManual.value = false
+                    _isPasscodeUnlocked.value = false
+                    sessionMutationEpoch
+                }
+                val stillCurrentBeforePersist = synchronized(stateLock) {
+                    sessionMutationEpoch == nextEpoch && _session.value == nextSession
+                }
+                if (stillCurrentBeforePersist) {
+                    notifications.setPasscodeLocked(true)
+                    notifications.bindSession(nextSession)
+                }
+                withContext(ioDispatcher) {
+                    persistSessionIfEpochMatches(nextSession, nextEpoch)
+                }
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -1369,13 +1400,15 @@ class AppState internal constructor(
             }
         } ?: return
 
-        if (commit.shouldPersist) {
-            withContext(ioDispatcher) {
-                persistSessionIfEpochMatches(commit.updatedSession, commit.epoch)
+        withContext(NonCancellable) {
+            if (commit.shouldPersist) {
+                withContext(ioDispatcher) {
+                    persistSessionIfEpochMatches(commit.updatedSession, commit.epoch)
+                }
             }
-        }
-        if (isSameActiveSession(auth)) {
-            notifications.syncUserPreferences(commit.updatedSession.prefs)
+            if (isSameActiveSession(auth)) {
+                notifications.syncUserPreferences(commit.updatedSession.prefs)
+            }
         }
     }
 
@@ -1443,9 +1476,9 @@ class AppState internal constructor(
             if (friendRealtimeGeneration != streamGeneration || !isSameActiveSessionLocked(auth)) {
                 return
             }
-            val old = pendingFriendReconcileJob
+            val existingJob = pendingFriendReconcileJob
             pendingFriendReconcileJob = null
-            old
+            existingJob
         }
         previousJob?.cancel()
 
@@ -1599,6 +1632,7 @@ class AppState internal constructor(
     private fun rotateSessionTaskJobLocked(): CompletableJob {
         val previous = sessionTaskJob
         sessionTaskJob = SupervisorJob(backgroundScope.coroutineContext[Job])
+        sensitiveSessionTaskJob = SupervisorJob(sessionTaskJob)
         return previous
     }
 
@@ -1820,6 +1854,13 @@ class AppState internal constructor(
         val casesDeferredToCancel: Deferred<List<CaseItem>>?,
         val realtimeCaseJobsToCancel: List<Job>,
         val sessionTaskJobToCancel: CompletableJob,
+    )
+
+    private data class CloseCleanupSnapshot(
+        val reconcileJob: Job?,
+        val inFlightCases: Deferred<List<CaseItem>>?,
+        val realtimeCaseJobs: List<Job>,
+        val sessionTasks: CompletableJob,
     )
 
     companion object {

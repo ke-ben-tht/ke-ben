@@ -70,6 +70,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavKey
@@ -88,6 +91,7 @@ import com.keben.app.core.models.CaseCategory
 import com.keben.app.core.models.CaseItem
 import com.keben.app.core.models.FriendCodeParser
 import com.keben.app.core.models.StaffPortalHelpers
+import com.keben.app.core.models.Who5ChatHandoff
 import com.keben.app.core.notifications.InAppNotificationBannerOverlay
 import com.keben.app.core.notifications.MessageNotificationCenter
 import com.keben.app.core.notifications.MessageThreadKey
@@ -99,13 +103,16 @@ import com.keben.app.features.friends.FriendsScreen
 import com.keben.app.features.profile.ProfileSheet
 import com.keben.app.features.report.CrossTabReportDraft
 import com.keben.app.features.report.HomeReportScreen
+import com.keben.app.features.report.ReportFlowDraftViewModel
 import com.keben.app.features.report.ReportFlowSheet
 import com.keben.app.features.settings.PasscodeSheet
 import com.keben.app.features.settings.PasscodeSheetMode
 import com.keben.app.features.settings.SettingsSheet
 import com.keben.app.features.staff.StaffPortalRoot
 import com.keben.app.features.vault.EvidenceVaultScreen
+import com.keben.app.features.wellness.WellnessDraftHostViewModel
 import com.keben.app.features.wellness.WellnessScreen
+import com.keben.app.features.wellness.Who5DraftViewModel
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.min
@@ -144,7 +151,7 @@ sealed interface HomeRoute : NavKey {
     data class CaseDetail(val caseId: String) : HomeRoute
 }
 
-private enum class StudentTab(
+internal enum class StudentTab(
     val label: String,
     @param:DrawableRes
     val iconRes: Int,
@@ -211,12 +218,67 @@ private class AutoLockCallbackHolder {
     var onAutoLock: (() -> Unit)? = null
 }
 
+@Stable
+internal class StudentSheetHostViewModel : ViewModel() {
+    private var boundUserId: String? = null
+    val activeSheetState = mutableStateOf<ActiveStudentSheet?>(null)
+    val pendingSheetState = mutableStateOf<ActiveStudentSheet?>(null)
+    val pendingTabAfterSheetDismissState = mutableStateOf<StudentTab?>(null)
+
+    fun syncForUser(userId: String?) {
+        if (boundUserId != null && boundUserId != userId) {
+            clearAll()
+        }
+        boundUserId = userId
+    }
+
+    fun dismissSensitiveSheets() {
+        if (isSensitivePasscodeSheet(activeSheetState.value)) {
+            activeSheetState.value?.cancelPreflightIfAny()
+            activeSheetState.value = null
+        }
+        if (isSensitivePasscodeSheet(pendingSheetState.value)) {
+            pendingSheetState.value?.cancelPreflightIfAny()
+            pendingSheetState.value = null
+        }
+    }
+
+    fun clearAll() {
+        activeSheetState.value?.cancelPreflightIfAny()
+        activeSheetState.value = null
+        pendingSheetState.value?.cancelPreflightIfAny()
+        pendingSheetState.value = null
+        pendingTabAfterSheetDismissState.value = null
+        boundUserId = null
+    }
+
+    override fun onCleared() {
+        clearAll()
+    }
+}
+
+private tailrec fun Context.findAppViewModelStoreOwner(): ViewModelStoreOwner? = when (this) {
+    is ViewModelStoreOwner -> this
+    is ContextWrapper -> baseContext.findAppViewModelStoreOwner()
+    else -> null
+}
+
+internal fun shouldRunFriendRealtimeStream(
+    isForegroundVisible: Boolean,
+    role: String,
+    isPasscodeUnlocked: Boolean,
+): Boolean {
+    return isForegroundVisible &&
+        role == AppState.STUDENT_ROLE &&
+        isPasscodeUnlocked
+}
+
 @Composable
 fun KeBenAppRoot(
     container: AppContainer,
+    modifier: Modifier = Modifier,
     incomingDeepLink: IncomingDeepLink? = null,
     onConsumeDeepLink: (id: Long) -> Unit = {},
-    modifier: Modifier = Modifier,
 ) {
     val appState = container.appState
     val appearance by appState.appearance.collectAsStateWithLifecycle()
@@ -258,11 +320,39 @@ private fun KeBenAppShell(
     val currentOnConsumeDeepLink by rememberUpdatedState(onConsumeDeepLink)
 
     val session by appState.session.collectAsStateWithLifecycle()
+    val passcodeLockEpoch by appState.passcodeLockEpoch.collectAsStateWithLifecycle()
     val sessionPendingKeystoreUnlock by appState.sessionPendingKeystoreUnlock.collectAsStateWithLifecycle()
+    val currentVaultStore by container.vaultStore.collectAsStateWithLifecycle()
+    val isCurrentVaultUnlocked by currentVaultStore.isUnlocked.collectAsStateWithLifecycle()
+    val vaultInitialProbePending by currentVaultStore.isInitialProbePending.collectAsStateWithLifecycle()
+    val needsKeystoreUnlockRecovery = sessionPendingKeystoreUnlock || vaultInitialProbePending
+
+    val viewModelStoreOwner = remember(context) { context.findAppViewModelStoreOwner() }
+    val sheetHostViewModel = remember(viewModelStoreOwner) {
+        viewModelStoreOwner?.let { owner ->
+            ViewModelProvider(owner)[StudentSheetHostViewModel::class.java]
+        }
+    }
+    val reportDraftViewModel = remember(viewModelStoreOwner) {
+        viewModelStoreOwner?.let { owner ->
+            ViewModelProvider(owner)[ReportFlowDraftViewModel::class.java]
+        }
+    }
+    val who5DraftViewModel = remember(viewModelStoreOwner) {
+        viewModelStoreOwner?.let { owner ->
+            ViewModelProvider(owner)[Who5DraftViewModel::class.java]
+        }
+    }
+    val wellnessDraftViewModel = remember(viewModelStoreOwner) {
+        viewModelStoreOwner?.let { owner ->
+            ViewModelProvider(owner)[WellnessDraftHostViewModel::class.java]
+        }
+    }
 
     var pendingFriendSearchCode by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingFriendSearchAutoOpenScanner by rememberSaveable { mutableStateOf(false) }
     var lastObservedUserId by remember { mutableStateOf(session?.userId) }
+    var lastObservedLockEpoch by remember { mutableIntStateOf(passcodeLockEpoch) }
     var lastHandledDeepLinkId by remember { mutableLongStateOf(0L) }
     val autoLockCallbackHolder = remember { AutoLockCallbackHolder() }
 
@@ -273,6 +363,13 @@ private fun KeBenAppShell(
     LaunchedEffect(session?.userId) {
         val nextUserId = session?.userId
         val previousUserId = lastObservedUserId
+        sheetHostViewModel?.syncForUser(nextUserId)
+        if (nextUserId == null || (previousUserId != null && previousUserId != nextUserId)) {
+            reportDraftViewModel?.clearAll()
+            who5DraftViewModel?.clear()
+            wellnessDraftViewModel?.clearAll()
+            sheetHostViewModel?.clearAll()
+        }
         if (previousUserId != nextUserId) {
             lastObservedUserId = nextUserId
             container.reconcileVaultForUser(nextUserId)
@@ -280,6 +377,38 @@ private fun KeBenAppShell(
                 pendingFriendSearchCode = null
                 pendingFriendSearchAutoOpenScanner = false
             }
+        }
+    }
+
+    LaunchedEffect(passcodeLockEpoch) {
+        if (passcodeLockEpoch != lastObservedLockEpoch) {
+            lastObservedLockEpoch = passcodeLockEpoch
+            if (appState.lastLockWasManual.value) {
+                reportDraftViewModel?.clearAll()
+                who5DraftViewModel?.clear()
+                wellnessDraftViewModel?.clearAll()
+                sheetHostViewModel?.dismissSensitiveSheets()
+            } else {
+                sheetHostViewModel?.dismissSensitiveSheets()
+            }
+        }
+    }
+
+    LaunchedEffect(isCurrentVaultUnlocked) {
+        if (!isCurrentVaultUnlocked) {
+            reportDraftViewModel?.wipeVaultPickedMedia()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, reportDraftViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                reportDraftViewModel?.stripSensitiveUploadBytesIfNeeded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -300,7 +429,7 @@ private fun KeBenAppShell(
         currentOnConsumeDeepLink(deepLink.id)
     }
 
-    if (sessionPendingKeystoreUnlock) {
+    if (needsKeystoreUnlockRecovery) {
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
@@ -308,6 +437,7 @@ private fun KeBenAppShell(
                         val restoredPendingSession = withContext(Dispatchers.IO) {
                             appState.reloadPendingKeystoreSessionIfNeeded()
                         }
+                        container.vaultStore.value.hydrateInitialStateIfNeeded()
                         if (restoredPendingSession) {
                             appState.restoreSession()
                         }
@@ -321,7 +451,7 @@ private fun KeBenAppShell(
         }
     }
 
-    if (!isInspectionMode && sessionPendingKeystoreUnlock) {
+    if (!isInspectionMode && needsKeystoreUnlockRecovery) {
         DisposableEffect(context) {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(receiverContext: Context?, intent: Intent?) {
@@ -329,6 +459,7 @@ private fun KeBenAppShell(
                         val restored = withContext(Dispatchers.IO) {
                             appState.reloadPendingKeystoreSessionIfNeeded()
                         }
+                        container.vaultStore.value.hydrateInitialStateIfNeeded()
                         if (restored) {
                             appState.restoreSession()
                         }
@@ -365,7 +496,7 @@ private fun KeBenAppShell(
                 appState = appState,
                 modifier = Modifier.fillMaxSize(),
             )
-        } else if (StaffPortalHelpers.isWebPortalRole(activeSession.role)) {
+        } else if (StaffPortalHelpers.isStaffPortalRole(activeSession.role)) {
             StaffPortalRoot(
                 container = container,
                 session = activeSession,
@@ -442,14 +573,24 @@ private fun AuthenticatedShell(
 
     var selectedTab by rememberSaveable { mutableStateOf(StudentTab.HOME) }
     val homeBackStack = rememberNavBackStack(HomeRoute.Root)
-    var activeSheet by remember { mutableStateOf<ActiveStudentSheet?>(null) }
-    var pendingSheet by remember { mutableStateOf<ActiveStudentSheet?>(null) }
-    var pendingTabAfterSheetDismiss by remember { mutableStateOf<StudentTab?>(null) }
+    val sheetHostContext = LocalContext.current
+    val sheetHostViewModel = remember(sheetHostContext) {
+        sheetHostContext.findAppViewModelStoreOwner()?.let { owner ->
+            ViewModelProvider(owner)[StudentSheetHostViewModel::class.java]
+        }
+    }
+    val fallbackActiveSheetState = remember { mutableStateOf<ActiveStudentSheet?>(null) }
+    val fallbackPendingSheetState = remember { mutableStateOf<ActiveStudentSheet?>(null) }
+    val fallbackPendingTabState = remember { mutableStateOf<StudentTab?>(null) }
+    var activeSheet by sheetHostViewModel?.activeSheetState ?: fallbackActiveSheetState
+    var pendingSheet by sheetHostViewModel?.pendingSheetState ?: fallbackPendingSheetState
+    var pendingTabAfterSheetDismiss by sheetHostViewModel?.pendingTabAfterSheetDismissState ?: fallbackPendingTabState
     var pendingCrossTabCase by remember { mutableStateOf<CaseItem?>(null) }
     var pendingOpenCaseId by remember { mutableStateOf<String?>(null) }
     var resumeCaseAfterUnlock by rememberSaveable { mutableStateOf<String?>(null) }
     var openCaseChatNonce by remember { mutableIntStateOf(0) }
     var pendingFriendDestination by remember { mutableStateOf<FriendDestination?>(null) }
+    var pendingWho5Handoff by remember { mutableStateOf<Who5ChatHandoff?>(null) }
     var isShowingFriendsDetail by rememberSaveable { mutableStateOf(false) }
     var lastObservedUserId by remember { mutableStateOf(session.userId) }
     var lastObservedForegroundResumeNonce by remember { mutableLongStateOf(foregroundResumeNonce) }
@@ -591,6 +732,7 @@ private fun AuthenticatedShell(
             }
 
             is MessageThreadKey.Friend -> {
+                pendingWho5Handoff = null
                 pendingFriendDestination = FriendDestination.Friend(thread.friendshipId)
                 StudentTab.FRIENDS
             }
@@ -626,6 +768,8 @@ private fun AuthenticatedShell(
             resumeCaseAfterUnlock = activeCaseId
         } else if (appState.lastLockWasManual.value) {
             resumeCaseAfterUnlock = null
+            pendingWho5Handoff = null
+            pendingFriendDestination = null
         }
         popHomeToRoot()
         isShowingFriendsDetail = false
@@ -660,6 +804,17 @@ private fun AuthenticatedShell(
         currentOnMarkDeepLinkHandled(deepLink.id)
     }
 
+    LaunchedEffect(selectedTab) {
+        if (selectedTab != StudentTab.FRIENDS && !appState.isPasscodeUnlocked.value) {
+            if (pendingWho5Handoff != null) {
+                pendingWho5Handoff = null
+                if (pendingFriendDestination == FriendDestination.Companion) {
+                    pendingFriendDestination = null
+                }
+            }
+        }
+    }
+
     LaunchedEffect(activeSheet, pendingSheet, pendingTabAfterSheetDismiss) {
         if (activeSheet != null) {
             return@LaunchedEffect
@@ -688,6 +843,7 @@ private fun AuthenticatedShell(
             pendingOpenCaseId = null
             resumeCaseAfterUnlock = null
             pendingFriendDestination = null
+            pendingWho5Handoff = null
             isShowingFriendsDetail = false
             pendingTabAfterSheetDismiss = null
             activeSheet?.cancelPreflightIfAny()
@@ -726,6 +882,8 @@ private fun AuthenticatedShell(
                 resumeCaseAfterUnlock = activeCaseId
             } else if (appState.lastLockWasManual.value) {
                 resumeCaseAfterUnlock = null
+                pendingWho5Handoff = null
+                pendingFriendDestination = null
             }
             popHomeToRoot()
             isShowingFriendsDetail = false
@@ -761,7 +919,7 @@ private fun AuthenticatedShell(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 coroutineScope.launch {
-                    container.vaultStore.value.refreshBiometryStateAsync()
+                    container.vaultStore.value.refreshBiometricsStateAsync()
                 }
                 consumePendingNotificationRoute()
                 consumePendingFriendSearchIfReady(routeIfLocked = false)
@@ -810,19 +968,24 @@ private fun AuthenticatedShell(
         }
     }
 
-    val shouldRunRealtime = isForegroundVisible &&
+    val shouldRunFriendRealtime = shouldRunFriendRealtimeStream(
+        isForegroundVisible = isForegroundVisible,
+        role = session.role,
+        isPasscodeUnlocked = isPasscodeUnlocked,
+    )
+    val shouldRunCaseRealtime = isForegroundVisible &&
         session.role == AppState.STUDENT_ROLE &&
         (isPasscodeUnlocked || isInAppTrackingEnabled)
 
-    LaunchedEffect(session.userId, session.token, session.serverHost, shouldRunRealtime) {
-        if (!shouldRunRealtime) {
+    LaunchedEffect(session.userId, session.token, session.serverHost, shouldRunFriendRealtime) {
+        if (!shouldRunFriendRealtime) {
             return@LaunchedEffect
         }
         appState.runFriendRealtime(auth = session)
     }
 
-    LaunchedEffect(session.userId, session.token, session.serverHost, shouldRunRealtime) {
-        if (!shouldRunRealtime) {
+    LaunchedEffect(session.userId, session.token, session.serverHost, shouldRunCaseRealtime) {
+        if (!shouldRunCaseRealtime) {
             return@LaunchedEffect
         }
         appState.runCaseRealtime(auth = session)
@@ -1168,6 +1331,12 @@ private fun AuthenticatedShell(
                                         presentSheet(ActiveStudentSheet.Settings)
                                     },
                                     onOpenCompanion = {
+                                        pendingWho5Handoff = null
+                                        pendingFriendDestination = FriendDestination.Companion
+                                        selectedTab = StudentTab.FRIENDS
+                                    },
+                                    onOpenCompanionWithWho5 = { handoff ->
+                                        pendingWho5Handoff = handoff
                                         pendingFriendDestination = FriendDestination.Companion
                                         selectedTab = StudentTab.FRIENDS
                                     },
@@ -1201,6 +1370,10 @@ private fun AuthenticatedShell(
                                     pendingDestination = pendingFriendDestination,
                                     onConsumeDestination = {
                                         pendingFriendDestination = null
+                                    },
+                                    pendingWho5Handoff = pendingWho5Handoff,
+                                    onConsumeWho5Handoff = {
+                                        pendingWho5Handoff = null
                                     },
                                     onOpenSettings = {
                                         presentSheet(ActiveStudentSheet.Settings)
@@ -1328,6 +1501,7 @@ private fun AuthenticatedShell(
                         appState = appState,
                         onOpenFriendChat = { friendshipId ->
                             currentSheet.cancelPreflightIfAny()
+                            pendingWho5Handoff = null
                             pendingFriendDestination = FriendDestination.Friend(friendshipId)
                             pendingTabAfterSheetDismiss = StudentTab.FRIENDS
                             activeSheet = null

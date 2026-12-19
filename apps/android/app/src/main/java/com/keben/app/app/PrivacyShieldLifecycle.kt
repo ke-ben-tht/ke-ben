@@ -25,6 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -88,8 +89,7 @@ data class BackgroundAutoLockState(
     val lastAutoLockElapsedMillis: Long? = null,
 )
 
-typealias PrivacyAutoLockState = BackgroundAutoLockState
-
+@Stable
 class PrivacyAutoLockController(
     private val coroutineScope: CoroutineScope = ProcessLifecycleOwner.get().lifecycleScope,
     private val processLifecycleOwner: LifecycleOwner = ProcessLifecycleOwner.get(),
@@ -435,8 +435,6 @@ class PrivacyAutoLockController(
     }
 }
 
-typealias BackgroundAutoLockController = PrivacyAutoLockController
-
 fun applyWindowSecureFlag(
     window: Window,
     enabled: Boolean,
@@ -503,17 +501,6 @@ fun ApplyWindowSecureFlag(
 }
 
 @Composable
-fun SecureWindowEffect(
-    enabled: Boolean,
-    clearOnDispose: Boolean = false,
-) {
-    ApplyWindowSecureFlag(
-        enabled = enabled,
-        clearOnDispose = clearOnDispose,
-    )
-}
-
-@Composable
 fun rememberIsActivityResumed(
     lifecycleOwner: LifecycleOwner = LocalLifecycleOwner.current,
 ): Boolean {
@@ -555,14 +542,16 @@ fun BackgroundAutoLockEffect(
     onReturnToForeground: (didAutoLockInBackground: Boolean) -> Unit = {},
     graceDurationMillis: Long = BACKGROUND_AUTO_LOCK_GRACE_MILLIS,
     processLifecycleOwner: LifecycleOwner? = null,
-    coroutineScope: CoroutineScope? = null,
+    coroutineScopeProvider: (() -> CoroutineScope)? = null,
     elapsedRealtimeProvider: () -> Long = ::defaultElapsedRealtimeMillis,
 ) {
     if (LocalInspectionMode.current) {
         return
     }
     val resolvedProcessOwner = processLifecycleOwner ?: ProcessLifecycleOwner.get()
-    val resolvedScope = coroutineScope ?: resolvedProcessOwner.lifecycleScope
+    val resolvedScope = remember(coroutineScopeProvider, resolvedProcessOwner) {
+        coroutineScopeProvider?.invoke() ?: resolvedProcessOwner.lifecycleScope
+    }
     val activityLifecycleOwner = LocalLifecycleOwner.current
 
     val currentIsSessionActive by rememberUpdatedState(isSessionActive)

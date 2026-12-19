@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.app.AppContainer
 import com.keben.app.app.IncomingDeepLink
 import com.keben.app.app.KeBenAppRoot
+import com.keben.app.core.security.PrivateClipboard
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : FragmentActivity() {
@@ -40,6 +41,11 @@ class MainActivity : FragmentActivity() {
                 },
             )
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        PrivateClipboard.onWindowFocusChanged(this, hasFocus)
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -13,6 +13,8 @@ import com.keben.app.core.notifications.NotificationSoundPlayer
 import com.keben.app.core.security.AndroidBiometricAuthenticator
 import com.keben.app.core.security.AndroidKeystoreKeyValueStore
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
+import com.keben.app.core.security.PrivateClipboard
 import com.keben.app.core.security.SecureKeyValueStore
 import com.keben.app.core.security.SessionStore
 import com.keben.app.features.companion.CompanionSessionState
@@ -48,7 +50,9 @@ class AppContainer(context: Context) {
     private val launchInitialized = AtomicBoolean(false)
 
     val appearanceStore: DataStore<Preferences> = appContext.appearancePreferencesDataStore
-    val apiClient: APIClient by lazy(LazyThreadSafetyMode.PUBLICATION) { APIClient.shared }
+    private val apiClientLazy: Lazy<APIClient> = lazy(LazyThreadSafetyMode.PUBLICATION) { APIClient.shared }
+    val apiClient: APIClient
+        get() = apiClientLazy.value
     val secureKeyValueStore: SecureKeyValueStore = AndroidKeystoreKeyValueStore(appContext)
     val sessionStore: SessionStore = SessionStore(secureKeyValueStore)
     val soundPlayer: NotificationSoundPlayer = NotificationSoundPlayer(appContext)
@@ -73,18 +77,30 @@ class AppContainer(context: Context) {
         externalScope = mainScope,
     )
 
-    private val vaultRootDirectory: File = File(
-        resolveVaultBaseDirectory(appContext),
-        VAULT_ROOT_DIRECTORY_NAME,
-    )
-    private val vaultTempDirectory: File = File(
-        appContext.cacheDir,
-        VAULT_TEMP_DIRECTORY_NAME,
-    )
-    private val vaultShareDirectory: File = File(
-        appContext.cacheDir,
-        VAULT_SHARE_DIRECTORY_NAME,
-    )
+    private val vaultRootDirectory: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        File(
+            resolveVaultBaseDirectory(appContext),
+            VAULT_ROOT_DIRECTORY_NAME,
+        )
+    }
+    private val vaultTempDirectory: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        File(
+            appContext.cacheDir,
+            VAULT_TEMP_DIRECTORY_NAME,
+        )
+    }
+    private val vaultShareDirectory: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        File(
+            appContext.cacheDir,
+            VAULT_SHARE_DIRECTORY_NAME,
+        )
+    }
+    private val staffExportsDirectory: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        File(
+            appContext.cacheDir,
+            STAFF_EXPORTS_DIRECTORY_NAME,
+        )
+    }
 
     private var trackedVaultUserId: String? = appState.currentSession?.userId
     private val _vaultStore = MutableStateFlow(
@@ -114,9 +130,14 @@ class AppContainer(context: Context) {
         if (!launchInitialized.compareAndSet(false, true)) {
             return
         }
+        val launchCutoffMillis = (System.currentTimeMillis() - LAUNCH_TEMP_CUTOFF_MARGIN_MS)
+            .coerceAtLeast(0L)
         notifications.configureOnLaunch()
         privacyAutoLockController.start()
-        purgeStaleTemporaryVaultFilesAsync(delayMillis = LAUNCH_TEMP_VAULT_PURGE_DELAY_MS)
+        purgeStaleTemporaryVaultFilesAsync(
+            delayMillis = LAUNCH_TEMP_VAULT_PURGE_DELAY_MS,
+            modifiedBeforeMillis = launchCutoffMillis,
+        )
         applicationScope.launch {
             appState.isInitialSessionLoaded.first { loaded -> loaded }
             reconcileVaultForUser(appState.currentSession?.userId)
@@ -145,12 +166,28 @@ class AppContainer(context: Context) {
         if (oldVault != null) {
             privacyAutoLockController.resetForSessionChange()
             companionSessionState.reset()
-            if (oldUserId != null || oldVault.isUnlocked.value) {
-                oldVault.lock()
+            val shouldPurgeTemps = oldUserId != null || oldVault.isUnlocked.value
+            oldVault.close()
+            if (oldUserId != null) {
+                PrivateClipboard.clearIfOwnedOrExpired(appContext)
+            }
+            if (shouldPurgeTemps) {
                 applicationScope.launch(Dispatchers.IO) {
                     oldVault.purgeAllTemporaryArtifacts()
-                    purgeDirectoryFiles(vaultTempDirectory)
-                    purgeDirectoryFiles(vaultShareDirectory)
+                    val activeProtectedPaths = _vaultStore.value.snapshotActiveTempFilePaths()
+                    val oldScopedTempDir = vaultTempDirectoryFor(oldUserId)
+                    val newScopedTempDir = vaultTempDirectoryFor(nextUserId)
+                    if (oldScopedTempDir != newScopedTempDir) {
+                        purgeDirectoryFiles(
+                            directory = oldScopedTempDir,
+                            protectedPaths = activeProtectedPaths,
+                        )
+                    }
+                    purgeDirectoryFiles(
+                        directory = vaultShareDirectory,
+                        protectedPaths = activeProtectedPaths,
+                    )
+                    purgeDirectoryFiles(directory = staffExportsDirectory)
                 }
             }
         }
@@ -161,18 +198,45 @@ class AppContainer(context: Context) {
         }
     }
 
-    fun purgeStaleTemporaryVaultFiles() {
-        _vaultStore.value.purgeAllTemporaryArtifacts()
-        purgeDirectoryFiles(vaultTempDirectory)
-        purgeDirectoryFiles(vaultShareDirectory)
+    fun purgeStaleTemporaryVaultFiles(modifiedBeforeMillis: Long? = null) {
+        val activeVault = _vaultStore.value
+        val protectedPaths = if (modifiedBeforeMillis != null) {
+            activeVault.snapshotActiveTempFilePaths()
+        } else {
+            emptySet()
+        }
+        if (modifiedBeforeMillis != null) {
+            activeVault.purgeStaleTemporaryArtifacts(modifiedBeforeMillis)
+        } else {
+            activeVault.purgeAllTemporaryArtifacts()
+        }
+        purgeDirectoryTreeFiles(
+            directory = vaultTempDirectory,
+            modifiedBeforeMillis = modifiedBeforeMillis,
+            protectedPaths = protectedPaths,
+        )
+        purgeDirectoryFiles(
+            directory = vaultShareDirectory,
+            modifiedBeforeMillis = modifiedBeforeMillis,
+            protectedPaths = protectedPaths,
+        )
+        purgeDirectoryFiles(
+            directory = staffExportsDirectory,
+            modifiedBeforeMillis = modifiedBeforeMillis,
+        )
+        (secureKeyValueStore as? AndroidKeystoreKeyValueStore)
+            ?.purgeStaleStagingFiles(modifiedBeforeMillis)
     }
 
-    fun purgeStaleTemporaryVaultFilesAsync(delayMillis: Long = 0L) {
+    fun purgeStaleTemporaryVaultFilesAsync(
+        delayMillis: Long = 0L,
+        modifiedBeforeMillis: Long? = null,
+    ) {
         applicationScope.launch(Dispatchers.IO) {
             if (delayMillis > 0L) {
                 delay(delayMillis)
             }
-            purgeStaleTemporaryVaultFiles()
+            purgeStaleTemporaryVaultFiles(modifiedBeforeMillis = modifiedBeforeMillis)
         }
     }
 
@@ -181,6 +245,9 @@ class AppContainer(context: Context) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             _vaultStore.value.clearMemoryCaches()
             QrCodeGenerator.clearCache()
+            if (apiClientLazy.isInitialized()) {
+                apiClient.trimMemoryCaches()
+            }
         }
     }
 
@@ -206,10 +273,12 @@ class AppContainer(context: Context) {
         _vaultStore.value.lock()
         appState.lockPasscodeSession(manual = false)
         companionSessionState.reset()
+        PrivateClipboard.clearIfOwnedOrExpired(appContext)
         purgeStaleTemporaryVaultFilesAsync()
     }
 
     private fun handleReturnToForeground(didAutoLockInBackground: Boolean) {
+        PrivateClipboard.clearIfExpired(appContext)
         applicationScope.launch {
             val restoredPendingSession = withContext(Dispatchers.IO) {
                 appState.reloadPendingKeystoreSessionIfNeeded()
@@ -217,7 +286,8 @@ class AppContainer(context: Context) {
             if (!restoredPendingSession) {
                 _foregroundResumeNonce.update { current -> current + 1L }
             }
-            _vaultStore.value.refreshBiometryStateAsync()
+            _vaultStore.value.hydrateInitialStateIfNeeded()
+            _vaultStore.value.refreshBiometricsStateAsync()
             if (restoredPendingSession || didAutoLockInBackground) {
                 appState.restoreSession()
             }
@@ -225,16 +295,24 @@ class AppContainer(context: Context) {
         }
     }
 
+    private fun vaultTempDirectoryFor(userScope: String?): File {
+        val scopeSegment = EvidenceVaultStore.sanitizedScope(userScope) ?: DEFAULT_TEMP_SCOPE_NAME
+        return File(vaultTempDirectory, scopeSegment)
+    }
+
     private fun createVaultStore(userScope: String?): EvidenceVaultStore {
         return EvidenceVaultStore(
-            rootDir = vaultRootDirectory,
-            tempDir = vaultTempDirectory,
+            rootDirProvider = { vaultRootDirectory },
+            tempDirProvider = { vaultTempDirectoryFor(userScope) },
             secureStore = secureKeyValueStore,
             userScope = userScope,
             biometricsAvailable = { biometrics.canAuthenticate() },
             pdfExporter = VaultPdfExporter(context = appContext),
             deferInitialProbe = true,
-            shareDir = vaultShareDirectory,
+            shareDirProvider = { vaultShareDirectory },
+            onPinUnlocked = {
+                biometrics.resetEnrollmentInvalidation(BiometricGateDomain.VAULT)
+            },
         )
     }
 
@@ -242,19 +320,61 @@ class AppContainer(context: Context) {
         private const val VAULT_ROOT_DIRECTORY_NAME: String = "keben_vault"
         private const val VAULT_TEMP_DIRECTORY_NAME: String = "vault_temp"
         private const val VAULT_SHARE_DIRECTORY_NAME: String = "vault_share"
+        private const val STAFF_EXPORTS_DIRECTORY_NAME: String = "staff_exports"
+        private const val DEFAULT_TEMP_SCOPE_NAME: String = "default"
         private const val LAUNCH_TEMP_VAULT_PURGE_DELAY_MS: Long = 1_500L
+        private const val LAUNCH_TEMP_CUTOFF_MARGIN_MS: Long = 2_000L
 
         private fun resolveVaultBaseDirectory(context: Context): File {
             return runCatching { context.noBackupFilesDir }.getOrNull() ?: context.filesDir
         }
 
-        private fun purgeDirectoryFiles(directory: File) {
+        internal fun purgeDirectoryFiles(
+            directory: File,
+            modifiedBeforeMillis: Long? = null,
+            protectedPaths: Set<String> = emptySet(),
+        ) {
             if (!directory.exists() || !directory.isDirectory) {
                 return
             }
             val entries = directory.listFiles() ?: return
             for (entry in entries) {
-                if (entry.isFile) {
+                if (!entry.isFile) {
+                    continue
+                }
+                if (EvidenceVaultStore.isProtectedTempFileOrStaging(entry, protectedPaths)) {
+                    continue
+                }
+                if (modifiedBeforeMillis != null && entry.lastModified() >= modifiedBeforeMillis) {
+                    continue
+                }
+                runCatching { entry.delete() }
+            }
+        }
+
+        internal fun purgeDirectoryTreeFiles(
+            directory: File,
+            modifiedBeforeMillis: Long? = null,
+            protectedPaths: Set<String> = emptySet(),
+        ) {
+            if (!directory.exists() || !directory.isDirectory) {
+                return
+            }
+            val entries = directory.listFiles() ?: return
+            for (entry in entries) {
+                if (entry.isDirectory) {
+                    purgeDirectoryTreeFiles(
+                        directory = entry,
+                        modifiedBeforeMillis = modifiedBeforeMillis,
+                        protectedPaths = protectedPaths,
+                    )
+                } else if (entry.isFile) {
+                    if (EvidenceVaultStore.isProtectedTempFileOrStaging(entry, protectedPaths)) {
+                        continue
+                    }
+                    if (modifiedBeforeMillis != null && entry.lastModified() >= modifiedBeforeMillis) {
+                        continue
+                    }
                     runCatching { entry.delete() }
                 }
             }
