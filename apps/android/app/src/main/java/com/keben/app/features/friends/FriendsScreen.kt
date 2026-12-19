@@ -101,6 +101,8 @@ import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text as semanticsText
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -133,8 +135,10 @@ import com.keben.app.core.models.FriendEntry
 import com.keben.app.core.models.FriendLookupResult
 import com.keben.app.core.models.FriendMessage
 import com.keben.app.core.models.UserPreferences
+import com.keben.app.core.models.Who5ChatHandoff
 import com.keben.app.core.notifications.MessageNotificationCenter
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.features.companion.CompanionAvatar
 import com.keben.app.features.companion.CompanionScreen
@@ -273,8 +277,10 @@ fun FriendsScreen(
     onTriggerRedReport: () -> Unit,
     onOpenReport: (String?) -> Unit,
     onOpenCases: () -> Unit,
-    onActiveDestinationChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
+    onActiveDestinationChanged: (Boolean) -> Unit = {},
+    pendingWho5Handoff: Who5ChatHandoff? = null,
+    onConsumeWho5Handoff: () -> Unit = {},
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -295,6 +301,7 @@ fun FriendsScreen(
     val currentOnOpenReport by rememberUpdatedState(onOpenReport)
     val currentOnOpenCases by rememberUpdatedState(onOpenCases)
     val currentOnActiveDestinationChanged by rememberUpdatedState(onActiveDestinationChanged)
+    val currentOnConsumeWho5Handoff by rememberUpdatedState(onConsumeWho5Handoff)
     val currentIsTabVisible by rememberUpdatedState(isTabVisible)
 
     val session by appState.session.collectAsStateWithLifecycle()
@@ -307,8 +314,8 @@ fun FriendsScreen(
 
     val isStudentAccount = (session?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
     val hasSharedPasscode = (session?.hasPasscode == true) || vaultHasSharedPasscode
-    val defaultCompanionNickname = remember { UserPreferences().effectiveAINickname }
-    val companionNickname = session?.prefs?.effectiveAINickname ?: defaultCompanionNickname
+    val defaultCompanionNickname = remember { UserPreferences().effectiveAiNickname }
+    val companionNickname = session?.prefs?.effectiveAiNickname ?: defaultCompanionNickname
     val isAccessibilityFontScale = density.fontScale >= FRIEND_ACCESSIBILITY_FONT_SCALE
 
     val listState = rememberLazyListState()
@@ -662,12 +669,16 @@ fun FriendsScreen(
         val expectedUserId = appState.currentSession?.userId
         isAuthenticatingBiometrics = true
         biometricUnlockError = null
+        val effectiveHasSharedPasscode = (appState.currentSession?.hasPasscode == true) ||
+            vault.hasSharedPasscode.value
         val outcome = try {
             vault.authenticateBiometrics {
                 biometrics.authenticate(
                     activity = hostActivity,
                     title = "Mở khóa Bạn bè",
                     subtitle = "Mở khóa mục Bạn bè và tin nhắn riêng tư.",
+                    requireUnchangedEnrollment = effectiveHasSharedPasscode,
+                    domain = BiometricGateDomain.PASSCODE,
                 )
             }
         } finally {
@@ -745,6 +756,7 @@ fun FriendsScreen(
 
     fun clearUnlockedFriendsState(resetAutoPrompt: Boolean) {
         showsPasscodeSheet = false
+        pendingRemoveRequest = null
         isAuthenticatingBiometrics = false
         biometricUnlockError = null
         dismissKeyboard()
@@ -772,6 +784,7 @@ fun FriendsScreen(
     fun lockFriends(resetAutoPrompt: Boolean) {
         isManualLockInProgress = true
         resumeDestinationAfterUnlock = null
+        currentOnConsumeWho5Handoff()
         companionSession.reset()
         friendChatDrafts.clear()
         appState.lockPasscodeSession()
@@ -984,6 +997,9 @@ fun FriendsScreen(
             if (pendingDestination != null) {
                 currentOnConsumeDestination()
             }
+            if (pendingWho5Handoff != null) {
+                currentOnConsumeWho5Handoff()
+            }
         }
     }
 
@@ -1012,6 +1028,7 @@ fun FriendsScreen(
                     clearUnlockedFriendsState(resetAutoPrompt = !currentIsTabVisible)
                 } else {
                     resumeDestinationAfterUnlock = null
+                    currentOnConsumeWho5Handoff()
                     companionSession.reset()
                     friendChatDrafts.clear()
                     clearUnlockedFriendsState(resetAutoPrompt = !currentIsTabVisible)
@@ -1041,6 +1058,9 @@ fun FriendsScreen(
             hasAutoPromptedCurrentVisit = false
             if (!isUnlocked && pendingDestination != null) {
                 currentOnConsumeDestination()
+                if (pendingWho5Handoff != null) {
+                    currentOnConsumeWho5Handoff()
+                }
             }
         } else {
             dismissKeyboard()
@@ -1214,6 +1234,8 @@ fun FriendsScreen(
                     appState = appState,
                     sessionState = companionSession,
                     isTabVisible = isTabVisible,
+                    pendingWho5Handoff = pendingWho5Handoff,
+                    onConsumeWho5Handoff = currentOnConsumeWho5Handoff,
                     onBack = { activeDestination = null },
                     onTriggerRedReport = currentOnTriggerRedReport,
                     onOpenReport = currentOnOpenReport,
@@ -1224,6 +1246,9 @@ fun FriendsScreen(
 
             is FriendDestination.Friend -> {
                 val targetFriendshipId = currentDestination.friendshipId
+                val stableFriendDraftStore = remember(friendChatDrafts) {
+                    StableFriendDraftStore(friendChatDrafts)
+                }
                 key(targetFriendshipId) {
                     FriendChatScreenContent(
                         friendshipId = targetFriendshipId,
@@ -1232,7 +1257,7 @@ fun FriendsScreen(
                         },
                         appState = appState,
                         notifications = notifications,
-                        draftStore = friendChatDrafts,
+                        draftStore = stableFriendDraftStore,
                         isTabVisible = isTabVisible && isUnlocked,
                         onBack = { activeDestination = null },
                         onFriendUpdated = { updated -> upsertFriend(updated) },
@@ -1404,6 +1429,23 @@ fun FriendsScreen(
                                     },
                                 ),
                         ) {
+                            val unlockedListData = remember(
+                                friends,
+                                incomingRequests,
+                                outgoingRequests,
+                                acceptedFriends,
+                                relativeTimeByFriendshipId,
+                                mutatingFriendshipIds,
+                            ) {
+                                FriendsUnlockedListData(
+                                    friends = friends,
+                                    incomingRequests = incomingRequests,
+                                    outgoingRequests = outgoingRequests,
+                                    acceptedFriends = acceptedFriends,
+                                    relativeTimeByFriendshipId = relativeTimeByFriendshipId,
+                                    mutatingFriendshipIds = mutatingFriendshipIds,
+                                )
+                            }
                             FriendsUnlockedList(
                                 listState = listState,
                                 inlineSearchState = inlineSearchState,
@@ -1416,12 +1458,7 @@ fun FriendsScreen(
                                 searchResetToken = searchResetToken,
                                 lastFriendSyncEvent = lastFriendSyncEvent,
                                 companionNickname = companionNickname,
-                                friends = friends,
-                                incomingRequests = incomingRequests,
-                                outgoingRequests = outgoingRequests,
-                                acceptedFriends = acceptedFriends,
-                                relativeTimeByFriendshipId = relativeTimeByFriendshipId,
-                                mutatingFriendshipIds = mutatingFriendshipIds,
+                                listData = unlockedListData,
                                 isLoadingFriends = isLoadingFriends,
                                 loadError = loadError,
                                 actionFeedback = actionFeedback,
@@ -1528,7 +1565,7 @@ fun FriendsScreen(
     }
 
     val pendingRemove = pendingRemoveRequest
-    if (pendingRemove != null) {
+    if (isUnlocked && isStudentAccount && pendingRemove != null) {
         FriendRequestRemoveConfirmDialog(
             title = if (pendingRemove.isIncoming) {
                 "Từ chối lời mời của ${pendingRemove.entry.displayName}?"
@@ -1749,6 +1786,16 @@ private fun FriendsLockedContent(
     }
 }
 
+@Immutable
+private data class FriendsUnlockedListData(
+    val friends: List<FriendEntry>,
+    val incomingRequests: List<FriendEntry>,
+    val outgoingRequests: List<FriendEntry>,
+    val acceptedFriends: List<FriendEntry>,
+    val relativeTimeByFriendshipId: Map<String, String>,
+    val mutatingFriendshipIds: Set<String>,
+)
+
 @Composable
 private fun FriendsUnlockedList(
     listState: LazyListState,
@@ -1762,12 +1809,7 @@ private fun FriendsUnlockedList(
     searchResetToken: Int,
     lastFriendSyncEvent: FriendSyncEvent?,
     companionNickname: String,
-    friends: List<FriendEntry>,
-    incomingRequests: List<FriendEntry>,
-    outgoingRequests: List<FriendEntry>,
-    acceptedFriends: List<FriendEntry>,
-    relativeTimeByFriendshipId: Map<String, String>,
-    mutatingFriendshipIds: Set<String>,
+    listData: FriendsUnlockedListData,
     isLoadingFriends: Boolean,
     loadError: String?,
     actionFeedback: String?,
@@ -1786,6 +1828,12 @@ private fun FriendsUnlockedList(
     onHighFiveImpact: (Offset) -> Unit,
     onConsumeRealtimeEvents: () -> Unit,
 ) {
+    val friends = listData.friends
+    val incomingRequests = listData.incomingRequests
+    val outgoingRequests = listData.outgoingRequests
+    val acceptedFriends = listData.acceptedFriends
+    val relativeTimeByFriendshipId = listData.relativeTimeByFriendshipId
+    val mutatingFriendshipIds = listData.mutatingFriendshipIds
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
     val context = LocalContext.current
@@ -3031,7 +3079,7 @@ private fun CompanionConversationRow(
     val reduceMotion = LocalReduceMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (isPressed && !reduceMotion) 0.985f else 1f,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "companionRowScale",
@@ -3042,8 +3090,9 @@ private fun CompanionConversationRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 68.dp)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val currentScale = scaleState.value
+                scaleX = currentScale
+                scaleY = currentScale
             }
             .clip(RoundedCornerShape(12.dp))
             .clickable(
@@ -3149,11 +3198,14 @@ private fun FriendConversationRow(
     val reduceMotion = LocalReduceMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (isPressed && !reduceMotion) 0.985f else 1f,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "friendRowScale",
     )
+    val isUnread by remember(notifications, friend.friendshipId) {
+        notifications.isFriendUnreadFlow(friend.friendshipId)
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     val isLastMessageRecalled = friend.lastMessageRecalled == true
     val trimmedPreview = friend.lastMessageBody?.trim().orEmpty()
@@ -3168,8 +3220,9 @@ private fun FriendConversationRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 62.dp)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val currentScale = scaleState.value
+                scaleX = currentScale
+                scaleY = currentScale
             }
             .clip(RoundedCornerShape(12.dp))
             .clickable(
@@ -3199,10 +3252,9 @@ private fun FriendConversationRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (relativeTime.isNotEmpty()) {
-                        FriendRowTimeLeaf(
-                            friendshipId = friend.friendshipId,
+                        FriendRowTimestamp(
                             relativeTime = relativeTime,
-                            notifications = notifications,
+                            isUnread = isUnread,
                         )
                     }
                 }
@@ -3221,29 +3273,25 @@ private fun FriendConversationRow(
                         modifier = Modifier.weight(1f),
                     )
                     if (relativeTime.isNotEmpty()) {
-                        FriendRowTimeLeaf(
-                            friendshipId = friend.friendshipId,
+                        FriendRowTimestamp(
                             relativeTime = relativeTime,
-                            notifications = notifications,
+                            isUnread = isUnread,
                         )
                     }
                 }
             }
 
-            FriendRowSubtitleLeaf(
+            FriendRowSubtitle(
                 friendshipId = friend.friendshipId,
                 fallbackPreview = fallbackPreview,
                 isLastMessageRecalled = isLastMessageRecalled,
+                isUnread = isUnread,
                 maxLines = if (isAccessibilityFontScale) 2 else 1,
-                notifications = notifications,
                 friendRealtime = friendRealtime,
             )
         }
 
-        FriendRowUnreadDot(
-            friendshipId = friend.friendshipId,
-            notifications = notifications,
-        )
+        FriendRowUnreadDot(isUnread = isUnread)
 
         Icon(
             painter = painterResource(id = R.drawable.ic_keben_chevron_right),
@@ -3255,16 +3303,12 @@ private fun FriendConversationRow(
 }
 
 @Composable
-private fun FriendRowTimeLeaf(
-    friendshipId: String,
+private fun FriendRowTimestamp(
     relativeTime: String,
-    notifications: MessageNotificationCenter,
+    isUnread: Boolean,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val isUnread by remember(notifications, friendshipId) {
-        notifications.isFriendUnreadFlow(friendshipId)
-    }.collectAsStateWithLifecycle(initialValue = false)
 
     Text(
         text = relativeTime,
@@ -3275,19 +3319,16 @@ private fun FriendRowTimeLeaf(
 }
 
 @Composable
-private fun FriendRowSubtitleLeaf(
+private fun FriendRowSubtitle(
     friendshipId: String,
     fallbackPreview: String,
     isLastMessageRecalled: Boolean,
+    isUnread: Boolean,
     maxLines: Int,
-    notifications: MessageNotificationCenter,
     friendRealtime: FriendRealtimeHub,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val isUnread by remember(notifications, friendshipId) {
-        notifications.isFriendUnreadFlow(friendshipId)
-    }.collectAsStateWithLifecycle(initialValue = false)
     val typingFlow = remember(friendRealtime, friendshipId) {
         friendRealtime.isPeerTypingFlow(friendshipId)
     }
@@ -3321,21 +3362,17 @@ private fun FriendRowSubtitleLeaf(
         color = textColor,
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.semantics {
-            contentDescription = accessibilityText
+        modifier = Modifier.clearAndSetSemantics {
+            semanticsText = AnnotatedString(accessibilityText)
         },
     )
 }
 
 @Composable
 private fun FriendRowUnreadDot(
-    friendshipId: String,
-    notifications: MessageNotificationCenter,
+    isUnread: Boolean,
 ) {
     val colors = KeBenTheme.colors
-    val isUnread by remember(notifications, friendshipId) {
-        notifications.isFriendUnreadFlow(friendshipId)
-    }.collectAsStateWithLifecycle(initialValue = false)
     if (isUnread) {
         Box(
             modifier = Modifier

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.createBitmap
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.WriterException
@@ -93,7 +94,7 @@ object QrCodeGenerator {
         }
 
         return try {
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
+            val bitmap = createBitmap(width, height, Bitmap.Config.RGB_565)
             val expectedRowBytes = width * BYTES_PER_RGB_565_PIXEL
             val expectedByteCount = expectedRowBytes * height
             if (bitmap.rowBytes == expectedRowBytes && bitmap.byteCount == expectedByteCount) {

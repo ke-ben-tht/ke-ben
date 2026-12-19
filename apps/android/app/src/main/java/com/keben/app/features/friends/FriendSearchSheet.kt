@@ -117,7 +117,7 @@ import com.keben.app.core.design.AppCard
 import com.keben.app.core.design.AppHaptics
 import com.keben.app.core.design.AppLayout
 import com.keben.app.core.design.AppMotion
-import com.keben.app.core.design.DesktopQrUnavailableNotice
+import com.keben.app.core.design.QrCameraUnavailableNotice
 import com.keben.app.core.design.DeviceCapabilities
 import com.keben.app.core.design.IconBadge
 import com.keben.app.core.design.KeBenTheme
@@ -591,13 +591,13 @@ private fun LookupCancelOutgoingButton(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FriendSearchSheet(
-    initialQuery: String = "",
-    autoOpenScanner: Boolean = false,
     appState: AppState,
     onOpenFriendChat: (friendshipId: String) -> Unit,
     onAcceptedFriend: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    initialQuery: String = "",
+    autoOpenScanner: Boolean = false,
     preflightLookup: FriendLookupPreflight? = null,
 ) {
     val context = LocalContext.current
@@ -1251,7 +1251,7 @@ fun FriendSearchSheet(
                                     },
                                 )
                             } else {
-                                DesktopQrUnavailableNotice()
+                                QrCameraUnavailableNotice()
                             }
 
                             if (isLookingUp) {
@@ -1595,8 +1595,8 @@ internal fun FriendSearchSubmitPill(
         label = "friendSearchSubmitScale",
     )
     val isHighlighted = canLookup || isLookingUp
-    val bgColor = if (isHighlighted) colors.prominentAccentFill else colors.pillTrackBackground
-    val fgColor = if (isHighlighted) colors.onProminent else colors.textSecondary
+    val backgroundColor = if (isHighlighted) colors.prominentAccentFill else colors.pillTrackBackground
+    val foregroundColor = if (isHighlighted) colors.onProminent else colors.textSecondary
 
     Box(
         modifier = modifier
@@ -1627,7 +1627,7 @@ internal fun FriendSearchSubmitPill(
                 .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
                 .defaultMinSize(minHeight = if (fullWidth) AppLayout.secondaryButtonMinHeight else 38.dp)
                 .clip(CircleShape)
-                .background(bgColor, CircleShape)
+                .background(backgroundColor, CircleShape)
                 .padding(horizontal = 16.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -1641,7 +1641,7 @@ internal fun FriendSearchSubmitPill(
                 Text(
                     text = "Tìm",
                     style = typography.detailSemibold,
-                    color = fgColor,
+                    color = foregroundColor,
                     maxLines = 1,
                 )
             }

@@ -6,26 +6,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.net.Uri
-import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Size
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.core.TorchState
-import androidx.camera.mlkit.vision.MlKitAnalyzer
-import androidx.camera.view.CameraController
-import androidx.camera.view.LifecycleCameraController
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.camera.view.TapToFocusInfo
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -35,6 +36,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -43,12 +45,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -81,6 +85,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -110,12 +115,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.android.gms.tasks.Task
-import com.google.mlkit.vision.barcode.BarcodeScanner
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.LuminanceSource
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.ReaderException
+import com.google.zxing.common.GlobalHistogramBinarizer
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.keben.app.R
 import com.keben.app.app.ApplyWindowSecureFlag
 import com.keben.app.app.rememberIsActivityResumed
@@ -127,13 +135,14 @@ import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.ProminentCapsuleButton
+import com.keben.app.core.media.MediaBitmapSupport
 import com.keben.app.core.models.FriendCodeParser
-import com.keben.app.features.cases.CaseEvidenceSupport
+import java.nio.ByteBuffer
+import java.util.EnumMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -141,9 +150,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 private const val INVALID_QR_DEBOUNCE_MILLIS: Long = 2_500L
@@ -153,6 +160,8 @@ private const val LARGE_FONT_SCALE_THRESHOLD: Float = 1.3f
 private const val MIN_VALID_RETICLE_PX: Float = 40f
 private const val FAST_PHOTO_DECODE_DIMENSION: Int = 1200
 private const val HIGH_PHOTO_DECODE_DIMENSION: Int = 2400
+private const val CAMERA_ANALYSIS_TARGET_WIDTH: Int = 1280
+private const val CAMERA_ANALYSIS_TARGET_HEIGHT: Int = 720
 private val COMPACT_HEIGHT_THRESHOLD: Dp = 430.dp
 private val RETICLE_CORNER_RADIUS: Dp = 24.dp
 private val RETICLE_SCAN_MARGIN: Dp = 44.dp
@@ -161,11 +170,56 @@ private val TORCH_ON_CONTAINER_COLOR: Color = Color(0xFFFFD659)
 private val TORCH_ON_CONTENT_COLOR: Color = Color(0xFF1A1600)
 private val TORCH_ON_BORDER_COLOR: Color = Color(0xFFFFE58F)
 
-private enum class CameraPermissionStatus {
-    NOT_DETERMINED,
+internal enum class CameraPermissionStatus {
+    NOT_REQUESTED,
     REQUESTING,
     GRANTED,
     DENIED,
+}
+
+internal fun reconcileCameraPermissionOnResume(
+    currentStatus: CameraPermissionStatus,
+    hasPermission: Boolean,
+): CameraPermissionStatus {
+    return when {
+        hasPermission -> CameraPermissionStatus.GRANTED
+        currentStatus == CameraPermissionStatus.GRANTED ||
+            currentStatus == CameraPermissionStatus.REQUESTING -> CameraPermissionStatus.DENIED
+        else -> currentStatus
+    }
+}
+
+internal class QrCameraInfoObserverBridge<Info : Any>(
+    private val onAttach: (Info) -> Unit,
+    private val onDetach: (Info) -> Unit,
+    private val onNoCameraInfo: () -> Unit,
+) {
+    private var observedInfo: Info? = null
+
+    val currentObservedInfo: Info?
+        get() = observedInfo
+
+    fun sync(currentInfo: Info?) {
+        val existing = observedInfo
+        if (currentInfo === existing) {
+            return
+        }
+        if (existing != null) {
+            onDetach(existing)
+        }
+        observedInfo = currentInfo
+        if (currentInfo != null) {
+            onAttach(currentInfo)
+        } else {
+            onNoCameraInfo()
+        }
+    }
+
+    fun detach() {
+        val existing = observedInfo ?: return
+        observedInfo = null
+        onDetach(existing)
+    }
 }
 
 private sealed class PhotoQrDecodeOutcome {
@@ -179,79 +233,300 @@ private data class PhotoScanPass(
     val firstInvalidPayload: String?,
 )
 
-private data class DecodedBoundedPhoto(
-    val bitmap: Bitmap,
-    val originalMaxDimension: Int,
+internal data class YuvCropRegion(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
 )
 
-private class PhotoBarcodeScannerHolder(
-    private val scanner: BarcodeScanner,
-) {
-    private val lock = Any()
-    private var inFlightTasks: Int = 0
-    private var closeRequested: Boolean = false
-    private var hasClosed: Boolean = false
+internal fun buildQrDecodeHints(): Map<DecodeHintType, Any> {
+    val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java)
+    hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
+    hints[DecodeHintType.CHARACTER_SET] = "UTF-8"
+    hints[DecodeHintType.TRY_HARDER] = true
+    return hints
+}
 
-    fun startProcess(
-        inputImage: InputImage,
-        onTaskFinished: (() -> Unit)? = null,
-    ): Task<List<Barcode>>? {
-        synchronized(lock) {
-            if (closeRequested || hasClosed) {
+internal fun decodeQrFromLuminanceSource(
+    reader: QRCodeReader,
+    hints: Map<DecodeHintType, Any>,
+    source: LuminanceSource,
+    tryInverted: Boolean = false,
+): String? {
+    val hybridResult = try {
+        reader.decode(BinaryBitmap(HybridBinarizer(source)), hints)?.text?.trim()
+    } catch (_: ReaderException) {
+        null
+    } finally {
+        reader.reset()
+    }
+    if (!hybridResult.isNullOrEmpty()) {
+        return hybridResult
+    }
+
+    val histogramResult = try {
+        reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), hints)?.text?.trim()
+    } catch (_: ReaderException) {
+        null
+    } finally {
+        reader.reset()
+    }
+    if (!histogramResult.isNullOrEmpty()) {
+        return histogramResult
+    }
+
+    if (tryInverted) {
+        val invertedSource = source.invert()
+        val invertedHybridResult = try {
+            reader.decode(BinaryBitmap(HybridBinarizer(invertedSource)), hints)?.text?.trim()
+        } catch (_: ReaderException) {
+            null
+        } finally {
+            reader.reset()
+        }
+        if (!invertedHybridResult.isNullOrEmpty()) {
+            return invertedHybridResult
+        }
+
+        val invertedHistogramResult = try {
+            reader.decode(BinaryBitmap(GlobalHistogramBinarizer(invertedSource)), hints)?.text?.trim()
+        } catch (_: ReaderException) {
+            null
+        } finally {
+            reader.reset()
+        }
+        if (!invertedHistogramResult.isNullOrEmpty()) {
+            return invertedHistogramResult
+        }
+    }
+    return null
+}
+
+internal fun unpackYuvLuminancePlane(
+    buffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int,
+    scratch: ByteArray,
+): ByteArray? {
+    if (width <= 0 || height <= 0 || rowStride < width || pixelStride <= 0) {
+        return null
+    }
+    val requiredSizeLong = width.toLong() * height.toLong()
+    if (requiredSizeLong <= 0L || requiredSizeLong > Int.MAX_VALUE.toLong()) {
+        return null
+    }
+    val requiredSize = requiredSizeLong.toInt()
+    val output = if (scratch.size >= requiredSize) scratch else ByteArray(requiredSize)
+    val duplicate = buffer.duplicate()
+    duplicate.rewind()
+    val remaining = duplicate.remaining()
+    if (pixelStride == 1 && rowStride == width) {
+        if (remaining < requiredSize) {
+            return null
+        }
+        duplicate.get(output, 0, requiredSize)
+        return output
+    }
+    if (pixelStride == 1) {
+        var destinationOffset = 0
+        for (row in 0 until height) {
+            val rowStartLong = row.toLong() * rowStride.toLong()
+            if (rowStartLong + width.toLong() > remaining.toLong()) {
                 return null
             }
-            inFlightTasks += 1
+            duplicate.position(rowStartLong.toInt())
+            duplicate.get(output, destinationOffset, width)
+            destinationOffset += width
         }
-        val task = try {
-            scanner.process(inputImage)
-        } catch (error: Throwable) {
-            finishTask(onTaskFinished)
-            throw error
-        }
-        try {
-            task.addOnCompleteListener {
-                finishTask(onTaskFinished)
+        return output
+    }
+    var destinationOffset = 0
+    for (row in 0 until height) {
+        val rowStartLong = row.toLong() * rowStride.toLong()
+        for (column in 0 until width) {
+            val sourceIndexLong = rowStartLong + column.toLong() * pixelStride.toLong()
+            if (sourceIndexLong < 0L || sourceIndexLong >= remaining.toLong()) {
+                return null
             }
-        } catch (error: Throwable) {
-            finishTask(onTaskFinished)
-            throw error
+            output[destinationOffset] = duplicate.get(sourceIndexLong.toInt())
+            destinationOffset += 1
         }
-        return task
+    }
+    return output
+}
+
+private class ZxingQrImageAnalyzer(
+    private val isDisposed: () -> Boolean,
+    private val canAcceptLiveScan: () -> Boolean,
+    private val reticleRoiProvider: () -> Rect?,
+    private val previewBoundsProvider: () -> Rect?,
+    private val onPayloadDetected: (String) -> Unit,
+) : ImageAnalysis.Analyzer {
+    private val reader = QRCodeReader()
+    private val hints = buildQrDecodeHints()
+    private var luminanceScratch: ByteArray = ByteArray(0)
+    private var fullFrameCounter: Int = 0
+
+    override fun analyze(imageProxy: ImageProxy) {
+        try {
+            if (isDisposed() || !canAcceptLiveScan()) {
+                return
+            }
+            val width = imageProxy.width
+            val height = imageProxy.height
+            if (width <= 0 || height <= 0 || imageProxy.planes.isEmpty()) {
+                return
+            }
+            val yPlane = imageProxy.planes[0]
+            val yPlaneBytes = unpackYuvLuminancePlane(
+                buffer = yPlane.buffer,
+                width = width,
+                height = height,
+                rowStride = yPlane.rowStride,
+                pixelStride = yPlane.pixelStride,
+                scratch = luminanceScratch,
+            ) ?: return
+            if (yPlaneBytes !== luminanceScratch) {
+                luminanceScratch = yPlaneBytes
+            }
+            val crop = computeCenterReticleCrop(
+                imageWidth = width,
+                imageHeight = height,
+                rotationDegrees = imageProxy.imageInfo.rotationDegrees,
+                roiRect = reticleRoiProvider(),
+                previewBounds = previewBoundsProvider(),
+            )
+            val centerPayload = if (crop != null) {
+                val croppedSource = PlanarYUVLuminanceSource(
+                    yPlaneBytes,
+                    width,
+                    height,
+                    crop.left,
+                    crop.top,
+                    crop.width,
+                    crop.height,
+                    false,
+                )
+                decodeQrFromLuminanceSource(
+                    reader = reader,
+                    hints = hints,
+                    source = croppedSource,
+                    tryInverted = true,
+                )
+            } else {
+                null
+            }
+            val resolvedPayload = centerPayload ?: run {
+                val tryInvertedFullFrame = (fullFrameCounter and 1) == 1
+                fullFrameCounter = (fullFrameCounter + 1) and 0x7FFFFFFF
+                val fullSource = PlanarYUVLuminanceSource(
+                    yPlaneBytes,
+                    width,
+                    height,
+                    0,
+                    0,
+                    width,
+                    height,
+                    false,
+                )
+                decodeQrFromLuminanceSource(
+                    reader = reader,
+                    hints = hints,
+                    source = fullSource,
+                    tryInverted = tryInvertedFullFrame,
+                )
+            }
+            if (!resolvedPayload.isNullOrBlank()) {
+                onPayloadDetected(resolvedPayload)
+            }
+        } catch (_: Exception) {
+        } finally {
+            imageProxy.close()
+        }
+    }
+}
+
+internal fun computeCenterReticleCrop(
+    imageWidth: Int,
+    imageHeight: Int,
+    rotationDegrees: Int,
+    roiRect: Rect?,
+    previewBounds: Rect?,
+): YuvCropRegion? {
+    if (imageWidth < 64 || imageHeight < 64) {
+        return null
+    }
+    if (
+        roiRect != null &&
+        previewBounds != null &&
+        previewBounds.width > 0f &&
+        previewBounds.height > 0f
+    ) {
+        val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
+        val uprightWidth = if (normalizedRotation == 90 || normalizedRotation == 270) {
+            imageHeight.toFloat()
+        } else {
+            imageWidth.toFloat()
+        }
+        val uprightHeight = if (normalizedRotation == 90 || normalizedRotation == 270) {
+            imageWidth.toFloat()
+        } else {
+            imageHeight.toFloat()
+        }
+        val sensorAspect = uprightWidth / uprightHeight
+        val previewAspect = previewBounds.width / previewBounds.height
+
+        val visibleFractionX: Float
+        val visibleFractionY: Float
+        if (sensorAspect > previewAspect) {
+            visibleFractionX = (previewAspect / sensorAspect).coerceIn(0.01f, 1f)
+            visibleFractionY = 1f
+        } else {
+            visibleFractionX = 1f
+            visibleFractionY = (sensorAspect / previewAspect).coerceIn(0.01f, 1f)
+        }
+        val visibleOffsetX = (1f - visibleFractionX) * 0.5f
+        val visibleOffsetY = (1f - visibleFractionY) * 0.5f
+
+        val previewNormLeft = (roiRect.left / previewBounds.width).coerceIn(0f, 1f)
+        val previewNormTop = (roiRect.top / previewBounds.height).coerceIn(0f, 1f)
+        val previewNormRight = (roiRect.right / previewBounds.width).coerceIn(0f, 1f)
+        val previewNormBottom = (roiRect.bottom / previewBounds.height).coerceIn(0f, 1f)
+
+        val normLeft = (visibleOffsetX + previewNormLeft * visibleFractionX).coerceIn(0f, 1f)
+        val normTop = (visibleOffsetY + previewNormTop * visibleFractionY).coerceIn(0f, 1f)
+        val normRight = (visibleOffsetX + previewNormRight * visibleFractionX).coerceIn(0f, 1f)
+        val normBottom = (visibleOffsetY + previewNormBottom * visibleFractionY).coerceIn(0f, 1f)
+
+        val (sensorLeftNorm, sensorTopNorm, sensorRightNorm, sensorBottomNorm) = when (normalizedRotation) {
+            90 -> floatArrayOf(normTop, 1f - normRight, normBottom, 1f - normLeft)
+            180 -> floatArrayOf(1f - normRight, 1f - normBottom, 1f - normLeft, 1f - normTop)
+            270 -> floatArrayOf(1f - normBottom, normLeft, 1f - normTop, normRight)
+            else -> floatArrayOf(normLeft, normTop, normRight, normBottom)
+        }
+
+        val left = (sensorLeftNorm * imageWidth).roundToInt().coerceIn(0, imageWidth - 1)
+        val top = (sensorTopNorm * imageHeight).roundToInt().coerceIn(0, imageHeight - 1)
+        val right = (sensorRightNorm * imageWidth).roundToInt().coerceIn(left + 1, imageWidth)
+        val bottom = (sensorBottomNorm * imageHeight).roundToInt().coerceIn(top + 1, imageHeight)
+        val cropWidth = right - left
+        val cropHeight = bottom - top
+        if (cropWidth >= 64 && cropHeight >= 64 && (cropWidth < imageWidth || cropHeight < imageHeight)) {
+            return YuvCropRegion(left = left, top = top, width = cropWidth, height = cropHeight)
+        }
     }
 
-    fun requestClose() {
-        val shouldCloseNow = synchronized(lock) {
-            closeRequested = true
-            if (!hasClosed && inFlightTasks == 0) {
-                hasClosed = true
-                true
-            } else {
-                false
-            }
-        }
-        if (shouldCloseNow) {
-            runCatching { scanner.close() }
-        }
+    val squareSide = (min(imageWidth, imageHeight) * 0.72f).roundToInt()
+        .coerceIn(64, min(imageWidth, imageHeight))
+    if (squareSide >= imageWidth && squareSide >= imageHeight) {
+        return null
     }
-
-    private fun finishTask(onTaskFinished: (() -> Unit)?) {
-        try {
-            onTaskFinished?.invoke()
-        } catch (_: Throwable) {
-        }
-        val shouldCloseNow = synchronized(lock) {
-            inFlightTasks = (inFlightTasks - 1).coerceAtLeast(0)
-            if (closeRequested && !hasClosed && inFlightTasks == 0) {
-                hasClosed = true
-                true
-            } else {
-                false
-            }
-        }
-        if (shouldCloseNow) {
-            runCatching { scanner.close() }
-        }
-    }
+    val left = ((imageWidth - squareSide) / 2).coerceAtLeast(0)
+    val top = ((imageHeight - squareSide) / 2).coerceAtLeast(0)
+    return YuvCropRegion(left = left, top = top, width = squareSide, height = squareSide)
 }
 
 @Composable
@@ -275,11 +550,11 @@ fun QrScannerSheet(
     }
     val isActivityResumed = rememberIsActivityResumed(lifecycleOwner = lifecycleOwner)
 
-    var permissionStatus by remember(context, hasCameraHardware) {
+    var permissionStatus by remember(hasCameraHardware) {
         val initial = when {
             !hasCameraHardware -> CameraPermissionStatus.DENIED
             hasCameraPermission(context) -> CameraPermissionStatus.GRANTED
-            else -> CameraPermissionStatus.NOT_DETERMINED
+            else -> CameraPermissionStatus.NOT_REQUESTED
         }
         mutableStateOf(initial)
     }
@@ -301,12 +576,6 @@ fun QrScannerSheet(
     var lastInvalidFeedbackElapsedMs by remember { mutableLongStateOf(Long.MIN_VALUE) }
     var resumeCooldownJob by remember { mutableStateOf<Job?>(null) }
     var photoDecodeJob by remember { mutableStateOf<Job?>(null) }
-    val photoScannerHolder = remember {
-        val options = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        PhotoBarcodeScannerHolder(BarcodeScanning.getClient(options))
-    }
 
     val isShowingCamera = hasCameraHardware &&
         permissionStatus == CameraPermissionStatus.GRANTED &&
@@ -394,7 +663,6 @@ fun QrScannerSheet(
                 val outcome = decodeQrFromPhotoUri(
                     context = context,
                     uri = uri,
-                    scannerHolder = photoScannerHolder,
                 )
                 when (outcome) {
                     is PhotoQrDecodeOutcome.PayloadFound -> {
@@ -463,7 +731,7 @@ fun QrScannerSheet(
     }
 
     LaunchedEffect(hasCameraHardware) {
-        if (hasCameraHardware && permissionStatus == CameraPermissionStatus.NOT_DETERMINED) {
+        if (hasCameraHardware && permissionStatus == CameraPermissionStatus.NOT_REQUESTED) {
             permissionStatus = CameraPermissionStatus.REQUESTING
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -492,15 +760,20 @@ fun QrScannerSheet(
 
     DisposableEffect(lifecycleOwner, hasCameraHardware) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && hasCameraHardware) {
-                val granted = hasCameraPermission(context)
-                if (granted) {
-                    permissionStatus = CameraPermissionStatus.GRANTED
-                    if (cameraError != null) {
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (showsPhotoPicker) {
+                    showsPhotoPicker = false
+                }
+                if (hasCameraHardware) {
+                    val granted = hasCameraPermission(context)
+                    val reconciled = reconcileCameraPermissionOnResume(
+                        currentStatus = permissionStatus,
+                        hasPermission = granted,
+                    )
+                    permissionStatus = reconciled
+                    if (reconciled == CameraPermissionStatus.GRANTED && cameraError != null) {
                         cameraError = null
                     }
-                } else if (permissionStatus == CameraPermissionStatus.GRANTED) {
-                    permissionStatus = CameraPermissionStatus.DENIED
                 }
             }
         }
@@ -509,14 +782,8 @@ fun QrScannerSheet(
             lifecycleOwner.lifecycle.removeObserver(observer)
             resumeCooldownJob?.cancel()
             resumeCooldownJob = null
-        }
-    }
-
-    DisposableEffect(photoScannerHolder) {
-        onDispose {
             photoDecodeJob?.cancel()
             photoDecodeJob = null
-            photoScannerHolder.requestClose()
         }
     }
 
@@ -547,6 +814,7 @@ fun QrScannerSheet(
                     requestedTorchEnabled = requestedTorchEnabled && shouldRunCamera,
                     torchRequestNonce = torchRequestNonce,
                     reticleRoiInPreview = reticleRoiInPreview,
+                    previewBoundsInRoot = previewBoundsInRoot,
                     onPreviewBoundsChanged = { bounds ->
                         if (previewBoundsInRoot != bounds) {
                             previewBoundsInRoot = bounds
@@ -638,7 +906,11 @@ fun QrScannerSheet(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.safeDrawing),
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(
+                            WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
+                        ),
+                    ),
             )
         }
     }
@@ -697,7 +969,7 @@ private fun QrScannerTopBar(
             val reduceMotion = LocalReduceMotion.current
             val torchLabel = if (isTorchEnabled) "Tắt đèn pin" else "Bật đèn pin"
             val torchStateLabel = if (isTorchEnabled) "Đang bật" else "Đang tắt"
-            val targetBgColor = when {
+            val targetBackgroundColor = when {
                 !isTorchActionEnabled -> Color.Black.copy(alpha = 0.28f)
                 isTorchEnabled -> TORCH_ON_CONTAINER_COLOR
                 else -> Color.Black.copy(alpha = 0.48f)
@@ -712,8 +984,8 @@ private fun QrScannerTopBar(
                 isTorchEnabled -> TORCH_ON_BORDER_COLOR
                 else -> Color.White.copy(alpha = 0.28f)
             }
-            val torchBgColor by animateColorAsState(
-                targetValue = targetBgColor,
+            val torchBackgroundColor by animateColorAsState(
+                targetValue = targetBackgroundColor,
                 animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
                 label = "qrTorchBackground",
             )
@@ -740,7 +1012,7 @@ private fun QrScannerTopBar(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .background(torchBgColor, CircleShape)
+                        .background(torchBackgroundColor, CircleShape)
                         .border(BorderStroke(1.dp, torchBorderColor), CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -765,6 +1037,7 @@ private fun QrCameraScannerSurface(
     requestedTorchEnabled: Boolean,
     torchRequestNonce: Int,
     reticleRoiInPreview: Rect?,
+    previewBoundsInRoot: Rect?,
     onPreviewBoundsChanged: (Rect) -> Unit,
     onPayloadDetected: (String) -> Unit,
     onCameraError: (String) -> Unit,
@@ -779,6 +1052,7 @@ private fun QrCameraScannerSurface(
 
     val currentCanAcceptLiveScanState = rememberUpdatedState(canAcceptLiveScan)
     val currentReticleRoiState = rememberUpdatedState(reticleRoiInPreview)
+    val currentPreviewBoundsState = rememberUpdatedState(previewBoundsInRoot)
     val currentOnPreviewBoundsChanged by rememberUpdatedState(onPreviewBoundsChanged)
     val currentOnPayloadDetectedState = rememberUpdatedState(onPayloadDetected)
     val currentOnCameraError by rememberUpdatedState(onCameraError)
@@ -788,56 +1062,44 @@ private fun QrCameraScannerSurface(
     val currentOnTapFocusStarted by rememberUpdatedState(onTapFocusStarted)
 
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
-    val cameraController = remember(context) {
-        LifecycleCameraController(context).apply {
-            setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
-            isTapToFocusEnabled = true
-        }
-    }
-    val barcodeScanner = remember(cameraController, lifecycleOwner) {
-        val options = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        BarcodeScanning.getClient(options)
-    }
-    val analyzerExecutor = remember(cameraController, lifecycleOwner) {
+    val previewViewRef = remember(context) { mutableStateOf<PreviewView?>(null) }
+    val cameraProviderRef = remember(context) { mutableStateOf<ProcessCameraProvider?>(null) }
+    val boundCameraRef = remember(context) { mutableStateOf<Camera?>(null) }
+    val activeAnalysisRef = remember(context) { mutableStateOf<ImageAnalysis?>(null) }
+    val analyzerExecutor = remember(lifecycleOwner) {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "keben-qr-analyzer").apply {
                 isDaemon = true
             }
         }
     }
-    val isDisposedRef = remember(cameraController, lifecycleOwner) { AtomicBoolean(false) }
-    val mlKitAnalyzer = remember(barcodeScanner, mainExecutor, isDisposedRef) {
-        MlKitAnalyzer(
-            listOf(barcodeScanner),
-            ImageAnalysis.COORDINATE_SYSTEM_VIEW_REFERENCED,
-            mainExecutor,
-        ) { result ->
-            if (isDisposedRef.get() || !currentCanAcceptLiveScanState.value) {
-                return@MlKitAnalyzer
+    val isDisposedRef = remember(lifecycleOwner) { AtomicBoolean(false) }
+    val qrAnalyzer = remember(mainExecutor, isDisposedRef) {
+        ZxingQrImageAnalyzer(
+            isDisposed = { isDisposedRef.get() },
+            canAcceptLiveScan = { currentCanAcceptLiveScanState.value },
+            reticleRoiProvider = { currentReticleRoiState.value },
+            previewBoundsProvider = { currentPreviewBoundsState.value },
+            onPayloadDetected = { detectedPayload ->
+                mainExecutor.execute {
+                    if (!isDisposedRef.get() && currentCanAcceptLiveScanState.value) {
+                        currentOnPayloadDetectedState.value(detectedPayload)
+                    }
+                }
+            },
+        )
+    }
+
+    val torchStateObserver = remember(isDisposedRef) {
+        Observer<Int> { state ->
+            if (!isDisposedRef.get()) {
+                currentOnTorchStateChanged(state == TorchState.ON)
             }
-            val barcodes = result.getValue(barcodeScanner) ?: return@MlKitAnalyzer
-            val detectedPayload = selectPreferredQrPayload(
-                barcodes = barcodes,
-                roiRect = currentReticleRoiState.value,
-            ) ?: return@MlKitAnalyzer
-            currentOnPayloadDetectedState.value(detectedPayload)
         }
     }
 
-    LaunchedEffect(cameraController, requestedTorchEnabled, isRunning, torchRequestNonce) {
-        val targetEnabled = requestedTorchEnabled && isRunning
-        runCatching {
-            cameraController.enableTorch(targetEnabled)
-        }
-    }
-
-    DisposableEffect(cameraController, lifecycleOwner, barcodeScanner, analyzerExecutor, isDisposedRef) {
-        isDisposedRef.set(false)
-        var observedCameraInfo: CameraInfo? = null
-
-        val cameraStateObserver = Observer<CameraState> { cameraState ->
+    val cameraStateObserver = remember(isDisposedRef) {
+        Observer<CameraState> { cameraState ->
             if (isDisposedRef.get()) {
                 return@Observer
             }
@@ -867,68 +1129,59 @@ private fun QrCameraScannerSurface(
                 }
             } else if (cameraState.type == CameraState.Type.OPEN) {
                 currentOnInterruptionChanged(null)
-                val info = cameraController.cameraInfo
+                val info = boundCameraRef.value?.cameraInfo
                 currentOnTorchAvailabilityChanged(info?.hasFlashUnit() == true)
             }
         }
+    }
 
-        fun syncCameraInfoObservers() {
-            val currentInfo = cameraController.cameraInfo
-            if (currentInfo !== observedCameraInfo) {
-                observedCameraInfo?.cameraState?.removeObserver(cameraStateObserver)
-                observedCameraInfo = currentInfo
-                if (currentInfo != null) {
-                    currentOnTorchAvailabilityChanged(currentInfo.hasFlashUnit())
-                    currentInfo.cameraState.observe(lifecycleOwner, cameraStateObserver)
-                } else {
-                    currentOnTorchAvailabilityChanged(false)
-                }
-            }
+    val cameraInfoObserverBridge = remember(lifecycleOwner, cameraStateObserver, torchStateObserver) {
+        QrCameraInfoObserverBridge<CameraInfo>(
+            onAttach = { info ->
+                currentOnTorchAvailabilityChanged(info.hasFlashUnit())
+                info.cameraState.observe(lifecycleOwner, cameraStateObserver)
+                info.torchState.observe(lifecycleOwner, torchStateObserver)
+            },
+            onDetach = { info ->
+                info.cameraState.removeObserver(cameraStateObserver)
+                info.torchState.removeObserver(torchStateObserver)
+            },
+            onNoCameraInfo = {
+                currentOnTorchAvailabilityChanged(false)
+                currentOnTorchStateChanged(false)
+            },
+        )
+    }
+
+    fun unbindActiveCamera() {
+        cameraInfoObserverBridge.detach()
+        val activeCamera = boundCameraRef.value
+        boundCameraRef.value = null
+        runCatching { activeCamera?.cameraControl?.enableTorch(false) }
+        val activeAnalysis = activeAnalysisRef.value
+        activeAnalysisRef.value = null
+        runCatching { activeAnalysis?.clearAnalyzer() }
+        runCatching { cameraProviderRef.value?.unbindAll() }
+    }
+
+    LaunchedEffect(boundCameraRef.value, requestedTorchEnabled, isRunning, torchRequestNonce) {
+        val activeCamera = boundCameraRef.value ?: return@LaunchedEffect
+        val targetEnabled = requestedTorchEnabled && isRunning
+        runCatching {
+            activeCamera.cameraControl.enableTorch(targetEnabled)
         }
+    }
 
-        val torchStateObserver = Observer<Int> { state ->
-            if (isDisposedRef.get()) {
-                return@Observer
-            }
-            syncCameraInfoObservers()
-            currentOnTorchStateChanged(state == TorchState.ON)
-        }
-
-        val tapToFocusObserver = Observer<TapToFocusInfo> { info ->
-            if (!isDisposedRef.get() && info.focusState == CameraController.TAP_TO_FOCUS_STARTED) {
-                currentOnTapFocusStarted()
-            }
-        }
-
-        cameraController.torchState.observe(lifecycleOwner, torchStateObserver)
-        cameraController.tapToFocusInfoState.observe(lifecycleOwner, tapToFocusObserver)
-
-        cameraController.initializationFuture.addListener(
+    DisposableEffect(context, lifecycleOwner, analyzerExecutor, isDisposedRef, cameraInfoObserverBridge) {
+        isDisposedRef.set(false)
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener(
             {
                 if (isDisposedRef.get()) {
                     return@addListener
                 }
                 try {
-                    cameraController.initializationFuture.get()
-                    val selectedCamera = when {
-                        cameraController.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> {
-                            CameraSelector.DEFAULT_BACK_CAMERA
-                        }
-
-                        cameraController.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> {
-                            CameraSelector.DEFAULT_FRONT_CAMERA
-                        }
-
-                        else -> null
-                    }
-                    if (selectedCamera == null) {
-                        currentOnCameraError("Thiết bị này không có camera để quét mã QR.")
-                        return@addListener
-                    }
-                    if (cameraController.cameraSelector != selectedCamera) {
-                        cameraController.cameraSelector = selectedCamera
-                    }
-                    syncCameraInfoObservers()
+                    cameraProviderRef.value = providerFuture.get()
                 } catch (_: Exception) {
                     currentOnCameraError("Không thể khởi động camera lúc này.")
                 }
@@ -936,44 +1189,84 @@ private fun QrCameraScannerSurface(
             mainExecutor,
         )
 
-        try {
-            cameraController.bindToLifecycle(lifecycleOwner)
-        } catch (_: Exception) {
-            currentOnCameraError("Không thể mở camera lúc này.")
-        }
-
         onDispose {
             isDisposedRef.set(true)
-            cameraController.torchState.removeObserver(torchStateObserver)
-            cameraController.tapToFocusInfoState.removeObserver(tapToFocusObserver)
-            observedCameraInfo?.cameraState?.removeObserver(cameraStateObserver)
-            observedCameraInfo = null
-            runCatching { cameraController.enableTorch(false) }
-            runCatching { cameraController.clearImageAnalysisAnalyzer() }
-            runCatching { cameraController.unbind() }
-            runCatching {
-                analyzerExecutor.execute {
-                    runCatching { barcodeScanner.close() }
-                }
-            }.onFailure {
-                runCatching { barcodeScanner.close() }
-            }
+            unbindActiveCamera()
+            cameraProviderRef.value = null
             runCatching { analyzerExecutor.shutdown() }
         }
     }
 
-    LaunchedEffect(cameraController, isRunning, mlKitAnalyzer, analyzerExecutor, isDisposedRef) {
-        if (isDisposedRef.get()) {
-            return@LaunchedEffect
-        }
-        if (isRunning) {
-            runCatching {
-                cameraController.setImageAnalysisAnalyzer(analyzerExecutor, mlKitAnalyzer)
+    val activeProvider = cameraProviderRef.value
+    val activePreviewView = previewViewRef.value
+    DisposableEffect(
+        activeProvider,
+        activePreviewView,
+        lifecycleOwner,
+        isRunning,
+        qrAnalyzer,
+        analyzerExecutor,
+        isDisposedRef,
+        cameraInfoObserverBridge,
+    ) {
+        if (isRunning && !isDisposedRef.get() && activeProvider != null && activePreviewView != null) {
+            try {
+                val selectedCamera = when {
+                    activeProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> {
+                        CameraSelector.DEFAULT_BACK_CAMERA
+                    }
+
+                    activeProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> {
+                        CameraSelector.DEFAULT_FRONT_CAMERA
+                    }
+
+                    else -> null
+                }
+                if (selectedCamera == null) {
+                    currentOnCameraError("Thiết bị này không có camera để quét mã QR.")
+                } else {
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(CAMERA_ANALYSIS_TARGET_WIDTH, CAMERA_ANALYSIS_TARGET_HEIGHT),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ),
+                        )
+                        .build()
+                    val previewUseCase = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .build()
+                        .apply {
+                            surfaceProvider = activePreviewView.surfaceProvider
+                        }
+                    val imageAnalysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                        .build()
+                        .apply {
+                            setAnalyzer(analyzerExecutor, qrAnalyzer)
+                        }
+                    activeProvider.unbindAll()
+                    val camera = activeProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        selectedCamera,
+                        previewUseCase,
+                        imageAnalysis,
+                    )
+                    activeAnalysisRef.value = imageAnalysis
+                    boundCameraRef.value = camera
+                    cameraInfoObserverBridge.sync(camera.cameraInfo)
+                }
+            } catch (_: Exception) {
+                unbindActiveCamera()
+                currentOnCameraError("Không thể mở camera lúc này.")
             }
         } else {
-            runCatching {
-                cameraController.clearImageAnalysisAnalyzer()
-            }
+            unbindActiveCamera()
+        }
+        onDispose {
+            unbindActiveCamera()
         }
     }
 
@@ -986,15 +1279,35 @@ private fun QrCameraScannerSurface(
                 )
                 implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                 scaleType = PreviewView.ScaleType.FILL_CENTER
-                controller = cameraController
+                previewViewRef.value = this
             }
         },
         update = { previewView ->
-            if (previewView.controller !== cameraController) {
-                previewView.controller = cameraController
+            if (previewViewRef.value !== previewView) {
+                previewViewRef.value = previewView
+            }
+        },
+        onRelease = { previewView ->
+            if (previewViewRef.value === previewView) {
+                previewViewRef.value = null
             }
         },
         modifier = modifier
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val camera = boundCameraRef.value ?: return@detectTapGestures
+                    val previewView = previewViewRef.value ?: return@detectTapGestures
+                    runCatching {
+                        val meteringPoint = previewView.meteringPointFactory.createPoint(
+                            offset.x,
+                            offset.y,
+                        )
+                        val action = FocusMeteringAction.Builder(meteringPoint).build()
+                        camera.cameraControl.startFocusAndMetering(action)
+                        currentOnTapFocusStarted()
+                    }
+                }
+            }
             .onGloballyPositioned { coordinates ->
                 currentOnPreviewBoundsChanged(coordinates.boundsInRoot())
             }
@@ -1558,66 +1871,29 @@ private fun computeReticleRoiInPreview(
     return Rect(left = left, top = top, right = right, bottom = bottom)
 }
 
-private fun isBarcodeWithinReticleRoi(
-    barcode: Barcode,
-    roiRect: Rect?,
-): Boolean {
-    if (roiRect == null || roiRect.width <= 0f || roiRect.height <= 0f) {
-        return true
-    }
-    val box = barcode.boundingBox ?: return true
-    val centerX = box.exactCenterX()
-    val centerY = box.exactCenterY()
-    return centerX >= roiRect.left &&
-        centerX <= roiRect.right &&
-        centerY >= roiRect.top &&
-        centerY <= roiRect.bottom
-}
-
-private fun selectPreferredQrPayload(
-    barcodes: List<Barcode>,
-    roiRect: Rect? = null,
-): String? {
-    var firstInvalidPayload: String? = null
-    for (barcode in barcodes) {
-        if (!isBarcodeWithinReticleRoi(barcode = barcode, roiRect = roiRect)) {
-            continue
-        }
-        val rawValue = barcode.rawValue?.trim().orEmpty()
-        if (rawValue.isEmpty()) {
-            continue
-        }
-        if (FriendCodeParser.parseQrPayload(rawValue) != null) {
-            return rawValue
-        }
-        if (firstInvalidPayload == null) {
-            firstInvalidPayload = rawValue
-        }
-    }
-    return firstInvalidPayload
-}
-
 private suspend fun decodeQrFromPhotoUri(
     context: Context,
     uri: Uri,
-    scannerHolder: PhotoBarcodeScannerHolder,
 ): PhotoQrDecodeOutcome = withContext(Dispatchers.IO) {
+    val reader = QRCodeReader()
+    val hints = buildQrDecodeHints()
     var fallbackInvalidPayload: String? = null
     var decodedAnyBitmap = false
-    var originalMaxDimension = 0
 
     currentCoroutineContext().ensureActive()
-    val fastDecoded = decodeBoundedBitmapFromUri(
+    val fastBitmap = MediaBitmapSupport.decodeScaledBitmap(
         context = context,
         uri = uri,
         maxDimension = FAST_PHOTO_DECODE_DIMENSION,
-    )
-    if (fastDecoded != null) {
+    )?.bitmap
+    var needsHigherResolutionPass = true
+    if (fastBitmap != null) {
         decodedAnyBitmap = true
-        originalMaxDimension = fastDecoded.originalMaxDimension
-        val fastPass = scanBarcodesInBitmap(
-            scannerHolder = scannerHolder,
-            bitmap = fastDecoded.bitmap,
+        needsHigherResolutionPass = max(fastBitmap.width, fastBitmap.height) >= FAST_PHOTO_DECODE_DIMENSION
+        val fastPass = scanQrInBitmap(
+            reader = reader,
+            hints = hints,
+            bitmap = fastBitmap,
         )
         if (fastPass.validPayload != null) {
             return@withContext PhotoQrDecodeOutcome.PayloadFound(fastPass.validPayload)
@@ -1625,19 +1901,19 @@ private suspend fun decodeQrFromPhotoUri(
         fallbackInvalidPayload = fastPass.firstInvalidPayload
     }
 
-    if (originalMaxDimension == 0 || originalMaxDimension > FAST_PHOTO_DECODE_DIMENSION) {
+    if (needsHigherResolutionPass) {
         currentCoroutineContext().ensureActive()
-        val highDecoded = decodeBoundedBitmapFromUri(
+        val highBitmap = MediaBitmapSupport.decodeScaledBitmap(
             context = context,
             uri = uri,
             maxDimension = HIGH_PHOTO_DECODE_DIMENSION,
-            knownOriginalMaxDimension = originalMaxDimension,
-        )
-        if (highDecoded != null) {
+        )?.bitmap
+        if (highBitmap != null) {
             decodedAnyBitmap = true
-            val highPass = scanBarcodesInBitmap(
-                scannerHolder = scannerHolder,
-                bitmap = highDecoded.bitmap,
+            val highPass = scanQrInBitmap(
+                reader = reader,
+                hints = hints,
+                bitmap = highBitmap,
             )
             if (highPass.validPayload != null) {
                 return@withContext PhotoQrDecodeOutcome.PayloadFound(highPass.validPayload)
@@ -1649,34 +1925,8 @@ private suspend fun decodeQrFromPhotoUri(
     }
 
     if (!decodedAnyBitmap) {
-        currentCoroutineContext().ensureActive()
-        val directInput = runCatching { InputImage.fromFilePath(context, uri) }.getOrNull()
-            ?: return@withContext PhotoQrDecodeOutcome.ReadFailed
-        currentCoroutineContext().ensureActive()
-        val directTask = try {
-            scannerHolder.startProcess(inputImage = directInput)
-        } catch (_: Exception) {
-            null
-        } ?: if (!currentCoroutineContext().isActive) {
-            throw CancellationException()
-        } else {
-            return@withContext PhotoQrDecodeOutcome.ReadFailed
-        }
-        val directBarcodes = try {
-            directTask.awaitTask()
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            null
-        } ?: return@withContext PhotoQrDecodeOutcome.ReadFailed
-        val directPayload = selectPreferredQrPayload(directBarcodes)
-        return@withContext if (directPayload != null) {
-            PhotoQrDecodeOutcome.PayloadFound(directPayload)
-        } else {
-            PhotoQrDecodeOutcome.NoQrFound
-        }
+        return@withContext PhotoQrDecodeOutcome.ReadFailed
     }
-
     if (fallbackInvalidPayload != null) {
         PhotoQrDecodeOutcome.PayloadFound(fallbackInvalidPayload)
     } else {
@@ -1684,197 +1934,119 @@ private suspend fun decodeQrFromPhotoUri(
     }
 }
 
-private suspend fun scanBarcodesInBitmap(
-    scannerHolder: PhotoBarcodeScannerHolder,
+internal fun compositeArgbRowToWhiteLuminance(
+    rowPixels: IntArray,
+    width: Int,
+    destination: ByteArray,
+    destinationOffset: Int,
+) {
+    for (column in 0 until width) {
+        val pixel = rowPixels[column]
+        val alpha = (pixel ushr 24) and 0xFF
+        val luminance = when (alpha) {
+            0 -> 255
+            255 -> {
+                val red = (pixel ushr 16) and 0xFF
+                val green = (pixel ushr 8) and 0xFF
+                val blue = pixel and 0xFF
+                (red + (green shl 1) + blue) ushr 2
+            }
+            else -> {
+                val invAlpha = 255 - alpha
+                val red = (((pixel ushr 16) and 0xFF) * alpha + 255 * invAlpha + 127) / 255
+                val green = (((pixel ushr 8) and 0xFF) * alpha + 255 * invAlpha + 127) / 255
+                val blue = ((pixel and 0xFF) * alpha + 255 * invAlpha + 127) / 255
+                (red + (green shl 1) + blue) ushr 2
+            }
+        }
+        destination[destinationOffset + column] = luminance.toByte()
+    }
+}
+
+internal fun buildAlphaCompositedLuminanceSource(
+    argbPixels: IntArray,
+    width: Int,
+    height: Int,
+): LuminanceSource {
+    val luminance = ByteArray(width * height)
+    val rowBuffer = IntArray(width)
+    for (row in 0 until height) {
+        val rowOffset = row * width
+        System.arraycopy(argbPixels, rowOffset, rowBuffer, 0, width)
+        compositeArgbRowToWhiteLuminance(
+            rowPixels = rowBuffer,
+            width = width,
+            destination = luminance,
+            destinationOffset = rowOffset,
+        )
+    }
+    return PlanarYUVLuminanceSource(
+        luminance,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        false,
+    )
+}
+
+private suspend fun scanQrInBitmap(
+    reader: QRCodeReader,
+    hints: Map<DecodeHintType, Any>,
     bitmap: Bitmap,
 ): PhotoScanPass {
-    val recycled = AtomicBoolean(false)
-    val recycleBitmapOnce: () -> Unit = {
-        if (recycled.compareAndSet(false, true)) {
-            if (!bitmap.isRecycled) {
-                bitmap.recycle()
-            }
-        }
-    }
-    var taskStarted = false
-    val task = try {
+    return try {
         currentCoroutineContext().ensureActive()
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val startedTask = scannerHolder.startProcess(
-            inputImage = inputImage,
-            onTaskFinished = recycleBitmapOnce,
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) {
+            return PhotoScanPass(validPayload = null, firstInvalidPayload = null)
+        }
+        val luminanceBytes = ByteArray(width * height)
+        val rowPixels = IntArray(width)
+        for (row in 0 until height) {
+            bitmap.getPixels(rowPixels, 0, width, 0, row, width, 1)
+            compositeArgbRowToWhiteLuminance(
+                rowPixels = rowPixels,
+                width = width,
+                destination = luminanceBytes,
+                destinationOffset = row * width,
+            )
+        }
+        val source = PlanarYUVLuminanceSource(
+            luminanceBytes,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height,
+            false,
         )
-        if (startedTask != null) {
-            taskStarted = true
-        }
-        startedTask
-    } catch (cancellation: CancellationException) {
-        if (!taskStarted) {
-            recycleBitmapOnce()
-        }
-        throw cancellation
-    } catch (_: Exception) {
-        if (!taskStarted) {
-            recycleBitmapOnce()
-        }
-        return PhotoScanPass(validPayload = null, firstInvalidPayload = null)
-    } catch (error: Throwable) {
-        if (!taskStarted) {
-            recycleBitmapOnce()
-        }
-        throw error
-    }
-    if (task == null) {
-        recycleBitmapOnce()
-        throw CancellationException()
-    }
-    val barcodes = try {
-        task.awaitTask()
-    } catch (cancellation: CancellationException) {
-        throw cancellation
-    } catch (_: Exception) {
-        emptyList()
-    }
-    var firstInvalid: String? = null
-    for (barcode in barcodes) {
-        val rawValue = barcode.rawValue?.trim().orEmpty()
-        if (rawValue.isEmpty()) {
-            continue
-        }
-        if (FriendCodeParser.parseQrPayload(rawValue) != null) {
-            return PhotoScanPass(validPayload = rawValue, firstInvalidPayload = rawValue)
-        }
-        if (firstInvalid == null) {
-            firstInvalid = rawValue
-        }
-    }
-    return PhotoScanPass(validPayload = null, firstInvalidPayload = firstInvalid)
-}
-
-private fun readUriMaxDimension(
-    context: Context,
-    uri: Uri,
-): Int {
-    return runCatching {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            val bounds = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeStream(stream, null, bounds)
-            max(bounds.outWidth, bounds.outHeight).coerceAtLeast(0)
-        } ?: 0
-    }.getOrDefault(0)
-}
-
-private fun decodeBoundedBitmapFromUri(
-    context: Context,
-    uri: Uri,
-    maxDimension: Int,
-    knownOriginalMaxDimension: Int = 0,
-): DecodedBoundedPhoto? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val decoded = runCatching {
-            var measuredMaxDimension = knownOriginalMaxDimension
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
-            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val width = info.size.width
-                val height = info.size.height
-                val longestEdge = max(width, height)
-                if (longestEdge > 0) {
-                    measuredMaxDimension = longestEdge
-                }
-                if (longestEdge > maxDimension && width > 0 && height > 0) {
-                    val scale = maxDimension.toFloat() / longestEdge.toFloat()
-                    val targetWidth = (width * scale).roundToInt().coerceAtLeast(1)
-                    val targetHeight = (height * scale).roundToInt().coerceAtLeast(1)
-                    decoder.setTargetSize(targetWidth, targetHeight)
-                }
-            }
-            DecodedBoundedPhoto(
-                bitmap = bitmap,
-                originalMaxDimension = measuredMaxDimension,
-            )
-        }.getOrNull()
-        if (decoded != null) {
-            return decoded
-        }
-    }
-
-    return runCatching {
-        val originalMax = if (knownOriginalMaxDimension > 0) {
-            knownOriginalMaxDimension
+        val payload = decodeQrFromLuminanceSource(
+            reader = reader,
+            hints = hints,
+            source = source,
+            tryInverted = true,
+        )
+        if (payload.isNullOrEmpty()) {
+            PhotoScanPass(validPayload = null, firstInvalidPayload = null)
+        } else if (FriendCodeParser.parseQrPayload(payload) != null) {
+            PhotoScanPass(validPayload = payload, firstInvalidPayload = payload)
         } else {
-            readUriMaxDimension(context = context, uri = uri)
+            PhotoScanPass(validPayload = null, firstInvalidPayload = payload)
         }
-        var sampleSize = 1
-        while (originalMax > 0 && originalMax / (sampleSize * 2) >= maxDimension) {
-            sampleSize *= 2
-        }
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: return@runCatching null
-
-        var currentBitmap = decoded
-        try {
-            val longestEdge = max(currentBitmap.width, currentBitmap.height)
-            if (longestEdge > maxDimension && currentBitmap.width > 0 && currentBitmap.height > 0) {
-                val scale = maxDimension.toFloat() / longestEdge.toFloat()
-                val targetWidth = (currentBitmap.width * scale).roundToInt().coerceAtLeast(1)
-                val targetHeight = (currentBitmap.height * scale).roundToInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(currentBitmap, targetWidth, targetHeight, true)
-                if (scaled !== currentBitmap) {
-                    currentBitmap.recycle()
-                    currentBitmap = scaled
-                }
-            }
-            val exifOrientation = CaseEvidenceSupport.readJpegExifOrientationFromUri(context = context, uri = uri)
-            val oriented = CaseEvidenceSupport.applyJpegOrientationIfNeeded(currentBitmap, exifOrientation)
-            if (oriented !== currentBitmap) {
-                currentBitmap.recycle()
-                currentBitmap = oriented
-            }
-            DecodedBoundedPhoto(
-                bitmap = currentBitmap,
-                originalMaxDimension = if (originalMax > 0) {
-                    originalMax
-                } else {
-                    max(currentBitmap.width, currentBitmap.height)
-                },
-            )
-        } catch (error: Throwable) {
-            currentBitmap.recycle()
-            throw error
-        }
-    }.getOrNull()
-}
-
-private suspend fun <T> Task<T>.awaitTask(): T {
-    if (isComplete) {
-        val failure = exception
-        return when {
-            failure != null -> throw failure
-            isCanceled -> throw CancellationException()
-            else -> result
-        }
-    }
-    return suspendCancellableCoroutine { continuation ->
-        addOnSuccessListener { value ->
-            if (continuation.isActive) {
-                continuation.resume(value)
-            }
-        }
-        addOnFailureListener { error ->
-            if (continuation.isActive) {
-                continuation.resumeWithException(error)
-            }
-        }
-        addOnCanceledListener {
-            continuation.cancel()
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: OutOfMemoryError) {
+        PhotoScanPass(validPayload = null, firstInvalidPayload = null)
+    } catch (_: Exception) {
+        PhotoScanPass(validPayload = null, firstInvalidPayload = null)
+    } finally {
+        if (!bitmap.isRecycled) {
+            bitmap.recycle()
         }
     }
 }

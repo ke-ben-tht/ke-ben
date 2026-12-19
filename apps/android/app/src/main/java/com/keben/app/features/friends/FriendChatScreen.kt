@@ -70,7 +70,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -99,6 +98,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -108,14 +109,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -138,6 +145,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
@@ -166,7 +175,7 @@ import com.keben.app.core.design.IconBadge
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalKeBenColors
 import com.keben.app.core.design.LocalReduceMotion
-import com.keben.app.core.design.MessengerTypingBubble
+import com.keben.app.core.design.TypingIndicatorBubble
 import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.RateLimitCountdownBanner
 import com.keben.app.core.design.SecondaryCapsuleButton
@@ -282,9 +291,48 @@ private fun friendBubbleShape(
     }
 }
 
+@Stable
+class StableFriendDraftStore(
+    private val backing: MutableMap<String, String>,
+) {
+    operator fun get(friendshipId: String): String? = backing[friendshipId]
+
+    operator fun set(friendshipId: String, text: String) {
+        backing[friendshipId] = text
+    }
+
+    fun remove(friendshipId: String): String? = backing.remove(friendshipId)
+}
+
+@Stable
 private class FriendDraftMirror(
     var text: String,
 )
+
+@Immutable
+private data class ImmutableFriendReactions(
+    val items: List<FriendMessageReaction>,
+)
+
+@Immutable
+private data class ImmutableFriendDisplayItems(
+    val items: List<FriendDisplayMessage>,
+)
+
+@Immutable
+private data class ImmutableMessageIdSet(
+    val ids: Set<String>,
+)
+
+private val emptyFriendReactions = ImmutableFriendReactions(emptyList())
+
+private fun normalizeIncomingFriendMessage(message: FriendMessage): FriendMessage {
+    if (message.recalled || message.reactions.isEmpty()) {
+        return message
+    }
+    val ordered = FriendReactionPalette.ordered(message.reactions)
+    return if (ordered == message.reactions) message else message.copy(reactions = ordered)
+}
 
 private class OutgoingTypingTracker(
     var friendshipId: String? = null,
@@ -386,7 +434,7 @@ private data class FriendDisplayMessage(
     val isRecalled: Boolean,
     val canRecall: Boolean,
     val localMessageId: UUID?,
-    val reactions: List<FriendMessageReaction>,
+    val reactions: ImmutableFriendReactions,
     val replyTo: FriendMessageReply?,
     val isFirstItem: Boolean,
     val isFirstInRun: Boolean,
@@ -425,7 +473,7 @@ fun FriendChatScreen(
     initialEntry: FriendEntry?,
     appState: AppState,
     notifications: MessageNotificationCenter,
-    draftStore: MutableMap<String, String>,
+    draftStore: StableFriendDraftStore,
     onBack: () -> Unit,
     onFriendshipRemoved: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -453,7 +501,7 @@ internal fun FriendChatScreenContent(
     initialEntry: FriendEntry?,
     appState: AppState,
     notifications: MessageNotificationCenter,
-    draftStore: MutableMap<String, String>,
+    draftStore: StableFriendDraftStore,
     isTabVisible: Boolean,
     onBack: () -> Unit,
     onFriendUpdated: (FriendEntry) -> Unit,
@@ -514,6 +562,9 @@ internal fun FriendChatScreenContent(
     var olderMessagesGeneration by remember(friendshipId) { mutableIntStateOf(0) }
     var loadError by remember(friendshipId) { mutableStateOf<String?>(null) }
     var isUnavailable by remember(friendshipId) { mutableStateOf(false) }
+
+    val boundUserId = remember(friendshipId) { appState.currentSession?.userId }
+    var skipDraftSaveOnDispose by remember(friendshipId) { mutableStateOf(false) }
 
     val draftMirror = remember(friendshipId) {
         FriendDraftMirror(draftStore[friendshipId].orEmpty())
@@ -608,7 +659,7 @@ internal fun FriendChatScreenContent(
         !isUnavailable
 
     val nearLatestThresholdPx = remember(density) { with(density) { 64.dp.roundToPx() } }
-    val isNearLatest by remember(listState, nearLatestThresholdPx) {
+    val isNearLatestState = remember(listState, nearLatestThresholdPx) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val totalCount = layoutInfo.totalItemsCount
@@ -639,10 +690,19 @@ internal fun FriendChatScreenContent(
         keyboardController?.hide()
     }
 
-    fun syncDraftToStore(targetId: String, text: String) {
+    fun canPersistPrivateDraft(expectedUserId: String? = boundUserId): Boolean =
+        !skipDraftSaveOnDispose &&
+            !isUnavailable &&
+            appState.canPersistSensitiveDraft(expectedUserId)
+
+    fun syncDraftToStore(
+        targetId: String,
+        text: String,
+        expectedUserId: String? = boundUserId,
+    ) {
         if (text.trim().isEmpty()) {
             draftStore.remove(targetId)
-        } else {
+        } else if (canPersistPrivateDraft(expectedUserId)) {
             draftStore[targetId] = text
         }
     }
@@ -709,7 +769,7 @@ internal fun FriendChatScreenContent(
                 false
             }
             val currentIsMine = if (index < serverCount) sourceMessages[index].isMine else true
-            val prevIsMine = if (index > 0) {
+            val previousIsMine = if (index > 0) {
                 if (index - 1 < serverCount) sourceMessages[index - 1].isMine else true
             } else {
                 null
@@ -719,7 +779,7 @@ internal fun FriendChatScreenContent(
             } else {
                 null
             }
-            val isFirstInRun = currentSegmentStart || prevIsMine != currentIsMine
+            val isFirstInRun = currentSegmentStart || previousIsMine != currentIsMine
             val isLastInRun = nextIsMine != currentIsMine || (index + 1 < total && nextSegmentStart)
             val marker = if (currentSegmentStart && currentInstant != null) {
                 formatFriendChatSegmentLabel(
@@ -735,9 +795,9 @@ internal fun FriendChatScreenContent(
                 val message = sourceMessages[index]
                 val stableId = stableIdByServerMessageId[message.id] ?: message.id
                 val orderedReactions = if (message.recalled || message.reactions.isEmpty()) {
-                    emptyList()
+                    emptyFriendReactions
                 } else {
-                    FriendReactionPalette.ordered(message.reactions)
+                    ImmutableFriendReactions(message.reactions)
                 }
                 val timestampLabel = currentInstant?.let { instant ->
                     CaseTextFormat.shortTimestamp(instant = instant, zoneId = zoneId)
@@ -798,7 +858,7 @@ internal fun FriendChatScreenContent(
                         isRecalled = false,
                         canRecall = false,
                         localMessageId = failedMessage.id,
-                        reactions = emptyList(),
+                        reactions = emptyFriendReactions,
                         replyTo = failedMessage.replyTo,
                         isFirstItem = index == 0,
                         isFirstInRun = isFirstInRun,
@@ -825,7 +885,7 @@ internal fun FriendChatScreenContent(
                         isRecalled = false,
                         canRecall = false,
                         localMessageId = pending.id,
-                        reactions = emptyList(),
+                        reactions = emptyFriendReactions,
                         replyTo = pending.replyTo,
                         isFirstItem = index == 0,
                         isFirstInRun = isFirstInRun,
@@ -903,13 +963,14 @@ internal fun FriendChatScreenContent(
             recalledMessageIds.isEmpty() &&
             reactionMutationEpochByMessageId.isEmpty()
         ) {
-            return serverMessages
+            return serverMessages.map(::normalizeIncomingFriendMessage)
         }
         val localById = HashMap<String, FriendMessage>()
         for (message in messages) {
             localById[message.id] = message
         }
-        return serverMessages.map { message ->
+        return serverMessages.map { rawMessage ->
+            val message = normalizeIncomingFriendMessage(rawMessage)
             val sanitizedReply = message.replyTo?.let { reply ->
                 if (!reply.recalled && reply.messageId in recalledMessageIds) {
                     reply.copy(body = "", recalled = true)
@@ -956,7 +1017,9 @@ internal fun FriendChatScreenContent(
         val displayIndex = displayItems.indexOfFirst { item -> item.serverMessageId == messageId }
         if (displayIndex >= 0 && !displayItems[displayIndex].isRecalled) {
             val updatedDisplay = displayItems.toMutableList()
-            updatedDisplay[displayIndex] = updatedDisplay[displayIndex].copy(reactions = ordered)
+            updatedDisplay[displayIndex] = updatedDisplay[displayIndex].copy(
+                reactions = if (ordered.isEmpty()) emptyFriendReactions else ImmutableFriendReactions(ordered),
+            )
             displayItems = updatedDisplay
         }
     }
@@ -1237,30 +1300,35 @@ internal fun FriendChatScreenContent(
             val previousIds = messages.mapTo(HashSet()) { message -> message.id }
             val hadLoadedMessages = messages.isNotEmpty()
 
-            if (pendingOutgoingMessages.isNotEmpty()) {
-                val matchedLocalIds = HashSet<UUID>()
-                for (serverMsg in snapshotMessages) {
-                    if (!serverMsg.isMine || serverMsg.id in previousIds) {
-                        continue
-                    }
-                    val serverInstant = CaseTextFormat.parseTimestamp(serverMsg.createdAt)
-                    val matched = pendingOutgoingMessages.firstOrNull { pending ->
-                        pending.id !in matchedLocalIds &&
-                            pending.text == serverMsg.body &&
-                            (serverInstant == null ||
-                                Duration.between(pending.createdAt, serverInstant).abs().seconds <= 60L)
-                    }
-                    if (matched != null) {
-                        matchedLocalIds.add(matched.id)
-                        stableIdByServerMessageId[serverMsg.id] = matched.stableDisplayId
-                    }
+            val activeInFlightId = inFlightLocalMessageId
+            if (activeInFlightId != null && pendingOutgoingMessages.isNotEmpty()) {
+                val inFlightPending = pendingOutgoingMessages.firstOrNull { pending ->
+                    pending.id == activeInFlightId
                 }
-                if (matchedLocalIds.isNotEmpty()) {
-                    pendingOutgoingMessages = pendingOutgoingMessages.filterNot { item ->
-                        item.id in matchedLocalIds
+                if (inFlightPending != null) {
+                    val matchedServerMessage = snapshotMessages.firstOrNull { serverMsg ->
+                        if (!serverMsg.isMine || serverMsg.id in previousIds) {
+                            return@firstOrNull false
+                        }
+                        if (serverMsg.body != inFlightPending.text) {
+                            return@firstOrNull false
+                        }
+                        if (serverMsg.replyTo?.messageId != inFlightPending.replyTo?.messageId) {
+                            return@firstOrNull false
+                        }
+                        val serverInstant = CaseTextFormat.parseTimestamp(serverMsg.createdAt)
+                        serverInstant == null ||
+                            Duration.between(inFlightPending.createdAt, serverInstant).abs().seconds <= 60L
                     }
-                    if (inFlightLocalMessageId in matchedLocalIds) {
-                        inFlightLocalMessageId = null
+                    if (matchedServerMessage != null) {
+                        stableIdByServerMessageId[matchedServerMessage.id] = inFlightPending.stableDisplayId
+                        spamGuard.recordSent(inFlightPending.text)
+                        pendingOutgoingMessages = pendingOutgoingMessages.filterNot { item ->
+                            item.id == inFlightPending.id
+                        }
+                        if (inFlightLocalMessageId == inFlightPending.id) {
+                            inFlightLocalMessageId = null
+                        }
                     }
                 }
             }
@@ -1297,7 +1365,7 @@ internal fun FriendChatScreenContent(
                 }
                 val newest = incomingNew.lastOrNull()
                 if (newest != null && newest.id != previousLastId) {
-                    if (!hadLoadedMessages || isNearLatest) {
+                    if (!hadLoadedMessages || isNearLatestState.value) {
                         requestScrollToLatest(instant = !hadLoadedMessages)
                     } else {
                         hasUnseenReply = true
@@ -1312,25 +1380,31 @@ internal fun FriendChatScreenContent(
             }
 
             val responseIds = snapshotMessages.mapTo(HashSet()) { message -> message.id }
+            val hasOverlap = messages.any { message -> message.id in responseIds }
+            val shouldRetainOlder = hasOverlap || response.hasMore != true
             val firstSnapshot = snapshotMessages.firstOrNull()
             val olderRetained: List<FriendMessage>
             val newerRetained: List<FriendMessage>
             if (firstSnapshot != null) {
                 val firstSnapshotInstant = CaseTextFormat.parseTimestamp(firstSnapshot.createdAt)
                     ?: Instant.MIN
-                olderRetained = messages.filter { candidate ->
-                    if (candidate.id in responseIds) {
-                        false
-                    } else {
-                        val candidateInstant = CaseTextFormat.parseTimestamp(candidate.createdAt)
-                            ?: Instant.MIN
-                        isFriendMessageOrderedBefore(
-                            lhs = candidate,
-                            lhsInstant = candidateInstant,
-                            rhs = firstSnapshot,
-                            rhsInstant = firstSnapshotInstant,
-                        )
+                olderRetained = if (shouldRetainOlder) {
+                    messages.filter { candidate ->
+                        if (candidate.id in responseIds) {
+                            false
+                        } else {
+                            val candidateInstant = CaseTextFormat.parseTimestamp(candidate.createdAt)
+                                ?: Instant.MIN
+                            isFriendMessageOrderedBefore(
+                                lhs = candidate,
+                                lhsInstant = candidateInstant,
+                                rhs = firstSnapshot,
+                                rhsInstant = firstSnapshotInstant,
+                            )
+                        }
                     }
+                } else {
+                    emptyList()
                 }
                 newerRetained = if (epochAtStart != mutationEpoch) {
                     messages.filter { candidate ->
@@ -1389,7 +1463,7 @@ internal fun FriendChatScreenContent(
             }
             val newest = mergedMessages.lastOrNull()
             if (newest != null && newest.id != previousLastId) {
-                if (!hadLoadedMessages || isNearLatest) {
+                if (!hadLoadedMessages || isNearLatestState.value) {
                     requestScrollToLatest(instant = !hadLoadedMessages)
                 } else {
                     hasUnseenReply = true
@@ -1398,7 +1472,7 @@ internal fun FriendChatScreenContent(
                     AppHaptics.lightImpact(view)
                     notifications.playIncomingPop()
                 }
-            } else if (messagesChanged && isNearLatest) {
+            } else if (messagesChanged && isNearLatestState.value) {
                 requestScrollToLatest(instant = false)
             }
             loadError = null
@@ -1486,7 +1560,9 @@ internal fun FriendChatScreenContent(
                 }
                 hasMoreMessages = response.hasMore ?: false
                 val existingIds = messages.mapTo(HashSet()) { message -> message.id }
-                val older = response.messages.filter { message -> message.id !in existingIds }
+                val older = response.messages
+                    .filter { message -> message.id !in existingIds }
+                    .map(::normalizeIncomingFriendMessage)
                 if (older.isEmpty()) {
                     return@launch
                 }
@@ -1541,7 +1617,10 @@ internal fun FriendChatScreenContent(
         }
         val expectedUserId = appState.currentSession?.userId ?: return
         val targetFriendshipId = friendshipId
-        sendDrainJob = appState.launchSessionTask(Dispatchers.Main.immediate) {
+        sendDrainJob = appState.launchSensitiveSessionTask(
+            context = Dispatchers.Main.immediate,
+            expectedUserId = expectedUserId,
+        ) {
             try {
                 while (isActive) {
                     val localMessage = pendingOutgoingMessages.firstOrNull()
@@ -1565,13 +1644,14 @@ internal fun FriendChatScreenContent(
                                 replyToMessageId = localMessage.replyTo?.messageId,
                             )
                         }
-                        val sent = sentRaw.replyTo?.let { reply ->
+                        val sentNormalized = normalizeIncomingFriendMessage(sentRaw)
+                        val sent = sentNormalized.replyTo?.let { reply ->
                             if (!reply.recalled && reply.messageId in recalledMessageIds) {
-                                sentRaw.copy(replyTo = reply.copy(body = "", recalled = true))
+                                sentNormalized.copy(replyTo = reply.copy(body = "", recalled = true))
                             } else {
-                                sentRaw
+                                sentNormalized
                             }
-                        } ?: sentRaw
+                        } ?: sentNormalized
                         if (
                             appState.currentSession?.userId != expectedUserId ||
                             friendshipId != targetFriendshipId
@@ -1605,7 +1685,7 @@ internal fun FriendChatScreenContent(
                                 sourcePending = nextPending,
                             )
                         }
-                        if (isScreenActive.get() && isNearLatest) {
+                        if (isScreenActive.get() && isNearLatestState.value) {
                             requestScrollToLatest(instant = false)
                         }
                         val currentEntry = friendship
@@ -1656,9 +1736,9 @@ internal fun FriendChatScreenContent(
                             item.id == localMessage.id
                         }
                         if (apiError is ApiError.ProfanityBlocked) {
-                            pendingOutgoingMessages = emptyList()
+                            pendingOutgoingMessages = remainingPending
                             profanityBannerMessage = apiError.message
-                            rebuildDisplayItems(sourcePending = emptyList())
+                            rebuildDisplayItems(sourcePending = remainingPending)
                             if (draftMirror.text.trim().isEmpty()) {
                                 if (activeReplyTarget == null) {
                                     activeReplyTarget = localMessage.replyTo?.takeUnless { target ->
@@ -1671,7 +1751,12 @@ internal fun FriendChatScreenContent(
                                         requestFocus = true,
                                     )
                                 } else {
-                                    syncDraftToStore(targetFriendshipId, localMessage.text)
+                                    draftMirror.text = localMessage.text
+                                    syncDraftToStore(
+                                        targetId = targetFriendshipId,
+                                        text = localMessage.text,
+                                        expectedUserId = expectedUserId,
+                                    )
                                 }
                             }
                             if (isScreenActive.get()) {
@@ -1729,7 +1814,11 @@ internal fun FriendChatScreenContent(
                         )
                         failedSendAttempt = nextFailed
                         if (!isScreenActive.get() && draftStore[targetFriendshipId].isNullOrBlank()) {
-                            syncDraftToStore(targetFriendshipId, localMessage.text)
+                            syncDraftToStore(
+                                targetId = targetFriendshipId,
+                                text = localMessage.text,
+                                expectedUserId = expectedUserId,
+                            )
                         }
                         rebuildDisplayItems(
                             sourcePending = remainingPending,
@@ -1770,7 +1859,11 @@ internal fun FriendChatScreenContent(
                         )
                         failedSendAttempt = nextFailed
                         if (!isScreenActive.get() && draftStore[targetFriendshipId].isNullOrBlank()) {
-                            syncDraftToStore(targetFriendshipId, localMessage.text)
+                            syncDraftToStore(
+                                targetId = targetFriendshipId,
+                                text = localMessage.text,
+                                expectedUserId = expectedUserId,
+                            )
                         }
                         rebuildDisplayItems(
                             sourcePending = remainingPending,
@@ -2049,13 +2142,14 @@ internal fun FriendChatScreenContent(
     }
 
     fun handleRealtimeIncomingMessage(rawIncoming: FriendMessage) {
-        val incoming = rawIncoming.replyTo?.let { reply ->
+        val normalizedIncoming = normalizeIncomingFriendMessage(rawIncoming)
+        val incoming = normalizedIncoming.replyTo?.let { reply ->
             if (!reply.recalled && reply.messageId in recalledMessageIds) {
-                rawIncoming.copy(replyTo = reply.copy(body = "", recalled = true))
+                normalizedIncoming.copy(replyTo = reply.copy(body = "", recalled = true))
             } else {
-                rawIncoming
+                normalizedIncoming
             }
-        } ?: rawIncoming
+        } ?: normalizedIncoming
         if (messages.any { existing -> existing.id == incoming.id }) {
             return
         }
@@ -2091,7 +2185,7 @@ internal fun FriendChatScreenContent(
                 sourceMessages = nextMessages,
                 sourcePending = nextPending,
             )
-            if (isNearLatest) {
+            if (isNearLatestState.value) {
                 requestScrollToLatest(instant = false)
             }
         } else {
@@ -2122,7 +2216,7 @@ internal fun FriendChatScreenContent(
                     sourceMessages = nextMessages,
                     sourceFailed = null,
                 )
-                if (isNearLatest) {
+                if (isNearLatestState.value) {
                     requestScrollToLatest(instant = false)
                 }
                 if (pendingOutgoingMessages.isNotEmpty()) {
@@ -2134,7 +2228,7 @@ internal fun FriendChatScreenContent(
                 val nextMessages = messages + incoming
                 messages = nextMessages
                 rebuildDisplayItems(sourceMessages = nextMessages)
-                if (isNearLatest) {
+                if (isNearLatestState.value) {
                     requestScrollToLatest(instant = false)
                 } else {
                     hasUnseenReply = true
@@ -2285,7 +2379,14 @@ internal fun FriendChatScreenContent(
             if (appState.currentSession?.userId != expectedUserId) {
                 return
             }
+            skipDraftSaveOnDispose = true
             showsProfile = false
+            draftMirror.text = ""
+            failedSendAttempt = null
+            pendingOutgoingMessages = emptyList()
+            sendDrainJob?.cancel()
+            sendDrainJob = null
+            inFlightLocalMessageId = null
             draftStore.remove(friendshipId)
             currentOnFriendshipRemoved(friendshipId)
             currentOnBack()
@@ -2407,13 +2508,15 @@ internal fun FriendChatScreenContent(
         rebuildDisplayItems(sourceRecallClock = updatedClock)
     }
 
-    LaunchedEffect(isNearLatest) {
-        if (isNearLatest) {
-            hasUnseenReply = false
-            lastStableNearLatest = true
-            ignoreNextNearLatestDrop = false
-        } else if (!ignoreNextNearLatestDrop) {
-            lastStableNearLatest = false
+    LaunchedEffect(isNearLatestState) {
+        snapshotFlow { isNearLatestState.value }.collect { nearLatest ->
+            if (nearLatest) {
+                hasUnseenReply = false
+                lastStableNearLatest = true
+                ignoreNextNearLatestDrop = false
+            } else if (!ignoreNextNearLatestDrop) {
+                lastStableNearLatest = false
+            }
         }
     }
 
@@ -2492,10 +2595,12 @@ internal fun FriendChatScreenContent(
             isScreenActive.set(false)
             lifecycleOwner.lifecycle.removeObserver(observer)
             notifications.clearActiveThread(MessageThreadKey.Friend(friendshipId))
-            syncDraftToStore(friendshipId, draftMirror.text)
-            if (draftMirror.text.trim().isEmpty()) {
-                failedSendAttempt?.let { failed ->
-                    syncDraftToStore(friendshipId, failed.message.text)
+            if (canPersistPrivateDraft()) {
+                syncDraftToStore(friendshipId, draftMirror.text)
+                if (draftMirror.text.trim().isEmpty()) {
+                    failedSendAttempt?.let { failed ->
+                        syncDraftToStore(friendshipId, failed.message.text)
+                    }
                 }
             }
             stopOutgoingTyping(sendFalseIfActive = true)
@@ -2504,7 +2609,8 @@ internal fun FriendChatScreenContent(
             olderMessagesJob = null
             clearRateLimitCooldown()
             keyboardController?.hide()
-            if (appState.currentSession == null) {
+            val isManualLock = !appState.isPasscodeUnlocked.value && appState.lastLockWasManual.value
+            if (appState.currentSession == null || isManualLock || skipDraftSaveOnDispose) {
                 sendDrainJob?.cancel()
                 sendDrainJob = null
                 inFlightLocalMessageId = null
@@ -2707,7 +2813,7 @@ internal fun FriendChatScreenContent(
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Spacer(modifier = Modifier.height(16.dp))
-                        FriendWelcomeHero(
+                        FriendConversationHeader(
                             peerName = peerName,
                             peerFriendCode = peerFriendCode,
                         )
@@ -2750,9 +2856,15 @@ internal fun FriendChatScreenContent(
                         }
                     }
                 } else {
+                    val displayItemsWrapper = remember(displayItems) {
+                        ImmutableFriendDisplayItems(displayItems)
+                    }
+                    val recallingIdsWrapper = remember(recallingMessageIds) {
+                        ImmutableMessageIdSet(recallingMessageIds)
+                    }
                     FriendTranscriptList(
                         listState = listState,
-                        displayItems = displayItems,
+                        displayItems = displayItemsWrapper,
                         failedSendAttempt = failedSendAttempt,
                         loadError = if (displayItems.isEmpty()) loadError else null,
                         isLoading = isLoading,
@@ -2768,7 +2880,7 @@ internal fun FriendChatScreenContent(
                         peerName = peerName,
                         activeReactionMessageId = activeReactionMessageId,
                         highlightedMessageId = highlightedMessageId,
-                        recallingMessageIds = recallingMessageIds,
+                        recallingMessageIds = recallingIdsWrapper,
                         friendRealtime = appState.friendRealtime,
                         onDismissInteractions = {
                             dismissKeyboard()
@@ -2878,7 +2990,7 @@ internal fun FriendChatScreenContent(
                             pendingDiscardFailedAttempt = attempt
                         },
                         onPeerTypingStarted = {
-                            if (isNearLatest) {
+                            if (isNearLatestState.value) {
                                 requestScrollToLatest(instant = false)
                             }
                         },
@@ -2893,9 +3005,9 @@ internal fun FriendChatScreenContent(
                     color = colors.accentText,
                 )
 
-                val showJumpButton = !showsWelcomeState && !isNearLatest
                 FriendJumpToLatestOverlay(
-                    visible = showJumpButton,
+                    showsWelcomeState = showsWelcomeState,
+                    isNearLatestState = isNearLatestState,
                     hasUnseenReply = hasUnseenReply,
                     reduceMotion = reduceMotion,
                     onJump = {
@@ -3057,7 +3169,17 @@ internal fun FriendChatScreenContent(
                     loadMessages(showSpinner = false)
                 }
             },
-            onUnfriend = { performUnfriend() },
+            onUnfriend = { onError ->
+                coroutineScope.launch {
+                    try {
+                        performUnfriend()
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (error: Throwable) {
+                        onError(resolveFriendErrorMessage(error, appState))
+                    }
+                }
+            },
             onDismiss = { showsProfile = false },
         )
     }
@@ -3253,14 +3375,14 @@ private fun FriendChatTitleSubtitle(
         color = if (isTyping) colors.accentText else colors.textSecondary,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.semantics {
-            contentDescription = if (isTyping) "đang soạn tin" else "bạn bè"
+        modifier = Modifier.clearAndSetSemantics {
+            text = AnnotatedString(if (isTyping) "đang soạn tin" else "bạn bè")
         },
     )
 }
 
 @Composable
-private fun FriendWelcomeHero(
+private fun FriendConversationHeader(
     peerName: String,
     peerFriendCode: String,
 ) {
@@ -3401,7 +3523,7 @@ private fun FriendGreetingPill(
 @Composable
 private fun FriendTranscriptList(
     listState: LazyListState,
-    displayItems: List<FriendDisplayMessage>,
+    displayItems: ImmutableFriendDisplayItems,
     failedSendAttempt: FailedFriendSend?,
     loadError: String?,
     isLoading: Boolean,
@@ -3417,7 +3539,7 @@ private fun FriendTranscriptList(
     peerName: String,
     activeReactionMessageId: String?,
     highlightedMessageId: String?,
-    recallingMessageIds: Set<String>,
+    recallingMessageIds: ImmutableMessageIdSet,
     friendRealtime: FriendRealtimeHub,
     onDismissInteractions: () -> Unit,
     onRetryLoad: () -> Unit,
@@ -3436,8 +3558,10 @@ private fun FriendTranscriptList(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
+    val displayItemList = displayItems.items
+    val recallingIds = recallingMessageIds.ids
     val loadedServerMessageIds = remember(displayItems) {
-        displayItems.mapNotNullTo(HashSet()) { item -> item.serverMessageId }
+        displayItemList.mapNotNullTo(HashSet()) { item -> item.serverMessageId }
     }
 
     Box(
@@ -3491,7 +3615,7 @@ private fun FriendTranscriptList(
                 }
             }
 
-            if (isLoading && displayItems.isEmpty()) {
+            if (isLoading && displayItemList.isEmpty()) {
                 item(
                     key = "friend_loading",
                     contentType = "friend_loading",
@@ -3548,7 +3672,7 @@ private fun FriendTranscriptList(
                 }
 
                 items(
-                    items = displayItems,
+                    items = displayItemList,
                     key = { item -> item.id },
                     contentType = { item ->
                         when {
@@ -3569,7 +3693,7 @@ private fun FriendTranscriptList(
                     val canRecallItem = item.canRecall &&
                         !isUnavailable &&
                         serverId != null &&
-                        serverId !in recallingMessageIds
+                        serverId !in recallingIds
                     val replyTargetId = item.replyTo?.messageId
                     val canJumpToReply = item.replyTo != null &&
                         !item.replyTo.recalled &&
@@ -3689,7 +3813,7 @@ private fun FriendTranscriptList(
                         peerName = peerName,
                         isUnavailable = isUnavailable,
                         isTabVisible = isTabVisible,
-                        hasMessages = displayItems.isNotEmpty(),
+                        hasMessages = displayItemList.isNotEmpty(),
                         reduceMotion = reduceMotion,
                         friendRealtime = friendRealtime,
                         onTypingStarted = onPeerTypingStarted,
@@ -3752,7 +3876,7 @@ private fun FriendChatTypingRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FriendAvatarBadge(displayName = peerName, size = 28.dp)
-            MessengerTypingBubble(
+            TypingIndicatorBubble(
                 isVisible = true,
                 accessibilityLabelText = "$peerName đang soạn tin",
             )
@@ -3779,7 +3903,7 @@ private fun FriendMessageBubble(
     canRecall: Boolean,
     isHighlighted: Boolean,
     canJumpToReply: Boolean,
-    reactions: List<FriendMessageReaction>,
+    reactions: ImmutableFriendReactions,
     replyTo: FriendMessageReply?,
     showsReactionBar: Boolean,
     isHighContrast: Boolean,
@@ -3808,7 +3932,7 @@ private fun FriendMessageBubble(
         isLastInRun = isLastInRun,
     )
     val myReactionEmoji = remember(reactions) {
-        reactions.firstOrNull { item -> item.reactedByMe }?.emoji
+        reactions.items.firstOrNull { item -> item.reactedByMe }?.emoji
     }
     var hasBeenPending by remember { mutableStateOf(isPending) }
     if (isPending && !hasBeenPending) {
@@ -3823,14 +3947,22 @@ private fun FriendMessageBubble(
     } else {
         null
     }
-    val highlightAlpha by animateFloatAsState(
-        targetValue = if (isHighlighted) 1f else 0f,
-        animationSpec = AppMotion.motionSpec(
-            tween(durationMillis = JUMP_HIGHLIGHT_FADE_MS),
-            reduceMotion,
-        ),
-        label = "friendBubbleHighlightAlpha",
-    )
+    var hasBeenHighlighted by remember { mutableStateOf(isHighlighted) }
+    if (isHighlighted && !hasBeenHighlighted) {
+        hasBeenHighlighted = true
+    }
+    val highlightAlphaState = if (hasBeenHighlighted) {
+        animateFloatAsState(
+            targetValue = if (isHighlighted) 1f else 0f,
+            animationSpec = AppMotion.motionSpec(
+                tween(durationMillis = JUMP_HIGHLIGHT_FADE_MS),
+                reduceMotion,
+            ),
+            label = "friendBubbleHighlightAlpha",
+        )
+    } else {
+        null
+    }
 
     val reactionBarOrigin = if (isOutgoing) TransformOrigin(1f, 1f) else TransformOrigin(0f, 1f)
     val reactionEnter = if (reduceMotion) {
@@ -3928,15 +4060,22 @@ private fun FriendMessageBubble(
             )
         }
 
+        val highlightAccentColor = colors.accent
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
-                    if (highlightAlpha > 0.01f) {
-                        Modifier.background(
-                            color = colors.accent.copy(alpha = 0.14f * highlightAlpha),
-                            shape = RoundedCornerShape(16.dp),
-                        )
+                    if (highlightAlphaState != null) {
+                        Modifier.drawBehind {
+                            val currentAlpha = highlightAlphaState.value
+                            if (currentAlpha > 0.01f) {
+                                val cornerPx = 16.dp.toPx()
+                                drawRoundRect(
+                                    color = highlightAccentColor.copy(alpha = 0.14f * currentAlpha),
+                                    cornerRadius = CornerRadius(cornerPx, cornerPx),
+                                )
+                            }
+                        }
                     } else {
                         Modifier
                     },
@@ -4028,16 +4167,13 @@ private fun FriendMessageBubble(
                         )
                     }
                 } else {
-                    val bubbleBg = if (isOutgoing) colors.prominentAccentFill else colors.pillTrackBackground
-                    val bubbleFg = if (isOutgoing) colors.onProminent else colors.textPrimary
+                    val bubbleBackgroundColor = if (isOutgoing) colors.prominentAccentFill else colors.pillTrackBackground
+                    val bubbleForegroundColor = if (isOutgoing) colors.onProminent else colors.textPrimary
                     val highlightBorderColor = if (isOutgoing) colors.accentSoft else colors.accentText
-                    val bubbleBorder = when {
-                        highlightAlpha > 0.01f -> {
-                            BorderStroke(2.dp, highlightBorderColor.copy(alpha = 0.85f * highlightAlpha))
-                        }
-
-                        !isOutgoing && isHighContrast -> BorderStroke(1.dp, colors.cardStroke)
-                        else -> null
+                    val bubbleBorder = if (!isOutgoing && isHighContrast) {
+                        BorderStroke(1.dp, colors.cardStroke)
+                    } else {
+                        null
                     }
                     val replyPrefix = if (replyTo != null) {
                         val replyPreviewBody = if (replyTo.recalled) {
@@ -4060,6 +4196,28 @@ private fun FriendMessageBubble(
                             .then(
                                 if (bubbleAlphaState != null) {
                                     Modifier.graphicsLayer { alpha = bubbleAlphaState.value }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .then(
+                                if (highlightAlphaState != null) {
+                                    Modifier.drawWithContent {
+                                        drawContent()
+                                        val currentHighlightAlpha = highlightAlphaState.value
+                                        if (currentHighlightAlpha > 0.01f) {
+                                            val outline = bubbleShape.createOutline(
+                                                size = size,
+                                                layoutDirection = layoutDirection,
+                                                density = this,
+                                            )
+                                            drawOutline(
+                                                outline = outline,
+                                                color = highlightBorderColor.copy(alpha = 0.85f * currentHighlightAlpha),
+                                                style = Stroke(width = 2.dp.toPx()),
+                                            )
+                                        }
+                                    }
                                 } else {
                                     Modifier
                                 },
@@ -4087,8 +4245,8 @@ private fun FriendMessageBubble(
                                 customActions = bubbleCustomActions
                             },
                         shape = bubbleShape,
-                        color = bubbleBg,
-                        contentColor = bubbleFg,
+                        color = bubbleBackgroundColor,
+                        contentColor = bubbleForegroundColor,
                         border = bubbleBorder,
                         shadowElevation = 0.dp,
                         tonalElevation = 0.dp,
@@ -4104,21 +4262,11 @@ private fun FriendMessageBubble(
                                     onClick = if (canJumpToReply) onJumpToReply else null,
                                 )
                             }
-                            if (canReact) {
-                                Text(
-                                    text = text,
-                                    style = typography.body,
-                                    color = bubbleFg,
-                                )
-                            } else {
-                                SelectionContainer {
-                                    Text(
-                                        text = text,
-                                        style = typography.body,
-                                        color = bubbleFg,
-                                    )
-                                }
-                            }
+                            Text(
+                                text = text,
+                                style = typography.body,
+                                color = bubbleForegroundColor,
+                            )
                         }
                     }
 
@@ -4186,7 +4334,7 @@ private fun FriendMessageBubble(
             }
         }
 
-        if (!isRecalled && reactions.isNotEmpty()) {
+        if (!isRecalled && reactions.items.isNotEmpty()) {
             FriendReactionSummaryRow(
                 reactions = reactions,
                 canReact = canReact,
@@ -4491,7 +4639,7 @@ private fun FriendQuickReactionBar(
 
 @Composable
 private fun FriendReactionSummaryRow(
-    reactions: List<FriendMessageReaction>,
+    reactions: ImmutableFriendReactions,
     canReact: Boolean,
     onSelectReaction: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -4506,11 +4654,11 @@ private fun FriendReactionSummaryRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        for (reaction in reactions) {
+        for (reaction in reactions.items) {
             key(reaction.emoji) {
                 val interactionSource = remember { MutableInteractionSource() }
                 val isPressed by interactionSource.collectIsPressedAsState()
-                val scale by animateFloatAsState(
+                val scaleState = animateFloatAsState(
                     targetValue = if (isPressed && canReact && !reduceMotion) 0.90f else 1f,
                     animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
                     label = "reactionPillScale",
@@ -4532,8 +4680,9 @@ private fun FriendReactionSummaryRow(
                             minHeight = AppLayout.minTouchTarget,
                         )
                         .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
+                            val currentScale = scaleState.value
+                            scaleX = currentScale
+                            scaleY = currentScale
                         }
                         .clickable(
                             enabled = canReact,
@@ -4790,7 +4939,8 @@ private fun FriendRetrySendButton(
 
 @Composable
 private fun FriendJumpToLatestOverlay(
-    visible: Boolean,
+    showsWelcomeState: Boolean,
+    isNearLatestState: State<Boolean>,
     hasUnseenReply: Boolean,
     reduceMotion: Boolean,
     onJump: () -> Unit,
@@ -4798,6 +4948,7 @@ private fun FriendJumpToLatestOverlay(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
+    val visible = !showsWelcomeState && !isNearLatestState.value
 
     Box(
         modifier = modifier,
@@ -5154,7 +5305,7 @@ private fun FriendProfileSheet(
     isUnfriending: Boolean,
     appState: AppState,
     onRefresh: () -> Unit,
-    onUnfriend: suspend () -> Unit,
+    onUnfriend: ((String) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -5162,6 +5313,7 @@ private fun FriendProfileSheet(
     val coroutineScope = rememberCoroutineScope()
 
     val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val isUnfriendingState = rememberUpdatedState(isUnfriending)
 
     var copiedCode by remember { mutableStateOf(false) }
     var copyResetJob by remember { mutableStateOf<Job?>(null) }
@@ -5175,7 +5327,7 @@ private fun FriendProfileSheet(
     )
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { target -> target != SheetValue.Hidden || !isUnfriending },
+        confirmValueChange = { target -> target != SheetValue.Hidden || !isUnfriendingState.value },
     )
 
     DisposableEffect(Unit) {
@@ -5530,14 +5682,8 @@ private fun FriendProfileSheet(
             cancelLabel = "Giữ lại",
             onConfirm = {
                 confirmsUnfriend = false
-                coroutineScope.launch {
-                    try {
-                        onUnfriend()
-                    } catch (cancellation: CancellationException) {
-                        throw cancellation
-                    } catch (error: Throwable) {
-                        unfriendError = resolveFriendErrorMessage(error, appState)
-                    }
+                onUnfriend { errorText ->
+                    unfriendError = errorText
                 }
             },
             onDismiss = { confirmsUnfriend = false },

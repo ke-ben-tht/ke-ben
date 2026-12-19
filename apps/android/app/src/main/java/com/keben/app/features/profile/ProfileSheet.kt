@@ -106,7 +106,7 @@ import com.keben.app.app.ApplyWindowSecureFlag
 import com.keben.app.core.design.AppHaptics
 import com.keben.app.core.design.AppLayout
 import com.keben.app.core.design.AppMotion
-import com.keben.app.core.design.DesktopQrUnavailableNotice
+import com.keben.app.core.design.QrCameraUnavailableNotice
 import com.keben.app.core.design.DeviceCapabilities
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalKeBenColors
@@ -424,7 +424,7 @@ fun ProfileSheet(
                                         },
                                     )
                                 } else {
-                                    DesktopQrUnavailableNotice(modifier = Modifier.fillMaxWidth())
+                                    QrCameraUnavailableNotice(modifier = Modifier.fillMaxWidth())
                                 }
                             }
                         }
