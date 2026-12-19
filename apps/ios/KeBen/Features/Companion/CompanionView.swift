@@ -1,14 +1,35 @@
 import Observation
 import SwiftUI
 
+struct CompanionDisplayItem: Identifiable, Equatable {
+    let message: CompanionMessage
+    let isFirstMessage: Bool
+    let isFirstInRun: Bool
+    let isLastInRun: Bool
+    let showsAvatar: Bool
+
+    var id: UUID { message.id }
+}
+
 @MainActor
 @Observable
 final class CompanionSessionState {
-    var messages: [CompanionMessage] = []
+    var messages: [CompanionMessage] = [] {
+        didSet {
+            rebuildDisplayItems()
+        }
+    }
+    private(set) var displayItems: [CompanionDisplayItem] = []
     var sessionID: String?
     var draftFlow: CompanionFlow?
     var draftText = ""
-    var pendingMessageID: UUID?
+    var pendingMessageID: UUID? {
+        didSet {
+            if (oldValue == nil) != (pendingMessageID == nil) {
+                rebuildDisplayItems()
+            }
+        }
+    }
     var latestResponse: AITurnResponse?
     var failedSendAttempt: FailedSendAttempt?
     var animatingAssistantMessageID: UUID?
@@ -64,10 +85,44 @@ final class CompanionSessionState {
         lastRateLimitNotice = nil
     }
 
+    private func rebuildDisplayItems() {
+        guard !messages.isEmpty else {
+            if !displayItems.isEmpty {
+                displayItems = []
+            }
+            return
+        }
+        let hasPendingReply = pendingMessageID != nil
+        var items: [CompanionDisplayItem] = []
+        items.reserveCapacity(messages.count)
+        let lastIndex = messages.count - 1
+        for index in messages.indices {
+            let message = messages[index]
+            let prevRole = index > 0 ? messages[index - 1].role : nil
+            let nextRole = index < lastIndex ? messages[index + 1].role : nil
+            let isFirstInRun = prevRole != message.role
+            let isLastInRun = nextRole != message.role
+                || (hasPendingReply && index == lastIndex && message.role == .user)
+            items.append(
+                CompanionDisplayItem(
+                    message: message,
+                    isFirstMessage: index == 0,
+                    isFirstInRun: isFirstInRun,
+                    isLastInRun: isLastInRun,
+                    showsAvatar: message.role == .assistant && isLastInRun
+                )
+            )
+        }
+        if displayItems != items {
+            displayItems = items
+        }
+    }
+
     func send(
         _ message: CompanionMessage,
         flow: String,
         turnID: String = UUID().uuidString,
+        who5AssessmentID: String? = nil,
         app: AppState,
         nickname: String,
         messageAnimation: Animation?
@@ -92,7 +147,8 @@ final class CompanionSessionState {
             turn_id: turnID,
             message: message.text,
             flow: flow,
-            ai_nickname: nickname
+            ai_nickname: nickname,
+            who5_assessment_id: who5AssessmentID
         )
 
         sendToken &+= 1
@@ -140,8 +196,8 @@ final class CompanionSessionState {
                 }
             } catch {
                 guard app.session?.userID == userID, self.pendingMessageID == message.id else { return }
-                if let apiErr = error as? APIErr, apiErr.isRateLimited {
-                    let wait = min(15, max(2, apiErr.retryAfterSeconds ?? 5))
+                if let apiError = error as? APIErr, apiError.isRateLimited {
+                    let wait = min(15, max(2, apiError.retryAfterSeconds ?? 5))
                     let notice = self.spamGuard.applyServerCooldown(seconds: TimeInterval(wait))
                     self.lastRateLimitNotice = notice
                     self.rateLimitEventNonce += 1
@@ -159,6 +215,7 @@ final class CompanionSessionState {
                     message: message,
                     flow: flow,
                     turnID: turnID,
+                    who5AssessmentID: who5AssessmentID,
                     retryAction: retryAction,
                     error: Task.isCancelled || error is CancellationError
                         ? "Đã dừng chờ phản hồi."
@@ -173,6 +230,7 @@ struct CompanionView: View {
     var app: AppState
     var sessionState: CompanionSessionState
     var isTabVisible: Bool = true
+    @Binding var pendingWHO5Handoff: WHO5ChatHandoff?
     var onTriggerRedReport: () -> Void = {}
     var onOpenReport: (_ prefilledDraft: String) -> Void = { _ in }
     var onOpenCases: () -> Void = {}
@@ -195,6 +253,7 @@ struct CompanionView: View {
     @State private var scrollRequest = 0
     @State private var showsProfile = false
     @State private var confirmsNewSession = false
+    @State private var hasAnnouncedCrisisCard = false
     @State private var pendingGuidedFlow: CompanionFlow?
     @State private var pendingEditFailedAttempt: FailedSendAttempt?
     @State private var pendingDiscardFailedAttempt: FailedSendAttempt?
@@ -454,6 +513,11 @@ struct CompanionView: View {
         .onChange(of: app.session?.userID) { _, _ in
             startNewSession()
         }
+        .onChange(of: isRedCrisisActive) { _, active in
+            if !active {
+                hasAnnouncedCrisisCard = false
+            }
+        }
         .onChange(of: sessionState.replyEventNonce) { _, _ in
             if !sessionState.lastReplyWasCrisis && isViewVisible && isTabVisible {
                 aiReplyHapticTrigger += 1
@@ -482,6 +546,13 @@ struct CompanionView: View {
         .onAppear {
             isViewVisible = true
             hasNonEmptyDraft = !sessionState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            consumePendingWHO5HandoffIfReady()
+        }
+        .onChange(of: pendingWHO5Handoff) { _, _ in
+            consumePendingWHO5HandoffIfReady()
+        }
+        .onChange(of: isTabVisible) { _, _ in
+            consumePendingWHO5HandoffIfReady()
         }
         .onDisappear {
             isViewVisible = false
@@ -535,17 +606,14 @@ struct CompanionView: View {
 
                     LazyVStack(alignment: showsWelcomeState ? .center : .leading, spacing: 0) {
                         if showsWelcomeState {
-                            welcomeHero
+                            welcomeHeader
                             if dynamicTypeSize.isAccessibilitySize {
                                 quickSuggestionStrip
                                     .padding(.top, 12)
                             }
                         } else {
-                            ForEach(Array(sessionState.messages.enumerated()), id: \.element.id) { index, message in
-                                let prevRole = index > 0 ? sessionState.messages[index - 1].role : nil
-                                let nextRole = index + 1 < sessionState.messages.count ? sessionState.messages[index + 1].role : nil
-                                let isFirstInRun = prevRole != message.role
-                                let isLastInRun = nextRole != message.role || (sessionState.pendingMessageID != nil && index == sessionState.messages.count - 1 && message.role == .user)
+                            ForEach(sessionState.displayItems) { item in
+                                let message = item.message
                                 let shouldAnimateText = message.role == .assistant &&
                                     sessionState.animatingAssistantMessageID == message.id &&
                                     !isRedCrisisActive &&
@@ -556,9 +624,9 @@ struct CompanionView: View {
                                     sender: message.role == .user ? "Bạn" : nickname,
                                     timeLabel: message.timeLabel,
                                     isOutgoing: message.role == .user,
-                                    isFirstInRun: isFirstInRun,
-                                    isLastInRun: isLastInRun,
-                                    showsAvatar: message.role == .assistant && isLastInRun,
+                                    isFirstInRun: item.isFirstInRun,
+                                    isLastInRun: item.isLastInRun,
+                                    showsAvatar: item.showsAvatar,
                                     increasedContrast: contrast == .increased,
                                     animateReveal: shouldAnimateText,
                                     canUseInReport: message.role == .assistant && !isRedCrisisActive,
@@ -578,7 +646,7 @@ struct CompanionView: View {
                                 )
                                 .equatable()
                                 .transition(bubbleTransition(isOutgoing: message.role == .user))
-                                .padding(.top, index == 0 ? 4 : (isFirstInRun ? 12 : 3))
+                                .padding(.top, item.isFirstMessage ? 4 : (item.isFirstInRun ? 12 : 3))
 
                                 if let failedSendAttempt = sessionState.failedSendAttempt, failedSendAttempt.message.id == message.id {
                                     failedMessageActions(failedSendAttempt)
@@ -676,7 +744,7 @@ struct CompanionView: View {
         }
     }
 
-    private var welcomeHero: some View {
+    private var welcomeHeader: some View {
         VStack(spacing: 10) {
             ShieldPose(.listen, size: 88)
 
@@ -791,7 +859,7 @@ struct CompanionView: View {
         HStack(alignment: .bottom, spacing: 8) {
             ShieldPose(.listen, size: 32)
 
-            MessengerTypingBubble(reduceMotion: reduceMotion, isVisible: isTabVisible && isViewVisible)
+            TypingIndicatorBubble(reduceMotion: reduceMotion, isVisible: isTabVisible && isViewVisible)
 
             Button {
                 sessionState.cancelPendingSend()
@@ -890,7 +958,12 @@ struct CompanionView: View {
                         sessionState.sessionID = nil
                         nextTurnID = UUID().uuidString
                     }
-                    send(attempt.message, flow: attempt.flow, turnID: nextTurnID)
+                    send(
+                        attempt.message,
+                        flow: attempt.flow,
+                        turnID: nextTurnID,
+                        who5AssessmentID: attempt.who5AssessmentID
+                    )
                 } label: {
                     Label("Gửi lại", systemImage: "arrow.clockwise")
                         .frame(minHeight: 44)
@@ -917,12 +990,12 @@ struct CompanionView: View {
     }
 
     @ViewBuilder
-    private func responseCards(for resp: AITurnResponse) -> some View {
-        if resp.create_red_case || resp.level == "red" {
-            crisisCard(hotline: resp.hotline)
-        } else if isTurnLimitReached(resp) {
+    private func responseCards(for response: AITurnResponse) -> some View {
+        if response.create_red_case || response.level == "red" {
+            crisisCard(hotline: response.hotline)
+        } else if isTurnLimitReached(response) {
             turnLimitCard
-        } else if resp.suggest_counselor {
+        } else if response.suggest_counselor {
             counselorButton
         }
     }
@@ -944,6 +1017,8 @@ struct CompanionView: View {
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityFocused($crisisTitleFocused)
                     .task {
+                        guard !hasAnnouncedCrisisCard else { return }
+                        hasAnnouncedCrisisCard = true
                         AccessibilityNotification.ScreenChanged(nil).post()
                         try? await Task.sleep(for: .milliseconds(120))
                         guard !Task.isCancelled else { return }
@@ -1125,11 +1200,17 @@ struct CompanionView: View {
         return true
     }
 
-    private func send(_ message: CompanionMessage, flow: String, turnID: String = UUID().uuidString) {
+    private func send(
+        _ message: CompanionMessage,
+        flow: String,
+        turnID: String = UUID().uuidString,
+        who5AssessmentID: String? = nil
+    ) {
         sessionState.send(
             message,
             flow: flow,
             turnID: turnID,
+            who5AssessmentID: who5AssessmentID,
             app: app,
             nickname: nickname,
             messageAnimation: messageSpring
@@ -1139,6 +1220,28 @@ struct CompanionView: View {
         scrollRequest += 1
     }
 
+    private func consumePendingWHO5HandoffIfReady() {
+        guard isViewVisible,
+              isTabVisible,
+              isStudentAccount,
+              let handoff = pendingWHO5Handoff else {
+            return
+        }
+        pendingWHO5Handoff = nil
+        startWHO5HandoffSession(handoff)
+    }
+
+    private func startWHO5HandoffSession(_ handoff: WHO5ChatHandoff) {
+        startNewSession()
+        let trimmedOpener = handoff.openerMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let openerText = trimmedOpener.isEmpty ? WHO5LocalFallbackBuilder.defaultOpener : trimmedOpener
+        let message = CompanionMessage(role: .user, text: openerText)
+        withAnimation(messageSpring) {
+            sessionState.messages.append(message)
+        }
+        send(message, flow: "auto", who5AssessmentID: handoff.assessmentId)
+    }
+
     private func openProfile() {
         dismissKeyboard()
         showsProfile = true
@@ -1146,6 +1249,7 @@ struct CompanionView: View {
 
     private func startNewSession() {
         sessionState.reset()
+        hasAnnouncedCrisisCard = false
         hasNonEmptyDraft = false
         issueComposerCommand(.clear)
         showsProfile = false
@@ -1349,6 +1453,7 @@ struct FailedSendAttempt {
     let message: CompanionMessage
     let flow: String
     let turnID: String
+    let who5AssessmentID: String?
     let retryAction: RetryAction
     let error: String
 }
@@ -1407,8 +1512,8 @@ enum CompanionFlow: String, CaseIterable, Identifiable {
     }
 }
 
-struct CompanionMessage: Identifiable {
-    enum Role {
+struct CompanionMessage: Identifiable, Equatable {
+    enum Role: Equatable {
         case user
         case assistant
     }
@@ -1630,16 +1735,16 @@ private final class CompanionRevealCache {
 
     private static func wordEndIndices(in text: String) -> [String.Index] {
         var indices: [String.Index] = []
-        var idx = text.startIndex
+        var index = text.startIndex
         var inWhitespace = false
-        while idx < text.endIndex {
-            let next = text.index(after: idx)
-            let isSpace = text[idx].isWhitespace
+        while index < text.endIndex {
+            let next = text.index(after: index)
+            let isSpace = text[index].isWhitespace
             if isSpace && !inWhitespace {
                 indices.append(next)
             }
             inWhitespace = isSpace
-            idx = next
+            index = next
         }
         if indices.last != text.endIndex {
             indices.append(text.endIndex)
@@ -1654,6 +1759,7 @@ private struct CompanionMessageText: View {
     let onRevealComplete: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var revealStartDate: Date?
     @State private var revealCache: CompanionRevealCache
     @State private var didComplete: Bool
@@ -1678,12 +1784,29 @@ private struct CompanionMessageText: View {
         min(1.35, max(0.28, Double(revealCache.tokenEndIndices.count) * 0.03))
     }
 
+    private var isCriticallyThrottled: Bool {
+        SystemPerformanceMonitor.shared.thermalState == .critical
+    }
+
+    private var shouldShowFullTextImmediately: Bool {
+        didComplete || !animateReveal || reduceMotion || isCriticallyThrottled
+    }
+
+    private var revealInterval: TimeInterval {
+        SystemPerformanceMonitor.shared.isConstrained ? (1.0 / 15.0) : (1.0 / 30.0)
+    }
+
     private var isActivelyRevealing: Bool {
-        animateReveal && !didComplete && scenePhase == .active
+        !shouldShowFullTextImmediately && scenePhase == .active
+    }
+
+    private func completeRevealImmediatelyIfNeeded() {
+        guard !didComplete else { return }
+        didComplete = true
+        onRevealComplete()
     }
 
     private func attributedText(at date: Date) -> AttributedString {
-        revealCache.prepare(for: fullText)
         guard !didComplete,
               !revealCache.tokenEndIndices.isEmpty else {
             return revealCache.baseAttributed
@@ -1706,28 +1829,31 @@ private struct CompanionMessageText: View {
 
     var body: some View {
         Group {
-            if didComplete || !animateReveal {
+            if shouldShowFullTextImmediately {
                 Text(fullText)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActivelyRevealing)) { context in
+                TimelineView(.animation(minimumInterval: revealInterval, paused: !isActivelyRevealing)) { context in
                     Text(attributedText(at: context.date))
                 }
             }
         }
         .task(id: animateReveal) {
             guard animateReveal, !didComplete else { return }
+            if reduceMotion || isCriticallyThrottled {
+                completeRevealImmediatelyIfNeeded()
+                return
+            }
             revealCache.prepare(for: fullText)
             guard revealCache.tokenEndIndices.count > 1 else {
-                didComplete = true
-                onRevealComplete()
+                completeRevealImmediatelyIfNeeded()
                 return
             }
             let start = Date()
             revealStartDate = start
             let sleepMs = Int((targetDuration * 1000).rounded(.up)) + 34
             try? await Task.sleep(for: .milliseconds(sleepMs))
-            didComplete = true
-            onRevealComplete()
+            guard !Task.isCancelled else { return }
+            completeRevealImmediatelyIfNeeded()
         }
         .onChange(of: fullText) { _, nextText in
             if animateReveal && !didComplete {
@@ -1737,6 +1863,16 @@ private struct CompanionMessageText: View {
         .onChange(of: animateReveal) { _, shouldAnimate in
             if !shouldAnimate {
                 didComplete = true
+            }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced && animateReveal && !didComplete {
+                completeRevealImmediatelyIfNeeded()
+            }
+        }
+        .onChange(of: SystemPerformanceMonitor.shared.thermalState) { _, state in
+            if state == .critical && animateReveal && !didComplete {
+                completeRevealImmediatelyIfNeeded()
             }
         }
     }
@@ -1816,6 +1952,7 @@ private struct CompanionProfileSheet: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(AppTheme.surfaceBackground.ignoresSafeArea())
+            .navigationTitle("Thông tin trợ lý")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
