@@ -643,40 +643,19 @@ func TestMoodSummaryPerDaySuppressionBelowThreeStudents(t *testing.T) {
 
 	const totalStudents = 10
 	studentIDs := make([]string, totalStudents)
-	var regWG sync.WaitGroup
-	var regErrMu sync.Mutex
-	var regErr string
 	for i := 0; i < totalStudents; i++ {
-		regWG.Add(1)
-		go func(idx int) {
-			defer regWG.Done()
-			var auth authResponse
-			st, raw := env.doJSON(t, http.MethodPost, "/api/auth/register-student", "", "", map[string]string{
-				"invite_code": school.InviteCode.Code,
-				"username":    fmt.Sprintf("mood_day_stu_%02d", idx),
-				"password":    "pass1234",
-				"name":        fmt.Sprintf("HS %d", idx),
-			}, &auth)
-			if st != http.StatusCreated {
-				regErrMu.Lock()
-				regErr = fmt.Sprintf("register student %d status=%d body=%s", idx, st, string(raw))
-				regErrMu.Unlock()
-				return
-			}
-			studentIDs[idx] = auth.User.ID
-			st, raw = env.doJSON(t, http.MethodPost, "/api/checkins", auth.Token, "", map[string]any{
-				"mood_level": 4,
-			}, nil)
-			if st != http.StatusCreated {
-				regErrMu.Lock()
-				regErr = fmt.Sprintf("checkin student %d status=%d body=%s", idx, st, string(raw))
-				regErrMu.Unlock()
-			}
-		}(i)
-	}
-	regWG.Wait()
-	if regErr != "" {
-		t.Fatal(regErr)
+		auth := env.registerStudent(
+			t,
+			school.InviteCode.Code,
+			fmt.Sprintf("mood_day_stu_%02d", i),
+			"pass1234",
+			fmt.Sprintf("HS %d", i),
+		)
+		studentIDs[i] = auth.User.ID
+		status, raw := env.doJSON(t, http.MethodPost, "/api/checkins", auth.Token, "", map[string]any{
+			"mood_level": 4,
+		}, nil)
+		assertStatus(t, status, http.StatusCreated, raw, fmt.Sprintf("checkin student %d", i))
 	}
 
 	twoDaysAgo := time.Now().UTC().AddDate(0, 0, -2).Format("2006-01-02T12:00:00.000000Z")
