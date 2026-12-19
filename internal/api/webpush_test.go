@@ -97,6 +97,7 @@ func decryptWebPushRFC8291ForTest(t *testing.T, uaPriv *ecdh.PrivateKey, authSec
 }
 
 func TestWebPushEncryptionAndVAPIDSignature(t *testing.T) {
+	t.Parallel()
 	uaPriv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -227,6 +228,7 @@ func TestValidatePushEndpointSecurity(t *testing.T) {
 }
 
 func TestPushDeliveryDiscreetPrivacyAndExpiredCleanup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.New(dir)
 	if err != nil {
@@ -260,7 +262,7 @@ func TestPushDeliveryDiscreetPrivacyAndExpiredCleanup(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "counselor_push", "Cô Hoa", "Pass123!", store.RoleCounselor, school.ID); err != nil {
 		t.Fatal(err)
 	}
-	_, tokenCounselor, err := st.LoginContext(ctx, "counselor_push", "Pass123!")
+	_, tokenCounselor, err := st.Login(ctx, "counselor_push", "Pass123!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,6 +472,7 @@ func TestPushDeliveryDiscreetPrivacyAndExpiredCleanup(t *testing.T) {
 }
 
 func TestStudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.New(dir)
 	if err != nil {
@@ -505,14 +508,14 @@ func TestStudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = counselor
-	_, tokenCounselor, err := st.LoginContext(ctx, "counselor_sse", "Pass123!")
+	_, tokenCounselor, err := st.Login(ctx, "counselor_sse", "Pass123!")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CreateStaffUser(ctx, "staff_sse", "Staff SSE", "Pass123!", store.RoleSchoolStaff, school.ID); err != nil {
 		t.Fatal(err)
 	}
-	_, tokenStaff, err := st.LoginContext(ctx, "staff_sse", "Pass123!")
+	_, tokenStaff, err := st.Login(ctx, "staff_sse", "Pass123!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,6 +631,7 @@ func TestStudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
 }
 
 func TestWebPushVAPIDCacheReuseAndExpiry(t *testing.T) {
+	t.Parallel()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -681,6 +685,7 @@ func TestWebPushVAPIDCacheReuseAndExpiry(t *testing.T) {
 }
 
 func TestWebPushBoundedConcurrentFanoutAndAsyncStaffLookup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.New(dir)
 	if err != nil {
@@ -797,6 +802,7 @@ func TestWebPushBoundedConcurrentFanoutAndAsyncStaffLookup(t *testing.T) {
 }
 
 func TestWebPushPriorityIsolationAndEndpointBackoff(t *testing.T) {
+	t.Parallel()
 	st, err := store.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -962,6 +968,7 @@ func TestWebPushPriorityIsolationAndEndpointBackoff(t *testing.T) {
 }
 
 func TestWebPushEndpointBackoffMinHeapEvictionAndFailureReset(t *testing.T) {
+	t.Parallel()
 	d := newWebPushDispatcher(nil, nil)
 	t.Cleanup(d.Close)
 	base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)

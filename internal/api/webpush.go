@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ const (
 	webPushRequestTimeout         = 8 * time.Second
 	webPushDeleteEndpointTimeout  = 2 * time.Second
 	webPushShutdownTimeout        = 3 * time.Second
+	webPushShutdownHardTimeout    = 2 * time.Second
 	webPushBackoffBase            = 5 * time.Second
 	webPushBackoffMax             = 15 * time.Minute
 	maxWebPushBackoffEntries      = 2048
@@ -54,7 +56,7 @@ const (
 	maxWebPushPlaintextBytes      = 3072
 	webPushRecordSize             = 4096
 	defaultVAPIDSubject           = "mailto:noreply@keben.app"
-	maxFriendPushPreviewRune      = 140
+	maxFriendPushPreviewRunes     = 140
 	vapidTokenCacheTTL            = 6 * time.Hour
 	maxVAPIDTokenCacheEntries     = 128
 )
@@ -104,9 +106,9 @@ type webPushJob struct {
 	friendFallbackTitle  string
 	friendFallbackBody   string
 	payload              WebPushPayload
-	highPrio             bool
+	highPriority         bool
 	priorityLane         bool
-	ttlSecond            int
+	ttlSeconds           int
 }
 
 type endpointBackoffState struct {
@@ -116,92 +118,12 @@ type endpointBackoffState struct {
 	heapIndex int
 }
 
-type endpointBackoffMinHeap []*endpointBackoffState
-
-func (h *endpointBackoffMinHeap) push(item *endpointBackoffState) {
-	item.heapIndex = len(*h)
-	*h = append(*h, item)
-	h.siftUp(item.heapIndex)
+func (s *endpointBackoffState) heapBefore(other *endpointBackoffState) bool {
+	return s.nextTryAt.Before(other.nextTryAt)
 }
 
-func (h *endpointBackoffMinHeap) pop() *endpointBackoffState {
-	return h.removeAt(0)
-}
-
-func (h *endpointBackoffMinHeap) removeAt(idx int) *endpointBackoffState {
-	old := *h
-	last := len(old) - 1
-	item := old[idx]
-	if idx != last {
-		old[idx] = old[last]
-		old[idx].heapIndex = idx
-	}
-	old[last] = nil
-	item.heapIndex = -1
-	*h = old[:last]
-	if idx < len(*h) {
-		h.fix(idx)
-	}
-	return item
-}
-
-func (h *endpointBackoffMinHeap) fix(idx int) {
-	if !h.siftDown(idx) {
-		h.siftUp(idx)
-	}
-}
-
-func (h endpointBackoffMinHeap) siftDown(startIdx int) bool {
-	n := len(h)
-	idx := startIdx
-	root := h[idx]
-	rootNext := root.nextTryAt
-	for {
-		left := idx*2 + 1
-		if left >= n {
-			break
-		}
-		smallest := left
-		smallestNode := h[left]
-		if right := left + 1; right < n {
-			if rightNode := h[right]; rightNode.nextTryAt.Before(smallestNode.nextTryAt) {
-				smallest = right
-				smallestNode = rightNode
-			}
-		}
-		if !smallestNode.nextTryAt.Before(rootNext) {
-			break
-		}
-		h[idx] = smallestNode
-		smallestNode.heapIndex = idx
-		idx = smallest
-	}
-	if idx > startIdx {
-		h[idx] = root
-		root.heapIndex = idx
-		return true
-	}
-	return false
-}
-
-func (h endpointBackoffMinHeap) siftUp(startIdx int) {
-	idx := startIdx
-	item := h[idx]
-	itemNext := item.nextTryAt
-	for idx > 0 {
-		parentIdx := (idx - 1) / 2
-		parentNode := h[parentIdx]
-		if !itemNext.Before(parentNode.nextTryAt) {
-			break
-		}
-		h[idx] = parentNode
-		parentNode.heapIndex = idx
-		idx = parentIdx
-	}
-	if idx != startIdx {
-		h[idx] = item
-		item.heapIndex = idx
-	}
+func (s *endpointBackoffState) setHeapIndex(idx int) {
+	s.heapIndex = idx
 }
 
 type loadedVAPIDKeys struct {
@@ -231,7 +153,7 @@ type webPushDeliveryTask struct {
 	ttlHeader     string
 	urgency       string
 	topic         string
-	sub           store.WebPushSubscription
+	subscription  store.WebPushSubscription
 	wg            *sync.WaitGroup
 }
 
@@ -249,7 +171,7 @@ type WebPushDispatcher struct {
 
 	backoffMu           sync.Mutex
 	endpointBackoff     map[string]*endpointBackoffState
-	endpointBackoffHeap endpointBackoffMinHeap
+	endpointBackoffHeap indexedMinHeap[*endpointBackoffState]
 
 	clientMu sync.RWMutex
 	client   *http.Client
@@ -384,7 +306,15 @@ func (d *WebPushDispatcher) Close() {
 		if d.cancel != nil {
 			d.cancel()
 		}
-		<-done
+		hardTimer := time.NewTimer(webPushShutdownHardTimeout)
+		defer hardTimer.Stop()
+		select {
+		case <-done:
+		case <-hardTimer.C:
+			if d.log != nil {
+				d.log.Warn("web push workers did not exit before shutdown deadline")
+			}
+		}
 	}
 
 	d.clientMu.RLock()
@@ -413,8 +343,8 @@ func decodeBase64Flexible(raw string) ([]byte, error) {
 	return nil, errors.New("invalid base64 encoding")
 }
 
-func parseVAPIDKeyPair(pubB64, privB64, subject string) (*loadedVAPIDKeys, error) {
-	pubRaw, err := decodeBase64Flexible(pubB64)
+func parseVAPIDKeyPair(publicKeyB64, privateKeyB64, subject string) (*loadedVAPIDKeys, error) {
+	pubRaw, err := decodeBase64Flexible(publicKeyB64)
 	if err != nil {
 		return nil, fmt.Errorf("invalid VAPID public key: %w", err)
 	}
@@ -425,7 +355,7 @@ func parseVAPIDKeyPair(pubB64, privB64, subject string) (*loadedVAPIDKeys, error
 		return nil, fmt.Errorf("invalid VAPID P-256 point: %w", err)
 	}
 
-	privRaw, err := decodeBase64Flexible(privB64)
+	privRaw, err := decodeBase64Flexible(privateKeyB64)
 	if err != nil {
 		return nil, fmt.Errorf("invalid VAPID private key: %w", err)
 	}
@@ -482,6 +412,12 @@ func (d *WebPushDispatcher) loadKeys(ctx context.Context) (*loadedVAPIDKeys, err
 	subject := strings.TrimSpace(os.Getenv("VAPID_SUBJECT"))
 	envPub := strings.TrimSpace(os.Getenv("VAPID_PUBLIC_KEY"))
 	envPriv := strings.TrimSpace(os.Getenv("VAPID_PRIVATE_KEY"))
+	if (envPub != "") != (envPriv != "") {
+		if d.log != nil {
+			d.log.Warn("incomplete VAPID environment configuration: both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be set")
+		}
+		return nil, errors.New("both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be set")
+	}
 	if envPub != "" && envPriv != "" {
 		parsed, err := parseVAPIDKeyPair(envPub, envPriv, subject)
 		if err != nil {
@@ -573,6 +509,27 @@ func isAllowedWebPushHost(lowerHost string) bool {
 	return false
 }
 
+func canonicalPushHost(scheme string, parsed *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().WithZone("").String()
+	}
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 func validateAndParsePushEndpoint(raw string, allowLoopback bool) (*url.URL, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxWebPushEndpointLen {
@@ -591,13 +548,15 @@ func validateAndParsePushEndpoint(raw string, allowLoopback bool) (*url.URL, str
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	ip, parseErr := netip.ParseAddr(host)
-	isLoopbackIP := parseErr == nil && ip.Unmap().IsLoopback()
+	isLoopbackIP := parseErr == nil && ip.Unmap().WithZone("").IsLoopback()
 	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
 	isLoopbackName := lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")
 	if allowLoopback && (isLoopbackIP || isLoopbackName) {
 		if scheme != "http" && scheme != "https" {
 			return nil, "", errors.New("unsupported push endpoint scheme")
 		}
+		parsed.Scheme = scheme
+		parsed.Host = canonicalPushHost(scheme, parsed)
 		return parsed, parsed.String(), nil
 	}
 	if scheme != "https" {
@@ -616,6 +575,8 @@ func validateAndParsePushEndpoint(raw string, allowLoopback bool) (*url.URL, str
 	if !isAllowedWebPushHost(lowerHost) {
 		return nil, "", errors.New("push endpoint host is not allowed")
 	}
+	parsed.Scheme = scheme
+	parsed.Host = lowerHost
 	return parsed, parsed.String(), nil
 }
 
@@ -628,7 +589,12 @@ func pushEndpointOrigin(parsed *url.URL) (string, error) {
 	if parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
 		return "", errors.New("invalid push endpoint")
 	}
-	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host), nil
+	scheme := strings.ToLower(parsed.Scheme)
+	canonicalHost := canonicalPushHost(scheme, parsed)
+	if canonicalHost == "" {
+		return "", errors.New("invalid push endpoint")
+	}
+	return scheme + "://" + canonicalHost, nil
 }
 
 func signVAPIDAuthHeaderForOrigin(origin string, keys *loadedVAPIDKeys, now time.Time) (string, error) {
@@ -874,6 +840,19 @@ func (d *WebPushDispatcher) runWorker(jobQueue <-chan webPushJob) {
 	for job := range jobQueue {
 		func() {
 			defer d.jobWG.Done()
+			defer func() {
+				if rec := recover(); rec != nil && d.log != nil {
+					d.log.Error(
+						"web push worker panic recovered",
+						"type", job.payload.Type,
+						"panic", rec,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
+			if ctx.Err() != nil {
+				return
+			}
 			d.processJob(ctx, job)
 		}()
 	}
@@ -884,6 +863,15 @@ func (d *WebPushDispatcher) runDeliverWorker(deliverQueue <-chan webPushDelivery
 	for task := range deliverQueue {
 		func() {
 			defer task.wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil && d.log != nil {
+					d.log.Error(
+						"web push delivery worker panic recovered",
+						"panic", rec,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
 			if task.ctx.Err() != nil {
 				return
 			}
@@ -896,26 +884,42 @@ func (d *WebPushDispatcher) runDeliverWorker(deliverQueue <-chan webPushDelivery
 				task.ttlHeader,
 				task.urgency,
 				task.topic,
-				task.sub,
+				task.subscription,
 			)
 		}()
 	}
 }
 
 func parseWebPushRetryAfter(raw string, maxDelay time.Duration) time.Duration {
+	return parseWebPushRetryAfterAt(raw, time.Now().UTC(), maxDelay)
+}
+
+func parseWebPushRetryAfterAt(raw string, now time.Time, maxDelay time.Duration) time.Duration {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0
 	}
-	seconds, err := strconv.Atoi(trimmed)
-	if err != nil || seconds <= 0 {
-		return 0
+	if seconds, err := strconv.Atoi(trimmed); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		delay := time.Duration(seconds) * time.Second
+		if delay > maxDelay {
+			return maxDelay
+		}
+		return delay
 	}
-	delay := time.Duration(seconds) * time.Second
-	if delay > maxDelay {
-		return maxDelay
+	if retryAt, err := http.ParseTime(trimmed); err == nil {
+		delay := retryAt.Sub(now)
+		if delay <= 0 {
+			return 0
+		}
+		if delay > maxDelay {
+			return maxDelay
+		}
+		return delay
 	}
-	return delay
+	return 0
 }
 
 func (d *WebPushDispatcher) effectiveBackoffBase() time.Duration {
@@ -1017,11 +1021,20 @@ func (d *WebPushDispatcher) clearEndpointBackoff(endpoint string) {
 	d.backoffMu.Unlock()
 }
 
-func (d *WebPushDispatcher) deleteExpiredEndpoint(endpoint string) {
+func (d *WebPushDispatcher) deleteExpiredEndpoint(ctx context.Context, endpoint string) {
 	if d == nil || d.store == nil || strings.TrimSpace(endpoint) == "" {
 		return
 	}
-	deleteCtx, cancel := context.WithTimeout(context.Background(), webPushDeleteEndpointTimeout)
+	if ctx == nil {
+		ctx = d.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	deleteCtx, cancel := context.WithTimeout(ctx, webPushDeleteEndpointTimeout)
 	defer cancel()
 	_ = d.store.DeleteWebPushEndpoint(deleteCtx, endpoint)
 }
@@ -1033,12 +1046,15 @@ func (d *WebPushDispatcher) deliverToSubscription(
 	keys *loadedVAPIDKeys,
 	payloadBytes []byte,
 	ttlHeader, urgency, topic string,
-	sub store.WebPushSubscription,
+	subscription store.WebPushSubscription,
 ) {
-	parsedEndpoint, cleanEndpoint, endpointErr := validateAndParsePushEndpoint(sub.Endpoint, allowLoopback)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	parsedEndpoint, cleanEndpoint, endpointErr := validateAndParsePushEndpoint(subscription.Endpoint, allowLoopback)
 	if endpointErr != nil {
-		d.clearEndpointBackoff(sub.Endpoint)
-		d.deleteExpiredEndpoint(sub.Endpoint)
+		d.clearEndpointBackoff(subscription.Endpoint)
+		d.deleteExpiredEndpoint(ctx, subscription.Endpoint)
 		return
 	}
 	now := time.Now().UTC()
@@ -1049,10 +1065,10 @@ func (d *WebPushDispatcher) deliverToSubscription(
 	if originErr != nil {
 		return
 	}
-	body, encErr := encryptWebPushPayload(sub.P256DH, sub.Auth, payloadBytes)
+	body, encErr := encryptWebPushPayload(subscription.P256DH, subscription.Auth, payloadBytes)
 	if encErr != nil {
 		d.clearEndpointBackoff(cleanEndpoint)
-		d.deleteExpiredEndpoint(sub.Endpoint)
+		d.deleteExpiredEndpoint(ctx, subscription.Endpoint)
 		return
 	}
 	authHeader, signErr := d.getVAPIDAuthHeader(origin, keys, now)
@@ -1087,21 +1103,23 @@ func (d *WebPushDispatcher) deliverToSubscription(
 
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		d.clearEndpointBackoff(cleanEndpoint)
-		d.deleteExpiredEndpoint(sub.Endpoint)
-		return
-	}
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-		retryAfter := parseWebPushRetryAfter(resp.Header.Get("Retry-After"), webPushBackoffMax)
-		d.recordEndpointFailure(cleanEndpoint, time.Now().UTC(), retryAfter)
+		d.deleteExpiredEndpoint(ctx, subscription.Endpoint)
 		return
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		d.clearEndpointBackoff(cleanEndpoint)
+		return
+	}
+	finishedAt := time.Now().UTC()
+	retryAfter := parseWebPushRetryAfterAt(resp.Header.Get("Retry-After"), finishedAt, webPushBackoffMax)
+	d.recordEndpointFailure(cleanEndpoint, finishedAt, retryAfter)
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < http.StatusInternalServerError && d.log != nil {
+		d.log.Warn("web push endpoint rejected delivery", "host", parsedEndpoint.Host, "status", resp.StatusCode)
 	}
 }
 
 func (d *WebPushDispatcher) processJob(ctx context.Context, job webPushJob) {
-	if d == nil || d.store == nil {
+	if d == nil || d.store == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	var subs []store.WebPushSubscription
@@ -1141,13 +1159,13 @@ func (d *WebPushDispatcher) processJob(ctx context.Context, job webPushJob) {
 		return
 	}
 
-	ttl := job.ttlSecond
+	ttl := job.ttlSeconds
 	if ttl <= 0 {
 		ttl = 86400
 	}
 	ttlHeader := strconv.Itoa(ttl)
 	urgency := "normal"
-	if job.highPrio {
+	if job.highPriority {
 		urgency = "high"
 	}
 	topic := ""
@@ -1181,7 +1199,7 @@ func (d *WebPushDispatcher) processJob(ctx context.Context, job webPushJob) {
 				ttlHeader:     ttlHeader,
 				urgency:       urgency,
 				topic:         topic,
-				sub:           subs[i],
+				subscription:  subs[i],
 				wg:            &wg,
 			}:
 				continue
@@ -1342,7 +1360,7 @@ func (h *Handler) deletePushSubscription(w http.ResponseWriter, req *http.Reques
 	}
 	endpoint := strings.TrimSpace(in.Endpoint)
 	if endpoint == "" {
-		endpoint = strings.TrimSpace(queryParamFast(req.URL.RawQuery, "endpoint"))
+		endpoint = strings.TrimSpace(queryParam(req.URL.RawQuery, "endpoint"))
 	}
 	if endpoint == "" || len(endpoint) > maxWebPushEndpointLen {
 		writeError(w, http.StatusBadRequest, "endpoint is required")
@@ -1370,14 +1388,14 @@ func (h *Handler) dispatchFriendMessagePush(ctx context.Context, mutation store.
 	if title == "" {
 		title = "Bạn bè"
 	}
-	body := truncatePushPreview(mutation.PeerMessage.Body, maxFriendPushPreviewRune)
+	body := truncatePushPreview(mutation.PeerMessage.Body, maxFriendPushPreviewRunes)
 
 	h.webPush.enqueue(webPushJob{
 		userIDs:              []string{mutation.PeerUserID},
 		friendDiscreetUserID: mutation.PeerUserID,
 		friendFallbackTitle:  "Kề Bên",
 		friendFallbackBody:   "Bạn có tin nhắn mới.",
-		ttlSecond:            86400,
+		ttlSeconds:           86400,
 		payload: WebPushPayload{
 			Type:      "friend_message",
 			Title:     title,
@@ -1407,7 +1425,7 @@ func (ch *CaseHandler) dispatchCaseMessagePush(ctx context.Context, h *Handler, 
 		h.webPush.enqueue(webPushJob{
 			userIDs:      []string{c.ReporterID},
 			priorityLane: true,
-			ttlSecond:    86400,
+			ttlSeconds:   86400,
 			payload: WebPushPayload{
 				Type:      "case_message",
 				Title:     "Kề Bên",
@@ -1433,9 +1451,9 @@ func (ch *CaseHandler) dispatchCaseMessagePush(ctx context.Context, h *Handler, 
 			assignedTo:        c.AssignedTo,
 			escalatedToSchool: c.EscalatedToSchool,
 		},
-		highPrio:     c.Lane == store.LaneRed,
+		highPriority: c.Lane == store.LaneRed,
 		priorityLane: true,
-		ttlSecond:    86400,
+		ttlSeconds:   86400,
 		payload: WebPushPayload{
 			Type:      "case_message",
 			Title:     "Hồ sơ " + c.CaseCode,
@@ -1469,9 +1487,9 @@ func (ch *CaseHandler) dispatchRedCasePush(ctx context.Context, h *Handler, c st
 			assignedTo:        c.AssignedTo,
 			escalatedToSchool: c.EscalatedToSchool,
 		},
-		highPrio:     true,
+		highPriority: true,
 		priorityLane: true,
-		ttlSecond:    86400,
+		ttlSeconds:   86400,
 		payload: WebPushPayload{
 			Type:      evType,
 			Title:     "Vụ việc khẩn " + c.CaseCode,
