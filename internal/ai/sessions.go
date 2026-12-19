@@ -18,13 +18,21 @@ const (
 	DefaultMaxSessionsPerUser = 8
 	DefaultMaxHistoryBytes    = 32 << 20
 	maxSessionReceipts        = 32
+	maxPendingTurnWaiters     = 8
 
 	sessionShardCount        = 64
 	sessionShardMask         = sessionShardCount - 1
 	inlineUserSessionCap     = 8
 	inlineSessionHistoryCap  = 4
-	inlineSessionReceiptCap  = 4
+	inlineSessionReceiptCap  = 2
 	defaultMaxCrisisReceipts = 1024
+)
+
+const (
+	sessionLRUShard = iota
+	sessionLRUUser
+	sessionLRUHistory
+	sessionLRUCount
 )
 
 func shardIndexForUser(userID string) int {
@@ -44,15 +52,16 @@ type sessionKey struct {
 type userPromptCacheSnapshot struct {
 	lastRawNickname   string
 	sanitizedNickname string
-	nickJSONBody      string
+	nicknameJSONBody  string
+	composedPrompts   [routableSkillCount][2]atomic.Pointer[string]
 }
 
 type userPromptCache struct {
-	mu                sync.RWMutex
+	mu                sync.Mutex
 	snapshot          atomic.Pointer[userPromptCacheSnapshot]
 	lastRawNickname   string
 	sanitizedNickname string
-	nickJSONBody      string
+	nicknameJSONBody  string
 }
 
 type turnReceiptEntry struct {
@@ -60,34 +69,143 @@ type turnReceiptEntry struct {
 	receipt turnReceipt
 }
 
+type sessionLRULink struct {
+	prev *Session
+	next *Session
+}
+
+type sessionLRUList struct {
+	head  *Session
+	tail  *Session
+	count int
+}
+
+func (sess *Session) isLRULinked(slot int) bool {
+	return sess.lruLinkedMask&(uint8(1)<<uint(slot)) != 0
+}
+
+func (sess *Session) setLRULinked(slot int) {
+	sess.lruLinkedMask |= uint8(1) << uint(slot)
+}
+
+func (sess *Session) clearLRULinked(slot int) {
+	sess.lruLinkedMask &^= uint8(1) << uint(slot)
+}
+
+func (l *sessionLRUList) pushFront(sess *Session, slot int) {
+	link := &sess.lruLinks[slot]
+	link.prev = nil
+	link.next = l.head
+	if l.head != nil {
+		l.head.lruLinks[slot].prev = sess
+	} else {
+		l.tail = sess
+	}
+	l.head = sess
+	sess.setLRULinked(slot)
+	l.count++
+}
+
+func (l *sessionLRUList) remove(sess *Session, slot int) {
+	if !sess.isLRULinked(slot) {
+		return
+	}
+	link := &sess.lruLinks[slot]
+	if link.prev != nil {
+		link.prev.lruLinks[slot].next = link.next
+	} else {
+		l.head = link.next
+	}
+	if link.next != nil {
+		link.next.lruLinks[slot].prev = link.prev
+	} else {
+		l.tail = link.prev
+	}
+	*link = sessionLRULink{}
+	sess.clearLRULinked(slot)
+	l.count--
+}
+
+func (l *sessionLRUList) moveToFront(sess *Session, slot int) {
+	if !sess.isLRULinked(slot) {
+		l.pushFront(sess, slot)
+		return
+	}
+	if l.head == sess {
+		return
+	}
+	l.remove(sess, slot)
+	l.pushFront(sess, slot)
+}
+
+type sessionHistorySlab struct {
+	msgs [DefaultMaxTurns * 2]Message
+}
+
+var sessionHistoryPool = sync.Pool{
+	New: func() any {
+		return &sessionHistorySlab{}
+	},
+}
+
+func acquireSessionHistorySlab(initLen int) (*sessionHistorySlab, []Message) {
+	slab := sessionHistoryPool.Get().(*sessionHistorySlab)
+	return slab, slab.msgs[: initLen : DefaultMaxTurns*2]
+}
+
+func releaseSessionHistorySlab(slab *sessionHistorySlab) {
+	if slab == nil {
+		return
+	}
+	clear(slab.msgs[:])
+	sessionHistoryPool.Put(slab)
+}
+
 type Session struct {
-	Turns              int
 	History            []Message
 	inlineHistory      [inlineSessionHistoryCap]Message
-	historyBytes       int
 	Flow               string
-	RiskTenths         int
-	LatentFlags        safety.LatentCrisisFlags
-	LatentTTL          int
-	SkillIdleTurns     int
-	LastActiveAt       time.Time
-	inlineReceipts     [inlineSessionReceiptCap]turnReceiptEntry
-	inlineReceiptCount int
+	WHO5Context        string
+	sessionID          string
+	owner              *userState
+	historySlab        *sessionHistorySlab
 	receipts           map[string]turnReceipt
 	receiptOrder       []string
-	owner              *userState
-	sessionID          string
+	lruLinks           [sessionLRUCount]sessionLRULink
+	inlineReceipts     [inlineSessionReceiptCap]turnReceiptEntry
+	LastActiveAt       time.Time
+	Turns              int
+	RiskTenths         int
+	LatentTTL          int
+	SkillIdleTurns     int
+	historyBytes       int32
+	receiptBytes       int32
+	LatentFlags        safety.LatentCrisisFlags
+	inlineReceiptCount uint8
+	lruLinkedMask      uint8
+	inlineHistoryUsed  bool
 	isActive           bool
 	historyExposed     bool
-	lruPrev            *Session
-	lruNext            *Session
-	inLRU              bool
-	histPrev           *Session
-	histNext           *Session
-	inHistLRU          bool
-	userPrev           *Session
-	userNext           *Session
-	inUserLRU          bool
+	heapHistoryExposed bool
+}
+
+func (sess *Session) retainedBytes() int {
+	return int(sess.historyBytes) + int(sess.receiptBytes)
+}
+
+func (sess *Session) usesInlineHistory() bool {
+	return len(sess.History) > 0 && &sess.History[0] == &sess.inlineHistory[0]
+}
+
+func (sess *Session) releaseUnusedInlineHistory() {
+	if !sess.historyExposed && sess.inlineHistoryUsed && !sess.usesInlineHistory() {
+		clear(sess.inlineHistory[:])
+		sess.inlineHistoryUsed = false
+	}
+}
+
+func receiptByteSize(turnID, reply string) int {
+	return len(turnID) + len(reply)
 }
 
 func (sess *Session) getReceipt(turnID string) (turnReceipt, bool) {
@@ -95,7 +213,7 @@ func (sess *Session) getReceipt(turnID string) (turnReceipt, bool) {
 		receipt, ok := sess.receipts[turnID]
 		return receipt, ok
 	}
-	for idx := 0; idx < sess.inlineReceiptCount; idx++ {
+	for idx := uint8(0); idx < sess.inlineReceiptCount; idx++ {
 		if sess.inlineReceipts[idx].turnID == turnID {
 			return sess.inlineReceipts[idx].receipt, true
 		}
@@ -107,18 +225,22 @@ func (sess *Session) receiptCount() int {
 	if sess.receipts != nil {
 		return len(sess.receipts)
 	}
-	return sess.inlineReceiptCount
+	return int(sess.inlineReceiptCount)
 }
 
-func (sess *Session) storeReceipt(turnID string, receipt turnReceipt) {
+func (sess *Session) storeReceipt(turnID string, receipt turnReceipt) int {
 	if turnID == "" {
-		return
+		return 0
 	}
+	newBytes := receiptByteSize(turnID, receipt.reply)
 	if sess.receipts == nil {
-		for idx := 0; idx < sess.inlineReceiptCount; idx++ {
+		for idx := uint8(0); idx < sess.inlineReceiptCount; idx++ {
 			if sess.inlineReceipts[idx].turnID == turnID {
+				oldBytes := receiptByteSize(turnID, sess.inlineReceipts[idx].receipt.reply)
 				sess.inlineReceipts[idx].receipt = receipt
-				return
+				delta := newBytes - oldBytes
+				sess.receiptBytes += int32(delta)
+				return delta
 			}
 		}
 		if sess.inlineReceiptCount < inlineSessionReceiptCap {
@@ -127,11 +249,12 @@ func (sess *Session) storeReceipt(turnID string, receipt turnReceipt) {
 				receipt: receipt,
 			}
 			sess.inlineReceiptCount++
-			return
+			sess.receiptBytes += int32(newBytes)
+			return newBytes
 		}
 		sess.receipts = make(map[string]turnReceipt, 8)
 		sess.receiptOrder = make([]string, 0, 8)
-		for idx := 0; idx < sess.inlineReceiptCount; idx++ {
+		for idx := uint8(0); idx < sess.inlineReceiptCount; idx++ {
 			entry := sess.inlineReceipts[idx]
 			sess.receipts[entry.turnID] = entry.receipt
 			sess.receiptOrder = append(sess.receiptOrder, entry.turnID)
@@ -139,22 +262,61 @@ func (sess *Session) storeReceipt(turnID string, receipt turnReceipt) {
 		}
 		sess.inlineReceiptCount = 0
 	}
-	if _, exists := sess.receipts[turnID]; !exists {
+	delta := newBytes
+	if existing, exists := sess.receipts[turnID]; exists {
+		delta -= receiptByteSize(turnID, existing.reply)
+	} else {
 		if len(sess.receipts) >= maxSessionReceipts && len(sess.receiptOrder) > 0 {
 			evictedID := sess.receiptOrder[0]
 			copy(sess.receiptOrder, sess.receiptOrder[1:])
+			sess.receiptOrder[len(sess.receiptOrder)-1] = ""
 			sess.receiptOrder = sess.receiptOrder[:len(sess.receiptOrder)-1]
-			delete(sess.receipts, evictedID)
+			if evicted, ok := sess.receipts[evictedID]; ok {
+				delta -= receiptByteSize(evictedID, evicted.reply)
+				delete(sess.receipts, evictedID)
+			}
 		}
 		sess.receiptOrder = append(sess.receiptOrder, turnID)
 	}
 	sess.receipts[turnID] = receipt
+	sess.receiptBytes += int32(delta)
+	return delta
+}
+
+func (sess *Session) trimReceiptsToBudget(maxSessionBytes int) int {
+	dropped := 0
+	if sess.receipts == nil {
+		for sess.inlineReceiptCount > 1 && sess.retainedBytes() > maxSessionBytes {
+			evicted := sess.inlineReceipts[0]
+			evictedBytes := receiptByteSize(evicted.turnID, evicted.receipt.reply)
+			copy(sess.inlineReceipts[:sess.inlineReceiptCount-1], sess.inlineReceipts[1:sess.inlineReceiptCount])
+			sess.inlineReceipts[sess.inlineReceiptCount-1] = turnReceiptEntry{}
+			sess.inlineReceiptCount--
+			sess.receiptBytes -= int32(evictedBytes)
+			dropped += evictedBytes
+		}
+		return dropped
+	}
+	for len(sess.receiptOrder) > 1 && sess.retainedBytes() > maxSessionBytes {
+		evictedID := sess.receiptOrder[0]
+		copy(sess.receiptOrder, sess.receiptOrder[1:])
+		sess.receiptOrder[len(sess.receiptOrder)-1] = ""
+		sess.receiptOrder = sess.receiptOrder[:len(sess.receiptOrder)-1]
+		if evicted, ok := sess.receipts[evictedID]; ok {
+			evictedBytes := receiptByteSize(evictedID, evicted.reply)
+			delete(sess.receipts, evictedID)
+			sess.receiptBytes -= int32(evictedBytes)
+			dropped += evictedBytes
+		}
+	}
+	return dropped
 }
 
 type sessionSnapshot struct {
 	Turns          int
 	History        []Message
 	Flow           string
+	WHO5Context    string
 	RiskTenths     int
 	LatentFlags    safety.LatentCrisisFlags
 	LatentTTL      int
@@ -162,165 +324,12 @@ type sessionSnapshot struct {
 	promptCache    *userPromptCache
 }
 
-type sessionGlobalLRU struct {
-	head  *Session
-	tail  *Session
-	count int
-}
-
-func (l *sessionGlobalLRU) pushFront(sess *Session) {
-	sess.lruPrev = nil
-	sess.lruNext = l.head
-	if l.head != nil {
-		l.head.lruPrev = sess
-	} else {
-		l.tail = sess
-	}
-	l.head = sess
-	sess.inLRU = true
-	l.count++
-}
-
-func (l *sessionGlobalLRU) remove(sess *Session) {
-	if !sess.inLRU {
-		return
-	}
-	if sess.lruPrev != nil {
-		sess.lruPrev.lruNext = sess.lruNext
-	} else {
-		l.head = sess.lruNext
-	}
-	if sess.lruNext != nil {
-		sess.lruNext.lruPrev = sess.lruPrev
-	} else {
-		l.tail = sess.lruPrev
-	}
-	sess.lruPrev = nil
-	sess.lruNext = nil
-	sess.inLRU = false
-	l.count--
-}
-
-func (l *sessionGlobalLRU) moveToFront(sess *Session) {
-	if !sess.inLRU {
-		l.pushFront(sess)
-		return
-	}
-	if l.head == sess {
-		return
-	}
-	l.remove(sess)
-	l.pushFront(sess)
-}
-
-type sessionUserLRU struct {
-	head  *Session
-	tail  *Session
-	count int
-}
-
-func (l *sessionUserLRU) pushFront(sess *Session) {
-	sess.userPrev = nil
-	sess.userNext = l.head
-	if l.head != nil {
-		l.head.userPrev = sess
-	} else {
-		l.tail = sess
-	}
-	l.head = sess
-	sess.inUserLRU = true
-	l.count++
-}
-
-func (l *sessionUserLRU) remove(sess *Session) {
-	if !sess.inUserLRU {
-		return
-	}
-	if sess.userPrev != nil {
-		sess.userPrev.userNext = sess.userNext
-	} else {
-		l.head = sess.userNext
-	}
-	if sess.userNext != nil {
-		sess.userNext.userPrev = sess.userPrev
-	} else {
-		l.tail = sess.userPrev
-	}
-	sess.userPrev = nil
-	sess.userNext = nil
-	sess.inUserLRU = false
-	l.count--
-}
-
-func (l *sessionUserLRU) moveToFront(sess *Session) {
-	if !sess.inUserLRU {
-		l.pushFront(sess)
-		return
-	}
-	if l.head == sess {
-		return
-	}
-	l.remove(sess)
-	l.pushFront(sess)
-}
-
-type sessionHistLRU struct {
-	head  *Session
-	tail  *Session
-	count int
-}
-
-func (l *sessionHistLRU) pushFront(sess *Session) {
-	sess.histPrev = nil
-	sess.histNext = l.head
-	if l.head != nil {
-		l.head.histPrev = sess
-	} else {
-		l.tail = sess
-	}
-	l.head = sess
-	sess.inHistLRU = true
-	l.count++
-}
-
-func (l *sessionHistLRU) remove(sess *Session) {
-	if !sess.inHistLRU {
-		return
-	}
-	if sess.histPrev != nil {
-		sess.histPrev.histNext = sess.histNext
-	} else {
-		l.head = sess.histNext
-	}
-	if sess.histNext != nil {
-		sess.histNext.histPrev = sess.histPrev
-	} else {
-		l.tail = sess.histPrev
-	}
-	sess.histPrev = nil
-	sess.histNext = nil
-	sess.inHistLRU = false
-	l.count--
-}
-
-func (l *sessionHistLRU) moveToFront(sess *Session) {
-	if !sess.inHistLRU {
-		l.pushFront(sess)
-		return
-	}
-	if l.head == sess {
-		return
-	}
-	l.remove(sess)
-	l.pushFront(sess)
-}
-
 type userState struct {
 	userID         string
 	inlineSessions [inlineUserSessionCap]*Session
 	inlineCount    int
 	sessions       map[string]*Session
-	lru            sessionUserLRU
+	lru            sessionLRUList
 	singleActive   *pendingTurn
 	activeMap      map[string]*pendingTurn
 	crisisHead     *crisisReceiptNode
@@ -446,6 +455,7 @@ func (user *userState) removeActive(sessionID string, pending *pendingTurn) bool
 
 type sessionTurnState struct {
 	activeSkill    string
+	who5Context    string
 	riskTenths     int
 	latentFlags    safety.LatentCrisisFlags
 	latentTTL      int
@@ -458,9 +468,152 @@ type turnRequestKey struct {
 	digest [sha256.Size]byte
 }
 
+const (
+	receiptLevelEmpty uint8 = iota
+	receiptLevelGreen
+	receiptLevelYellow
+	receiptLevelRed
+)
+
+const (
+	receiptFlowEmpty uint8 = iota
+	receiptFlowAuto
+	receiptFlowBreathing
+	receiptFlowGrounding54321
+	receiptFlowDraftMessage
+	receiptFlowPracticeReply
+)
+
+const (
+	receiptBlockedEmpty uint8 = iota
+	receiptBlockedPrecheck
+	receiptBlockedJailbreak
+	receiptBlockedPostcheck
+)
+
+const (
+	receiptFlagTurnLimitReached uint8 = 1 << iota
+	receiptFlagSuggestCounselor
+	receiptFlagCreateRedCase
+	receiptFlagCrisisHotline
+	receiptFlagHasSessionID
+)
+
 type turnReceipt struct {
-	digest   [sha256.Size]byte
-	response TurnResponse
+	reply     string
+	digest    [sha256.Size]byte
+	turn      int32
+	maxTurns  int32
+	level     uint8
+	flow      uint8
+	blockedBy uint8
+	flags     uint8
+}
+
+func packTurnReceipt(digest [sha256.Size]byte, response TurnResponse, sessionID string) turnReceipt {
+	var level uint8
+	switch response.Level {
+	case LevelGreen:
+		level = receiptLevelGreen
+	case LevelYellow:
+		level = receiptLevelYellow
+	case LevelRed:
+		level = receiptLevelRed
+	}
+	var flow uint8
+	switch response.Flow {
+	case FlowAuto:
+		flow = receiptFlowAuto
+	case FlowBreathing:
+		flow = receiptFlowBreathing
+	case FlowGrounding54321:
+		flow = receiptFlowGrounding54321
+	case FlowDraftMessage:
+		flow = receiptFlowDraftMessage
+	case FlowPracticeReply:
+		flow = receiptFlowPracticeReply
+	}
+	var blockedBy uint8
+	switch response.BlockedBy {
+	case BlockedByPrecheck:
+		blockedBy = receiptBlockedPrecheck
+	case BlockedByJailbreak:
+		blockedBy = receiptBlockedJailbreak
+	case BlockedByPostcheck:
+		blockedBy = receiptBlockedPostcheck
+	}
+	var flags uint8
+	if response.TurnLimitReached {
+		flags |= receiptFlagTurnLimitReached
+	}
+	if response.SuggestCounselor {
+		flags |= receiptFlagSuggestCounselor
+	}
+	if response.CreateRedCase {
+		flags |= receiptFlagCreateRedCase
+	}
+	if response.Hotline == CrisisHotline {
+		flags |= receiptFlagCrisisHotline
+	}
+	if response.SessionID != "" && response.SessionID == sessionID {
+		flags |= receiptFlagHasSessionID
+	}
+	return turnReceipt{
+		reply:     response.Reply,
+		digest:    digest,
+		turn:      int32(response.Turn),
+		maxTurns:  int32(response.MaxTurns),
+		level:     level,
+		flow:      flow,
+		blockedBy: blockedBy,
+		flags:     flags,
+	}
+}
+
+func (r turnReceipt) toTurnResponse(sessionID string) TurnResponse {
+	resp := TurnResponse{
+		Reply:            r.reply,
+		Turn:             int(r.turn),
+		MaxTurns:         int(r.maxTurns),
+		TurnLimitReached: r.flags&receiptFlagTurnLimitReached != 0,
+		SuggestCounselor: r.flags&receiptFlagSuggestCounselor != 0,
+		CreateRedCase:    r.flags&receiptFlagCreateRedCase != 0,
+	}
+	if r.flags&receiptFlagHasSessionID != 0 {
+		resp.SessionID = sessionID
+	}
+	if r.flags&receiptFlagCrisisHotline != 0 {
+		resp.Hotline = CrisisHotline
+	}
+	switch r.level {
+	case receiptLevelGreen:
+		resp.Level = LevelGreen
+	case receiptLevelYellow:
+		resp.Level = LevelYellow
+	case receiptLevelRed:
+		resp.Level = LevelRed
+	}
+	switch r.flow {
+	case receiptFlowAuto:
+		resp.Flow = FlowAuto
+	case receiptFlowBreathing:
+		resp.Flow = FlowBreathing
+	case receiptFlowGrounding54321:
+		resp.Flow = FlowGrounding54321
+	case receiptFlowDraftMessage:
+		resp.Flow = FlowDraftMessage
+	case receiptFlowPracticeReply:
+		resp.Flow = FlowPracticeReply
+	}
+	switch r.blockedBy {
+	case receiptBlockedPrecheck:
+		resp.BlockedBy = BlockedByPrecheck
+	case receiptBlockedJailbreak:
+		resp.BlockedBy = BlockedByJailbreak
+	case receiptBlockedPostcheck:
+		resp.BlockedBy = BlockedByPostcheck
+	}
+	return resp
 }
 
 type crisisReceiptKey struct {
@@ -481,74 +634,55 @@ type crisisReceiptNode struct {
 	userNext  *crisisReceiptNode
 }
 
-var interruptedCancelSentinel context.CancelCauseFunc = func(error) {}
-
-type turnCancelState struct {
-	err   error
-	cause error
-}
-
 var (
-	interruptedTurnCancelState = &turnCancelState{
-		err:   context.Canceled,
-		cause: ErrTurnInterrupted,
-	}
-	plainCanceledTurnState = &turnCancelState{
-		err:   context.Canceled,
-		cause: context.Canceled,
-	}
+	interruptedCancelSentinel context.CancelCauseFunc = func(error) {}
+	turnCtxCancelSentinel     context.CancelCauseFunc = func(error) {}
+	closedTurnCancelChan                              = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
 )
 
 type turnCancelContext struct {
 	parent     context.Context
-	cancelFn   context.CancelCauseFunc
-	state      atomic.Pointer[turnCancelState]
-	touched    atomic.Bool
-	doneMu     sync.Mutex
-	doneClosed bool
+	mu         sync.Mutex
 	done       chan struct{}
+	err        error
+	cause      error
+	stopParent func() bool
+	stopped    atomic.Bool
 }
 
-var turnCancelContextPool = sync.Pool{
-	New: func() any {
-		tc := &turnCancelContext{}
-		tc.cancelFn = tc.cancelWithCause
-		return tc
-	},
-}
-
-func (tc *turnCancelContext) markTouched() {
-	if !tc.touched.Load() {
-		tc.touched.Store(true)
-	}
+func (tc *turnCancelContext) init(parent context.Context) {
+	tc.parent = parent
+	tc.done = nil
+	tc.err = nil
+	tc.cause = nil
+	tc.stopParent = nil
+	tc.stopped.Store(false)
 }
 
 func (tc *turnCancelContext) Deadline() (time.Time, bool) {
 	if tc.parent == nil {
 		return time.Time{}, false
 	}
-	tc.markTouched()
 	return tc.parent.Deadline()
 }
 
-func (tc *turnCancelContext) Done() <-chan struct{} {
-	tc.markTouched()
-	tc.doneMu.Lock()
-	ch := tc.done
-	if ch == nil {
-		ch = make(chan struct{})
-		if tc.doneClosed {
-			close(ch)
-		}
-		tc.done = ch
+func (tc *turnCancelContext) Value(key any) any {
+	if tc.parent == nil {
+		return nil
 	}
-	tc.doneMu.Unlock()
-	return ch
+	return tc.parent.Value(key)
 }
 
 func (tc *turnCancelContext) Err() error {
-	if st := tc.state.Load(); st != nil {
-		return st.err
+	if tc.stopped.Load() {
+		tc.mu.Lock()
+		err := tc.err
+		tc.mu.Unlock()
+		return err
 	}
 	if tc.parent != nil {
 		return tc.parent.Err()
@@ -556,127 +690,105 @@ func (tc *turnCancelContext) Err() error {
 	return nil
 }
 
-func (tc *turnCancelContext) Value(key any) any {
-	if tc.parent == nil {
+func (tc *turnCancelContext) interruptCause() error {
+	if !tc.stopped.Load() {
 		return nil
 	}
-	tc.markTouched()
-	return tc.parent.Value(key)
+	tc.mu.Lock()
+	cause := tc.cause
+	tc.mu.Unlock()
+	return cause
 }
 
-func (tc *turnCancelContext) cause() error {
-	if st := tc.state.Load(); st != nil {
-		return st.cause
-	}
-	if tc.parent != nil {
-		return context.Cause(tc.parent)
-	}
-	return nil
+func (tc *turnCancelContext) cancelFromParent() {
+	tc.cancel(tc.parent.Err(), context.Cause(tc.parent))
 }
 
-func (tc *turnCancelContext) markCanceled(nextState *turnCancelState) {
-	if !tc.state.CompareAndSwap(nil, nextState) {
+func (tc *turnCancelContext) cancel(err, cause error) {
+	if err == nil {
+		err = context.Canceled
+	}
+	tc.mu.Lock()
+	if tc.err != nil {
+		tc.mu.Unlock()
 		return
 	}
-	tc.doneMu.Lock()
-	tc.doneClosed = true
-	if tc.done != nil {
-		close(tc.done)
+	tc.err = err
+	tc.cause = cause
+	tc.stopped.Store(true)
+	ch := tc.done
+	stopParent := tc.stopParent
+	tc.stopParent = nil
+	tc.mu.Unlock()
+	if ch != nil && ch != closedTurnCancelChan {
+		close(ch)
 	}
-	tc.doneMu.Unlock()
-}
-
-func (tc *turnCancelContext) cancelWithCause(cause error) {
-	nextState := &turnCancelState{
-		err:   context.Canceled,
-		cause: cause,
-	}
-	if cause == nil || cause == context.Canceled {
-		nextState = plainCanceledTurnState
-	} else if cause == ErrTurnInterrupted {
-		nextState = interruptedTurnCancelState
-	}
-	tc.markCanceled(nextState)
-}
-
-func (tc *turnCancelContext) release(pending *pendingTurn) {
-	wonDetach := pending.detachCancel()
-	if wonDetach && tc.state.Load() == nil && !tc.touched.Load() {
-		tc.parent = nil
-		turnCancelContextPool.Put(tc)
+	if stopParent != nil {
+		stopParent()
 	}
 }
 
-type turnGenerationContext struct {
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	pooled     *turnCancelContext
-	usesStdlib bool
-}
-
-func acquireTurnGenerationContext(parent context.Context) turnGenerationContext {
-	if parent != nil && parent.Done() != nil {
-		genCtx, cancel := context.WithCancelCause(parent)
-		return turnGenerationContext{
-			ctx:        genCtx,
-			cancel:     cancel,
-			usesStdlib: true,
+func (tc *turnCancelContext) Done() <-chan struct{} {
+	tc.mu.Lock()
+	ch := tc.done
+	if ch == nil {
+		if tc.err != nil {
+			ch = closedTurnCancelChan
+			tc.done = ch
+		} else if tc.parent != nil && tc.parent.Done() != nil {
+			if err := tc.parent.Err(); err != nil {
+				tc.err = err
+				tc.cause = context.Cause(tc.parent)
+				tc.stopped.Store(true)
+				ch = closedTurnCancelChan
+				tc.done = ch
+			} else {
+				ch = make(chan struct{})
+				tc.done = ch
+				tc.stopParent = context.AfterFunc(tc.parent, tc.cancelFromParent)
+			}
+		} else {
+			ch = make(chan struct{})
+			tc.done = ch
 		}
 	}
-	tc := turnCancelContextPool.Get().(*turnCancelContext)
-	tc.parent = parent
-	tc.state.Store(nil)
-	tc.touched.Store(false)
-	tc.doneClosed = false
-	tc.done = nil
-	return turnGenerationContext{
-		ctx:    tc,
-		cancel: tc.cancelFn,
-		pooled: tc,
-	}
+	tc.mu.Unlock()
+	return ch
 }
 
-func (g *turnGenerationContext) active() bool {
-	return g.ctx != nil
-}
-
-func (g *turnGenerationContext) cause() error {
-	if g.usesStdlib {
-		return context.Cause(g.ctx)
+func (tc *turnCancelContext) detach(owned bool) bool {
+	tc.mu.Lock()
+	stopParent := tc.stopParent
+	tc.stopParent = nil
+	usedDone := tc.done != nil
+	if owned && !usedDone {
+		tc.parent = nil
+		tc.err = nil
+		tc.cause = nil
+		tc.stopped.Store(false)
 	}
-	if g.pooled != nil {
-		return g.pooled.cause()
+	tc.mu.Unlock()
+	if stopParent != nil {
+		if !stopParent() {
+			return false
+		}
 	}
-	return nil
-}
-
-func (g *turnGenerationContext) release(pending *pendingTurn) {
-	if !g.active() {
-		return
-	}
-	if g.usesStdlib {
-		pending.detachCancel()
-		g.cancel(nil)
-		g.ctx = nil
-		g.cancel = nil
-		g.usesStdlib = false
-		return
-	}
-	tc := g.pooled
-	g.ctx = nil
-	g.cancel = nil
-	g.pooled = nil
-	tc.release(pending)
+	return owned && !usedDone
 }
 
 type pendingTurn struct {
-	request      turnRequestKey
-	sessionID    string
-	cancel       context.CancelCauseFunc
-	cancelPtr    atomic.Pointer[context.CancelCauseFunc]
-	done         chan struct{}
-	interrupted  bool
-	crisisReplay *TurnResponse
+	request            turnRequestKey
+	sessionID          string
+	cancel             context.CancelCauseFunc
+	cancelPtr          atomic.Pointer[context.CancelCauseFunc]
+	turnCtx            turnCancelContext
+	done               chan struct{}
+	waiters            atomic.Int32
+	latentFlags        safety.LatentCrisisFlags
+	interrupted        bool
+	skipPool           bool
+	hasCompletedReplay bool
+	completedReplay    TurnResponse
 }
 
 var pendingTurnPool = sync.Pool{
@@ -685,7 +797,12 @@ var pendingTurnPool = sync.Pool{
 	},
 }
 
-func acquirePendingTurn(sessionID string, request turnRequestKey, cancel context.CancelCauseFunc) *pendingTurn {
+func acquirePendingTurn(
+	sessionID string,
+	request turnRequestKey,
+	cancel context.CancelCauseFunc,
+	latentFlags safety.LatentCrisisFlags,
+) *pendingTurn {
 	pending := pendingTurnPool.Get().(*pendingTurn)
 	pending.request = request
 	pending.sessionID = sessionID
@@ -696,19 +813,31 @@ func acquirePendingTurn(sessionID string, request turnRequestKey, cancel context
 		pending.cancelPtr.Store(nil)
 	}
 	pending.done = nil
+	pending.waiters.Store(0)
+	pending.latentFlags = latentFlags
 	pending.interrupted = false
-	pending.crisisReplay = nil
+	pending.skipPool = false
+	pending.hasCompletedReplay = false
+	pending.completedReplay = TurnResponse{}
 	return pending
 }
 
 func recyclePendingTurn(pending *pendingTurn) {
+	if pending.skipPool {
+		return
+	}
 	pending.request = turnRequestKey{}
 	pending.sessionID = ""
 	pending.cancel = nil
 	pending.cancelPtr.Store(nil)
+	pending.turnCtx = turnCancelContext{}
 	pending.done = nil
+	pending.waiters.Store(0)
+	pending.latentFlags = 0
 	pending.interrupted = false
-	pending.crisisReplay = nil
+	pending.skipPool = false
+	pending.hasCompletedReplay = false
+	pending.completedReplay = TurnResponse{}
 	pendingTurnPool.Put(pending)
 }
 
@@ -721,14 +850,35 @@ func (pending *pendingTurn) attachCancel(cancel context.CancelCauseFunc) bool {
 	return true
 }
 
+func (pending *pendingTurn) attachTurnCancel(parent context.Context) (*turnCancelContext, bool) {
+	pending.turnCtx.init(parent)
+	if !pending.cancelPtr.CompareAndSwap(nil, &turnCtxCancelSentinel) {
+		pending.turnCtx.parent = nil
+		return nil, false
+	}
+	return &pending.turnCtx, true
+}
+
 func (pending *pendingTurn) detachCancel() bool {
 	prev := pending.cancelPtr.Swap(&interruptedCancelSentinel)
 	return prev != &interruptedCancelSentinel
 }
 
+func (pending *pendingTurn) detachTurnCancel() {
+	prev := pending.cancelPtr.Swap(&interruptedCancelSentinel)
+	if !pending.turnCtx.detach(prev == &turnCtxCancelSentinel) {
+		pending.skipPool = true
+	}
+}
+
 func (pending *pendingTurn) interrupt() {
 	pending.interrupted = true
-	if prev := pending.cancelPtr.Swap(&interruptedCancelSentinel); prev != nil && prev != &interruptedCancelSentinel {
+	prev := pending.cancelPtr.Swap(&interruptedCancelSentinel)
+	if prev == &turnCtxCancelSentinel {
+		pending.turnCtx.cancel(context.Canceled, ErrTurnInterrupted)
+		return
+	}
+	if prev != nil && prev != &interruptedCancelSentinel {
 		if cancelFn := *prev; cancelFn != nil {
 			cancelFn(ErrTurnInterrupted)
 		}
@@ -750,29 +900,44 @@ var sessionPool = sync.Pool{
 	},
 }
 
+func extractReusableHistorySlab(sess *Session) *sessionHistorySlab {
+	if sess == nil || sess.heapHistoryExposed || sess.historySlab == nil {
+		return nil
+	}
+	slab := sess.historySlab
+	sess.historySlab = nil
+	clear(slab.msgs[:])
+	return slab
+}
+
 func recycleEvictedSession(sess *Session) {
-	if sess == nil || sess.historyExposed {
+	if sess == nil {
 		return
 	}
-	*sess = Session{}
+	reusableSlab := extractReusableHistorySlab(sess)
+	if sess.historyExposed {
+		releaseSessionHistorySlab(reusableSlab)
+		return
+	}
+	*sess = Session{historySlab: reusableSlab}
 	sessionPool.Put(sess)
 }
 
 type sessionShard struct {
-	mu                 sync.Mutex
-	users              map[string]*userState
-	crisisReceipts     map[crisisReceiptKey]*crisisReceiptNode
-	crisisHead         *crisisReceiptNode
-	crisisTail         *crisisReceiptNode
-	lru                sessionGlobalLRU
-	histLRU            sessionHistLRU
-	historyBytes       int
-	nextPurge          time.Time
-	oldestIdleNano     atomic.Int64
-	oldestIdleHistNano atomic.Int64
-	oldestCrisisSeq    atomic.Uint64
-	oldestCrisisExp    atomic.Int64
-	_                  [64]byte
+	mu                     sync.Mutex
+	users                  map[string]*userState
+	crisisReceipts         map[crisisReceiptKey]*crisisReceiptNode
+	crisisHead             *crisisReceiptNode
+	crisisTail             *crisisReceiptNode
+	lru                    sessionLRUList
+	historyLRU             sessionLRUList
+	historyBytes           int
+	nextPurge              time.Time
+	oldestIdleNano         atomic.Int64
+	oldestIdleHistoryNano  atomic.Int64
+	oldestCrisisSeq        atomic.Uint64
+	oldestCrisisExpiryNano atomic.Int64
+	_                      [64]byte
 }
 
 type SessionStore struct {
@@ -815,9 +980,9 @@ func NewSessionStoreWithLimits(ttl time.Duration, nowFn func() time.Time, maxSes
 	}
 	for idx := range store.shards {
 		store.shards[idx].oldestIdleNano.Store(math.MaxInt64)
-		store.shards[idx].oldestIdleHistNano.Store(math.MaxInt64)
+		store.shards[idx].oldestIdleHistoryNano.Store(math.MaxInt64)
 		store.shards[idx].oldestCrisisSeq.Store(math.MaxUint64)
-		store.shards[idx].oldestCrisisExp.Store(math.MaxInt64)
+		store.shards[idx].oldestCrisisExpiryNano.Store(math.MaxInt64)
 	}
 	store.maxHistoryBytes.Store(DefaultMaxHistoryBytes)
 	return store
@@ -825,24 +990,24 @@ func NewSessionStoreWithLimits(ttl time.Duration, nowFn func() time.Time, maxSes
 
 func syncSessionEvictSummaryLocked(shard *sessionShard) {
 	idleNano := int64(math.MaxInt64)
-	for sess := shard.lru.tail; sess != nil; sess = sess.lruPrev {
+	for sess := shard.lru.tail; sess != nil; sess = sess.lruLinks[sessionLRUShard].prev {
 		if !sess.isActive {
 			idleNano = sess.LastActiveAt.UnixNano()
 			break
 		}
 	}
-	idleHistNano := int64(math.MaxInt64)
-	for sess := shard.histLRU.tail; sess != nil; sess = sess.histPrev {
+	idleHistoryNano := int64(math.MaxInt64)
+	for sess := shard.historyLRU.tail; sess != nil; sess = sess.lruLinks[sessionLRUHistory].prev {
 		if !sess.isActive {
-			idleHistNano = sess.LastActiveAt.UnixNano()
+			idleHistoryNano = sess.LastActiveAt.UnixNano()
 			break
 		}
 	}
 	if shard.oldestIdleNano.Load() != idleNano {
 		shard.oldestIdleNano.Store(idleNano)
 	}
-	if shard.oldestIdleHistNano.Load() != idleHistNano {
-		shard.oldestIdleHistNano.Store(idleHistNano)
+	if shard.oldestIdleHistoryNano.Load() != idleHistoryNano {
+		shard.oldestIdleHistoryNano.Store(idleHistoryNano)
 	}
 }
 
@@ -862,29 +1027,17 @@ func clampCrisisExpiresAtLocked(shard *sessionShard, expiresAt time.Time) time.T
 
 func syncCrisisSummaryLocked(shard *sessionShard) {
 	seq := uint64(math.MaxUint64)
-	expNano := int64(math.MaxInt64)
+	expiryNano := int64(math.MaxInt64)
 	if shard.crisisHead != nil {
 		seq = shard.crisisHead.seq
-		expNano = shard.crisisHead.expiresAt.UnixNano()
+		expiryNano = shard.crisisHead.expiresAt.UnixNano()
 	}
 	if shard.oldestCrisisSeq.Load() != seq {
 		shard.oldestCrisisSeq.Store(seq)
 	}
-	if shard.oldestCrisisExp.Load() != expNano {
-		shard.oldestCrisisExp.Store(expNano)
+	if shard.oldestCrisisExpiryNano.Load() != expiryNano {
+		shard.oldestCrisisExpiryNano.Store(expiryNano)
 	}
-}
-
-func (ss *SessionStore) setMaxHistoryBytes(limit int) {
-	ss.maxHistoryBytes.Store(int64(limit))
-}
-
-func (ss *SessionStore) maxHistoryByteLimit() int {
-	return int(ss.maxHistoryBytes.Load())
-}
-
-func (ss *SessionStore) historyByteCount() int {
-	return int(ss.totalHistoryBytes.Load())
 }
 
 func (ss *SessionStore) shardFor(userID string) *sessionShard {
@@ -992,12 +1145,13 @@ func (ss *SessionStore) purgeExpiredLocked(shard *sessionShard, now time.Time) {
 func (ss *SessionStore) removeExpiredLocked(shard *sessionShard, now time.Time) {
 	removedSessions := false
 	for sess := shard.lru.tail; sess != nil; {
-		prev := sess.lruPrev
+		prev := sess.lruLinks[sessionLRUShard].prev
 		if now.Before(sess.LastActiveAt.Add(ss.ttl)) {
 			break
 		}
 		if !sess.isActive {
 			ss.deleteSessionNodeNoSyncLocked(shard, sess, true)
+			recycleEvictedSession(sess)
 			removedSessions = true
 		}
 		sess = prev
@@ -1021,19 +1175,20 @@ func (ss *SessionStore) removeExpiredLocked(shard *sessionShard, now time.Time) 
 }
 
 func (ss *SessionStore) deleteSessionNodeNoSyncLocked(shard *sessionShard, sess *Session, pruneOwner bool) {
-	if sess.historyBytes != 0 {
-		shard.historyBytes -= sess.historyBytes
-		ss.totalHistoryBytes.Add(-int64(sess.historyBytes))
+	if retained := sess.retainedBytes(); retained != 0 {
+		shard.historyBytes -= retained
+		ss.totalHistoryBytes.Add(-int64(retained))
 		sess.historyBytes = 0
+		sess.receiptBytes = 0
 	}
-	shard.histLRU.remove(sess)
-	wasInGlobal := sess.inLRU
+	shard.historyLRU.remove(sess, sessionLRUHistory)
+	wasInGlobal := sess.isLRULinked(sessionLRUShard)
 	user := sess.owner
 	if user != nil {
 		user.deleteSession(sess.sessionID)
-		user.lru.remove(sess)
+		user.lru.remove(sess, sessionLRUUser)
 	}
-	shard.lru.remove(sess)
+	shard.lru.remove(sess, sessionLRUShard)
 	if wasInGlobal {
 		ss.totalSessions.Add(-1)
 	}
@@ -1053,14 +1208,14 @@ func matchesSessionKey(sess *Session, key sessionKey) bool {
 
 func (ss *SessionStore) findOldestIdleShardSessionLocked(shard *sessionShard, excludeKey sessionKey, requireHistory bool) *Session {
 	if requireHistory {
-		for sess := shard.histLRU.tail; sess != nil; sess = sess.histPrev {
+		for sess := shard.historyLRU.tail; sess != nil; sess = sess.lruLinks[sessionLRUHistory].prev {
 			if !sess.isActive && !matchesSessionKey(sess, excludeKey) {
 				return sess
 			}
 		}
 		return nil
 	}
-	for sess := shard.lru.tail; sess != nil; sess = sess.lruPrev {
+	for sess := shard.lru.tail; sess != nil; sess = sess.lruLinks[sessionLRUShard].prev {
 		if !sess.isActive && !matchesSessionKey(sess, excludeKey) {
 			return sess
 		}
@@ -1068,14 +1223,33 @@ func (ss *SessionStore) findOldestIdleShardSessionLocked(shard *sessionShard, ex
 	return nil
 }
 
-func (ss *SessionStore) evictOldestIdleUserLocked(shard *sessionShard, user *userState) *Session {
-	for sess := user.lru.tail; sess != nil; sess = sess.userPrev {
-		if !sess.isActive {
+func (ss *SessionStore) evictOldestIdleUserLocked(shard *sessionShard, user *userState, excludeSessionID string) *Session {
+	for sess := user.lru.tail; sess != nil; sess = sess.lruLinks[sessionLRUUser].prev {
+		if !sess.isActive && (excludeSessionID == "" || sess.sessionID != excludeSessionID) {
 			ss.deleteSessionNodeLocked(shard, sess, false)
 			return sess
 		}
 	}
 	return nil
+}
+
+func (ss *SessionStore) evictExcessIdleUserSessionsLocked(shard *sessionShard, user *userState, excludeSessionID string, dst []*Session) []*Session {
+	if ss.maxSessionsPerUser <= 0 || user == nil || user.userID == "" {
+		return dst
+	}
+	for user.lru.count > ss.maxSessionsPerUser {
+		evicted := ss.evictOldestIdleUserLocked(shard, user, excludeSessionID)
+		if evicted == nil {
+			break
+		}
+		dst = append(dst, evicted)
+	}
+	return dst
+}
+
+func (ss *SessionStore) needGlobalEviction(maxHistoryBytes int64) bool {
+	return (ss.maxSessions > 0 && ss.totalSessions.Load() > int64(ss.maxSessions)) ||
+		(maxHistoryBytes > 0 && ss.totalHistoryBytes.Load() > maxHistoryBytes)
 }
 
 func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions int, maxHistoryBytes int64) {
@@ -1117,19 +1291,19 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 			if skipMask&(uint64(1)<<uint(shardIdx)) != 0 {
 				continue
 			}
-			candNano := idleNano
+			candidateNano := idleNano
 			if requireHistory {
-				candNano = shard.oldestIdleHistNano.Load()
+				candidateNano = shard.oldestIdleHistoryNano.Load()
 			}
-			if shardIdx == excludeShardIdx && hasExcludeOverride && candNano < excludeOverrideNano {
-				candNano = excludeOverrideNano
+			if excludeKey.userID != "" && shardIdx == excludeShardIdx && hasExcludeOverride && candidateNano < excludeOverrideNano {
+				candidateNano = excludeOverrideNano
 			}
-			if candNano < bestNano {
+			if candidateNano < bestNano {
 				secondBestNano = bestNano
-				bestNano = candNano
+				bestNano = candidateNano
 				bestShard = shardIdx
-			} else if candNano < secondBestNano {
-				secondBestNano = candNano
+			} else if candidateNano < secondBestNano {
+				secondBestNano = candidateNano
 			}
 		}
 		if expiredMask != 0 {
@@ -1169,11 +1343,11 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 			if !overSessions && !overHistory {
 				break
 			}
-			reqHist := !overSessions
-			if reqHist != requireHistory {
+			requireHistoryNow := !overSessions
+			if requireHistoryNow != requireHistory {
 				break
 			}
-			victim := ss.findOldestIdleShardSessionLocked(shard, excludeKey, reqHist)
+			victim := ss.findOldestIdleShardSessionLocked(shard, excludeKey, requireHistoryNow)
 			if victim == nil {
 				if len(evicted) == 0 {
 					noCandidate = true
@@ -1182,7 +1356,7 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 			}
 			victimNano := victim.LastActiveAt.UnixNano()
 			if victimNano > secondBestNano {
-				if len(evicted) == 0 && bestShard == excludeShardIdx {
+				if len(evicted) == 0 && excludeKey.userID != "" && bestShard == excludeShardIdx {
 					setExcludeOverride = true
 					nextExcludeOverride = victimNano
 				}
@@ -1232,8 +1406,8 @@ func (ss *SessionStore) evictCrisisReceiptsOverflow(maxReceipts int) {
 		var expiredMask uint64
 		for shardIdx := range sessionShardCount {
 			shard := &ss.shards[shardIdx]
-			expNano := shard.oldestCrisisExp.Load()
-			if expNano <= nowNano {
+			expiryNano := shard.oldestCrisisExpiryNano.Load()
+			if expiryNano <= nowNano {
 				expiredMask |= uint64(1) << uint(shardIdx)
 			}
 			seq := shard.oldestCrisisSeq.Load()
@@ -1288,31 +1462,208 @@ func (ss *SessionStore) evictCrisisReceiptsOverflow(maxReceipts int) {
 	}
 }
 
+type crossTurnPreemptResult struct {
+	preempted bool
+	replay    TurnResponse
+	hasReplay bool
+}
+
+func (ss *SessionStore) matchesPendingCrossTurnCrisis(key sessionKey, latentFlags safety.LatentCrisisFlags) bool {
+	if ss == nil || latentFlags == 0 || key.userID == "" || key.sessionID == "" {
+		return false
+	}
+	shard := ss.shardFor(key.userID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	user := shard.users[key.userID]
+	if user == nil {
+		return false
+	}
+	sess := user.getSession(key.sessionID)
+	active := user.getActive(key.sessionID)
+	var priorLatent safety.LatentCrisisFlags
+	if sess != nil && sess.LatentTTL > 0 && (active != nil || ss.now().UTC().Before(sess.LastActiveAt.Add(ss.ttl))) {
+		priorLatent |= sess.LatentFlags
+	}
+	if active != nil {
+		priorLatent |= active.latentFlags
+	}
+	return safety.HasCrossTurnCrisis(priorLatent, latentFlags)
+}
+
+func (ss *SessionStore) preemptIfCrossTurnCrisis(
+	key sessionKey,
+	request turnRequestKey,
+	latentFlags safety.LatentCrisisFlags,
+	response TurnResponse,
+) (crossTurnPreemptResult, error) {
+	if ss == nil || latentFlags == 0 || key.userID == "" || key.sessionID == "" {
+		return crossTurnPreemptResult{}, nil
+	}
+	shard := ss.shardFor(key.userID)
+	shard.mu.Lock()
+	now := ss.now().UTC()
+	user := shard.users[key.userID]
+	if user == nil {
+		shard.mu.Unlock()
+		return crossTurnPreemptResult{}, nil
+	}
+	sess := user.getSession(key.sessionID)
+	active := user.getActive(key.sessionID)
+	var expiredSess *Session
+	if sess != nil && active == nil && !now.Before(sess.LastActiveAt.Add(ss.ttl)) {
+		ss.deleteSessionNodeLocked(shard, sess, false)
+		expiredSess = sess
+		sess = nil
+	}
+
+	if request.id != "" {
+		if len(shard.crisisReceipts) > 0 {
+			receiptKey := crisisReceiptKey{sessionKey: key, turnID: request.id}
+			if node, ok := shard.crisisReceipts[receiptKey]; ok {
+				if now.Before(node.expiresAt) {
+					if node.digest != request.digest {
+						ss.pruneUserIfEmptyLocked(shard, user)
+						shard.mu.Unlock()
+						recycleEvictedSession(expiredSess)
+						return crossTurnPreemptResult{}, ErrTurnIDConflict
+					}
+					replay := node.response
+					ss.pruneUserIfEmptyLocked(shard, user)
+					shard.mu.Unlock()
+					recycleEvictedSession(expiredSess)
+					return crossTurnPreemptResult{replay: replay, hasReplay: true}, nil
+				}
+				ss.deleteCrisisReceiptLocked(shard, node)
+				user = shard.users[key.userID]
+				if user == nil {
+					shard.mu.Unlock()
+					recycleEvictedSession(expiredSess)
+					return crossTurnPreemptResult{}, nil
+				}
+				sess = user.getSession(key.sessionID)
+				active = user.getActive(key.sessionID)
+			}
+		}
+		if sess != nil {
+			if receipt, ok := sess.getReceipt(request.id); ok {
+				if receipt.digest != request.digest {
+					shard.mu.Unlock()
+					recycleEvictedSession(expiredSess)
+					return crossTurnPreemptResult{}, ErrTurnIDConflict
+				}
+				replay := receipt.toTurnResponse(sess.sessionID)
+				shard.mu.Unlock()
+				recycleEvictedSession(expiredSess)
+				return crossTurnPreemptResult{replay: replay, hasReplay: true}, nil
+			}
+		}
+		if active != nil && active.request.id == request.id {
+			if active.request.digest != request.digest {
+				shard.mu.Unlock()
+				recycleEvictedSession(expiredSess)
+				return crossTurnPreemptResult{}, ErrTurnIDConflict
+			}
+			shard.mu.Unlock()
+			recycleEvictedSession(expiredSess)
+			return crossTurnPreemptResult{}, nil
+		}
+	}
+
+	var priorLatent safety.LatentCrisisFlags
+	if sess != nil && sess.LatentTTL > 0 {
+		priorLatent |= sess.LatentFlags
+	}
+	if active != nil {
+		priorLatent |= active.latentFlags
+	}
+	if !safety.HasCrossTurnCrisis(priorLatent, latentFlags) {
+		ss.pruneUserIfEmptyLocked(shard, user)
+		shard.mu.Unlock()
+		recycleEvictedSession(expiredSess)
+		return crossTurnPreemptResult{}, nil
+	}
+
+	ss.purgeExpiredLocked(shard, now)
+	user = shard.users[key.userID]
+	if user != nil {
+		if currentActive := user.getActive(key.sessionID); currentActive != nil {
+			user.removeActive(key.sessionID, currentActive)
+			currentActive.interrupt()
+			if currentActive.done != nil {
+				close(currentActive.done)
+			}
+		}
+		if currentSess := user.getSession(key.sessionID); currentSess != nil {
+			ss.deleteSessionNodeLocked(shard, currentSess, false)
+		}
+	}
+	recordedReceipt := false
+	if request.id != "" {
+		ss.recordCrisisReceiptLocked(shard, key, request, response, now)
+		recordedReceipt = true
+	}
+	user = shard.users[key.userID]
+	ss.pruneUserIfEmptyLocked(shard, user)
+	maxReceipts := max(ss.maxSessions, defaultMaxCrisisReceipts)
+	needReceiptEvict := recordedReceipt && ss.totalCrisisReceipts.Load() > int64(maxReceipts)
+	shard.mu.Unlock()
+
+	recycleEvictedSession(expiredSess)
+	if needReceiptEvict {
+		ss.evictCrisisReceiptsOverflow(maxReceipts)
+	}
+	return crossTurnPreemptResult{preempted: true}, nil
+}
+
 func (ss *SessionStore) beginTurn(ctx context.Context, key sessionKey, request turnRequestKey, cancel context.CancelCauseFunc) (turnStart, error) {
+	return ss.beginTurnWithLatent(ctx, key, request, cancel, false, 0)
+}
+
+func (ss *SessionStore) beginTurnInternal(ctx context.Context, key sessionKey, request turnRequestKey, cancel context.CancelCauseFunc, borrowHistory bool) (turnStart, error) {
+	return ss.beginTurnWithLatent(ctx, key, request, cancel, borrowHistory, 0)
+}
+
+func (ss *SessionStore) beginTurnWithLatent(
+	ctx context.Context,
+	key sessionKey,
+	request turnRequestKey,
+	cancel context.CancelCauseFunc,
+	borrowHistory bool,
+	latentFlags safety.LatentCrisisFlags,
+) (turnStart, error) {
 	for ctx.Err() == nil {
-		start, err := ss.reserveTurn(key, request, cancel)
+		start, err := ss.reserveTurn(key, request, cancel, borrowHistory, latentFlags)
 		if err != nil || start.waitFor == nil {
 			return start, err
 		}
 		select {
 		case <-start.waitDone:
-			if start.waitFor.crisisReplay != nil && request.id != "" && request.id == start.waitFor.request.id {
+			start.waitFor.waiters.Add(-1)
+			if start.waitFor.hasCompletedReplay && request.id != "" && request.id == start.waitFor.request.id {
 				if request.digest != start.waitFor.request.digest {
 					return turnStart{}, ErrTurnIDConflict
 				}
-				return turnStart{replay: *start.waitFor.crisisReplay, hasReplay: true}, nil
+				return turnStart{replay: start.waitFor.completedReplay, hasReplay: true}, nil
 			}
 			if start.waitFor.interrupted {
 				return turnStart{}, ErrTurnInterrupted
 			}
 		case <-ctx.Done():
+			start.waitFor.waiters.Add(-1)
 			return turnStart{}, ctx.Err()
 		}
 	}
 	return turnStart{}, ctx.Err()
 }
 
-func (ss *SessionStore) reserveTurn(key sessionKey, request turnRequestKey, cancel context.CancelCauseFunc) (turnStart, error) {
+func (ss *SessionStore) reserveTurn(
+	key sessionKey,
+	request turnRequestKey,
+	cancel context.CancelCauseFunc,
+	borrowHistory bool,
+	latentFlags safety.LatentCrisisFlags,
+) (turnStart, error) {
 	shard := ss.shardFor(key.userID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -1350,7 +1701,7 @@ func (ss *SessionStore) reserveTurn(key sessionKey, request turnRequestKey, canc
 			if receipt.digest != request.digest {
 				return turnStart{}, ErrTurnIDConflict
 			}
-			return turnStart{replay: receipt.response, hasReplay: true}, nil
+			return turnStart{replay: receipt.toTurnResponse(sess.sessionID), hasReplay: true}, nil
 		}
 	}
 	if active != nil {
@@ -1358,9 +1709,13 @@ func (ss *SessionStore) reserveTurn(key sessionKey, request turnRequestKey, canc
 			if request.id != "" && active.request.digest != request.digest {
 				return turnStart{}, ErrTurnIDConflict
 			}
+			if active.waiters.Load() >= maxPendingTurnWaiters {
+				return turnStart{}, ErrTurnInProgress
+			}
 			if active.done == nil {
 				active.done = make(chan struct{})
 			}
+			active.waiters.Add(1)
 			return turnStart{waitFor: active, waitDone: active.done}, nil
 		}
 		return turnStart{}, ErrTurnInProgress
@@ -1369,7 +1724,7 @@ func (ss *SessionStore) reserveTurn(key sessionKey, request turnRequestKey, canc
 	if user == nil {
 		user = ss.getOrCreateUserLocked(shard, key.userID)
 	}
-	pending := acquirePendingTurn(key.sessionID, request, cancel)
+	pending := acquirePendingTurn(key.sessionID, request, cancel, latentFlags)
 	user.setActive(key.sessionID, pending)
 
 	start := turnStart{pending: pending}
@@ -1378,13 +1733,20 @@ func (ss *SessionStore) reserveTurn(key sessionKey, request turnRequestKey, canc
 		sess.isActive = true
 		syncSessionEvictSummaryLocked(shard)
 		var historyView []Message
-		if histLen := len(sess.History); histLen > 0 {
-			sess.historyExposed = true
-			historyView = sess.History[:histLen:histLen]
+		if historyLen := len(sess.History); historyLen > 0 {
+			if !borrowHistory {
+				if sess.usesInlineHistory() {
+					sess.historyExposed = true
+				} else {
+					sess.heapHistoryExposed = true
+				}
+			}
+			historyView = sess.History[:historyLen:historyLen]
 		}
 		start.prior.Turns = sess.Turns
 		start.prior.History = historyView
 		start.prior.Flow = sess.Flow
+		start.prior.WHO5Context = sess.WHO5Context
 		start.prior.RiskTenths = sess.RiskTenths
 		start.prior.LatentFlags = sess.LatentFlags
 		start.prior.LatentTTL = sess.LatentTTL
@@ -1393,20 +1755,72 @@ func (ss *SessionStore) reserveTurn(key sessionKey, request turnRequestKey, canc
 	return start, nil
 }
 
-func (ss *SessionStore) recordTurn(key sessionKey, pending *pendingTurn, response TurnResponse, userMessage, activeSkill string) bool {
-	return ss.recordTurnState(key, pending, response, userMessage, sessionTurnState{
-		activeSkill: activeSkill,
-	})
+func (ss *SessionStore) recordReceiptLocked(shard *sessionShard, sess *Session, pending *pendingTurn, response TurnResponse, maxHistoryBytes int64) {
+	if pending.request.id == "" {
+		return
+	}
+	delta := sess.storeReceipt(pending.request.id, packTurnReceipt(pending.request.digest, response, sess.sessionID))
+	if maxHistoryBytes > 0 {
+		maxSessionHistoryBytes := int(min(maxHistoryBytes/4, 256<<10))
+		if sess.retainedBytes() > maxSessionHistoryBytes && sess.receiptCount() > 1 {
+			delta -= sess.trimReceiptsToBudget(maxSessionHistoryBytes)
+		}
+	}
+	if delta != 0 {
+		shard.historyBytes += delta
+		ss.totalHistoryBytes.Add(int64(delta))
+	}
 }
 
-func (ss *SessionStore) recordTurnState(
-	key sessionKey,
-	pending *pendingTurn,
-	response TurnResponse,
-	userMessage string,
-	state sessionTurnState,
-) bool {
-	return ss.recordTurnStateInternal(key, pending, response, userMessage, state, false)
+func (ss *SessionStore) createSessionLocked(shard *sessionShard, user *userState, sessionID string, now time.Time) (*Session, time.Time) {
+	ss.purgeExpiredLocked(shard, now)
+	atUserCap := ss.maxSessionsPerUser > 0 && user.userID != "" && user.lru.count >= ss.maxSessionsPerUser
+	atGlobalCap := ss.maxSessions > 0 && ss.totalSessions.Load() >= int64(ss.maxSessions)
+	if atUserCap || atGlobalCap {
+		ss.removeExpiredLocked(shard, now)
+	}
+	var recycled *Session
+	for ss.maxSessionsPerUser > 0 && user.userID != "" && user.lru.count >= ss.maxSessionsPerUser {
+		evicted := ss.evictOldestIdleUserLocked(shard, user, "")
+		if evicted == nil {
+			break
+		}
+		if !evicted.historyExposed {
+			if recycled != nil {
+				recycleEvictedSession(recycled)
+			}
+			recycled = evicted
+		} else {
+			releaseSessionHistorySlab(extractReusableHistorySlab(evicted))
+		}
+	}
+	lastActive := clampSessionLastActiveLocked(shard, now)
+	var sess *Session
+	var reusableSlab *sessionHistorySlab
+	if recycled != nil {
+		sess = recycled
+		reusableSlab = extractReusableHistorySlab(sess)
+	} else {
+		sess = sessionPool.Get().(*Session)
+		reusableSlab = sess.historySlab
+		sess.historySlab = nil
+	}
+	*sess = Session{
+		owner:     user,
+		sessionID: sessionID,
+		isActive:  true,
+	}
+	if reusableSlab != nil {
+		sess.historySlab = reusableSlab
+		sess.History = reusableSlab.msgs[: 0 : DefaultMaxTurns*2]
+	} else {
+		sess.History = sess.inlineHistory[:0]
+	}
+	user.putSession(sess)
+	shard.lru.pushFront(sess, sessionLRUShard)
+	user.lru.pushFront(sess, sessionLRUUser)
+	ss.totalSessions.Add(1)
+	return sess, lastActive
 }
 
 func (ss *SessionStore) recordTurnStateAndRelease(
@@ -1440,49 +1854,11 @@ func (ss *SessionStore) recordTurnStateInternal(
 	sess := user.getSession(key.sessionID)
 	var lastActive time.Time
 	if sess == nil {
-		ss.purgeExpiredLocked(shard, now)
-		atUserCap := ss.maxSessionsPerUser > 0 && key.userID != "" && user.lru.count >= ss.maxSessionsPerUser
-		atGlobalCap := ss.maxSessions > 0 && ss.totalSessions.Load() >= int64(ss.maxSessions)
-		if atUserCap || atGlobalCap {
-			ss.removeExpiredLocked(shard, now)
-		}
-		var recycled *Session
-		for ss.maxSessionsPerUser > 0 && key.userID != "" && user.lru.count >= ss.maxSessionsPerUser {
-			evicted := ss.evictOldestIdleUserLocked(shard, user)
-			if evicted == nil {
-				break
-			}
-			if !evicted.historyExposed {
-				recycled = evicted
-			}
-		}
-		lastActive = clampSessionLastActiveLocked(shard, now)
-		if recycled != nil {
-			*recycled = Session{
-				owner:     user,
-				sessionID: key.sessionID,
-				isActive:  true,
-			}
-			recycled.History = recycled.inlineHistory[:0]
-			sess = recycled
-		} else {
-			pooled := sessionPool.Get().(*Session)
-			*pooled = Session{
-				owner:     user,
-				sessionID: key.sessionID,
-				isActive:  true,
-			}
-			pooled.History = pooled.inlineHistory[:0]
-			sess = pooled
-		}
-		user.putSession(sess)
-		shard.lru.pushFront(sess)
-		user.lru.pushFront(sess)
-		ss.totalSessions.Add(1)
+		sess, lastActive = ss.createSessionLocked(shard, user, key.sessionID, now)
 	} else {
 		lastActive = clampSessionLastActiveLocked(shard, now)
-		shard.lru.moveToFront(sess)
-		user.lru.moveToFront(sess)
+		shard.lru.moveToFront(sess, sessionLRUShard)
+		user.lru.moveToFront(sess, sessionLRUUser)
 	}
 
 	sess.Turns = response.Turn
@@ -1498,102 +1874,167 @@ func (ss *SessionStore) recordTurnStateInternal(
 	if state.promptCache != nil && user.promptCache == nil {
 		user.promptCache = state.promptCache
 	}
+	if state.who5Context != "" && sess.WHO5Context == "" {
+		sess.WHO5Context = state.who5Context
+		ctxBytes := len(state.who5Context)
+		sess.historyBytes += int32(ctxBytes)
+		shard.historyBytes += ctxBytes
+		ss.totalHistoryBytes.Add(int64(ctxBytes))
+	}
 	sess.LastActiveAt = lastActive
-	maxHistBytes := ss.maxHistoryBytes.Load()
+	maxHistoryBytes := ss.maxHistoryBytes.Load()
 	if userMessage != "" {
 		addedBytes := len(userMessage) + len(response.Reply)
+		neededLen := len(sess.History) + 2
+		if neededLen > cap(sess.History) {
+			targetCap := max(neededLen, cap(sess.History)*2)
+			withinBudget := maxHistoryBytes <= 0 || int(sess.historyBytes)+addedBytes <= int(min(maxHistoryBytes/4, 256<<10))
+			if withinBudget && targetCap < DefaultMaxTurns*2 {
+				targetCap = DefaultMaxTurns * 2
+			}
+			oldSlab := sess.historySlab
+			oldHeapExposed := sess.heapHistoryExposed
+			var grown []Message
+			if targetCap == DefaultMaxTurns*2 {
+				var slab *sessionHistorySlab
+				slab, grown = acquireSessionHistorySlab(len(sess.History))
+				sess.historySlab = slab
+			} else {
+				grown = make([]Message, len(sess.History), targetCap)
+				sess.historySlab = nil
+			}
+			copy(grown, sess.History)
+			sess.History = grown
+			sess.heapHistoryExposed = false
+			if !oldHeapExposed && oldSlab != nil {
+				releaseSessionHistorySlab(oldSlab)
+			}
+		}
 		sess.History = append(sess.History,
 			Message{Role: RoleUser, Text: userMessage},
 			Message{Role: RoleModel, Text: response.Reply},
 		)
-		sess.historyBytes += addedBytes
+		if sess.usesInlineHistory() {
+			sess.inlineHistoryUsed = true
+		}
+		sess.historyBytes += int32(addedBytes)
 		shard.historyBytes += addedBytes
 		ss.totalHistoryBytes.Add(int64(addedBytes))
-		if maxHistBytes > 0 {
-			maxSessionHistBytes := int(min(maxHistBytes/4, 256<<10))
-			if sess.historyBytes > maxSessionHistBytes && len(sess.History) > 2 {
+		if maxHistoryBytes > 0 {
+			maxSessionHistoryBytes := int(min(maxHistoryBytes/4, 256<<10))
+			if int(sess.historyBytes) > maxSessionHistoryBytes && len(sess.History) > 2 {
 				dropPairs := 0
 				droppedBytes := 0
-				for len(sess.History)-dropPairs*2 > 2 && sess.historyBytes-droppedBytes > maxSessionHistBytes {
+				for len(sess.History)-dropPairs*2 > 2 && int(sess.historyBytes)-droppedBytes > maxSessionHistoryBytes {
 					pairIdx := dropPairs * 2
 					droppedBytes += len(sess.History[pairIdx].Text) + len(sess.History[pairIdx+1].Text)
 					dropPairs++
 				}
 				if dropPairs > 0 {
 					remaining := sess.History[dropPairs*2:]
+					oldSlab := sess.historySlab
+					oldHeapExposed := sess.heapHistoryExposed
 					compacted := make([]Message, len(remaining))
 					copy(compacted, remaining)
 					sess.History = compacted
-					sess.historyBytes -= droppedBytes
+					sess.historySlab = nil
+					sess.heapHistoryExposed = false
+					if !oldHeapExposed && oldSlab != nil {
+						releaseSessionHistorySlab(oldSlab)
+					}
+					sess.historyBytes -= int32(droppedBytes)
 					shard.historyBytes -= droppedBytes
 					ss.totalHistoryBytes.Add(-int64(droppedBytes))
 				}
 			}
 		}
+		sess.releaseUnusedInlineHistory()
 	}
-	if sess.historyBytes > 0 {
-		shard.histLRU.moveToFront(sess)
-	} else if sess.inHistLRU {
-		shard.histLRU.remove(sess)
+	ss.recordReceiptLocked(shard, sess, pending, response, maxHistoryBytes)
+	if sess.retainedBytes() > 0 {
+		shard.historyLRU.moveToFront(sess, sessionLRUHistory)
+	} else if sess.isLRULinked(sessionLRUHistory) {
+		shard.historyLRU.remove(sess, sessionLRUHistory)
 	}
-	if pending.request.id != "" {
-		sess.storeReceipt(pending.request.id, turnReceipt{digest: pending.request.digest, response: response})
-	}
+
+	var userEvictedBuf [4]*Session
+	userEvicted := userEvictedBuf[:0]
 	if release {
 		user.removeActive(key.sessionID, pending)
 		sess.isActive = false
 		if pending.done != nil {
+			if pending.request.id != "" {
+				pending.completedReplay = response
+				pending.hasCompletedReplay = true
+			}
 			close(pending.done)
 		} else {
 			recyclePendingTurn(pending)
 		}
+		if ss.maxSessionsPerUser > 0 && user.lru.count > ss.maxSessionsPerUser {
+			userEvicted = ss.evictExcessIdleUserSessionsLocked(shard, user, key.sessionID, userEvicted)
+		}
 	}
 
 	syncSessionEvictSummaryLocked(shard)
-	needGlobalEvict := (ss.maxSessions > 0 && ss.totalSessions.Load() > int64(ss.maxSessions)) ||
-		(maxHistBytes > 0 && ss.totalHistoryBytes.Load() > maxHistBytes)
+	needGlobalEvict := ss.needGlobalEviction(maxHistoryBytes)
 	shard.mu.Unlock()
 
+	for idx, evicted := range userEvicted {
+		recycleEvictedSession(evicted)
+		userEvicted[idx] = nil
+	}
 	if needGlobalEvict {
-		ss.evictGlobalSessions(key, ss.maxSessions, maxHistBytes)
+		ss.evictGlobalSessions(key, ss.maxSessions, maxHistoryBytes)
 	}
 	return true
-}
-
-func (ss *SessionStore) updateLatentState(key sessionKey, pending *pendingTurn, response TurnResponse, latentFlags safety.LatentCrisisFlags, latentTTL int) bool {
-	shard := ss.shardFor(key.userID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	now := ss.now().UTC()
-	return ss.updateLatentStateLocked(shard, key, pending, response, latentFlags, latentTTL, now, false)
 }
 
 func (ss *SessionStore) updateLatentStateAndRelease(key sessionKey, pending *pendingTurn, response TurnResponse, latentFlags safety.LatentCrisisFlags, latentTTL int) bool {
 	shard := ss.shardFor(key.userID)
 	shard.mu.Lock()
-	defer shard.mu.Unlock()
 	now := ss.now().UTC()
-	return ss.updateLatentStateLocked(shard, key, pending, response, latentFlags, latentTTL, now, true)
+	var userEvictedBuf [4]*Session
+	ok, userEvicted, needGlobalEvict, maxHistoryBytes := ss.updateLatentStateLocked(shard, key, pending, response, latentFlags, latentTTL, now, true, userEvictedBuf[:0])
+	shard.mu.Unlock()
+
+	for idx, evicted := range userEvicted {
+		recycleEvictedSession(evicted)
+		userEvicted[idx] = nil
+	}
+	if needGlobalEvict {
+		ss.evictGlobalSessions(key, ss.maxSessions, maxHistoryBytes)
+	}
+	return ok
 }
 
-func (ss *SessionStore) updateLatentStateLocked(shard *sessionShard, key sessionKey, pending *pendingTurn, response TurnResponse, latentFlags safety.LatentCrisisFlags, latentTTL int, now time.Time, release bool) bool {
+func (ss *SessionStore) updateLatentStateLocked(
+	shard *sessionShard,
+	key sessionKey,
+	pending *pendingTurn,
+	response TurnResponse,
+	latentFlags safety.LatentCrisisFlags,
+	latentTTL int,
+	now time.Time,
+	release bool,
+	userEvicted []*Session,
+) (bool, []*Session, bool, int64) {
 	user := shard.users[key.userID]
 	if user == nil || user.getActive(key.sessionID) != pending {
-		return false
+		return false, userEvicted, false, 0
 	}
+	maxHistoryBytes := ss.maxHistoryBytes.Load()
 	sess := user.getSession(key.sessionID)
 	if sess != nil {
 		lastActive := clampSessionLastActiveLocked(shard, now)
 		sess.LatentFlags = latentFlags
 		sess.LatentTTL = latentTTL
 		sess.LastActiveAt = lastActive
-		if pending.request.id != "" {
-			sess.storeReceipt(pending.request.id, turnReceipt{digest: pending.request.digest, response: response})
-		}
-		shard.lru.moveToFront(sess)
-		user.lru.moveToFront(sess)
-		if sess.historyBytes > 0 {
-			shard.histLRU.moveToFront(sess)
+		ss.recordReceiptLocked(shard, sess, pending, response, maxHistoryBytes)
+		shard.lru.moveToFront(sess, sessionLRUShard)
+		user.lru.moveToFront(sess, sessionLRUUser)
+		if sess.retainedBytes() > 0 {
+			shard.historyLRU.moveToFront(sess, sessionLRUHistory)
 		}
 	}
 	if release {
@@ -1602,36 +2043,114 @@ func (ss *SessionStore) updateLatentStateLocked(shard *sessionShard, key session
 			sess.isActive = false
 		}
 		if pending.done != nil {
+			if pending.request.id != "" {
+				pending.completedReplay = response
+				pending.hasCompletedReplay = true
+			}
 			close(pending.done)
 		} else {
 			recyclePendingTurn(pending)
 		}
+		if ss.maxSessionsPerUser > 0 && user.lru.count > ss.maxSessionsPerUser {
+			userEvicted = ss.evictExcessIdleUserSessionsLocked(shard, user, key.sessionID, userEvicted)
+		}
 		ss.pruneUserIfEmptyLocked(shard, user)
 	}
-	if sess != nil {
+	if sess != nil || len(userEvicted) > 0 {
 		syncSessionEvictSummaryLocked(shard)
 	}
-	return true
+	return true, userEvicted, release && ss.needGlobalEviction(maxHistoryBytes), maxHistoryBytes
+}
+
+func (ss *SessionStore) preserveLatentStateAndRelease(key sessionKey, pending *pendingTurn, latentFlags safety.LatentCrisisFlags, latentTTL int) {
+	shard := ss.shardFor(key.userID)
+	shard.mu.Lock()
+	now := ss.now().UTC()
+	user := shard.users[key.userID]
+	if user == nil || user.getActive(key.sessionID) != pending {
+		shard.mu.Unlock()
+		return
+	}
+	sess := user.getSession(key.sessionID)
+	var lastActive time.Time
+	if sess == nil {
+		sess, lastActive = ss.createSessionLocked(shard, user, key.sessionID, now)
+	} else {
+		lastActive = clampSessionLastActiveLocked(shard, now)
+		shard.lru.moveToFront(sess, sessionLRUShard)
+		user.lru.moveToFront(sess, sessionLRUUser)
+	}
+	sess.LatentFlags = latentFlags
+	sess.LatentTTL = latentTTL
+	sess.LastActiveAt = lastActive
+	if sess.retainedBytes() > 0 {
+		shard.historyLRU.moveToFront(sess, sessionLRUHistory)
+	}
+
+	user.removeActive(key.sessionID, pending)
+	sess.isActive = false
+	if pending.done != nil {
+		close(pending.done)
+	} else {
+		recyclePendingTurn(pending)
+	}
+
+	var userEvictedBuf [4]*Session
+	userEvicted := userEvictedBuf[:0]
+	if ss.maxSessionsPerUser > 0 && user.lru.count > ss.maxSessionsPerUser {
+		userEvicted = ss.evictExcessIdleUserSessionsLocked(shard, user, key.sessionID, userEvicted)
+	}
+	syncSessionEvictSummaryLocked(shard)
+	maxHistoryBytes := ss.maxHistoryBytes.Load()
+	needGlobalEvict := ss.needGlobalEviction(maxHistoryBytes)
+	shard.mu.Unlock()
+
+	for idx, evicted := range userEvicted {
+		recycleEvictedSession(evicted)
+		userEvicted[idx] = nil
+	}
+	if needGlobalEvict {
+		ss.evictGlobalSessions(key, ss.maxSessions, maxHistoryBytes)
+	}
 }
 
 func (ss *SessionStore) releaseTurn(key sessionKey, pending *pendingTurn) {
 	shard := ss.shardFor(key.userID)
 	shard.mu.Lock()
-	defer shard.mu.Unlock()
 	user := shard.users[key.userID]
 	if user == nil || !user.removeActive(key.sessionID, pending) {
+		shard.mu.Unlock()
 		return
 	}
-	if sess := user.getSession(key.sessionID); sess != nil {
+	sess := user.getSession(key.sessionID)
+	if sess != nil {
 		sess.isActive = false
-		syncSessionEvictSummaryLocked(shard)
 	}
 	if pending.done != nil {
 		close(pending.done)
 	} else {
 		recyclePendingTurn(pending)
 	}
+	var userEvictedBuf [4]*Session
+	userEvicted := userEvictedBuf[:0]
+	if ss.maxSessionsPerUser > 0 && user.lru.count > ss.maxSessionsPerUser {
+		userEvicted = ss.evictExcessIdleUserSessionsLocked(shard, user, "", userEvicted)
+	}
+	if sess != nil || len(userEvicted) > 0 {
+		syncSessionEvictSummaryLocked(shard)
+	}
 	ss.pruneUserIfEmptyLocked(shard, user)
+	maxHistoryBytes := ss.maxHistoryBytes.Load()
+	needGlobalEvict := ss.needGlobalEviction(maxHistoryBytes)
+	shard.mu.Unlock()
+
+	for idx, evicted := range userEvicted {
+		recycleEvictedSession(evicted)
+		userEvicted[idx] = nil
+	}
+	if needGlobalEvict {
+		ss.evictGlobalSessions(sessionKey{}, ss.maxSessions, maxHistoryBytes)
+	}
 }
 
 func (ss *SessionStore) recordCrisisReceiptLocked(shard *sessionShard, key sessionKey, request turnRequestKey, response TurnResponse, now time.Time) {
@@ -1676,8 +2195,8 @@ func (ss *SessionStore) completeCrisisTurn(key sessionKey, pending *pendingTurn,
 			recordedReceipt = true
 		}
 		if pending.done != nil {
-			respCopy := response
-			pending.crisisReplay = &respCopy
+			pending.completedReplay = response
+			pending.hasCompletedReplay = true
 			close(pending.done)
 		} else {
 			recyclePendingTurn(pending)
@@ -1776,19 +2295,24 @@ func (ss *SessionStore) ClearUser(userID string) {
 	removedSessions := int64(0)
 	removedHistoryBytes := int64(0)
 	for sess := user.lru.head; sess != nil; {
-		next := sess.userNext
-		shard.historyBytes -= sess.historyBytes
-		removedHistoryBytes += int64(sess.historyBytes)
+		next := sess.lruLinks[sessionLRUUser].next
+		wasActive := sess.isActive
+		retained := sess.retainedBytes()
+		shard.historyBytes -= retained
+		removedHistoryBytes += int64(retained)
 		sess.historyBytes = 0
-		shard.histLRU.remove(sess)
-		if sess.inLRU {
-			shard.lru.remove(sess)
+		sess.receiptBytes = 0
+		shard.historyLRU.remove(sess, sessionLRUHistory)
+		if sess.isLRULinked(sessionLRUShard) {
+			shard.lru.remove(sess, sessionLRUShard)
 			removedSessions++
 		}
-		sess.userPrev = nil
-		sess.userNext = nil
-		sess.inUserLRU = false
+		sess.lruLinks[sessionLRUUser] = sessionLRULink{}
+		sess.clearLRULinked(sessionLRUUser)
 		sess.owner = nil
+		if !wasActive {
+			recycleEvictedSession(sess)
+		}
 		sess = next
 	}
 	if removedHistoryBytes != 0 {
@@ -1808,14 +2332,6 @@ func (ss *SessionStore) ClearUser(userID string) {
 	userStatePool.Put(user)
 }
 
-func (ss *SessionStore) hasSession(key sessionKey) bool {
-	shard := ss.shardFor(key.userID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	user := shard.users[key.userID]
-	return user != nil && user.getSession(key.sessionID) != nil
-}
-
 func (ss *SessionStore) Len() int {
 	now := ss.now().UTC()
 	total := 0
@@ -1827,60 +2343,4 @@ func (ss *SessionStore) Len() int {
 		shard.mu.Unlock()
 	}
 	return total
-}
-
-func (ss *SessionStore) crisisReceiptStats() (int, *crisisReceiptNode) {
-	total := 0
-	var oldest *crisisReceiptNode
-	for shardIdx := range sessionShardCount {
-		shard := &ss.shards[shardIdx]
-		shard.mu.Lock()
-		total += len(shard.crisisReceipts)
-		if shard.crisisHead != nil && (oldest == nil || shard.crisisHead.seq < oldest.seq) {
-			oldest = shard.crisisHead
-		}
-		shard.mu.Unlock()
-	}
-	return total, oldest
-}
-
-func (ss *SessionStore) pendingHasWaiter(userID string, pending *pendingTurn) bool {
-	shard := ss.shardFor(userID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	return pending.done != nil
-}
-
-func (ss *SessionStore) sessionReceiptCount(userID, sessionID string) int {
-	shard := ss.shardFor(userID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	user := shard.users[userID]
-	if user == nil {
-		return 0
-	}
-	sess := user.getSession(sessionID)
-	if sess == nil {
-		return 0
-	}
-	return sess.receiptCount()
-}
-
-func (ss *SessionStore) hasHeadCrisisReceipt(userID, turnID string) bool {
-	shard := ss.shardFor(userID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	user := shard.users[userID]
-	return user != nil && user.crisisHead != nil && user.crisisHead.key.turnID == turnID
-}
-
-func (ss *SessionStore) userPromptCachePtr(userID string) *userPromptCache {
-	shard := ss.shardFor(userID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	user := shard.users[userID]
-	if user == nil {
-		return nil
-	}
-	return user.promptCache
 }
