@@ -64,6 +64,50 @@ private final class TypographyState {
     var isBoldTextEnabled = UIAccessibility.isBoldTextEnabled
 }
 
+@MainActor
+@Observable
+final class SystemPerformanceMonitor {
+    static let shared = SystemPerformanceMonitor()
+
+    private(set) var isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private(set) var thermalState = ProcessInfo.processInfo.thermalState
+
+    @ObservationIgnored nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
+
+    var isConstrained: Bool {
+        isLowPowerModeEnabled || thermalState == .serious || thermalState == .critical
+    }
+
+    private init() {
+        let center = NotificationCenter.default
+        let powerToken = center.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
+        }
+        let thermalToken = center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.thermalState = ProcessInfo.processInfo.thermalState
+            }
+        }
+        observerTokens = [powerToken, thermalToken]
+    }
+
+    deinit {
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 nonisolated enum AppLayout {
     static let pageHorizontal: CGFloat = 20
     static let compactHorizontal: CGFloat = 16
@@ -251,22 +295,22 @@ enum AppTheme {
         let largeTitleFont = uiFont(.largeTitle, weight: .bold, maximumPointSize: 44, boldTextEnabled: boldTextEnabled)
         let inlineTitleFont = uiFont(.headline, weight: .semibold, maximumPointSize: 22, boldTextEnabled: boldTextEnabled)
 
-        let navAppearance = UINavigationBarAppearance()
-        navAppearance.configureWithDefaultBackground()
-        navAppearance.largeTitleTextAttributes = [.font: largeTitleFont]
-        navAppearance.titleTextAttributes = [.font: inlineTitleFont]
+        let navigationAppearance = UINavigationBarAppearance()
+        navigationAppearance.configureWithDefaultBackground()
+        navigationAppearance.largeTitleTextAttributes = [.font: largeTitleFont]
+        navigationAppearance.titleTextAttributes = [.font: inlineTitleFont]
 
         let transparentAppearance = UINavigationBarAppearance()
         transparentAppearance.configureWithTransparentBackground()
         transparentAppearance.largeTitleTextAttributes = [.font: largeTitleFont]
         transparentAppearance.titleTextAttributes = [.font: inlineTitleFont]
 
-        let navBar = UINavigationBar.appearance()
-        navBar.standardAppearance = navAppearance
-        navBar.compactAppearance = navAppearance
-        navBar.scrollEdgeAppearance = transparentAppearance
-        navBar.largeTitleTextAttributes = [.font: largeTitleFont]
-        navBar.titleTextAttributes = [.font: inlineTitleFont]
+        let navigationBar = UINavigationBar.appearance()
+        navigationBar.standardAppearance = navigationAppearance
+        navigationBar.compactAppearance = navigationAppearance
+        navigationBar.scrollEdgeAppearance = transparentAppearance
+        navigationBar.largeTitleTextAttributes = [.font: largeTitleFont]
+        navigationBar.titleTextAttributes = [.font: inlineTitleFont]
 
         let barButtonFont = uiFont(.body, weight: .medium, maximumPointSize: 21, boldTextEnabled: boldTextEnabled)
         let barButtonAppearance = UIBarButtonItem.appearance()
@@ -285,6 +329,106 @@ enum AppTheme {
         let segmentedSelected = segmentedMetrics.scaledFont(for: segmentedBaseSelected, maximumPointSize: 17)
         UISegmentedControl.appearance().setTitleTextAttributes([.font: segmentedNormal], for: .normal)
         UISegmentedControl.appearance().setTitleTextAttributes([.font: segmentedSelected], for: .selected)
+
+        refreshLiveBarAppearances(
+            navigationAppearance: navigationAppearance,
+            transparentNavigationAppearance: transparentAppearance,
+            largeTitleFont: largeTitleFont,
+            inlineTitleFont: inlineTitleFont,
+            tabFont: tabFont,
+            segmentedNormalFont: segmentedNormal,
+            segmentedSelectedFont: segmentedSelected
+        )
+    }
+
+    @MainActor
+    private static func refreshLiveBarAppearances(
+        navigationAppearance: UINavigationBarAppearance,
+        transparentNavigationAppearance: UINavigationBarAppearance,
+        largeTitleFont: UIFont,
+        inlineTitleFont: UIFont,
+        tabFont: UIFont,
+        segmentedNormalFont: UIFont,
+        segmentedSelectedFont: UIFont
+    ) {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                applyLiveTypography(
+                    in: window,
+                    navigationAppearance: navigationAppearance,
+                    transparentNavigationAppearance: transparentNavigationAppearance,
+                    largeTitleFont: largeTitleFont,
+                    inlineTitleFont: inlineTitleFont,
+                    tabFont: tabFont,
+                    segmentedNormalFont: segmentedNormalFont,
+                    segmentedSelectedFont: segmentedSelectedFont
+                )
+            }
+        }
+    }
+
+    @MainActor
+    private static func applyLiveTypography(
+        in view: UIView,
+        navigationAppearance: UINavigationBarAppearance,
+        transparentNavigationAppearance: UINavigationBarAppearance,
+        largeTitleFont: UIFont,
+        inlineTitleFont: UIFont,
+        tabFont: UIFont,
+        segmentedNormalFont: UIFont,
+        segmentedSelectedFont: UIFont
+    ) {
+        if let navigationBar = view as? UINavigationBar {
+            navigationBar.standardAppearance = navigationAppearance
+            navigationBar.compactAppearance = navigationAppearance
+            navigationBar.scrollEdgeAppearance = transparentNavigationAppearance
+            navigationBar.largeTitleTextAttributes = [.font: largeTitleFont]
+            navigationBar.titleTextAttributes = [.font: inlineTitleFont]
+            navigationBar.setNeedsLayout()
+        } else if let tabBar = view as? UITabBar {
+            let tabAppearance = tabBar.standardAppearance.copy()
+            for itemAppearance in [
+                tabAppearance.stackedLayoutAppearance,
+                tabAppearance.inlineLayoutAppearance,
+                tabAppearance.compactInlineLayoutAppearance
+            ] {
+                itemAppearance.normal.titleTextAttributes[.font] = tabFont
+                itemAppearance.selected.titleTextAttributes[.font] = tabFont
+            }
+            tabBar.standardAppearance = tabAppearance
+            if let scrollEdge = tabBar.scrollEdgeAppearance?.copy() {
+                for itemAppearance in [
+                    scrollEdge.stackedLayoutAppearance,
+                    scrollEdge.inlineLayoutAppearance,
+                    scrollEdge.compactInlineLayoutAppearance
+                ] {
+                    itemAppearance.normal.titleTextAttributes[.font] = tabFont
+                    itemAppearance.selected.titleTextAttributes[.font] = tabFont
+                }
+                tabBar.scrollEdgeAppearance = scrollEdge
+            }
+            for item in tabBar.items ?? [] {
+                item.setTitleTextAttributes([.font: tabFont], for: .normal)
+                item.setTitleTextAttributes([.font: tabFont], for: .selected)
+            }
+            tabBar.setNeedsLayout()
+        } else if let segmentedControl = view as? UISegmentedControl {
+            segmentedControl.setTitleTextAttributes([.font: segmentedNormalFont], for: .normal)
+            segmentedControl.setTitleTextAttributes([.font: segmentedSelectedFont], for: .selected)
+        }
+        for subview in view.subviews {
+            applyLiveTypography(
+                in: subview,
+                navigationAppearance: navigationAppearance,
+                transparentNavigationAppearance: transparentNavigationAppearance,
+                largeTitleFont: largeTitleFont,
+                inlineTitleFont: inlineTitleFont,
+                tabFont: tabFont,
+                segmentedNormalFont: segmentedNormalFont,
+                segmentedSelectedFont: segmentedSelectedFont
+            )
+        }
     }
 
     static let accent = dynamicColor(
@@ -399,7 +543,7 @@ enum AppTheme {
         darkHigh: (0.54, 0.84, 1.0)
     )
 
-    static let canvasBackground = elevatedDynamicColor(
+    static let canvasUIColor = elevatedDynamicUIColor(
         lightBase: (1.0, 1.0, 1.0),
         lightElevated: (1.0, 1.0, 1.0),
         darkBase: (0.059, 0.067, 0.090),
@@ -409,6 +553,8 @@ enum AppTheme {
         darkHighBase: (0.0, 0.0, 0.0),
         darkHighElevated: (0.075, 0.086, 0.118)
     )
+
+    static let canvasBackground = Color(uiColor: canvasUIColor)
 
     static let surfaceBackground = elevatedDynamicColor(
         lightBase: (0.969, 0.961, 0.949),
@@ -445,29 +591,29 @@ enum AppTheme {
 
     static let cardStroke = Color(uiColor: UIColor { traits in
         let isDark = traits.userInterfaceStyle == .dark
-        let isHigh = traits.accessibilityContrast == .high
+        let isHighContrast = traits.accessibilityContrast == .high
         if isDark {
-            return UIColor.white.withAlphaComponent(isHigh ? 0.28 : 0.09)
+            return UIColor.white.withAlphaComponent(isHighContrast ? 0.28 : 0.09)
         }
-        return UIColor.black.withAlphaComponent(isHigh ? 0.24 : 0.07)
+        return UIColor.black.withAlphaComponent(isHighContrast ? 0.24 : 0.07)
     })
 
     static let inputStroke = Color(uiColor: UIColor { traits in
         let isDark = traits.userInterfaceStyle == .dark
-        let isHigh = traits.accessibilityContrast == .high
+        let isHighContrast = traits.accessibilityContrast == .high
         if isDark {
-            return UIColor.white.withAlphaComponent(isHigh ? 0.36 : 0.13)
+            return UIColor.white.withAlphaComponent(isHighContrast ? 0.36 : 0.13)
         }
-        return UIColor.black.withAlphaComponent(isHigh ? 0.32 : 0.11)
+        return UIColor.black.withAlphaComponent(isHighContrast ? 0.32 : 0.11)
     })
 
     static let pillTrackBackground = Color(uiColor: UIColor { traits in
         let isDark = traits.userInterfaceStyle == .dark
-        let isHigh = traits.accessibilityContrast == .high
+        let isHighContrast = traits.accessibilityContrast == .high
         if isDark {
-            return UIColor.white.withAlphaComponent(isHigh ? 0.18 : 0.09)
+            return UIColor.white.withAlphaComponent(isHighContrast ? 0.18 : 0.09)
         }
-        return UIColor.black.withAlphaComponent(isHigh ? 0.12 : 0.055)
+        return UIColor.black.withAlphaComponent(isHighContrast ? 0.12 : 0.055)
     })
 
     static let urgentSurfaceBackground = dynamicColor(
@@ -618,8 +764,8 @@ enum AppTheme {
     ) -> Color {
         Color(uiColor: UIColor { traits in
             let isDark = traits.userInterfaceStyle == .dark
-            let isHigh = traits.accessibilityContrast == .high
-            let rgb = switch (isDark, isHigh) {
+            let isHighContrast = traits.accessibilityContrast == .high
+            let rgb = switch (isDark, isHighContrast) {
             case (true, true): darkHigh
             case (true, false): dark
             case (false, true): lightHigh
@@ -627,6 +773,34 @@ enum AppTheme {
             }
             return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
         })
+    }
+
+    private static func elevatedDynamicUIColor(
+        lightBase: (Double, Double, Double),
+        lightElevated: (Double, Double, Double),
+        darkBase: (Double, Double, Double),
+        darkElevated: (Double, Double, Double),
+        lightHighBase: (Double, Double, Double),
+        lightHighElevated: (Double, Double, Double),
+        darkHighBase: (Double, Double, Double),
+        darkHighElevated: (Double, Double, Double)
+    ) -> UIColor {
+        UIColor { traits in
+            let isDark = traits.userInterfaceStyle == .dark
+            let isHighContrast = traits.accessibilityContrast == .high
+            let isElevated = traits.userInterfaceLevel == .elevated
+            let rgb = switch (isDark, isHighContrast, isElevated) {
+            case (true, true, true): darkHighElevated
+            case (true, true, false): darkHighBase
+            case (true, false, true): darkElevated
+            case (true, false, false): darkBase
+            case (false, true, true): lightHighElevated
+            case (false, true, false): lightHighBase
+            case (false, false, true): lightElevated
+            case (false, false, false): lightBase
+            }
+            return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
+        }
     }
 
     private static func elevatedDynamicColor(
@@ -639,22 +813,16 @@ enum AppTheme {
         darkHighBase: (Double, Double, Double),
         darkHighElevated: (Double, Double, Double)
     ) -> Color {
-        Color(uiColor: UIColor { traits in
-            let isDark = traits.userInterfaceStyle == .dark
-            let isHigh = traits.accessibilityContrast == .high
-            let isElevated = traits.userInterfaceLevel == .elevated
-            let rgb = switch (isDark, isHigh, isElevated) {
-            case (true, true, true): darkHighElevated
-            case (true, true, false): darkHighBase
-            case (true, false, true): darkElevated
-            case (true, false, false): darkBase
-            case (false, true, true): lightHighElevated
-            case (false, true, false): lightHighBase
-            case (false, false, true): lightElevated
-            case (false, false, false): lightBase
-            }
-            return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
-        })
+        Color(uiColor: elevatedDynamicUIColor(
+            lightBase: lightBase,
+            lightElevated: lightElevated,
+            darkBase: darkBase,
+            darkElevated: darkElevated,
+            lightHighBase: lightHighBase,
+            lightHighElevated: lightHighElevated,
+            darkHighBase: darkHighBase,
+            darkHighElevated: darkHighElevated
+        ))
     }
 }
 
@@ -721,11 +889,9 @@ extension View {
     func appCard(
         cornerRadius: CGFloat = 18,
         strokeColor: Color? = nil,
-        strokeWidth: CGFloat = 1,
-        elevated: Bool = true
+        strokeWidth: CGFloat = 1
     ) -> some View {
-        let _ = elevated
-        return modifier(
+        modifier(
             AppCardModifier(
                 cornerRadius: cornerRadius,
                 strokeColor: strokeColor,
@@ -1415,7 +1581,7 @@ struct HorizontalShakeEffect: GeometryEffect {
     }
 }
 
-struct MessengerTypingBubble: View {
+struct TypingIndicatorBubble: View {
     let reduceMotion: Bool
     var accessibilityLabelText: String = "Đang trả lời"
     var isVisible: Bool = true
@@ -1431,17 +1597,21 @@ struct MessengerTypingBubble: View {
     )
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: reduceMotion ? 0.4 : nil, paused: !isVisible || scenePhase != .active)) { context in
+        let performanceMonitor = SystemPerformanceMonitor.shared
+        let interval: TimeInterval = reduceMotion
+            ? 0.4
+            : (performanceMonitor.isConstrained ? (1.0 / 20.0) : (1.0 / 30.0))
+        TimelineView(.animation(minimumInterval: interval, paused: !isVisible || scenePhase != .active)) { context in
             let phase = context.date.timeIntervalSinceReferenceDate * 4.2
             Canvas { canvasContext, _ in
                 let dotDiameter: CGFloat = 7
                 let dotSpacing: CGFloat = 4
                 let baseY: CGFloat = 12
-                for idx in 0..<3 {
-                    let wave = (sin(phase - Double(idx) * 0.75) + 1) * 0.5
-                    let x = 14 + CGFloat(idx) * (dotDiameter + dotSpacing)
-                    let y = baseY - (reduceMotion ? 0 : CGFloat(wave) * 3.0)
-                    let rect = CGRect(x: x, y: y, width: dotDiameter, height: dotDiameter)
+                for dotIndex in 0..<3 {
+                    let wave = (sin(phase - Double(dotIndex) * 0.75) + 1) * 0.5
+                    let dotX = 14 + CGFloat(dotIndex) * (dotDiameter + dotSpacing)
+                    let dotY = baseY - (reduceMotion ? 0 : CGFloat(wave) * 3.0)
+                    let rect = CGRect(x: dotX, y: dotY, width: dotDiameter, height: dotDiameter)
                     canvasContext.fill(
                         Path(ellipseIn: rect),
                         with: .color(Color.secondary.opacity(0.42 + wave * 0.48))
