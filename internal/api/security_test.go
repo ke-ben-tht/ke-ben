@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,8 @@ import (
 	"keben/internal/ai"
 	"keben/internal/safety"
 	"keben/internal/store"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 type stubSecurityGeminiClient struct {
@@ -36,6 +39,7 @@ func (c stubSecurityGeminiClient) Generate(_ context.Context, _ string, _ []ai.M
 }
 
 func TestSecurityHeadersOnAPINotFoundAndSSE(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +58,7 @@ func TestSecurityHeadersOnAPINotFoundAndSSE(t *testing.T) {
 	if _, _, err := st.AssignCounselorSchools(ctx, counselor.ID, []string{school.ID}); err != nil {
 		t.Fatal(err)
 	}
-	_, counselorToken, err := st.LoginContext(ctx, "cns.sechdr", "secret123")
+	_, counselorToken, err := st.Login(ctx, "cns.sechdr", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +130,7 @@ func TestSecurityHeadersOnAPINotFoundAndSSE(t *testing.T) {
 }
 
 func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +149,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "adm.sserev", "Admin", "secret123", store.RoleAdmin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, "adm.sserev", "secret123")
+	_, adminToken, err := st.Login(ctx, "adm.sserev", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +229,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 		}
 	}
 
-	_, token1, err := st.LoginContext(ctx, "cns.sserev", "secret123")
+	_, token1, err := st.Login(ctx, "cns.sserev", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +237,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 	postJSON(http.MethodPost, "/api/auth/logout", token1, `{}`, http.StatusOK)
 	waitClosed("logout", closed1, resp1)
 
-	_, token2, err := st.LoginContext(ctx, "cns.sserev", "secret123")
+	_, token2, err := st.Login(ctx, "cns.sserev", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +249,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 	postJSON(http.MethodPost, "/api/admin/users/"+counselor.ID+"/reset-password", adminToken, `{"password":"newpassword123"}`, http.StatusOK)
 	waitClosed("password reset", closed3, resp3)
 
-	_, token4, err := st.LoginContext(ctx, "cns.sserev", "newpassword123")
+	_, token4, err := st.Login(ctx, "cns.sserev", "newpassword123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +258,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 	waitClosed("admin disable", closed4, resp4)
 
 	postJSON(http.MethodPatch, "/api/admin/users/"+counselor.ID+"/status", adminToken, `{"status":"active"}`, http.StatusOK)
-	_, token5, err := st.LoginContext(ctx, "cns.sserev", "newpassword123")
+	_, token5, err := st.Login(ctx, "cns.sserev", "newpassword123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +268,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 	}
 	waitClosed("out-of-band token revocation on keepalive", closed5, resp5)
 
-	_, limitToken, err := st.LoginContext(ctx, "cns.sserev", "newpassword123")
+	_, limitToken, err := st.Login(ctx, "cns.sserev", "newpassword123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +299,7 @@ func TestCounselorSSERevocationAndConnectionLimit(t *testing.T) {
 }
 
 func TestRedAlertDispatcherBlocksRedirectsAndRedactsSecretURL(t *testing.T) {
+	t.Parallel()
 	var targetHits atomic.Int32
 	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetHits.Add(1)
@@ -343,6 +349,7 @@ func TestRedAlertDispatcherBlocksRedirectsAndRedactsSecretURL(t *testing.T) {
 }
 
 func TestRateLimitGlobalAccountPreferencesAndCrisisBounds(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -360,6 +367,16 @@ func TestRateLimitGlobalAccountPreferencesAndCrisisBounds(t *testing.T) {
 		Password:   "secret123",
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	fastHash, err := bcrypt.GenerateFromPassword([]byte("secret123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(ctx, `UPDATE users SET pass_hash = ? WHERE id = ?`, string(fastHash), student.ID)
+		return execErr
+	}); err != nil {
 		t.Fatal(err)
 	}
 	createdCase, err := st.CreateCase(ctx, student, store.CreateCaseInput{
@@ -413,7 +430,7 @@ func TestRateLimitGlobalAccountPreferencesAndCrisisBounds(t *testing.T) {
 		t.Fatalf("preferences over limit status = %d, want 429", blockedPrefRes.Code)
 	}
 
-	for attempt := 0; attempt < caseMsgCrisisUserAttemptsPerMinute; attempt++ {
+	for attempt := 0; attempt < caseMessageCrisisUserAttemptsPerMinute; attempt++ {
 		body := fmt.Sprintf(`{"body":"mình muốn tự tử ngay bây giờ %d"}`, attempt)
 		req := httptest.NewRequest(http.MethodPost, "/api/cases/"+createdCase.ID+"/messages", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+studentToken)
@@ -459,6 +476,7 @@ func TestRateLimitGlobalAccountPreferencesAndCrisisBounds(t *testing.T) {
 }
 
 func TestAdminDisableAndResetClearAISessions(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -473,7 +491,7 @@ func TestAdminDisableAndResetClearAISessions(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "adm.aiclr", "Admin", "secret123", store.RoleAdmin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, "adm.aiclr", "secret123")
+	_, adminToken, err := st.Login(ctx, "adm.aiclr", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,6 +535,7 @@ func TestAdminDisableAndResetClearAISessions(t *testing.T) {
 }
 
 func TestAttachmentRejectsDangerousAndMalformedMIMETypes(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -590,12 +609,13 @@ func TestAttachmentRejectsDangerousAndMalformedMIMETypes(t *testing.T) {
 	if err := json.Unmarshal(okRes.Body.Bytes(), &createdAtt); err != nil {
 		t.Fatal(err)
 	}
-	if createdAtt.MimeType != "image/png" {
-		t.Fatalf("normalized mime_type = %q, want image/png", createdAtt.MimeType)
+	if createdAtt.MIMEType != "image/png" {
+		t.Fatalf("normalized mime_type = %q, want image/png", createdAtt.MIMEType)
 	}
 }
 
 func TestValidateWebhookURLRejectsEmptyHostAndBadScheme(t *testing.T) {
+	t.Parallel()
 	if got, err := validateWebhookURL(""); err != nil || got != "" {
 		t.Fatalf("empty webhook url = (%q, %v), want (\"\", nil)", got, err)
 	}
@@ -627,6 +647,7 @@ func TestValidateWebhookURLRejectsEmptyHostAndBadScheme(t *testing.T) {
 }
 
 func TestSecurityRateLimitIsolationAttachmentSniffingPreferencesAndAdminCap(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	st, err := store.New(dataDir)
 	if err != nil {
@@ -642,7 +663,7 @@ func TestSecurityRateLimitIsolationAttachmentSniffingPreferencesAndAdminCap(t *t
 	if _, err := st.CreateStaffUser(ctx, "adm.hardsec", "Admin", "secret123", store.RoleAdmin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, "adm.hardsec", "secret123")
+	_, adminToken, err := st.Login(ctx, "adm.hardsec", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -788,6 +809,7 @@ func TestSecurityRateLimitIsolationAttachmentSniffingPreferencesAndAdminCap(t *t
 }
 
 func TestJSONStrictnessAdminFilterWriteJSONAndGzipQuality(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -803,7 +825,7 @@ func TestJSONStrictnessAdminFilterWriteJSONAndGzipQuality(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, adminUser.Username, "secret123")
+	_, adminToken, err := st.Login(ctx, adminUser.Username, "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -915,6 +937,7 @@ func TestJSONStrictnessAdminFilterWriteJSONAndGzipQuality(t *testing.T) {
 }
 
 func TestLatentOnlyDuplicateBurstAndSSEPostSubscribeAuth(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -1016,7 +1039,7 @@ func TestLatentOnlyDuplicateBurstAndSSEPostSubscribeAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, counToken, err := st.LoginContext(ctx, counselor.Username, "secret123")
+	_, counToken, err := st.Login(ctx, counselor.Username, "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1037,6 +1060,7 @@ func TestLatentOnlyDuplicateBurstAndSSEPostSubscribeAuth(t *testing.T) {
 }
 
 func TestWebhookIPv6ZoneIDAndPasscodeLockoutReason(t *testing.T) {
+	t.Parallel()
 	if !isBlockedWebhookAddr(netip.MustParseAddr("fd00:ec2::254%eth0")) {
 		t.Fatal("expected IPv6 metadata address with zone ID to be blocked")
 	}
@@ -1067,7 +1091,8 @@ func TestWebhookIPv6ZoneIDAndPasscodeLockoutReason(t *testing.T) {
 	}
 }
 
-func TestRateLimitHardeningIPv6PrefixIsolationAndHotHeapFailClosed(t *testing.T) {
+func TestRateLimitIPv6PrefixIsolationAndHotHeapFailClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New("")
 	if err != nil {

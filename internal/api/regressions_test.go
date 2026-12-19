@@ -27,6 +27,7 @@ import (
 )
 
 func TestMeAndLoginIncludeNotificationPreferences(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -117,6 +118,7 @@ func TestMeAndLoginIncludeNotificationPreferences(t *testing.T) {
 }
 
 func TestFriendSSEReplayInvalidatedOnRecallAndUnfriend(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -167,7 +169,7 @@ func TestFriendSSEReplayInvalidatedOnRecallAndUnfriend(t *testing.T) {
 	defer unsubLive()
 
 	sendMsg := func(body string) store.FriendMessage {
-		req := httptest.NewRequest(http.MethodPost, "/api/friends/"+friendshipID+"/messages", strings.NewReader(`{"body":`+strconvQuote(body)+`}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/friends/"+friendshipID+"/messages", strings.NewReader(`{"body":`+jsonQuote(body)+`}`))
 		req.Header.Set("Authorization", "Bearer "+aliceToken)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -242,12 +244,13 @@ func TestFriendSSEReplayInvalidatedOnRecallAndUnfriend(t *testing.T) {
 	}
 }
 
-func strconvQuote(s string) string {
+func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
 
 func TestCaseReopenImminentDangerRateLimited(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_reopen_rl", "THPT Reopen RL")
 	_, stuToken := seedRouteTestUserAndToken(t, env.store, "stu_reopen_rl", "stu.reopen.rl", store.RoleStudent, "sch_reopen_rl", "HS-RL1")
@@ -280,6 +283,7 @@ func TestCaseReopenImminentDangerRateLimited(t *testing.T) {
 }
 
 func TestMeDoesNotPoisonResponseCacheAcrossAuthChange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -341,6 +345,7 @@ func TestMeDoesNotPoisonResponseCacheAcrossAuthChange(t *testing.T) {
 }
 
 func TestPushAndWebhookSSRFBlockNonGlobalRanges(t *testing.T) {
+	t.Parallel()
 	blocked := []string{
 		"100.64.0.1",
 		"0.1.2.3",
@@ -396,6 +401,7 @@ func TestPushAndWebhookSSRFBlockNonGlobalRanges(t *testing.T) {
 }
 
 func TestFriendHubSubscribeDisconnectTokenShardNoLeak(t *testing.T) {
+	t.Parallel()
 	hub := NewFriendHub()
 	defer hub.Close()
 
@@ -446,24 +452,25 @@ func TestFriendHubSubscribeDisconnectTokenShardNoLeak(t *testing.T) {
 }
 
 func TestResponseCacheReplacesStaleFriendMessagesAfterReset(t *testing.T) {
+	t.Parallel()
 	cache := newHTTPResponseCache()
-	key := respCacheKey{
-		route:   respRouteFriendMessages,
+	key := responseCacheKey{
+		route:   cachedRouteFriendMessages,
 		role:    store.RoleStudent,
 		actorID: "stu_1",
 		scopeID: "fr_1",
 		limit:   50,
 	}
-	shardIdx := respCacheShardIndex(key)
+	shardIdx := responseCacheShardIndex(key)
 
-	staleVer := respCacheVersion{v0: 1, v1: 1, v2: 5, v3: 42}
+	staleVer := responseCacheVersion{v0: 1, v1: 1, v2: 5, v3: 42}
 	cache.put(shardIdx, key, &cachedHTTPResponse{
 		version:    staleVer,
 		rawJSON:    []byte(`{"old":true}`),
 		totalBytes: 256,
 	})
 
-	freshVer := respCacheVersion{v0: 1, v1: 1, v2: 6, v3: 1}
+	freshVer := responseCacheVersion{v0: 1, v1: 1, v2: 6, v3: 1}
 	cache.put(shardIdx, key, &cachedHTTPResponse{
 		version:    freshVer,
 		rawJSON:    []byte(`{"fresh":true}`),
@@ -475,7 +482,7 @@ func TestResponseCacheReplacesStaleFriendMessagesAfterReset(t *testing.T) {
 		t.Fatalf("cache.get(freshVer) = (%v, %v), want fresh entry", ok, got)
 	}
 
-	olderSameGen := respCacheVersion{v0: 1, v1: 1, v2: 6, v3: 0}
+	olderSameGen := responseCacheVersion{v0: 1, v1: 1, v2: 6, v3: 0}
 	cache.put(shardIdx, key, &cachedHTTPResponse{
 		version:    olderSameGen,
 		rawJSON:    []byte(`{"older":true}`),
@@ -488,6 +495,7 @@ func TestResponseCacheReplacesStaleFriendMessagesAfterReset(t *testing.T) {
 }
 
 func TestStreamCaseEventsVerifyAccessErrorAndScopeMismatch(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_ev_err", "THPT EvErr")
 	coun, counToken := seedRouteTestUserAndToken(t, env.store, "coun_ev_err", "coun.ev.err", store.RoleCounselor, "", "")
@@ -534,7 +542,8 @@ func TestStreamCaseEventsVerifyAccessErrorAndScopeMismatch(t *testing.T) {
 	}
 }
 
-func TestFastJSONEncodersParityWithV2(t *testing.T) {
+func TestJSONEncodersParityWithJSONv2(t *testing.T) {
+	t.Parallel()
 	negZero := math.Copysign(0, -1)
 	payloads := []struct {
 		name string
@@ -690,7 +699,8 @@ func TestFastJSONEncodersParityWithV2(t *testing.T) {
 	}
 }
 
-func TestStaffCaseDetailRespCachePreservesSyncViewCaseAudit(t *testing.T) {
+func TestStaffCaseDetailResponseCachePreservesViewCaseAudit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_scache", "THPT StaffCache")
@@ -799,6 +809,7 @@ func TestStaffCaseDetailRespCachePreservesSyncViewCaseAudit(t *testing.T) {
 }
 
 func TestCaseHubPublishRawConcurrentOrder(t *testing.T) {
+	t.Parallel()
 	hub := NewCaseHub()
 	ch, unsubscribe := hub.Subscribe([]string{"sch_raw_1", "sch_raw_2"})
 	defer unsubscribe()
@@ -844,7 +855,8 @@ func TestCaseHubPublishRawConcurrentOrder(t *testing.T) {
 	}
 }
 
-func TestWebPushZeroSubFastPathSkipsWorkerStartup(t *testing.T) {
+func TestWebPushEmptySubscriptionsSkipWorkerStartup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_zpush", "THPT ZeroPush")
@@ -883,6 +895,7 @@ func TestWebPushZeroSubFastPathSkipsWorkerStartup(t *testing.T) {
 }
 
 func TestFriendHubSkipsInFlightRingEviction(t *testing.T) {
+	t.Parallel()
 	hub := NewFriendHub()
 	t.Cleanup(hub.Close)
 
@@ -928,7 +941,7 @@ func TestFriendHubSkipsInFlightRingEviction(t *testing.T) {
 	shard.mu.Unlock()
 }
 
-func countRespCacheEntriesByRoute(cache *httpResponseCache, route respRoute) int {
+func countResponseCacheEntriesByRoute(cache *httpResponseCache, route cachedRoute) int {
 	total := 0
 	for shardIndex := range cache.shards {
 		shard := &cache.shards[shardIndex]
@@ -944,6 +957,7 @@ func countRespCacheEntriesByRoute(cache *httpResponseCache, route respRoute) int
 }
 
 func TestResponseCacheClampsLimitsAndTrimsAdminFilters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -984,7 +998,7 @@ func TestResponseCacheClampsLimitsAndTrimsAdminFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, counselorToken, err := st.LoginContext(ctx, counselor.Username, "secret123")
+	_, counselorToken, err := st.Login(ctx, counselor.Username, "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1014,8 +1028,8 @@ func TestResponseCacheClampsLimitsAndTrimsAdminFilters(t *testing.T) {
 	} {
 		doAuthGet(path, tokenA)
 	}
-	if count := countRespCacheEntriesByRoute(h.respCache, respRouteUserCheckins); count != 2 {
-		t.Fatalf("respRouteUserCheckins cache entries = %d, want 2", count)
+	if count := countResponseCacheEntriesByRoute(h.responseCache, cachedRouteUserCheckins); count != 2 {
+		t.Fatalf("cachedRouteUserCheckins cache entries = %d, want 2", count)
 	}
 
 	for _, path := range []string{
@@ -1026,8 +1040,8 @@ func TestResponseCacheClampsLimitsAndTrimsAdminFilters(t *testing.T) {
 	} {
 		doAuthGet(path, tokenA)
 	}
-	if count := countRespCacheEntriesByRoute(h.respCache, respRouteUserWHO5); count != 2 {
-		t.Fatalf("respRouteUserWHO5 cache entries = %d, want 2", count)
+	if count := countResponseCacheEntriesByRoute(h.responseCache, cachedRouteUserWHO5); count != 2 {
+		t.Fatalf("cachedRouteUserWHO5 cache entries = %d, want 2", count)
 	}
 
 	friendMsgBase := "/api/friends/" + friendEntry.FriendshipID + "/messages"
@@ -1040,8 +1054,8 @@ func TestResponseCacheClampsLimitsAndTrimsAdminFilters(t *testing.T) {
 	} {
 		doAuthGet(path, tokenA)
 	}
-	if count := countRespCacheEntriesByRoute(h.respCache, respRouteFriendMessages); count != 2 {
-		t.Fatalf("respRouteFriendMessages cache entries = %d, want 2", count)
+	if count := countResponseCacheEntriesByRoute(h.responseCache, cachedRouteFriendMessages); count != 2 {
+		t.Fatalf("cachedRouteFriendMessages cache entries = %d, want 2", count)
 	}
 
 	for _, path := range []string{
@@ -1053,24 +1067,25 @@ func TestResponseCacheClampsLimitsAndTrimsAdminFilters(t *testing.T) {
 	} {
 		doAuthGet(path, counselorToken)
 	}
-	if count := countRespCacheEntriesByRoute(h.respCache, respRouteCounselorCases); count != 2 {
-		t.Fatalf("respRouteCounselorCases cache entries = %d, want 2", count)
+	if count := countResponseCacheEntriesByRoute(h.responseCache, cachedRouteCounselorCases); count != 2 {
+		t.Fatalf("cachedRouteCounselorCases cache entries = %d, want 2", count)
 	}
 
 	doAuthGet("/api/admin/invites?school_id="+school.ID, adminToken)
 	doAuthGet("/api/admin/invites?school_id=%20"+school.ID+"%20", adminToken)
-	if count := countRespCacheEntriesByRoute(h.respCache, respRouteAdminInvites); count != 1 {
-		t.Fatalf("respRouteAdminInvites cache entries = %d, want 1", count)
+	if count := countResponseCacheEntriesByRoute(h.responseCache, cachedRouteAdminInvites); count != 1 {
+		t.Fatalf("cachedRouteAdminInvites cache entries = %d, want 1", count)
 	}
 
 	doAuthGet("/api/admin/users?school_id="+school.ID+"&role=student", adminToken)
 	doAuthGet("/api/admin/users?school_id=%20"+school.ID+"%20&role=%20STUDENT%20", adminToken)
-	if count := countRespCacheEntriesByRoute(h.respCache, respRouteAdminUsers); count != 1 {
-		t.Fatalf("respRouteAdminUsers cache entries = %d, want 1", count)
+	if count := countResponseCacheEntriesByRoute(h.responseCache, cachedRouteAdminUsers); count != 1 {
+		t.Fatalf("cachedRouteAdminUsers cache entries = %d, want 1", count)
 	}
 }
 
 func TestSafetyCeilingPrecheckShortCircuitsAndPreservesRedExemptions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -1137,9 +1152,9 @@ func TestSafetyCeilingPrecheckShortCircuitsAndPreservesRedExemptions(t *testing.
 		t.Fatal(err)
 	}
 
-	msgCeilingLimit := max(caseMsgStudentAttemptsPerMinute, caseMsgCrisisUserAttemptsPerMinute)
+	msgCeilingLimit := max(caseMessageStudentAttemptsPerMinute, caseMessageCrisisUserAttemptsPerMinute)
 	for range msgCeilingLimit {
-		h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMsgCeilingUser, key: student.ID}, msgCeilingLimit, time.Minute)
+		h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMessageCeilingUser, key: student.ID}, msgCeilingLimit, time.Minute)
 	}
 	throttledMsg := postJSON("/api/cases/"+createdCase.ID+"/messages", `{"body":"Em muốn tự tử"}`, "198.51.100.32:1000")
 	if throttledMsg.Code != http.StatusTooManyRequests || throttledMsg.Header().Get("Retry-After") == "" {
@@ -1169,10 +1184,22 @@ func TestSafetyCeilingPrecheckShortCircuitsAndPreservesRedExemptions(t *testing.
 	}
 
 	reopenCeilingLimit := max(attachmentUserAttemptsPerMinute, caseReopenRedUserAttemptsPerMinute)
-	for attempt := attachmentUserAttemptsPerMinute + 2; attempt < reopenCeilingLimit; attempt++ {
+	for attempt := 0; attempt < reopenCeilingLimit; attempt++ {
 		res := postJSON("/api/cases/"+createdCase.ID+"/reopen", `{"note":"vẫn hơi lo"}`, "198.51.100.33:1000")
 		if res.Code != http.StatusTooManyRequests {
 			t.Fatalf("normal reopen retry %d status = %d, want 429", attempt+1, res.Code)
+		}
+	}
+
+	redAfterRejectedRetries := postJSON("/api/cases/"+createdCase.ID+"/reopen", `{"note":"Em muốn tự tử"}`, "198.51.100.33:1000")
+	if redAfterRejectedRetries.Code == http.StatusTooManyRequests {
+		t.Fatalf("rejected normal reopens must not burn crisis headroom, got 429 body=%s", redAfterRejectedRetries.Body.String())
+	}
+
+	for attempt := attachmentUserAttemptsPerMinute + 2; attempt < reopenCeilingLimit; attempt++ {
+		res := postJSON("/api/cases/"+createdCase.ID+"/reopen", `{"note":"Em muốn tự tử"}`, "198.51.100.33:1000")
+		if res.Code == http.StatusTooManyRequests {
+			t.Fatalf("accepted red reopen %d unexpectedly hit ceiling", attempt+1)
 		}
 	}
 
@@ -1183,6 +1210,7 @@ func TestSafetyCeilingPrecheckShortCircuitsAndPreservesRedExemptions(t *testing.
 }
 
 func TestMultipartLatentNoteZeroDiskSpillWebPushSessionAndStudentHub(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := store.New(dataDir)
@@ -1204,7 +1232,7 @@ func TestMultipartLatentNoteZeroDiskSpillWebPushSessionAndStudentHub(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, token2, err := st.LoginContext(ctx, "r3_reg_stu", "secret123")
+	_, token2, err := st.Login(ctx, "r3_reg_stu", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1306,13 +1334,13 @@ func TestMultipartLatentNoteZeroDiskSpillWebPushSessionAndStudentHub(t *testing.
 
 	if h.cases.studentHub.maxTotal != maxFriendSSEConnectionsTotal ||
 		h.cases.studentHub.maxReplayPerShard != maxFriendReplayUsersPerShard ||
-		!h.cases.studentHub.singleScopePerSub {
+		!h.cases.studentHub.singleScopePerSubscriber {
 		t.Fatalf("studentHub options mismatch: maxTotal=%d maxReplay=%d singleScope=%v",
-			h.cases.studentHub.maxTotal, h.cases.studentHub.maxReplayPerShard, h.cases.studentHub.singleScopePerSub)
+			h.cases.studentHub.maxTotal, h.cases.studentHub.maxReplayPerShard, h.cases.studentHub.singleScopePerSubscriber)
 	}
-	if !h.cases.schoolHub.singleScopePerSub || h.cases.hub.singleScopePerSub {
+	if !h.cases.schoolHub.singleScopePerSubscriber || h.cases.hub.singleScopePerSubscriber {
 		t.Fatalf("hub singleScope mismatch: schoolHub=%v counselorHub=%v",
-			h.cases.schoolHub.singleScopePerSub, h.cases.hub.singleScopePerSub)
+			h.cases.schoolHub.singleScopePerSubscriber, h.cases.hub.singleScopePerSubscriber)
 	}
 
 	singleHub := newCaseHubWithOptions(64, 2, true)
@@ -1350,15 +1378,15 @@ func TestMultipartLatentNoteZeroDiskSpillWebPushSessionAndStudentHub(t *testing.
 		}
 	}
 
-	shardIdx := casePubShardIndex(scopeA)
+	shardIdx := caseReplayShardIndex(scopeA)
 	sameShardScopes := make([]string, 0, 3)
 	for candidate := 0; len(sameShardScopes) < 3; candidate++ {
 		cand := fmt.Sprintf("stu_evict_%d", candidate)
-		if cand != scopeA && casePubShardIndex(cand) == shardIdx {
+		if cand != scopeA && caseReplayShardIndex(cand) == shardIdx {
 			sameShardScopes = append(sameShardScopes, cand)
 		}
 	}
-	shard := &singleHub.pubShards[shardIdx]
+	shard := &singleHub.replayShards[shardIdx]
 	shard.mu.Lock()
 	protectedRing := shard.history[scopeA]
 	if protectedRing == nil {

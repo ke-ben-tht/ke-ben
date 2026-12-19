@@ -26,31 +26,31 @@ import (
 	"keben/internal/store"
 )
 
-func TestResponseCacheBoundsEvictionAndQueryParamFast(t *testing.T) {
+func TestResponseCacheBoundsEvictionAndQueryParam(t *testing.T) {
 	cache := newHTTPResponseCache()
 
-	oversizedKey := respCacheKey{route: respRouteCounselorCases, actorID: "cns_big"}
-	oversizedRaw := bytes.Repeat([]byte("x"), respCacheMaxEntryBytes+1)
+	oversizedKey := responseCacheKey{route: cachedRouteCounselorCases, actorID: "cns_big"}
+	oversizedRaw := bytes.Repeat([]byte("x"), responseCacheMaxEntryBytes+1)
 	oversizedEntry := &cachedHTTPResponse{
-		version:      respCacheVersion{v0: 1, v1: 1, v2: 1, v3: 1},
+		version:      responseCacheVersion{v0: 1, v1: 1, v2: 1, v3: 1},
 		rawJSON:      oversizedRaw,
 		rawLenHeader: contentLengthHeader(len(oversizedRaw)),
 		etag:         `W/"big"`,
 		etagHeader:   []string{`W/"big"`}[:1:1],
-		totalBytes:   int64(respCacheEntryOverhead + len(oversizedRaw) + 7),
+		totalBytes:   int64(responseCacheEntryOverhead + len(oversizedRaw) + 7),
 	}
-	cache.put(respCacheShardIndex(oversizedKey), oversizedKey, oversizedEntry)
+	cache.put(responseCacheShardIndex(oversizedKey), oversizedKey, oversizedEntry)
 	if cache.totalBytes() != 0 {
 		t.Fatalf("oversized entry must be skipped, got totalBytes=%d", cache.totalBytes())
 	}
 
-	staleVer := respCacheVersion{v0: 1, v1: 1, v2: 1, v3: 1}
-	freshVer := respCacheVersion{v0: 1, v1: 1, v2: 1, v3: 2}
+	staleVer := responseCacheVersion{v0: 1, v1: 1, v2: 1, v3: 1}
+	freshVer := responseCacheVersion{v0: 1, v1: 1, v2: 1, v3: 2}
 	chunkPayload := bytes.Repeat([]byte("a"), 32*1024)
-	var staleKeys []respCacheKey
+	var staleKeys []responseCacheKey
 	for i := 0; len(staleKeys) < 24; i++ {
-		k := respCacheKey{route: respRouteCounselorCases, actorID: fmt.Sprintf("stale_%d", i)}
-		if respCacheShardIndex(k) != 0 {
+		k := responseCacheKey{route: cachedRouteCounselorCases, actorID: fmt.Sprintf("stale_%d", i)}
+		if responseCacheShardIndex(k) != 0 {
 			continue
 		}
 		staleKeys = append(staleKeys, k)
@@ -60,14 +60,14 @@ func TestResponseCacheBoundsEvictionAndQueryParamFast(t *testing.T) {
 			rawLenHeader: contentLengthHeader(len(chunkPayload)),
 			etag:         `W/"stale"`,
 			etagHeader:   []string{`W/"stale"`}[:1:1],
-			totalBytes:   int64(respCacheEntryOverhead + len(chunkPayload) + 9),
+			totalBytes:   int64(responseCacheEntryOverhead + len(chunkPayload) + 9),
 		})
 	}
 
-	var freshKeys []respCacheKey
+	var freshKeys []responseCacheKey
 	for i := 0; len(freshKeys) < 40; i++ {
-		k := respCacheKey{route: respRouteCounselorCases, actorID: fmt.Sprintf("fresh_%d", i)}
-		if respCacheShardIndex(k) != 0 {
+		k := responseCacheKey{route: cachedRouteCounselorCases, actorID: fmt.Sprintf("fresh_%d", i)}
+		if responseCacheShardIndex(k) != 0 {
 			continue
 		}
 		freshKeys = append(freshKeys, k)
@@ -77,7 +77,7 @@ func TestResponseCacheBoundsEvictionAndQueryParamFast(t *testing.T) {
 			rawLenHeader: contentLengthHeader(len(chunkPayload)),
 			etag:         `W/"fresh"`,
 			etagHeader:   []string{`W/"fresh"`}[:1:1],
-			totalBytes:   int64(respCacheEntryOverhead + len(chunkPayload) + 9),
+			totalBytes:   int64(responseCacheEntryOverhead + len(chunkPayload) + 9),
 		})
 	}
 
@@ -92,17 +92,17 @@ func TestResponseCacheBoundsEvictionAndQueryParamFast(t *testing.T) {
 	}
 	cache.shards[0].mu.RUnlock()
 
-	if shardBytes > respCacheMaxBytesPerShard {
-		t.Fatalf("shard 0 bytes=%d exceeds cap %d", shardBytes, respCacheMaxBytesPerShard)
+	if shardBytes > responseCacheMaxBytesPerShard {
+		t.Fatalf("shard 0 bytes=%d exceeds cap %d", shardBytes, responseCacheMaxBytesPerShard)
 	}
-	if shardEntries > respCacheMaxEntriesPerShard {
-		t.Fatalf("shard 0 entries=%d exceeds cap %d", shardEntries, respCacheMaxEntriesPerShard)
+	if shardEntries > responseCacheMaxEntriesPerShard {
+		t.Fatalf("shard 0 entries=%d exceeds cap %d", shardEntries, responseCacheMaxEntriesPerShard)
 	}
 	if staleRemaining != 0 {
 		t.Fatalf("expected stale-first eviction to drop all stale entries, %d remaining", staleRemaining)
 	}
-	if total := cache.totalBytes(); total > respCacheMaxTotalBytes {
-		t.Fatalf("global cache bytes=%d exceeds cap %d", total, respCacheMaxTotalBytes)
+	if total := cache.totalBytes(); total > responseCacheMaxTotalBytes {
+		t.Fatalf("global cache bytes=%d exceeds cap %d", total, responseCacheMaxTotalBytes)
 	}
 
 	queryCases := []struct {
@@ -125,14 +125,14 @@ func TestResponseCacheBoundsEvictionAndQueryParamFast(t *testing.T) {
 	for _, tc := range queryCases {
 		parsed, _ := url.ParseQuery(tc.raw)
 		want := parsed.Get(tc.key)
-		got := queryParamFast(tc.raw, tc.key)
+		got := queryParam(tc.raw, tc.key)
 		if got != want {
-			t.Fatalf("queryParamFast(%q, %q) = %q, want %q", tc.raw, tc.key, got, want)
+			t.Fatalf("queryParam(%q, %q) = %q, want %q", tc.raw, tc.key, got, want)
 		}
 	}
 }
 
-func TestHighTrafficCrowdQRSurgeAndRAM(t *testing.T) {
+func TestHighTrafficInviteSurgeMemoryBounds(t *testing.T) {
 	runtime.GC()
 	baselineGoroutines := runtime.NumGoroutine()
 
@@ -547,7 +547,7 @@ func TestHighTrafficCrowdQRSurgeAndRAM(t *testing.T) {
 
 	elapsed := time.Since(startTime)
 	reqPerSec := float64(totalReqs.Load()) / elapsed.Seconds()
-	cacheBytes := h.respCache.totalBytes()
+	cacheBytes := h.responseCache.totalBytes()
 
 	sseCancel()
 	sseClient.CloseIdleConnections()
@@ -572,8 +572,8 @@ func TestHighTrafficCrowdQRSurgeAndRAM(t *testing.T) {
 	if cns200Plain.Load() == 0 || cns200Gzip.Load() == 0 || cns304.Load() == 0 {
 		t.Fatalf("counselor polls plain=%d gzip=%d 304=%d, want all > 0", cns200Plain.Load(), cns200Gzip.Load(), cns304.Load())
 	}
-	if cacheBytes > respCacheMaxTotalBytes {
-		t.Fatalf("respCache bytes=%d exceeds cap %d", cacheBytes, respCacheMaxTotalBytes)
+	if cacheBytes > responseCacheMaxTotalBytes {
+		t.Fatalf("responseCache bytes=%d exceeds cap %d", cacheBytes, responseCacheMaxTotalBytes)
 	}
 
 	var finalGoroutines int
@@ -744,21 +744,21 @@ func BenchmarkHTTPListFriends304(b *testing.B) {
 
 func TestHTTPResponseCacheScopedEntityIsolationAndClockEviction(t *testing.T) {
 	cache := newHTTPResponseCache()
-	makeEntry := func(ver respCacheVersion, payload []byte) *cachedHTTPResponse {
+	makeEntry := func(ver responseCacheVersion, payload []byte) *cachedHTTPResponse {
 		return &cachedHTTPResponse{
 			version:      ver,
 			rawJSON:      payload,
 			rawLenHeader: contentLengthHeader(len(payload)),
 			etag:         `W/"v"`,
 			etagHeader:   []string{`W/"v"`}[:1:1],
-			totalBytes:   int64(respCacheEntryOverhead + len(payload) + 4),
+			totalBytes:   int64(responseCacheEntryOverhead + len(payload) + 4),
 		}
 	}
 
-	var keyA, keyB respCacheKey
+	var keyA, keyB responseCacheKey
 	for i := 0; i < 256; i++ {
-		cand := respCacheKey{route: respRouteStudentCases, actorID: fmt.Sprintf("stu_%d", i)}
-		if respCacheShardIndex(cand) == 0 {
+		cand := responseCacheKey{route: cachedRouteStudentCases, actorID: fmt.Sprintf("stu_%d", i)}
+		if responseCacheShardIndex(cand) == 0 {
 			if keyA.actorID == "" {
 				keyA = cand
 			} else {
@@ -771,29 +771,29 @@ func TestHTTPResponseCacheScopedEntityIsolationAndClockEviction(t *testing.T) {
 		t.Fatal("failed to find two keys on shard 0")
 	}
 
-	verA := respCacheVersion{v0: 1, v1: 5}
-	verB := respCacheVersion{v0: 1, v1: 1}
+	verA := responseCacheVersion{v0: 1, v1: 5}
+	verB := responseCacheVersion{v0: 1, v1: 1}
 	cache.put(0, keyA, makeEntry(verA, []byte("{\"a\":1}\n")))
 	cache.put(0, keyB, makeEntry(verB, []byte("{\"b\":1}\n")))
 
-	shardIdx, bIdx, keyHash := respCacheLocate(keyB)
+	shardIdx, bIdx, keyHash := responseCacheLocate(keyB)
 	if got, ok := cache.getWithHash(shardIdx, bIdx, keyHash, keyB, verB, 0); !ok || got == nil {
 		t.Fatalf("student B cache entry poisoned by student A higher scoped version")
 	}
 
 	chunk := bytes.Repeat([]byte("x"), 32*1024)
-	hotKey := respCacheKey{route: respRouteStudentCaseDetail, scopeID: "case_hot_clock"}
-	hotShard := respCacheShardIndex(hotKey)
-	hotVer := respCacheVersion{v0: 1, v1: 1}
+	hotKey := responseCacheKey{route: cachedRouteStudentCaseDetail, scopeID: "case_hot_clock"}
+	hotShard := responseCacheShardIndex(hotKey)
+	hotVer := responseCacheVersion{v0: 1, v1: 1}
 	cache.put(hotShard, hotKey, makeEntry(hotVer, chunk))
 
-	hsIdx, hbIdx, hHash := respCacheLocate(hotKey)
+	hsIdx, hbIdx, hHash := responseCacheLocate(hotKey)
 	for i, coldCount := 0, 0; coldCount < 64; i++ {
 		if _, ok := cache.getWithHash(hsIdx, hbIdx, hHash, hotKey, hotVer, 0); !ok {
 			t.Fatalf("hot entry evicted prematurely at coldCount=%d", coldCount)
 		}
-		k := respCacheKey{route: respRouteStudentCaseDetail, scopeID: fmt.Sprintf("case_cold_%d", i)}
-		if respCacheShardIndex(k) != hotShard {
+		k := responseCacheKey{route: cachedRouteStudentCaseDetail, scopeID: fmt.Sprintf("case_cold_%d", i)}
+		if responseCacheShardIndex(k) != hotShard {
 			continue
 		}
 		cache.put(hotShard, k, makeEntry(hotVer, chunk))
@@ -855,8 +855,8 @@ func TestServeCachedRouteWakesFollowerBeforeLeaderWrite(t *testing.T) {
 
 	runWakeCase := func(name string, postOK bool) {
 		t.Helper()
-		key := respCacheKey{route: respRouteCounselorCases, actorID: "sf_" + name}
-		ver := respCacheVersion{v0: 1, v1: 1}
+		key := responseCacheKey{route: cachedRouteCounselorCases, actorID: "sf_" + name}
+		ver := responseCacheVersion{v0: 1, v1: 1}
 		leaderWriter := newBlockingResponseWriter()
 		leaderReq := httptest.NewRequest(http.MethodGet, "/api/counselor/cases", nil)
 		followerRec := httptest.NewRecorder()
@@ -865,7 +865,7 @@ func TestServeCachedRouteWakesFollowerBeforeLeaderWrite(t *testing.T) {
 		fetchEntered := make(chan struct{})
 		releaseFetch := make(chan struct{})
 		var fetchCalls atomic.Int32
-		fetch := func(_ context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		fetch := func(_ context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			fetchCalls.Add(1)
 			close(fetchEntered)
 			<-releaseFetch
@@ -921,15 +921,15 @@ func TestServeCachedRouteWakesFollowerBeforeLeaderWrite(t *testing.T) {
 	runWakeCase("cached", true)
 	runWakeCase("uncached", false)
 
-	panicKey := respCacheKey{route: respRouteCounselorCases, actorID: "sf_panic"}
-	panicVer := respCacheVersion{v0: 1, v1: 1}
+	panicKey := responseCacheKey{route: cachedRouteCounselorCases, actorID: "sf_panic"}
+	panicVer := responseCacheVersion{v0: 1, v1: 1}
 	panicEntered := make(chan struct{})
 	releasePanic := make(chan struct{})
 	panicLeaderDone := make(chan struct{})
 	go func() {
 		defer close(panicLeaderDone)
 		defer func() { _ = recover() }()
-		h.serveCachedRoute(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/counselor/cases", nil), panicKey, panicVer, true, 0, func(_ context.Context, _ *bytes.Buffer) (respCacheVersion, bool, error) {
+		h.serveCachedRoute(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/counselor/cases", nil), panicKey, panicVer, true, 0, func(_ context.Context, _ *bytes.Buffer) (responseCacheVersion, bool, error) {
 			close(panicEntered)
 			<-releasePanic
 			panic("simulated fetch panic")
@@ -941,7 +941,7 @@ func TestServeCachedRouteWakesFollowerBeforeLeaderWrite(t *testing.T) {
 	panicFollowerDone := make(chan struct{})
 	go func() {
 		defer close(panicFollowerDone)
-		h.serveCachedRoute(panicFollowerRec, httptest.NewRequest(http.MethodGet, "/api/counselor/cases", nil), panicKey, panicVer, true, 0, func(_ context.Context, _ *bytes.Buffer) (respCacheVersion, bool, error) {
+		h.serveCachedRoute(panicFollowerRec, httptest.NewRequest(http.MethodGet, "/api/counselor/cases", nil), panicKey, panicVer, true, 0, func(_ context.Context, _ *bytes.Buffer) (responseCacheVersion, bool, error) {
 			return panicVer, true, nil
 		})
 	}()
@@ -963,7 +963,7 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	var nowCalls atomic.Int32
 
-	makeEntry := func(ver respCacheVersion, payload []byte, expiresAtNano int64) *cachedHTTPResponse {
+	makeEntry := func(ver responseCacheVersion, payload []byte, expiresAtNano int64) *cachedHTTPResponse {
 		return &cachedHTTPResponse{
 			version:       ver,
 			expiresAtNano: expiresAtNano,
@@ -971,7 +971,7 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 			rawLenHeader:  contentLengthHeader(len(payload)),
 			etag:          `W/"v"`,
 			etagHeader:    []string{`W/"v"`}[:1:1],
-			totalBytes:    int64(respCacheEntryOverhead + len(payload) + 5),
+			totalBytes:    int64(responseCacheEntryOverhead + len(payload) + 5),
 		}
 	}
 
@@ -981,10 +981,10 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 		return now
 	}
 	chunk60K := bytes.Repeat([]byte("n"), 60*1024)
-	ver := respCacheVersion{v0: 1, v1: 1}
+	ver := responseCacheVersion{v0: 1, v1: 1}
 	for i, placed := 0, 0; placed < 20; i++ {
-		cand := respCacheKey{route: respRouteStudentCaseDetail, scopeID: fmt.Sprintf("non_ttl_%d", i)}
-		if respCacheShardIndex(cand) != 0 {
+		cand := responseCacheKey{route: cachedRouteStudentCaseDetail, scopeID: fmt.Sprintf("non_ttl_%d", i)}
+		if responseCacheShardIndex(cand) != 0 {
 			continue
 		}
 		nonTTLCache.put(0, cand, makeEntry(ver, chunk60K, 0))
@@ -999,24 +999,24 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 		nowCalls.Add(1)
 		return now
 	}
-	var liveKeys []respCacheKey
+	var liveKeys []responseCacheKey
 	for i := 0; len(liveKeys) < 14; i++ {
-		cand := respCacheKey{route: respRouteStudentCaseDetail, scopeID: fmt.Sprintf("live_hot_%d", i)}
-		if respCacheShardIndex(cand) == 0 {
+		cand := responseCacheKey{route: cachedRouteStudentCaseDetail, scopeID: fmt.Sprintf("live_hot_%d", i)}
+		if responseCacheShardIndex(cand) == 0 {
 			liveKeys = append(liveKeys, cand)
 		}
 	}
-	var ttlKeys []respCacheKey
+	var ttlKeys []responseCacheKey
 	for i := 0; len(ttlKeys) < 2; i++ {
-		cand := respCacheKey{route: respRouteSchoolHeatmap, scopeID: fmt.Sprintf("ttl_exp_%d", i)}
-		if respCacheShardIndex(cand) == 0 {
+		cand := responseCacheKey{route: cachedRouteSchoolHeatmap, scopeID: fmt.Sprintf("ttl_exp_%d", i)}
+		if responseCacheShardIndex(cand) == 0 {
 			ttlKeys = append(ttlKeys, cand)
 		}
 	}
-	var triggerKey respCacheKey
+	var triggerKey responseCacheKey
 	for i := 0; ; i++ {
-		cand := respCacheKey{route: respRouteStudentCaseDetail, scopeID: fmt.Sprintf("trigger_%d", i)}
-		if respCacheShardIndex(cand) == 0 {
+		cand := responseCacheKey{route: cachedRouteStudentCaseDetail, scopeID: fmt.Sprintf("trigger_%d", i)}
+		if responseCacheShardIndex(cand) == 0 {
 			triggerKey = cand
 			break
 		}
@@ -1024,7 +1024,7 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 
 	for _, k := range liveKeys {
 		ttlCache.put(0, k, makeEntry(ver, chunk60K, 0))
-		sIdx, bIdx, hash := respCacheLocate(k)
+		sIdx, bIdx, hash := responseCacheLocate(k)
 		if _, ok := ttlCache.getWithHash(sIdx, bIdx, hash, k, ver, 0); !ok {
 			t.Fatalf("expected live key %+v hit", k)
 		}
@@ -1032,7 +1032,7 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 	expiresAt := now.Add(analyticsCacheTTL).UnixNano()
 	for _, k := range ttlKeys {
 		ttlCache.putAt(0, k, makeEntry(ver, chunk60K, expiresAt), now.UnixNano())
-		sIdx, bIdx, hash := respCacheLocate(k)
+		sIdx, bIdx, hash := responseCacheLocate(k)
 		if _, ok := ttlCache.getWithHash(sIdx, bIdx, hash, k, ver, now.UnixNano()); !ok {
 			t.Fatalf("expected ttl key %+v hit before expiry", k)
 		}
@@ -1065,12 +1065,12 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 	t.Cleanup(h.Close)
 	customNow := time.Date(2026, 12, 20, 12, 30, 0, 0, time.UTC)
 	h.now = func() time.Time { return customNow }
-	if got := h.respCache.currentTimeNano(); got != customNow.UnixNano() {
-		t.Fatalf("handler respCache clock = %d, want %d", got, customNow.UnixNano())
+	if got := h.responseCache.currentTimeNano(); got != customNow.UnixNano() {
+		t.Fatalf("handler responseCache clock = %d, want %d", got, customNow.UnixNano())
 	}
 }
 
-func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
+func TestAppendPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 	cases := make([]store.Case, 30)
 	for i := range cases {
 		cases[i] = store.Case{
@@ -1137,9 +1137,11 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 			{ID: "cm_1", CaseID: cases[0].ID, SenderRole: store.RoleStudent, Body: "Em cần hỗ trợ", CreatedAt: "2026-12-18T08:06:00Z"},
 		},
 		Attachments: []store.CaseAttachment{
-			{ID: "att_1", CaseID: cases[0].ID, SHA256Hash: strings.Repeat("a", 64), MimeType: "image/png", SensitiveUnder18: true, CreatedAt: "2026-12-18T08:07:00Z"},
+			{ID: "att_1", CaseID: cases[0].ID, SHA256Hash: strings.Repeat("a", 64), MIMEType: "image/png", SensitiveUnder18: true, CreatedAt: "2026-12-18T08:07:00Z"},
 		},
 	}
+	caseDetailMore := caseDetail
+	caseDetailMore.HasMoreMessages = true
 
 	var nilCases *[]store.Case
 	var nilCase *store.Case
@@ -1149,6 +1151,7 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 		friendMessagesResult,
 		&friendMessagesResult,
 		caseDetail,
+		caseDetailMore,
 		friendsListResponse{Friends: []store.FriendEntry{friendMessagesResult.Friendship}},
 		checkinsListResponse{Checkins: []store.MoodCheckin{{ID: "chk_1", UserID: "usr_1", MoodLevel: 4, Note: "Ổn", CreatedAt: "2026-12-18T08:00:00Z"}}},
 		assessmentsListResponse{Assessments: []store.WHO5Assessment{{ID: "who_1", UserID: "usr_1", Q1: 4, Q2: 4, Q3: 3, Q4: 4, Q5: 5, TotalScore: 80, CreatedAt: "2026-12-18T08:00:00Z"}}},
@@ -1166,8 +1169,8 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 
 	for idx, payload := range payloads {
 		var fastBuf bytes.Buffer
-		if !appendFastPayloadJSONLine(&fastBuf, payload) {
-			t.Fatalf("payload[%d] (%T) rejected by appendFastPayloadJSONLine", idx, payload)
+		if !appendPayloadJSONLine(&fastBuf, payload) {
+			t.Fatalf("payload[%d] (%T) rejected by appendPayloadJSONLine", idx, payload)
 		}
 		var stdBuf bytes.Buffer
 		if err := jsonv2.MarshalWrite(&stdBuf, payload, jsonWriteOptsV1); err != nil {
@@ -1183,12 +1186,12 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 	var casesPayload any = cases
 	casesGrowBaseline := testing.AllocsPerRun(5, func() {
 		reusableBuf = bytes.Buffer{}
-		reusableBuf.Grow(estimateFastPayloadBytes(casesPayload))
+		reusableBuf.Grow(estimatePayloadJSONBytes(casesPayload))
 	})
 	casesAllocs := testing.AllocsPerRun(5, func() {
 		reusableBuf = bytes.Buffer{}
-		if !appendFastPayloadJSONLine(&reusableBuf, casesPayload) {
-			t.Fatal("appendFastPayloadJSONLine failed for cases")
+		if !appendPayloadJSONLine(&reusableBuf, casesPayload) {
+			t.Fatal("appendPayloadJSONLine failed for cases")
 		}
 	})
 	if casesAllocs > casesGrowBaseline {
@@ -1196,8 +1199,8 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 	}
 	casesReuseAllocs := testing.AllocsPerRun(5, func() {
 		reusableBuf.Reset()
-		if !appendFastPayloadJSONLine(&reusableBuf, casesPayload) {
-			t.Fatal("appendFastPayloadJSONLine failed for reused cases buffer")
+		if !appendPayloadJSONLine(&reusableBuf, casesPayload) {
+			t.Fatal("appendPayloadJSONLine failed for reused cases buffer")
 		}
 	})
 	if casesReuseAllocs != 0 {
@@ -1207,12 +1210,12 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 	var msgsPayload any = &friendMessagesResult
 	msgsGrowBaseline := testing.AllocsPerRun(5, func() {
 		reusableBuf = bytes.Buffer{}
-		reusableBuf.Grow(estimateFastPayloadBytes(msgsPayload))
+		reusableBuf.Grow(estimatePayloadJSONBytes(msgsPayload))
 	})
 	msgsAllocs := testing.AllocsPerRun(5, func() {
 		reusableBuf = bytes.Buffer{}
-		if !appendFastPayloadJSONLine(&reusableBuf, msgsPayload) {
-			t.Fatal("appendFastPayloadJSONLine failed for friendMessagesResult")
+		if !appendPayloadJSONLine(&reusableBuf, msgsPayload) {
+			t.Fatal("appendPayloadJSONLine failed for friendMessagesResult")
 		}
 	})
 	if msgsAllocs > msgsGrowBaseline {
@@ -1220,8 +1223,8 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 	}
 	msgsReuseAllocs := testing.AllocsPerRun(5, func() {
 		reusableBuf.Reset()
-		if !appendFastPayloadJSONLine(&reusableBuf, msgsPayload) {
-			t.Fatal("appendFastPayloadJSONLine failed for reused friendMessagesResult buffer")
+		if !appendPayloadJSONLine(&reusableBuf, msgsPayload) {
+			t.Fatal("appendPayloadJSONLine failed for reused friendMessagesResult buffer")
 		}
 	})
 	if msgsReuseAllocs != 0 {
@@ -1229,7 +1232,7 @@ func TestAppendFastPayloadJSONLineParityAndSingleAlloc(t *testing.T) {
 	}
 
 	var unsupportedBuf bytes.Buffer
-	if appendFastPayloadJSONLine(&unsupportedBuf, map[string]int{"count": 1}) {
+	if appendPayloadJSONLine(&unsupportedBuf, map[string]int{"count": 1}) {
 		t.Fatal("expected unsupported map payload to return false")
 	}
 	if unsupportedBuf.Len() != 0 || unsupportedBuf.Cap() != 0 {

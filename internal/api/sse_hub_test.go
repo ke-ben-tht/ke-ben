@@ -14,7 +14,7 @@ func collectSameCaseShardScopes(shardIdx uint32, prefix string, count int) []str
 	scopes := make([]string, 0, count)
 	for candidate := 0; len(scopes) < count; candidate++ {
 		scopeID := fmt.Sprintf("%s_%d", prefix, candidate)
-		if casePubShardIndex(scopeID) == shardIdx {
+		if caseReplayShardIndex(scopeID) == shardIdx {
 			scopes = append(scopes, scopeID)
 		}
 	}
@@ -32,7 +32,7 @@ func collectSameFriendShardUsers(shardIdx uint32, prefix string, count int) []st
 	return users
 }
 
-func assertCaseShardAccounting(t *testing.T, shard *casePubShard) {
+func assertCaseShardAccounting(t *testing.T, shard *caseReplayShard) {
 	t.Helper()
 	var sumBytes int64
 	for key, ring := range shard.history {
@@ -97,6 +97,7 @@ func assertFriendShardAccounting(t *testing.T, shard *friendReplayShard) {
 }
 
 func TestDeliveryTicketGateContendedParkingOrder(t *testing.T) {
+	t.Parallel()
 	const totalTickets = 16
 	var gate deliveryTicketGate
 	gate.deliverTicket.Store(1)
@@ -163,7 +164,7 @@ func TestSSEConcurrentPublishStrictMonotonicOrder(t *testing.T) {
 
 				schoolA := "sch_mono_a"
 				schoolB := "sch_mono_b_0"
-				for candidate := 0; casePubShardIndex(schoolB) == casePubShardIndex(schoolA); candidate++ {
+				for candidate := 0; caseReplayShardIndex(schoolB) == caseReplayShardIndex(schoolA); candidate++ {
 					schoolB = fmt.Sprintf("sch_mono_b_%d", candidate)
 				}
 				ch, unsub := hub.Subscribe([]string{schoolA, schoolB})
@@ -247,7 +248,7 @@ func TestSSEConcurrentPublishStrictMonotonicOrder(t *testing.T) {
 						}
 					}
 				}
-				shard := &hub.pubShards[casePubShardIndex(scopeID)]
+				shard := &hub.replayShards[caseReplayShardIndex(scopeID)]
 				shard.mu.Lock()
 				ring := shard.history[scopeID]
 				inFlight := ring != nil && ring.hasInFlightDelivery()
@@ -319,6 +320,7 @@ func TestSSEConcurrentPublishStrictMonotonicOrder(t *testing.T) {
 }
 
 func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
+	t.Parallel()
 	hub := NewCaseHub()
 	defer hub.Close()
 
@@ -326,12 +328,12 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 	const healthyCount = 2
 	sharedSchools := []string{"sch_batch_a", "sch_batch_b"}
 
-	slowChans := make([]<-chan CaseEvent, 0, slowCount)
+	slowChans := make([]<-chan *CaseEvent, 0, slowCount)
 	for range slowCount {
 		ch, _ := hub.Subscribe(sharedSchools)
 		slowChans = append(slowChans, ch)
 	}
-	healthyChans := make([]<-chan CaseEvent, 0, healthyCount)
+	healthyChans := make([]<-chan *CaseEvent, 0, healthyCount)
 	healthyUnsubs := make([]func(), 0, healthyCount)
 	for range healthyCount {
 		ch, unsub := hub.Subscribe(sharedSchools)
@@ -381,11 +383,11 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 	}
 
 	for _, schoolID := range sharedSchools {
-		rawSnap, ok := hub.schoolSnaps.Load(schoolID)
+		rawSnap, ok := hub.schoolSnapshots.Load(schoolID)
 		if !ok || rawSnap == nil {
 			t.Fatalf("missing snapshot for %q after batch overflow", schoolID)
 		}
-		if snapLen := len(rawSnap.(*caseSchoolSnap).subs); snapLen != healthyCount {
+		if snapLen := len(rawSnap.(*caseSchoolSubscribers).subs); snapLen != healthyCount {
 			t.Fatalf("snapshot len for %q = %d, want %d", schoolID, snapLen, healthyCount)
 		}
 	}
@@ -409,7 +411,7 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 	}
 	defer bystanderUnsub()
 
-	tok1Chans := make([]<-chan CaseEvent, 0, 4)
+	tok1Chans := make([]<-chan *CaseEvent, 0, 4)
 	for range 4 {
 		ch, _, _, subErr := hub.SubscribeSessionFrom("usr_batch", "tok_batch_1", []string{"sch_u1", "sch_u2"}, 0)
 		if subErr != nil {
@@ -417,7 +419,7 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 		}
 		tok1Chans = append(tok1Chans, ch)
 	}
-	tok2Chans := make([]<-chan CaseEvent, 0, 2)
+	tok2Chans := make([]<-chan *CaseEvent, 0, 2)
 	for range 2 {
 		ch, _, _, subErr := hub.SubscribeSessionFrom("usr_batch", "tok_batch_2", []string{"sch_u1", "sch_u2"}, 0)
 		if subErr != nil {
@@ -432,10 +434,10 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 			t.Fatalf("tok_batch_1 subscriber %d still open after DisconnectToken", idx)
 		}
 	}
-	if snapA, ok := hub.schoolSnaps.Load("sch_u1"); !ok || len(snapA.(*caseSchoolSnap).subs) != 3 {
+	if snapA, ok := hub.schoolSnapshots.Load("sch_u1"); !ok || len(snapA.(*caseSchoolSubscribers).subs) != 3 {
 		t.Fatalf("sch_u1 snapshot after DisconnectToken mismatch: ok=%v", ok)
 	}
-	if snapB, ok := hub.schoolSnaps.Load("sch_u2"); !ok || len(snapB.(*caseSchoolSnap).subs) != 2 {
+	if snapB, ok := hub.schoolSnapshots.Load("sch_u2"); !ok || len(snapB.(*caseSchoolSubscribers).subs) != 2 {
 		t.Fatalf("sch_u2 snapshot after DisconnectToken mismatch: ok=%v", ok)
 	}
 
@@ -445,11 +447,11 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 			t.Fatalf("tok_batch_2 subscriber %d still open after DisconnectUser", idx)
 		}
 	}
-	if _, exists := hub.schoolSnaps.Load("sch_u2"); exists {
+	if _, exists := hub.schoolSnapshots.Load("sch_u2"); exists {
 		t.Fatal("expected sch_u2 snapshot to be deleted when no subscribers remain")
 	}
-	snapU1, ok := hub.schoolSnaps.Load("sch_u1")
-	if !ok || len(snapU1.(*caseSchoolSnap).subs) != 1 {
+	snapU1, ok := hub.schoolSnapshots.Load("sch_u1")
+	if !ok || len(snapU1.(*caseSchoolSubscribers).subs) != 1 {
 		t.Fatalf("sch_u1 snapshot after DisconnectUser must contain only bystander")
 	}
 	hub.Publish("sch_u1", CaseEvent{Type: "case_updated", CaseID: "bystander_alive"})
@@ -459,6 +461,7 @@ func TestCaseHubBatchOverflowAndDisconnectSnapshotCorrectness(t *testing.T) {
 }
 
 func TestStudentHubBoundedReplayBytesAndLRUEviction(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
 	studentHub := newCaseHubWithOptions(maxFriendSSEConnectionsTotal, maxFriendReplayUsersPerShard, true)
 	studentHub.now = func() time.Time { return now }
@@ -468,7 +471,7 @@ func TestStudentHubBoundedReplayBytesAndLRUEviction(t *testing.T) {
 	const studentCount = 64
 	studentScopes := collectSameCaseShardScopes(targetShard, "stu_bytecap", studentCount)
 	largePayload := bytes.Repeat([]byte("x"), 32*1024)
-	shard := &studentHub.pubShards[targetShard]
+	shard := &studentHub.replayShards[targetShard]
 
 	var firstEventID uint64
 	for idx, scopeID := range studentScopes {
@@ -528,7 +531,7 @@ func TestStudentHubBoundedReplayBytesAndLRUEviction(t *testing.T) {
 	defer lruHub.Close()
 
 	lruScopes := collectSameCaseShardScopes(1, "stu_lru", 4)
-	lruShard := &lruHub.pubShards[1]
+	lruShard := &lruHub.replayShards[1]
 
 	lruHub.PublishRaw(lruScopes[0], "case_updated", []byte(`{"step":0}`))
 	lruNow = lruNow.Add(time.Second)
@@ -565,6 +568,7 @@ func TestStudentHubBoundedReplayBytesAndLRUEviction(t *testing.T) {
 }
 
 func TestFriendHubSingleRingCountCapEvictionAndInvalidatedPriority(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	hub := NewFriendHub()
 	hub.now = func() time.Time { return now }
