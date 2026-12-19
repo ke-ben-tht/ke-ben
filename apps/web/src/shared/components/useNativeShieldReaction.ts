@@ -4,7 +4,18 @@ import {
     mouthPathForBaseMood,
     shieldMouthPath,
     type ShieldMood,
-} from './KeBenShieldStatic';
+} from './KeBenShield';
+import {
+    applyShieldBlinkStyles,
+    blinkTotalSeconds,
+    createSpringChannel,
+    evaluateBlinkClosure,
+    queryShieldSvgElements,
+    runElementAnimation,
+    stepSpring,
+    type ShieldSvgElements,
+    type SpringChannel,
+} from './shieldSpringEngine';
 
 export type ShieldReaction = 'nod' | 'comfort' | 'breathe' | 'mood';
 
@@ -19,9 +30,8 @@ export interface ShieldMoodPose {
 
 const MOTION_ALLOWED = '(prefers-reduced-motion: no-preference)';
 const EASE_SINE_IN_OUT = 'cubic-bezier(0.37, 0, 0.63, 1)';
-const BLINK_CLOSE_SECONDS = 0.055;
-const BLINK_HOLD_END_SECONDS = 0.095;
-const BLINK_TOTAL_SECONDS = 0.165;
+const MOOD_BLINK_HOLD_SECONDS = 0.04;
+const MOOD_BLINK_TOTAL_SECONDS = blinkTotalSeconds(MOOD_BLINK_HOLD_SECONDS);
 
 export function baseMoodPose(mood: ShieldMood): ShieldMoodPose {
     if (mood === 'sad') {
@@ -71,9 +81,9 @@ export function attachShieldBreatheObserver(artwork: HTMLDivElement): () => void
     const observer =
         typeof IntersectionObserver !== 'undefined'
             ? new IntersectionObserver((entries) => {
-                  isIntersecting = entries.some((entry) => entry.isIntersecting);
-                  syncPaused();
-              })
+                isIntersecting = entries.some((entry) => entry.isIntersecting);
+                syncPaused();
+            })
             : null;
     observer?.observe(artwork);
     document.addEventListener('visibilitychange', syncPaused);
@@ -86,25 +96,8 @@ export function attachShieldBreatheObserver(artwork: HTMLDivElement): () => void
     };
 }
 
-interface LightShieldElements {
-    artwork: HTMLDivElement;
-    body: SVGGElement;
-    eyesMove: SVGGElement;
-    eyesBlink: SVGGElement;
-    eyesClosed: SVGGElement;
-    smileMove: SVGGElement;
-    smileScale: SVGGElement;
-    mouth: SVGPathElement | null;
-}
-
-interface SpringChannel {
-    value: number;
-    velocity: number;
-    target: number;
-}
-
 interface MoodSpringSession {
-    elements: LightShieldElements;
+    elements: ShieldSvgElements;
     baseMood: ShieldMood;
     activeLevel: number | null;
     returningToBase: boolean;
@@ -119,119 +112,13 @@ interface MoodSpringSession {
     eyeY: SpringChannel;
 }
 
-interface ActiveLightReaction {
+interface ActiveShieldReaction {
     kind: ShieldReaction;
-    elements: LightShieldElements;
+    elements: ShieldSvgElements;
     animations: Animation[];
     timers: number[];
     detachBreathe?: () => void;
     moodSession?: MoodSpringSession;
-}
-
-function queryLightShieldElements(artwork: HTMLDivElement): LightShieldElements | null {
-    const body = artwork.querySelector<SVGGElement>('[data-shield-body]');
-    const eyesMove = artwork.querySelector<SVGGElement>('[data-shield-eyes-move]');
-    const eyesBlink = artwork.querySelector<SVGGElement>('[data-shield-eyes-blink]');
-    const eyesClosed = artwork.querySelector<SVGGElement>('[data-shield-eyes-closed]');
-    const smileMove = artwork.querySelector<SVGGElement>('[data-shield-smile-move]');
-    const smileScale = artwork.querySelector<SVGGElement>('[data-shield-smile-scale]');
-    if (!body || !eyesMove || !eyesBlink || !eyesClosed || !smileMove || !smileScale) {
-        return null;
-    }
-    return {
-        artwork,
-        body,
-        eyesMove,
-        eyesBlink,
-        eyesClosed,
-        smileMove,
-        smileScale,
-        mouth: smileScale.querySelector<SVGPathElement>('[data-shield-mouth]'),
-    };
-}
-
-function createSpringChannel(initialValue: number): SpringChannel {
-    return { value: initialValue, velocity: 0, target: initialValue };
-}
-
-function stepSpring(
-    channel: SpringChannel,
-    response: number,
-    dampingRatio: number,
-    dt: number,
-    valueEpsilon: number,
-    velocityEpsilon: number,
-): boolean {
-    const omega = (2 * Math.PI) / response;
-    const displacement = channel.value - channel.target;
-    const initialVelocity = channel.velocity;
-
-    let nextValue: number;
-    let nextVelocity: number;
-
-    if (dampingRatio < 1) {
-        const dampedOmega = omega * Math.sqrt(1 - dampingRatio * dampingRatio);
-        const decay = Math.exp(-dampingRatio * omega * dt);
-        const cosTerm = Math.cos(dampedOmega * dt);
-        const sinTerm = Math.sin(dampedOmega * dt);
-        const coeffA = displacement;
-        const coeffB = (initialVelocity + dampingRatio * omega * displacement) / dampedOmega;
-        nextValue = channel.target + decay * (coeffA * cosTerm + coeffB * sinTerm);
-        nextVelocity =
-            decay *
-            ((coeffB * dampedOmega - coeffA * dampingRatio * omega) * cosTerm -
-                (coeffA * dampedOmega + coeffB * dampingRatio * omega) * sinTerm);
-    } else {
-        const decay = Math.exp(-omega * dt);
-        const coeff = (initialVelocity + omega * displacement) * dt;
-        nextValue = channel.target + decay * (displacement + coeff);
-        nextVelocity = decay * (initialVelocity - omega * coeff);
-    }
-
-    if (
-        Math.abs(channel.target - nextValue) <= valueEpsilon &&
-        Math.abs(nextVelocity) <= velocityEpsilon
-    ) {
-        channel.value = channel.target;
-        channel.velocity = 0;
-        return true;
-    }
-
-    channel.value = nextValue;
-    channel.velocity = nextVelocity;
-    return false;
-}
-
-function smoothstepUnit(value: number): number {
-    const clamped = Math.max(0, Math.min(1, value));
-    return clamped * clamped * (3 - 2 * clamped);
-}
-
-function evaluateBlinkClosure(elapsedSeconds: number): number {
-    if (elapsedSeconds < BLINK_CLOSE_SECONDS) {
-        return smoothstepUnit(elapsedSeconds / BLINK_CLOSE_SECONDS);
-    }
-    if (elapsedSeconds < BLINK_HOLD_END_SECONDS) {
-        return 1;
-    }
-    const openDuration = BLINK_TOTAL_SECONDS - BLINK_HOLD_END_SECONDS;
-    return 1 - smoothstepUnit((elapsedSeconds - BLINK_HOLD_END_SECONDS) / openDuration);
-}
-
-function applyBlinkStyles(elements: LightShieldElements, closedFactor: number) {
-    if (closedFactor <= 0.001) {
-        elements.eyesBlink.style.transform = '';
-        elements.eyesBlink.style.opacity = '1';
-        elements.eyesClosed.style.opacity = '0';
-        return;
-    }
-    const eyeScaleX = 1 + 0.04 * closedFactor;
-    const eyeScaleY = 1 - 0.86 * closedFactor;
-    const openOpacity = Math.max(0, 1 - closedFactor * 1.45);
-    const closedOpacity = Math.max(0, Math.min(1, (closedFactor - 0.25) / 0.6));
-    elements.eyesBlink.style.transform = `scale(${eyeScaleX.toFixed(4)}, ${eyeScaleY.toFixed(4)})`;
-    elements.eyesBlink.style.opacity = openOpacity.toFixed(3);
-    elements.eyesClosed.style.opacity = closedOpacity.toFixed(3);
 }
 
 function renderMoodSpringFrame(session: MoodSpringSession) {
@@ -254,7 +141,7 @@ function renderMoodSpringFrame(session: MoodSpringSession) {
     elements.smileScale.style.transform = '';
 }
 
-function resetLightElements(elements: LightShieldElements) {
+function resetShieldReactionElements(elements: ShieldSvgElements) {
     elements.body.style.transform = '';
     elements.eyesMove.style.transform = '';
     elements.eyesBlink.style.transform = '';
@@ -270,20 +157,8 @@ function resetLightElements(elements: LightShieldElements) {
     delete elements.artwork.dataset.shieldMoodLevel;
 }
 
-function runElementAnimation(
-    element: SVGElement | null,
-    keyframes: Keyframe[],
-    options: KeyframeAnimationOptions,
-    bucket: Animation[],
-) {
-    if (!element || typeof element.animate !== 'function') {
-        return;
-    }
-    bucket.push(element.animate(keyframes, options));
-}
-
-export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | null>) {
-    const activeRef = useRef<ActiveLightReaction | null>(null);
+export function useNativeShieldReaction(artworkRef: RefObject<HTMLDivElement | null>) {
+    const activeRef = useRef<ActiveShieldReaction | null>(null);
 
     const stop = useCallback(() => {
         const active = activeRef.current;
@@ -300,7 +175,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
             animation.cancel();
         }
         active.detachBreathe?.();
-        resetLightElements(active.elements);
+        resetShieldReactionElements(active.elements);
     }, []);
 
     useLayoutEffect(() => {
@@ -316,13 +191,13 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
     }, [artworkRef, stop]);
 
     const play = useCallback(
-        (kind: ShieldReaction, opts?: { level?: number | null }) => {
+        (kind: ShieldReaction, options?: { level?: number | null }) => {
             const artwork = artworkRef.current;
-            const elements = artwork ? queryLightShieldElements(artwork) : null;
+            const elements = artwork ? queryShieldSvgElements(artwork) : null;
             if (!elements) return;
 
             if (kind === 'mood') {
-                const rawLevel = opts?.level;
+                const rawLevel = options?.level;
                 const normalizedLevel =
                     rawLevel === null || rawLevel === undefined
                         ? null
@@ -347,7 +222,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                     }
                     stop();
                     const staticPose = moodPoseForLevel(normalizedLevel);
-                    const active: ActiveLightReaction = {
+                    const active: ActiveShieldReaction = {
                         kind: 'mood',
                         elements,
                         animations: [],
@@ -366,7 +241,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                 }
 
                 let session: MoodSpringSession;
-                let active: ActiveLightReaction;
+                let active: ActiveShieldReaction;
 
                 if (reusableSession && existing) {
                     session = reusableSession;
@@ -445,24 +320,28 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                     }
                     const previousTime = session.lastTimestamp || now;
                     session.lastTimestamp = now;
-                    const dt = Math.min(0.05, Math.max(0.001, (now - previousTime) / 1000));
+                    const deltaSeconds = Math.min(0.05, Math.max(0.001, (now - previousTime) / 1000));
 
-                    const settledCurve = stepSpring(session.mouthCurve, 0.34, 0.8, dt, 0.002, 0.01);
-                    const settledWidth = stepSpring(session.mouthWidth, 0.36, 0.82, dt, 0.001, 0.01);
-                    const settledTilt = stepSpring(session.bodyTilt, 0.44, 0.76, dt, 0.02, 0.1);
-                    const settledBodyY = stepSpring(session.bodyY, 0.38, 0.68, dt, 0.15, 1);
-                    const settledEyeX = stepSpring(session.eyeX, 0.3, 0.88, dt, 0.15, 1);
-                    const settledEyeY = stepSpring(session.eyeY, 0.3, 0.88, dt, 0.15, 1);
+                    const settledCurve = stepSpring(session.mouthCurve, 0.34, 0.8, deltaSeconds, 0.002, 0.01);
+                    const settledWidth = stepSpring(session.mouthWidth, 0.36, 0.82, deltaSeconds, 0.001, 0.01);
+                    const settledTilt = stepSpring(session.bodyTilt, 0.44, 0.76, deltaSeconds, 0.02, 0.1);
+                    const settledBodyY = stepSpring(session.bodyY, 0.38, 0.68, deltaSeconds, 0.15, 1);
+                    const settledEyeX = stepSpring(session.eyeX, 0.3, 0.88, deltaSeconds, 0.15, 1);
+                    const settledEyeY = stepSpring(session.eyeY, 0.3, 0.88, deltaSeconds, 0.15, 1);
 
                     let blinkRunning = false;
                     if (session.blinkElapsed !== null) {
-                        session.blinkElapsed += dt;
-                        if (session.blinkElapsed >= BLINK_TOTAL_SECONDS) {
+                        session.blinkElapsed += deltaSeconds;
+                        if (session.blinkElapsed >= MOOD_BLINK_TOTAL_SECONDS) {
                             session.blinkElapsed = null;
-                            applyBlinkStyles(session.elements, 0);
+                            applyShieldBlinkStyles(session.elements.eyesBlink, session.elements.eyesClosed, 0);
                         } else {
                             blinkRunning = true;
-                            applyBlinkStyles(session.elements, evaluateBlinkClosure(session.blinkElapsed));
+                            applyShieldBlinkStyles(
+                                session.elements.eyesBlink,
+                                session.elements.eyesClosed,
+                                evaluateBlinkClosure(session.blinkElapsed, MOOD_BLINK_HOLD_SECONDS),
+                            );
                         }
                     }
 
@@ -503,7 +382,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
 
             const animations: Animation[] = [];
             const timers: number[] = [];
-            const active: ActiveLightReaction = { kind, elements, animations, timers };
+            const active: ActiveShieldReaction = { kind, elements, animations, timers };
             activeRef.current = active;
 
             elements.artwork.dataset.shieldReaction = kind;
@@ -513,13 +392,29 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                 return;
             }
 
+            const scheduleStopAfterAnimations = (fallbackMs: number) => {
+                const finishIfActive = () => {
+                    if (activeRef.current === active) {
+                        stop();
+                    }
+                };
+                const finishedPromises = animations
+                    .map((animation) => animation.finished)
+                    .filter((promise): promise is Promise<Animation> => Boolean(promise && typeof promise.then === 'function'));
+                if (finishedPromises.length > 0) {
+                    void Promise.all(finishedPromises).then(finishIfActive, () => {});
+                    timers.push(window.setTimeout(finishIfActive, fallbackMs + 120));
+                    return;
+                }
+                timers.push(window.setTimeout(finishIfActive, fallbackMs));
+            };
+
             if (kind === 'nod') {
                 if (!motion) {
                     stop();
                     return;
                 }
-                elements.eyesClosed.style.opacity = '1';
-                elements.eyesBlink.style.opacity = '0';
+                const nodDurationMs = 1060;
                 runElementAnimation(
                     elements.eyesBlink,
                     [
@@ -529,7 +424,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                         { opacity: 1, transform: 'scaleY(1)', offset: 0.85 },
                         { opacity: 1, transform: 'scaleY(1)', offset: 1 },
                     ],
-                    { duration: 1060, easing: EASE_SINE_IN_OUT },
+                    { duration: nodDurationMs, easing: EASE_SINE_IN_OUT },
                     animations,
                 );
                 runElementAnimation(
@@ -541,7 +436,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                         { opacity: 0, offset: 0.85 },
                         { opacity: 0, offset: 1 },
                     ],
-                    { duration: 1060, easing: EASE_SINE_IN_OUT },
+                    { duration: nodDurationMs, easing: EASE_SINE_IN_OUT },
                     animations,
                 );
                 runElementAnimation(
@@ -553,23 +448,16 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                         { transform: 'translate3d(0, 16px, 0) rotate(2deg)', offset: 0.7 },
                         { transform: 'translate3d(0, 0, 0) rotate(0deg)', offset: 1 },
                     ],
-                    { duration: 1060, easing: EASE_SINE_IN_OUT },
+                    { duration: nodDurationMs, easing: EASE_SINE_IN_OUT },
                     animations,
                 );
-                timers.push(
-                    window.setTimeout(() => {
-                        if (activeRef.current === active) {
-                            stop();
-                        }
-                    }, 1080),
-                );
+                scheduleStopAfterAnimations(nodDurationMs);
                 return;
             }
 
-            elements.body.style.transform = 'rotate(-5deg)';
-            elements.smileScale.style.transform = 'scale(0.76, 0.8)';
-
             if (!motion) {
+                elements.body.style.transform = 'rotate(-5deg)';
+                elements.smileScale.style.transform = 'scale(0.76, 0.8)';
                 return;
             }
 
@@ -596,13 +484,7 @@ export function useLightShieldReaction(artworkRef: RefObject<HTMLDivElement | nu
                 { duration: totalMs, easing: EASE_SINE_IN_OUT },
                 animations,
             );
-            timers.push(
-                window.setTimeout(() => {
-                    if (activeRef.current === active) {
-                        stop();
-                    }
-                }, totalMs),
-            );
+            scheduleStopAfterAnimations(totalMs);
         },
         [artworkRef, stop],
     );

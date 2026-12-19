@@ -34,7 +34,7 @@ export function mouthPathForBaseMood(mood: ShieldMood): string {
     return mouthPaths[mood];
 }
 
-export interface KeBenShieldArtworkProps {
+export interface KeBenShieldProps {
     size?: number;
     mood?: ShieldMood;
     className?: string;
@@ -42,9 +42,9 @@ export interface KeBenShieldArtworkProps {
     onMouseDown?: MouseEventHandler<HTMLDivElement>;
 }
 
-export const KeBenShieldStatic = memo(
-    forwardRef<HTMLDivElement, KeBenShieldArtworkProps>(
-        function KeBenShieldStatic(
+export const KeBenShield = memo(
+    forwardRef<HTMLDivElement, KeBenShieldProps>(
+        function KeBenShield(
             { size = 116, mood = 'happy', className, onClick, onMouseDown },
             ref,
         ) {
