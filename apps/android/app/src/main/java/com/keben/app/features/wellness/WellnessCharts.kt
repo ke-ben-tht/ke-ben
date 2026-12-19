@@ -19,6 +19,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -89,6 +92,7 @@ import com.keben.app.core.design.AppMotion
 import com.keben.app.core.design.KeBenColors
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalReduceMotion
+import com.keben.app.core.design.StableList
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.MoodTrendDayBucket
 import com.keben.app.core.models.Who5Assessment
@@ -114,7 +118,8 @@ private const val MOOD_TREND_COMPACT_MAX_DAYS = 7
 private const val RING_MAX_FONT_SCALE = 1.3f
 
 private val MOOD_TREND_DAY_OPTIONS = listOf(7, 14)
-private val MOOD_TREND_SCROLL_ITEM_MIN_WIDTH = 44.dp
+private val MOOD_TREND_SCROLL_ITEM_MIN_WIDTH = AppLayout.minTouchTarget
+private val MOOD_TREND_BAR_SPACING = 8.dp
 private val MOOD_BAR_MAX_HEIGHT = 68.dp
 private val MOOD_BAR_MIN_HEIGHT = 14.dp
 private val MOOD_BAR_WIDTH = 20.dp
@@ -273,7 +278,7 @@ fun Who5RingGauge(
         modifier = modifier
             .size(size)
             .clearAndSetSemantics {
-                contentDescription = "Điểm WHO-5: $score trên 25, tương đương $percentage phần trăm"
+                contentDescription = "Điểm Nhìn lại 2 tuần: $score trên 25, tương đương $percentage phần trăm"
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -382,7 +387,7 @@ fun Who5RingGauge(
 
 @Composable
 fun MoodTrendStrip(
-    buckets: List<MoodTrendDayBucket>,
+    buckets: StableList<MoodTrendDayBucket>,
     modifier: Modifier = Modifier,
     selectedDays: Int? = null,
     onSelectDays: ((Int) -> Unit)? = null,
@@ -396,25 +401,15 @@ fun MoodTrendStrip(
     val reduceMotion = LocalReduceMotion.current
     val fontScale = LocalDensity.current.fontScale
     val isAccessibilityFontScale = fontScale >= ACCESSIBILITY_FONT_SCALE_THRESHOLD
-    val usesHorizontalScroll = buckets.size > MOOD_TREND_COMPACT_MAX_DAYS ||
-        fontScale >= MOOD_TREND_SCROLL_FONT_SCALE_THRESHOLD
     val view = LocalView.current
     val horizontalScrollState = rememberScrollState()
 
     var selectedBucketId by remember { mutableStateOf<String?>(null) }
-    var hasScrolledToLatestDay by remember(buckets.size, usesHorizontalScroll) { mutableStateOf(false) }
 
     LaunchedEffect(buckets) {
         val currentSelection = selectedBucketId
         if (currentSelection != null && buckets.none { bucket -> bucket.id == currentSelection && bucket.checkin != null }) {
             selectedBucketId = null
-        }
-    }
-
-    LaunchedEffect(buckets.size, usesHorizontalScroll, horizontalScrollState.maxValue) {
-        if (usesHorizontalScroll && horizontalScrollState.maxValue > 0 && !hasScrolledToLatestDay) {
-            horizontalScrollState.scrollTo(horizontalScrollState.maxValue)
-            hasScrolledToLatestDay = true
         }
     }
 
@@ -429,12 +424,27 @@ fun MoodTrendStrip(
         buildMoodTrendSummaryDescription(buckets = buckets, recordedBuckets = recordedBuckets)
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val requiredNonScrollWidth = MOOD_TREND_SCROLL_ITEM_MIN_WIDTH * buckets.size +
+            MOOD_TREND_BAR_SPACING * (buckets.size - 1).coerceAtLeast(0)
+        val usesHorizontalScroll = buckets.size > MOOD_TREND_COMPACT_MAX_DAYS ||
+            fontScale >= MOOD_TREND_SCROLL_FONT_SCALE_THRESHOLD ||
+            maxWidth < requiredNonScrollWidth
+        var hasScrolledToLatestDay by remember(buckets.size, usesHorizontalScroll) { mutableStateOf(false) }
+
+        LaunchedEffect(buckets.size, usesHorizontalScroll, horizontalScrollState.maxValue) {
+            if (usesHorizontalScroll && horizontalScrollState.maxValue > 0 && !hasScrolledToLatestDay) {
+                horizontalScrollState.scrollTo(horizontalScrollState.maxValue)
+                hasScrolledToLatestDay = true
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
         if (selectedDays != null && onSelectDays != null) {
             if (isAccessibilityFontScale) {
                 Column(
@@ -543,126 +553,129 @@ fun MoodTrendStrip(
         Row(
             modifier = barsRowModifier,
             verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(MOOD_TREND_BAR_SPACING),
         ) {
             buckets.forEach { bucket ->
-                val checkin = bucket.checkin
-                val clampedLevel = checkin?.moodLevel?.coerceIn(1, 5)
-                val barTint = clampedLevel?.let { level -> KeBenTheme.moodColor(level, colors) }
-                val targetRatio = clampedLevel?.let { level -> level / 5f } ?: 0f
-                val animatedRatioState = animateFloatAsState(
-                    targetValue = targetRatio,
-                    animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
-                    label = "moodBarFillRatio",
-                )
-                val isSelected = bucket.id == selectedBucketId
-                val isInteractive = checkin != null
-                val dayDescription = if (checkin != null) {
-                    val todaySuffix = if (bucket.isToday) ", hôm nay" else ""
-                    "Ngày ${bucket.fullDayLabel}$todaySuffix: ${KeBenTheme.moodLabel(checkin.moodLevel)}, mức ${checkin.moodLevel} trên 5"
-                } else {
-                    val todaySuffix = if (bucket.isToday) ", hôm nay" else ""
-                    "Ngày ${bucket.fullDayLabel}$todaySuffix: chưa có ghi nhận"
-                }
-                val dayItemModifier = if (usesHorizontalScroll) {
-                    Modifier
-                        .widthIn(min = MOOD_TREND_SCROLL_ITEM_MIN_WIDTH)
-                        .defaultMinSize(
-                            minWidth = MOOD_TREND_SCROLL_ITEM_MIN_WIDTH,
-                            minHeight = AppLayout.minTouchTarget,
-                        )
-                } else {
-                    Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = AppLayout.minTouchTarget)
-                }
+                key(bucket.id) {
+                    val checkin = bucket.checkin
+                    val clampedLevel = checkin?.moodLevel?.coerceIn(1, 5)
+                    val barTint = clampedLevel?.let { level -> KeBenTheme.moodColor(level, colors) }
+                    val targetRatio = clampedLevel?.let { level -> level / 5f } ?: 0f
+                    val animatedRatioState = animateFloatAsState(
+                        targetValue = targetRatio,
+                        animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
+                        label = "moodBarFillRatio",
+                    )
+                    val isSelected = bucket.id == selectedBucketId
+                    val isInteractive = checkin != null
+                    val dayDescription = if (checkin != null) {
+                        val todaySuffix = if (bucket.isToday) ", hôm nay" else ""
+                        "Ngày ${bucket.fullDayLabel}$todaySuffix: ${KeBenTheme.moodLabel(checkin.moodLevel)}, mức ${checkin.moodLevel} trên 5"
+                    } else {
+                        val todaySuffix = if (bucket.isToday) ", hôm nay" else ""
+                        "Ngày ${bucket.fullDayLabel}$todaySuffix: chưa có ghi nhận"
+                    }
+                    val dayItemModifier = if (usesHorizontalScroll) {
+                        Modifier
+                            .widthIn(min = MOOD_TREND_SCROLL_ITEM_MIN_WIDTH)
+                            .defaultMinSize(
+                                minWidth = MOOD_TREND_SCROLL_ITEM_MIN_WIDTH,
+                                minHeight = AppLayout.minTouchTarget,
+                            )
+                    } else {
+                        Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = AppLayout.minTouchTarget)
+                    }
 
-                Column(
-                    modifier = dayItemModifier
-                        .clickable(
-                            enabled = isInteractive,
-                            role = Role.Button,
-                            onClickLabel = "Xem chi tiết cảm xúc ngày ${bucket.fullDayLabel}",
-                        ) {
-                            AppHaptics.selection(view)
-                            selectedBucketId = if (isSelected) null else bucket.id
-                        }
-                        .semantics(mergeDescendants = true) {
-                            contentDescription = dayDescription
-                            if (isInteractive) {
-                                selected = isSelected
+                    Column(
+                        modifier = dayItemModifier
+                            .clickable(
+                                enabled = isInteractive,
+                                role = Role.Button,
+                                onClickLabel = "Xem chi tiết cảm xúc ngày ${bucket.fullDayLabel}",
+                            ) {
+                                AppHaptics.selection(view)
+                                selectedBucketId = if (isSelected) null else bucket.id
                             }
-                        },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Spacer(
-                        modifier = Modifier
-                            .size(width = MOOD_BAR_WIDTH, height = MOOD_BAR_MAX_HEIGHT)
-                            .semantics { hideFromAccessibility() }
-                            .drawWithCache {
-                                val cornerRadius = CornerRadius(size.width * 0.5f, size.width * 0.5f)
-                                val minBarHeightPx = MOOD_BAR_MIN_HEIGHT.toPx()
-                                val ringStrokePx = 1.5.dp.toPx()
-                                val ringStroke = Stroke(width = ringStrokePx)
-                                val fillColor = barTint?.copy(
-                                    alpha = if (isSelected || bucket.isToday) 1f else 0.80f,
-                                )
-                                onDrawBehind {
-                                    drawRoundRect(
-                                        color = colors.pillTrackBackground,
-                                        topLeft = Offset.Zero,
-                                        size = size,
-                                        cornerRadius = cornerRadius,
-                                    )
-                                    val animatedRatio = animatedRatioState.value
-                                    if (fillColor != null && animatedRatio > 0f) {
-                                        val fillHeight = max(minBarHeightPx, size.height * animatedRatio)
-                                            .coerceAtMost(size.height)
-                                        drawRoundRect(
-                                            color = fillColor,
-                                            topLeft = Offset(0f, size.height - fillHeight),
-                                            size = Size(size.width, fillHeight),
-                                            cornerRadius = cornerRadius,
-                                        )
-                                        if (isSelected) {
-                                            drawRoundRect(
-                                                color = colors.accentText,
-                                                topLeft = Offset(
-                                                    ringStrokePx * 0.5f,
-                                                    size.height - fillHeight + ringStrokePx * 0.5f,
-                                                ),
-                                                size = Size(
-                                                    size.width - ringStrokePx,
-                                                    fillHeight - ringStrokePx,
-                                                ),
-                                                cornerRadius = cornerRadius,
-                                                style = ringStroke,
-                                            )
-                                        }
-                                    }
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = dayDescription
+                                if (isInteractive) {
+                                    selected = isSelected
                                 }
                             },
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Spacer(
+                            modifier = Modifier
+                                .size(width = MOOD_BAR_WIDTH, height = MOOD_BAR_MAX_HEIGHT)
+                                .semantics { hideFromAccessibility() }
+                                .drawWithCache {
+                                    val cornerRadius = CornerRadius(size.width * 0.5f, size.width * 0.5f)
+                                    val minBarHeightPx = MOOD_BAR_MIN_HEIGHT.toPx()
+                                    val ringStrokePx = 1.5.dp.toPx()
+                                    val ringStroke = Stroke(width = ringStrokePx)
+                                    val fillColor = barTint?.copy(
+                                        alpha = if (isSelected || bucket.isToday) 1f else 0.80f,
+                                    )
+                                    onDrawBehind {
+                                        drawRoundRect(
+                                            color = colors.pillTrackBackground,
+                                            topLeft = Offset.Zero,
+                                            size = size,
+                                            cornerRadius = cornerRadius,
+                                        )
+                                        val animatedRatio = animatedRatioState.value
+                                        if (fillColor != null && animatedRatio > 0f) {
+                                            val fillHeight = max(minBarHeightPx, size.height * animatedRatio)
+                                                .coerceAtMost(size.height)
+                                            drawRoundRect(
+                                                color = fillColor,
+                                                topLeft = Offset(0f, size.height - fillHeight),
+                                                size = Size(size.width, fillHeight),
+                                                cornerRadius = cornerRadius,
+                                            )
+                                            if (isSelected) {
+                                                drawRoundRect(
+                                                    color = colors.accentText,
+                                                    topLeft = Offset(
+                                                        ringStrokePx * 0.5f,
+                                                        size.height - fillHeight + ringStrokePx * 0.5f,
+                                                    ),
+                                                    size = Size(
+                                                        size.width - ringStrokePx,
+                                                        fillHeight - ringStrokePx,
+                                                    ),
+                                                    cornerRadius = cornerRadius,
+                                                    style = ringStroke,
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                        )
 
-                    Text(
-                        text = bucket.dayNumber,
-                        style = (if (isSelected || bucket.isToday) {
-                            typography.captionBold
-                        } else {
-                            typography.caption
-                        }).copy(fontFeatureSettings = "tnum"),
-                        color = if (isSelected || bucket.isToday) {
-                            colors.accentText
-                        } else {
-                            colors.textSecondary
-                        },
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.semantics { hideFromAccessibility() },
-                    )
+                        Text(
+                            text = bucket.dayNumber,
+                            style = (if (isSelected || bucket.isToday) {
+                                typography.captionBold
+                            } else {
+                                typography.caption
+                            }).copy(fontFeatureSettings = "tnum"),
+                            color = if (isSelected || bucket.isToday) {
+                                colors.accentText
+                            } else {
+                                colors.textSecondary
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.semantics { hideFromAccessibility() },
+                        )
+                    }
                 }
             }
+        }
         }
     }
 }
@@ -684,7 +697,7 @@ private fun MoodTrendRangeSwitcher(
     ) {
         MOOD_TREND_DAY_OPTIONS.forEach { days ->
             val isSelected = selectedDays == days
-            val pillBackground by animateColorAsState(
+            val pillBackgroundState = animateColorAsState(
                 targetValue = if (isSelected) {
                     colors.accent.copy(alpha = 0.14f)
                 } else {
@@ -715,7 +728,12 @@ private fun MoodTrendRangeSwitcher(
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(pillBackground, CircleShape)
+                        .drawBehind {
+                            drawRoundRect(
+                                color = pillBackgroundState.value,
+                                cornerRadius = CornerRadius(size.height * 0.5f, size.height * 0.5f),
+                            )
+                        }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -803,7 +821,7 @@ private data class Who5PillarItem(
 
 @Composable
 fun Who5HistoryChart(
-    assessments: List<Who5Assessment>,
+    assessments: StableList<Who5Assessment>,
     modifier: Modifier = Modifier,
 ) {
     Who5HistoryChartContent(
@@ -816,7 +834,7 @@ fun Who5HistoryChart(
 
 @Composable
 internal fun Who5HistoryChartContent(
-    assessments: List<Who5Assessment>,
+    assessments: StableList<Who5Assessment>,
     suggestedCounselorAssessmentId: String?,
     timeVersion: Int,
     modifier: Modifier = Modifier,
@@ -860,7 +878,11 @@ internal fun Who5HistoryChartContent(
         suggestCounselor = activeSuggestsCounselor,
         colors = colors,
     )
-    val animatedActiveTint by animateColorAsState(
+    val activeZoneIndex = who5ScoreZoneIndex(
+        score = activePoint.score,
+        suggestCounselor = activeSuggestsCounselor,
+    )
+    val animatedActiveTintState = animateColorAsState(
         targetValue = activeTint,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "who5HeaderActiveTint",
@@ -906,7 +928,7 @@ internal fun Who5HistoryChartContent(
         Who5HistoryHeader(
             activePoint = activePoint,
             zoneLabel = activeZoneLabel,
-            tint = animatedActiveTint,
+            tintState = animatedActiveTintState,
             isAccessibilityFontScale = isAccessibilityFontScale,
         )
 
@@ -940,10 +962,12 @@ internal fun Who5HistoryChartContent(
                 },
         ) {
             if (points.size >= 2) {
+                val stablePoints = remember(points) { StableList(points) }
                 Who5TrendCanvasChart(
-                    points = points,
+                    points = stablePoints,
                     activePoint = activePoint,
-                    activeTint = activeTint,
+                    activeZoneIndex = activeZoneIndex,
+                    animatedActiveTintState = animatedActiveTintState,
                     suggestedCounselorAssessmentId = suggestedCounselorAssessmentId,
                     isDark = isDark,
                     onSelectPoint = { tappedPoint ->
@@ -1015,7 +1039,7 @@ internal fun Who5HistoryChartContent(
 private fun Who5HistoryHeader(
     activePoint: Who5ChartPoint,
     zoneLabel: String,
-    tint: Color,
+    tintState: State<Color>,
     isAccessibilityFontScale: Boolean,
 ) {
     val colors = KeBenTheme.colors
@@ -1033,7 +1057,7 @@ private fun Who5HistoryHeader(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "WHO-5",
+                    text = "Nhìn lại 2 tuần",
                     style = typography.detailSemibold,
                     color = colors.textSecondary,
                 )
@@ -1048,10 +1072,9 @@ private fun Who5HistoryHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = zoneLabel,
-                    style = typography.captionSemibold,
-                    color = tint,
+                Who5ZoneLabelText(
+                    zoneLabel = zoneLabel,
+                    tintState = tintState,
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
@@ -1070,7 +1093,7 @@ private fun Who5HistoryHeader(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "WHO-5",
+                text = "Nhìn lại 2 tuần",
                 style = typography.detailSemibold,
                 color = colors.textSecondary,
             )
@@ -1079,10 +1102,9 @@ private fun Who5HistoryHeader(
                 style = typography.title3.copy(fontFeatureSettings = "tnum"),
                 color = colors.textPrimary,
             )
-            Text(
-                text = zoneLabel,
-                style = typography.captionSemibold,
-                color = tint,
+            Who5ZoneLabelText(
+                zoneLabel = zoneLabel,
+                tintState = tintState,
             )
             Spacer(modifier = Modifier.weight(1f))
             Text(
@@ -1095,10 +1117,23 @@ private fun Who5HistoryHeader(
 }
 
 @Composable
+private fun Who5ZoneLabelText(
+    zoneLabel: String,
+    tintState: State<Color>,
+) {
+    Text(
+        text = zoneLabel,
+        style = KeBenTheme.typography.captionSemibold,
+        color = tintState.value,
+    )
+}
+
+@Composable
 private fun Who5TrendCanvasChart(
-    points: List<Who5ChartPoint>,
+    points: StableList<Who5ChartPoint>,
     activePoint: Who5ChartPoint,
-    activeTint: Color,
+    activeZoneIndex: Int,
+    animatedActiveTintState: State<Color>,
     suggestedCounselorAssessmentId: String?,
     isDark: Boolean,
     onSelectPoint: (Who5ChartPoint) -> Unit,
@@ -1110,11 +1145,13 @@ private fun Who5TrendCanvasChart(
     val xDomainMin = -WHO5_X_DOMAIN_PADDING
     val xDomainSpan = lastIndex.toFloat() + WHO5_X_DOMAIN_PADDING * 2f
 
-    val animatedActiveTintState = animateColorAsState(
-        targetValue = activeTint,
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "who5ChartActiveTint",
-    )
+    val zoneWeightStates = List(3) { zoneIndex ->
+        animateFloatAsState(
+            targetValue = if (zoneIndex == activeZoneIndex) 1f else 0f,
+            animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
+            label = "who5AreaZoneWeight",
+        )
+    }
     val pointSelectionStates = points.map { point ->
         key(point.id) {
             animateFloatAsState(
@@ -1126,6 +1163,7 @@ private fun Who5TrendCanvasChart(
     }
 
     val animatedActiveTintStateRef = rememberUpdatedState(animatedActiveTintState)
+    val zoneWeightStatesRef = rememberUpdatedState(zoneWeightStates)
     val pointSelectionStatesRef = rememberUpdatedState(pointSelectionStates)
     val currentOnSelectPoint by rememberUpdatedState(onSelectPoint)
     val chartDrawModifier = remember(points, suggestedCounselorAssessmentId, colors, isDark) {
@@ -1197,16 +1235,29 @@ private fun Who5TrendCanvasChart(
                 join = StrokeJoin.Round,
             )
             val areaTopAlpha = if (isDark) 0.24f else 0.16f
-            var lastAreaBrushTint = Color.Unspecified
-            var cachedAreaBrush: Brush? = null
+            val zoneAreaBrushes = listOf(
+                colors.laneOrange,
+                colors.statusInfo,
+                colors.laneGreen,
+            ).map { zoneTint ->
+                Brush.verticalGradient(
+                    colors = listOf(
+                        zoneTint.copy(alpha = areaTopAlpha),
+                        zoneTint.copy(alpha = 0f),
+                    ),
+                    startY = plotTop,
+                    endY = plotBottom,
+                )
+            }
             val normalDotRadiusPx = 3.5.dp.toPx()
             val selectedOuterRadiusPx = 5.5.dp.toPx()
             val selectedInnerRadiusPx = 2.5.dp.toPx()
-            val selectedHaloRadiusPx = 9.5.dp.toPx()
+            val selectedRingRadiusPx = 9.5.dp.toPx()
             val selectedCenterColor = if (isDark) WHO5_SELECTED_DOT_DARK_CENTER else Color.White
 
             onDrawBehind {
                 val currentActiveTint = animatedActiveTintStateRef.value.value
+                val currentZoneWeights = zoneWeightStatesRef.value
                 val currentPointSelections = pointSelectionStatesRef.value
                 for (y in gridYs) {
                     drawLine(
@@ -1225,26 +1276,16 @@ private fun Who5TrendCanvasChart(
                     pathEffect = dashEffect,
                 )
 
-                val existingBrush = cachedAreaBrush
-                val areaBrush = if (existingBrush != null && lastAreaBrushTint == currentActiveTint) {
-                    existingBrush
-                } else {
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            currentActiveTint.copy(alpha = areaTopAlpha),
-                            currentActiveTint.copy(alpha = 0f),
-                        ),
-                        startY = plotTop,
-                        endY = plotBottom,
-                    ).also { createdBrush ->
-                        lastAreaBrushTint = currentActiveTint
-                        cachedAreaBrush = createdBrush
+                for (zoneIndex in zoneAreaBrushes.indices) {
+                    val weight = currentZoneWeights[zoneIndex].value.coerceIn(0f, 1f)
+                    if (weight > 0.004f) {
+                        drawPath(
+                            path = areaPath,
+                            brush = zoneAreaBrushes[zoneIndex],
+                            alpha = weight,
+                        )
                     }
                 }
-                drawPath(
-                    path = areaPath,
-                    brush = areaBrush,
-                )
 
                 drawPath(
                     path = linePath,
@@ -1262,11 +1303,11 @@ private fun Who5TrendCanvasChart(
                     val outerRadius = normalDotRadiusPx +
                         (selectedOuterRadiusPx - normalDotRadiusPx) * selectionProgress
                     if (selectionProgress > 0.01f) {
-                        val haloRadius = normalDotRadiusPx +
-                            (selectedHaloRadiusPx - normalDotRadiusPx) * selectionProgress
+                        val selectionRingRadius = normalDotRadiusPx +
+                            (selectedRingRadiusPx - normalDotRadiusPx) * selectionProgress
                         drawCircle(
                             color = pointTints[idx].copy(alpha = 0.22f * selectionProgress),
-                            radius = haloRadius,
+                            radius = selectionRingRadius,
                             center = center,
                         )
                     }
@@ -1645,6 +1686,19 @@ private fun buildWho5Pillars(item: Who5Assessment): List<Who5PillarItem> = listO
     Who5PillarItem(id = 5, shortLabel = "Hứng thú", score = item.q5.coerceIn(0, 5)),
 )
 
+private fun who5ScoreZoneIndex(
+    score: Int,
+    suggestCounselor: Boolean = false,
+): Int {
+    if (suggestCounselor || score <= WHO5_COUNSELOR_THRESHOLD_SCORE) {
+        return 0
+    }
+    if (score <= WHO5_STABLE_THRESHOLD_SCORE) {
+        return 1
+    }
+    return 2
+}
+
 private fun who5ZoneLabel(
     score: Int,
     suggestCounselor: Boolean = false,
@@ -1662,12 +1716,12 @@ private fun buildWho5OverviewDescription(
     points: List<Who5ChartPoint>,
     suggestedCounselorAssessmentId: String?,
 ): String {
-    val latest = points.lastOrNull() ?: return "Chưa có dữ liệu WHO-5"
+    val latest = points.lastOrNull() ?: return "Chưa có dữ liệu Nhìn lại 2 tuần"
     val percent = latest.score * 4
     val latestSuggestsCounselor = suggestedCounselorAssessmentId != null &&
         suggestedCounselorAssessmentId == latest.id
     val label = who5ZoneLabel(score = latest.score, suggestCounselor = latestSuggestsCounselor)
-    return "Biểu đồ WHO-5 gồm ${points.size} lần đánh giá. Gần nhất ngày ${latest.fullDate} đạt ${latest.score} trên 25 điểm ($percent phần trăm, mức $label). Ngưỡng tham chiếu là 13 trên 25."
+    return "Biểu đồ Nhìn lại 2 tuần gồm ${points.size} lần ghi nhận. Gần nhất ngày ${latest.fullDate} đạt ${latest.score} trên 25 điểm ($percent phần trăm, mức $label). Ngưỡng tham chiếu là 13 trên 25."
 }
 
 private fun buildWho5PointDescription(

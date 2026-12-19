@@ -30,6 +30,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,16 +40,20 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -56,6 +61,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -80,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -96,7 +103,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -105,6 +111,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
@@ -141,6 +148,9 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.R
@@ -156,16 +166,20 @@ import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.ReactionShield
 import com.keben.app.core.design.ReactionShieldKind
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.MoodCheckin
 import com.keben.app.core.models.MoodCheckinRequest
 import com.keben.app.core.models.MoodCheckinResult
 import com.keben.app.core.models.MoodTrendCalendar
 import com.keben.app.core.models.MoodTrendDayBucket
+import com.keben.app.core.models.Who5AnalysisResult
 import com.keben.app.core.models.Who5Assessment
+import com.keben.app.core.models.Who5ChatHandoff
 import com.keben.app.core.models.Who5Result
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.features.settings.PasscodeSheet
 import com.keben.app.features.settings.PasscodeSheetMode
@@ -173,6 +187,7 @@ import com.keben.app.features.vault.EvidenceVaultStore
 import java.io.IOException
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -180,6 +195,7 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -189,19 +205,64 @@ private const val MOOD_TREND_DAY_COUNT = 7
 private const val ACCESSIBILITY_FONT_SCALE_CUTOFF = 1.5f
 private const val COMPACT_SHIELD_FONT_SCALE_THRESHOLD = 1.3f
 private const val PASSCODE_UNLOCK_REASON = "Nhập mã khóa 4 chữ số để mở phần Lịch sử."
-private const val BIOMETRIC_UNLOCK_REASON = "Mở khóa Lịch sử cảm xúc và đánh giá WHO-5."
+private const val BIOMETRIC_UNLOCK_REASON = "Mở khóa Lịch sử cảm xúc và Nhìn lại 2 tuần."
 private const val WELLNESS_GENERIC_ERROR_MESSAGE = "Đã có lỗi xảy ra. Vui lòng thử lại."
 
 private val SELECTED_MOOD_ICON_DARK_INK = Color(0xFF0F121A)
 
-private enum class ActiveWellnessSheet {
+internal enum class ActiveWellnessSheet {
     PASSCODE,
     WHO5,
 }
 
-private enum class PendingWho5Action {
-    OPEN_COMPANION,
-    OPEN_REPORT,
+@Stable
+internal class WellnessDraftHostViewModel : ViewModel() {
+    private var boundUserId: String? = null
+    private var boundRole: String? = null
+
+    val selectedMoodState = mutableStateOf<Int?>(null)
+    val selectedTagState = mutableStateOf<String?>(null)
+    val checkinNoteState = mutableStateOf("")
+    val activeSheetState = mutableStateOf<ActiveWellnessSheet?>(null)
+
+    fun syncSession(userId: String?, role: String?): Boolean {
+        val changed = boundUserId != userId || boundRole != role
+        if (changed) {
+            clearCheckinDraft()
+            activeSheetState.value = null
+            boundUserId = userId
+            boundRole = role
+        }
+        return changed
+    }
+
+    fun clearCheckinDraft() {
+        selectedMoodState.value = null
+        selectedTagState.value = null
+        checkinNoteState.value = ""
+    }
+
+    fun clearAll() {
+        clearCheckinDraft()
+        activeSheetState.value = null
+        boundUserId = null
+        boundRole = null
+    }
+
+    override fun onCleared() {
+        clearAll()
+    }
+}
+
+private tailrec fun Context.findWellnessViewModelStoreOwner(): ViewModelStoreOwner? = when (this) {
+    is ViewModelStoreOwner -> this
+    is ContextWrapper -> baseContext.findWellnessViewModelStoreOwner()
+    else -> null
+}
+
+private sealed class PendingWho5Action {
+    data class OpenCompanion(val handoff: Who5ChatHandoff) : PendingWho5Action()
+    data object OpenReport : PendingWho5Action()
 }
 
 @Immutable
@@ -258,6 +319,7 @@ fun WellnessScreen(
     modifier: Modifier = Modifier,
     isTabVisible: Boolean = true,
     onOpenFriendSearch: (() -> Unit)? = null,
+    onOpenCompanionWithWho5: ((Who5ChatHandoff) -> Unit)? = null,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -273,9 +335,11 @@ fun WellnessScreen(
     val isInspectionMode = LocalInspectionMode.current
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val isScreenDisposed = remember { AtomicBoolean(false) }
 
     val currentOnOpenSettings by rememberUpdatedState(onOpenSettings)
     val currentOnOpenCompanion by rememberUpdatedState(onOpenCompanion)
+    val currentOnOpenCompanionWithWho5 by rememberUpdatedState(onOpenCompanionWithWho5)
     val currentOnOpenReport by rememberUpdatedState(onOpenReport)
     val currentOnOpenFriendSearch by rememberUpdatedState(onOpenFriendSearch)
 
@@ -294,8 +358,20 @@ fun WellnessScreen(
     var lastCheckinResult by remember { mutableStateOf<MoodCheckinResult?>(null) }
     var checkinResetToken by remember { mutableIntStateOf(0) }
     var checkinError by remember { mutableStateOf<String?>(null) }
+    val wellnessDraftViewModel = remember(context) {
+        context.findWellnessViewModelStoreOwner()?.let { owner ->
+            ViewModelProvider(owner)[WellnessDraftHostViewModel::class.java]
+        }
+    }
+    val fallbackSelectedMoodState = remember(session?.userId) { mutableStateOf<Int?>(null) }
+    val fallbackSelectedTagState = remember(session?.userId) { mutableStateOf<String?>(null) }
+    val fallbackCheckinNoteState = remember(session?.userId) { mutableStateOf("") }
+    val fallbackActiveSheetState = remember { mutableStateOf<ActiveWellnessSheet?>(null) }
+    var selectedMood by wellnessDraftViewModel?.selectedMoodState ?: fallbackSelectedMoodState
+    var selectedTag by wellnessDraftViewModel?.selectedTagState ?: fallbackSelectedTagState
+    var checkinNote by wellnessDraftViewModel?.checkinNoteState ?: fallbackCheckinNoteState
 
-    var activeSheet by remember { mutableStateOf<ActiveWellnessSheet?>(null) }
+    var activeSheet by wellnessDraftViewModel?.activeSheetState ?: fallbackActiveSheetState
     var isAuthenticatingHistory by remember { mutableStateOf(false) }
     var checkins by remember { mutableStateOf<List<MoodCheckin>>(emptyList()) }
     var assessments by remember { mutableStateOf<List<Who5Assessment>>(emptyList()) }
@@ -308,6 +384,7 @@ fun WellnessScreen(
     var biometricErrorMessage by remember { mutableStateOf<String?>(null) }
     var selectedTrendDays by remember { mutableIntStateOf(MOOD_TREND_DAY_COUNT) }
     var lastWho5Result by remember { mutableStateOf<Who5Result?>(null) }
+    var lastWho5Analysis by remember { mutableStateOf<Who5AnalysisResult?>(null) }
     var pendingWho5Action by remember { mutableStateOf<PendingWho5Action?>(null) }
     var mutationEpoch by remember { mutableIntStateOf(0) }
     var lastHandledLockEpoch by remember { mutableIntStateOf(passcodeLockEpoch) }
@@ -348,7 +425,11 @@ fun WellnessScreen(
         assessments = emptyList()
         lastCheckinResult = null
         lastWho5Result = null
+        lastWho5Analysis = null
         checkinError = null
+        selectedMood = null
+        selectedTag = null
+        checkinNote = ""
         checkinResetToken += 1
         historyError = null
         biometricErrorMessage = null
@@ -442,64 +523,73 @@ fun WellnessScreen(
         }
     }
 
-    suspend fun submitCheckin(
-        mood: Int,
-        selectedTag: String?,
-        note: String,
-    ): Boolean {
+    fun submitCheckin() {
+        val mood = selectedMood ?: return
         val currentSessionSnapshot = appState.currentSession
         val studentNow = (currentSessionSnapshot?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
         if (isSubmittingCheckin || !studentNow) {
-            return false
+            return
         }
         val expectedUserId = currentSessionSnapshot?.userId
         val lockEpochAtStart = appState.passcodeLockEpoch.value
+        val submittedTag = selectedTag
+        val cleanNote = checkinNote.trim()
         isSubmittingCheckin = true
         checkinError = null
 
-        val cleanNote = note.trim()
         val request = MoodCheckinRequest(
             moodLevel = mood,
-            contextTag = selectedTag,
+            contextTag = submittedTag,
             note = cleanNote.ifEmpty { null },
         )
 
-        return try {
-            val result = appState.authorized { auth ->
-                appState.api.createMoodCheckin(input = request, auth = auth)
+        appState.launchSessionTask(
+            context = Dispatchers.Main.immediate,
+            expectedUserId = expectedUserId,
+        ) {
+            try {
+                val result = appState.authorized { auth ->
+                    appState.api.createMoodCheckin(input = request, auth = auth)
+                }
+                val liveSession = appState.currentSession
+                val stillStudent = (liveSession?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
+                if (
+                    isScreenDisposed.get() ||
+                    liveSession?.userId != expectedUserId ||
+                    !stillStudent ||
+                    appState.passcodeLockEpoch.value != lockEpochAtStart
+                ) {
+                    return@launchSessionTask
+                }
+                mutationEpoch += 1
+                lastCheckinResult = result
+                selectedMood = null
+                selectedTag = null
+                checkinNote = ""
+                checkinResetToken += 1
+                if (appState.isPasscodeUnlocked.value) {
+                    checkins = listOf(result.checkin) + checkins.filterNot { item -> item.id == result.checkin.id }
+                }
+                AppHaptics.success(view)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                val liveSession = appState.currentSession
+                val stillStudent = (liveSession?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
+                if (
+                    !isScreenDisposed.get() &&
+                    liveSession?.userId == expectedUserId &&
+                    stillStudent &&
+                    appState.passcodeLockEpoch.value == lockEpochAtStart
+                ) {
+                    AppHaptics.error(view)
+                    checkinError = resolveWellnessErrorMessage(error, appState)
+                }
+            } finally {
+                if (!isScreenDisposed.get()) {
+                    isSubmittingCheckin = false
+                }
             }
-            val liveSession = appState.currentSession
-            val stillStudent = (liveSession?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
-            if (
-                liveSession?.userId != expectedUserId ||
-                !stillStudent ||
-                appState.passcodeLockEpoch.value != lockEpochAtStart
-            ) {
-                return false
-            }
-            mutationEpoch += 1
-            lastCheckinResult = result
-            if (appState.isPasscodeUnlocked.value) {
-                checkins = listOf(result.checkin) + checkins.filterNot { item -> item.id == result.checkin.id }
-            }
-            AppHaptics.success(view)
-            true
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (error: Exception) {
-            val liveSession = appState.currentSession
-            val stillStudent = (liveSession?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
-            if (
-                liveSession?.userId == expectedUserId &&
-                stillStudent &&
-                appState.passcodeLockEpoch.value == lockEpochAtStart
-            ) {
-                AppHaptics.error(view)
-                checkinError = resolveWellnessErrorMessage(error, appState)
-            }
-            false
-        } finally {
-            isSubmittingCheckin = false
         }
     }
 
@@ -520,6 +610,8 @@ fun WellnessScreen(
                             activity = hostActivity,
                             title = "Mở khóa lịch sử",
                             subtitle = BIOMETRIC_UNLOCK_REASON,
+                            requireUnchangedEnrollment = true,
+                            domain = BiometricGateDomain.PASSCODE,
                         )
                     }
                 } finally {
@@ -559,25 +651,32 @@ fun WellnessScreen(
     }
 
     LaunchedEffect(session?.userId, session?.role) {
+        val sessionChanged = wellnessDraftViewModel?.syncSession(session?.userId, session?.role) ?: true
         lastHandledLockEpoch = appState.passcodeLockEpoch.value
         previousHistoryUnlocked = appState.isPasscodeUnlocked.value
-        activeSheet = null
-        isAuthenticatingHistory = false
-        checkins = emptyList()
-        assessments = emptyList()
-        lastCheckinResult = null
-        lastWho5Result = null
-        checkinResetToken += 1
-        checkinError = null
-        historyError = null
-        biometricErrorMessage = null
-        selectedTrendDays = MOOD_TREND_DAY_COUNT
-        pendingWho5Action = null
-        isLoadingHistory = false
-        isRefreshingHistory = false
-        hasLoadedHistory = false
-        mutationEpoch += 1
-        historyLoadGeneration += 1
+        if (sessionChanged) {
+            activeSheet = null
+            isAuthenticatingHistory = false
+            checkins = emptyList()
+            assessments = emptyList()
+            lastCheckinResult = null
+            lastWho5Result = null
+            lastWho5Analysis = null
+            selectedMood = null
+            selectedTag = null
+            checkinNote = ""
+            checkinResetToken += 1
+            checkinError = null
+            historyError = null
+            biometricErrorMessage = null
+            selectedTrendDays = MOOD_TREND_DAY_COUNT
+            pendingWho5Action = null
+            isLoadingHistory = false
+            isRefreshingHistory = false
+            hasLoadedHistory = false
+            mutationEpoch += 1
+            historyLoadGeneration += 1
+        }
     }
 
     LaunchedEffect(isHistoryUnlocked) {
@@ -605,9 +704,22 @@ fun WellnessScreen(
             val action = pendingWho5Action ?: return@LaunchedEffect
             pendingWho5Action = null
             when (action) {
-                PendingWho5Action.OPEN_COMPANION -> currentOnOpenCompanion()
-                PendingWho5Action.OPEN_REPORT -> currentOnOpenReport()
+                is PendingWho5Action.OpenCompanion -> {
+                    val handoffCallback = currentOnOpenCompanionWithWho5
+                    if (handoffCallback != null) {
+                        handoffCallback(action.handoff)
+                    } else {
+                        currentOnOpenCompanion()
+                    }
+                }
+                PendingWho5Action.OpenReport -> currentOnOpenReport()
             }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isScreenDisposed.set(true)
         }
     }
 
@@ -684,9 +796,9 @@ fun WellnessScreen(
         modifier = modifier.fillMaxSize(),
         containerColor = colors.canvasBackground,
         contentColor = colors.textPrimary,
-        contentWindowInsets = WindowInsets.safeDrawing.only(
-            WindowInsetsSides.Horizontal + WindowInsetsSides.Top,
-        ),
+        contentWindowInsets = WindowInsets.safeDrawing
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+            .union(WindowInsets.navigationBars),
         topBar = {
             TopAppBar(
                 title = {
@@ -764,10 +876,16 @@ fun WellnessScreen(
             )
         },
     ) { innerPadding ->
+        val layoutDirection = LocalLayoutDirection.current
+        val bottomInsetPadding = innerPadding.calculateBottomPadding()
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(
+                    start = innerPadding.calculateStartPadding(layoutDirection),
+                    top = innerPadding.calculateTopPadding(),
+                    end = innerPadding.calculateEndPadding(layoutDirection),
+                )
                 .imePadding()
                 .pullToRefresh(
                     isRefreshing = isRefreshingHistory,
@@ -791,7 +909,10 @@ fun WellnessScreen(
                             onTap = { dismissKeyboard() },
                         )
                     },
-                contentPadding = PaddingValues(top = 4.dp, bottom = AppLayout.pageBottom),
+                contentPadding = PaddingValues(
+                    top = 4.dp,
+                    bottom = AppLayout.pageBottom + bottomInsetPadding,
+                ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 item(
@@ -827,21 +948,21 @@ fun WellnessScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             WellnessCheckinCard(
+                                selectedMood = selectedMood,
+                                selectedTag = selectedTag,
+                                note = checkinNote,
                                 isSubmitting = isSubmittingCheckin,
                                 resetToken = checkinResetToken,
                                 isAccessibilityFontScale = isAccessibilityFontScale,
+                                onSelectedMoodChange = { updatedMood -> selectedMood = updatedMood },
+                                onSelectedTagChange = { updatedTag -> selectedTag = updatedTag },
+                                onNoteChange = { updatedNote -> checkinNote = updatedNote },
                                 onClearError = {
                                     if (checkinError != null) {
                                         checkinError = null
                                     }
                                 },
-                                onSubmitCheckin = { mood, tag, noteText ->
-                                    submitCheckin(
-                                        mood = mood,
-                                        selectedTag = tag,
-                                        note = noteText,
-                                    )
-                                },
+                                onSubmitCheckin = { submitCheckin() },
                             )
 
                             val activeCheckinError = checkinError
@@ -911,8 +1032,15 @@ fun WellnessScreen(
                                 lastWho5Result?.let { result ->
                                     Who5ResultBanner(
                                         result = result,
-                                        isAccessibilityFontScale = isAccessibilityFontScale,
-                                        onOpenCompanion = currentOnOpenCompanion,
+                                        analysis = lastWho5Analysis,
+                                        onOpenCompanionWithWho5 = { handoff ->
+                                            val handoffCallback = currentOnOpenCompanionWithWho5
+                                            if (handoffCallback != null) {
+                                                handoffCallback(handoff)
+                                            } else {
+                                                currentOnOpenCompanion()
+                                            }
+                                        },
                                         onOpenReport = currentOnOpenReport,
                                     )
                                 }
@@ -1031,17 +1159,38 @@ fun WellnessScreen(
                 onSubmitted = { result ->
                     mutationEpoch += 1
                     lastWho5Result = result
+                    lastWho5Analysis = null
                     if (appState.isPasscodeUnlocked.value) {
                         assessments = listOf(result.assessment) +
                             assessments.filterNot { item -> item.id == result.assessment.id }
                     }
                 },
+                onAnalysisCompleted = { result, analysis ->
+                    lastWho5Result = result
+                    lastWho5Analysis = analysis
+                },
                 onOpenCompanion = {
-                    pendingWho5Action = PendingWho5Action.OPEN_COMPANION
+                    val fallbackResult = lastWho5Result
+                    if (fallbackResult != null) {
+                        val effectiveAnalysis = lastWho5Analysis
+                            ?: Who5AnalysisFallback.build(fallbackResult)
+                        pendingWho5Action = PendingWho5Action.OpenCompanion(
+                            Who5ChatHandoff(
+                                assessmentId = fallbackResult.assessment.id,
+                                openerMessage = effectiveAnalysis.chatOpener,
+                            ),
+                        )
+                    } else {
+                        currentOnOpenCompanion()
+                    }
+                    activeSheet = null
+                },
+                onOpenCompanionWithWho5 = { handoff ->
+                    pendingWho5Action = PendingWho5Action.OpenCompanion(handoff)
                     activeSheet = null
                 },
                 onOpenReport = {
-                    pendingWho5Action = PendingWho5Action.OPEN_REPORT
+                    pendingWho5Action = PendingWho5Action.OpenReport
                     activeSheet = null
                 },
                 onDismiss = {
@@ -1086,7 +1235,7 @@ private fun NonStudentWellnessNotice(
         }
 
         Text(
-            text = "Nhật ký cảm xúc và WHO-5 dành cho học sinh.",
+            text = "Nhật ký cảm xúc và Nhìn lại 2 tuần dành cho học sinh.",
             style = typography.body,
             color = colors.textSecondary,
         )
@@ -1180,112 +1329,20 @@ internal data class MoodWeatherMorphState(
     val raindrops: List<MoodWeatherRaindrop>,
 ) {
     companion object {
-        fun fromLevel(rawLevel: Float): MoodWeatherMorphState {
+        fun requiresSunCutout(rawLevel: Float): Boolean {
             val clamped = rawLevel.coerceIn(
                 MoodSpectrumScale.minLevel.toFloat(),
                 MoodSpectrumScale.maxLevel.toFloat(),
             )
-            val rainToCloud = smoothstep(2.0f, 3.0f, clamped)
-            val cloudToPartly = smoothstep(3.0f, 4.0f, clamped)
-            val partlyToSun = smoothstep(4.0f, 4.78f, clamped)
-            val stormToRain = smoothstep(1.0f, 2.0f, clamped)
-
-            val cloudCenterX = 0.50f - 0.10f * cloudToPartly - 0.24f * partlyToSun
-            val cloudCenterY = 0.37f + 0.145f * rainToCloud + 0.095f * cloudToPartly + 0.09f * partlyToSun
-            val cloudScale = 0.96f + 0.08f * rainToCloud - 0.18f * cloudToPartly - 0.36f * partlyToSun
             val cloudAlpha = 1.0f - smoothstep(4.05f, 4.72f, clamped)
-
-            val sunEmerge = smoothstep(3.15f, 4.0f, clamped)
-            val sunCenter = smoothstep(4.0f, 5.0f, clamped)
-            val sunCenterX = lerpFloat(lerpFloat(0.54f, 0.625f, sunEmerge), 0.50f, sunCenter)
-            val sunCenterY = lerpFloat(lerpFloat(0.46f, 0.355f, sunEmerge), 0.50f, sunCenter)
-            val sunRadius = lerpFloat(lerpFloat(0.05f, 0.142f, sunEmerge), 0.205f, sunCenter)
             val sunAlpha = smoothstep(3.12f, 3.60f, clamped)
-            val sunRotationDegrees = lerpFloat(-35.0f, 0.0f, sunEmerge) + 45.0f * sunCenter
+            return cloudAlpha > 0.005f && sunAlpha > 0.005f
+        }
 
-            val rayGrow = smoothstep(3.30f, 4.0f, clamped)
-            val rayInnerRadius = sunRadius + lerpFloat(0.058f, 0.088f, sunCenter)
-            val rayLength = lerpFloat(0.0f, 0.068f, rayGrow) + 0.022f * sunCenter
-            val rayStrokeRatio = lerpFloat(0.058f, 0.072f, sunCenter)
-
-            val hasOverlap = cloudAlpha > 0.005f && sunAlpha > 0.005f
-            val sunCutoutFillAlpha = if (hasOverlap) smoothstep(0.0f, 0.45f, cloudAlpha) else 0.0f
-            val sunCutoutStrokeAlpha = if (hasOverlap) cloudAlpha else 0.0f
-
-            val boltAlpha = 1.0f - smoothstep(1.04f, 1.48f, clamped)
-            val boltCenterY = 0.745f - (1.0f - boltAlpha) * 0.10f
-            val boltScale = lerpFloat(0.60f, 1.0f, boltAlpha)
-
-            val centerDropAppear = smoothstep(1.42f, 1.94f, clamped)
-            val rainFallShift = smoothstep(2.0f, 2.8f, clamped) * 0.12f
-            val rainShorten = lerpFloat(1.0f, 0.45f, smoothstep(2.1f, 2.8f, clamped))
-
-            fun buildDrop(
-                originX: Float,
-                originY: Float,
-                baseLength: Float,
-                presence: Float,
-                stagger: Float,
-            ): MoodWeatherRaindrop {
-                val fadeOut = 1.0f - smoothstep(
-                    2.05f + stagger * 2.0f,
-                    2.72f + stagger * 2.0f,
-                    clamped,
-                )
-                val lengthFactor = lerpFloat(0.55f, 1.0f, presence) * rainShorten
-                return MoodWeatherRaindrop(
-                    originX = originX,
-                    originY = originY + rainFallShift + stagger,
-                    length = baseLength * lengthFactor,
-                    opacity = presence * fadeOut,
-                )
-            }
-
-            val raindrops = listOf(
-                buildDrop(
-                    originX = lerpFloat(0.28f, 0.31f, stormToRain),
-                    originY = 0.655f,
-                    baseLength = 0.155f,
-                    presence = 1.0f,
-                    stagger = 0.0f,
-                ),
-                buildDrop(
-                    originX = 0.50f,
-                    originY = 0.675f,
-                    baseLength = 0.165f,
-                    presence = centerDropAppear,
-                    stagger = 0.035f,
-                ),
-                buildDrop(
-                    originX = lerpFloat(0.73f, 0.69f, stormToRain),
-                    originY = 0.655f,
-                    baseLength = 0.155f,
-                    presence = 1.0f,
-                    stagger = 0.015f,
-                ),
-            )
-
-            return MoodWeatherMorphState(
-                level = clamped,
-                cloudCenterX = cloudCenterX,
-                cloudCenterY = cloudCenterY,
-                cloudScale = cloudScale,
-                cloudAlpha = cloudAlpha,
-                sunCenterX = sunCenterX,
-                sunCenterY = sunCenterY,
-                sunRadius = sunRadius,
-                sunAlpha = sunAlpha,
-                sunRotationDegrees = sunRotationDegrees,
-                rayInnerRadius = rayInnerRadius,
-                rayLength = rayLength,
-                rayStrokeRatio = rayStrokeRatio,
-                sunCutoutFillAlpha = sunCutoutFillAlpha,
-                sunCutoutStrokeAlpha = sunCutoutStrokeAlpha,
-                boltAlpha = boltAlpha,
-                boltCenterY = boltCenterY,
-                boltScale = boltScale,
-                raindrops = raindrops,
-            )
+        fun fromLevel(rawLevel: Float): MoodWeatherMorphState {
+            val scratch = MutableMoodWeatherMorphState()
+            scratch.updateFromLevel(rawLevel)
+            return scratch.toImmutable()
         }
 
         fun smoothstep(edge0: Float, edge1: Float, value: Float): Float {
@@ -1299,6 +1356,212 @@ internal data class MoodWeatherMorphState(
 
         fun lerpFloat(start: Float, end: Float, fraction: Float): Float {
             return start + (end - start) * fraction
+        }
+    }
+}
+
+private class MutableMoodWeatherMorphState {
+    var level: Float = MoodSpectrumScale.defaultInitialLevel.toFloat()
+    var cloudCenterX: Float = 0f
+    var cloudCenterY: Float = 0f
+    var cloudScale: Float = 1f
+    var cloudAlpha: Float = 0f
+    var sunCenterX: Float = 0f
+    var sunCenterY: Float = 0f
+    var sunRadius: Float = 0f
+    var sunAlpha: Float = 0f
+    var sunRotationDegrees: Float = 0f
+    var rayInnerRadius: Float = 0f
+    var rayLength: Float = 0f
+    var rayStrokeRatio: Float = 0f
+    var sunCutoutFillAlpha: Float = 0f
+    var sunCutoutStrokeAlpha: Float = 0f
+    var boltAlpha: Float = 0f
+    var boltCenterY: Float = 0f
+    var boltScale: Float = 1f
+    val dropOriginX = FloatArray(3)
+    val dropOriginY = FloatArray(3)
+    val dropLength = FloatArray(3)
+    val dropOpacity = FloatArray(3)
+
+    fun updateFromLevel(rawLevel: Float) {
+        val clamped = rawLevel.coerceIn(
+            MoodSpectrumScale.minLevel.toFloat(),
+            MoodSpectrumScale.maxLevel.toFloat(),
+        )
+        val rainToCloud = MoodWeatherMorphState.smoothstep(2.0f, 3.0f, clamped)
+        val cloudToPartly = MoodWeatherMorphState.smoothstep(3.0f, 4.0f, clamped)
+        val partlyToSun = MoodWeatherMorphState.smoothstep(4.0f, 4.78f, clamped)
+        val stormToRain = MoodWeatherMorphState.smoothstep(1.0f, 2.0f, clamped)
+
+        level = clamped
+        cloudCenterX = 0.50f - 0.10f * cloudToPartly - 0.24f * partlyToSun
+        cloudCenterY = 0.37f + 0.145f * rainToCloud + 0.095f * cloudToPartly + 0.09f * partlyToSun
+        cloudScale = 0.96f + 0.08f * rainToCloud - 0.18f * cloudToPartly - 0.36f * partlyToSun
+        cloudAlpha = 1.0f - MoodWeatherMorphState.smoothstep(4.05f, 4.72f, clamped)
+
+        val sunEmerge = MoodWeatherMorphState.smoothstep(3.15f, 4.0f, clamped)
+        val sunCenter = MoodWeatherMorphState.smoothstep(4.0f, 5.0f, clamped)
+        sunCenterX = MoodWeatherMorphState.lerpFloat(
+            MoodWeatherMorphState.lerpFloat(0.54f, 0.625f, sunEmerge),
+            0.50f,
+            sunCenter,
+        )
+        sunCenterY = MoodWeatherMorphState.lerpFloat(
+            MoodWeatherMorphState.lerpFloat(0.46f, 0.355f, sunEmerge),
+            0.50f,
+            sunCenter,
+        )
+        sunRadius = MoodWeatherMorphState.lerpFloat(
+            MoodWeatherMorphState.lerpFloat(0.05f, 0.142f, sunEmerge),
+            0.205f,
+            sunCenter,
+        )
+        sunAlpha = MoodWeatherMorphState.smoothstep(3.12f, 3.60f, clamped)
+        sunRotationDegrees = MoodWeatherMorphState.lerpFloat(-35.0f, 0.0f, sunEmerge) + 45.0f * sunCenter
+
+        val rayGrow = MoodWeatherMorphState.smoothstep(3.30f, 4.0f, clamped)
+        rayInnerRadius = sunRadius + MoodWeatherMorphState.lerpFloat(0.058f, 0.088f, sunCenter)
+        rayLength = MoodWeatherMorphState.lerpFloat(0.0f, 0.068f, rayGrow) + 0.022f * sunCenter
+        rayStrokeRatio = MoodWeatherMorphState.lerpFloat(0.058f, 0.072f, sunCenter)
+
+        val hasOverlap = cloudAlpha > 0.005f && sunAlpha > 0.005f
+        sunCutoutFillAlpha = if (hasOverlap) {
+            MoodWeatherMorphState.smoothstep(0.0f, 0.45f, cloudAlpha)
+        } else {
+            0.0f
+        }
+        sunCutoutStrokeAlpha = if (hasOverlap) cloudAlpha else 0.0f
+
+        boltAlpha = 1.0f - MoodWeatherMorphState.smoothstep(1.04f, 1.48f, clamped)
+        boltCenterY = 0.745f - (1.0f - boltAlpha) * 0.10f
+        boltScale = MoodWeatherMorphState.lerpFloat(0.60f, 1.0f, boltAlpha)
+
+        val centerDropAppear = MoodWeatherMorphState.smoothstep(1.42f, 1.94f, clamped)
+        val rainFallShift = MoodWeatherMorphState.smoothstep(2.0f, 2.8f, clamped) * 0.12f
+        val rainShorten = MoodWeatherMorphState.lerpFloat(
+            1.0f,
+            0.45f,
+            MoodWeatherMorphState.smoothstep(2.1f, 2.8f, clamped),
+        )
+
+        writeDrop(
+            index = 0,
+            originX = MoodWeatherMorphState.lerpFloat(0.28f, 0.31f, stormToRain),
+            originY = 0.655f,
+            baseLength = 0.155f,
+            presence = 1.0f,
+            stagger = 0.0f,
+            clamped = clamped,
+            rainFallShift = rainFallShift,
+            rainShorten = rainShorten,
+        )
+        writeDrop(
+            index = 1,
+            originX = 0.50f,
+            originY = 0.675f,
+            baseLength = 0.165f,
+            presence = centerDropAppear,
+            stagger = 0.035f,
+            clamped = clamped,
+            rainFallShift = rainFallShift,
+            rainShorten = rainShorten,
+        )
+        writeDrop(
+            index = 2,
+            originX = MoodWeatherMorphState.lerpFloat(0.73f, 0.69f, stormToRain),
+            originY = 0.655f,
+            baseLength = 0.155f,
+            presence = 1.0f,
+            stagger = 0.015f,
+            clamped = clamped,
+            rainFallShift = rainFallShift,
+            rainShorten = rainShorten,
+        )
+    }
+
+    private fun writeDrop(
+        index: Int,
+        originX: Float,
+        originY: Float,
+        baseLength: Float,
+        presence: Float,
+        stagger: Float,
+        clamped: Float,
+        rainFallShift: Float,
+        rainShorten: Float,
+    ) {
+        val fadeOut = 1.0f - MoodWeatherMorphState.smoothstep(
+            2.05f + stagger * 2.0f,
+            2.72f + stagger * 2.0f,
+            clamped,
+        )
+        val lengthFactor = MoodWeatherMorphState.lerpFloat(0.55f, 1.0f, presence) * rainShorten
+        dropOriginX[index] = originX
+        dropOriginY[index] = originY + rainFallShift + stagger
+        dropLength[index] = baseLength * lengthFactor
+        dropOpacity[index] = presence * fadeOut
+    }
+
+    fun toImmutable(): MoodWeatherMorphState {
+        return MoodWeatherMorphState(
+            level = level,
+            cloudCenterX = cloudCenterX,
+            cloudCenterY = cloudCenterY,
+            cloudScale = cloudScale,
+            cloudAlpha = cloudAlpha,
+            sunCenterX = sunCenterX,
+            sunCenterY = sunCenterY,
+            sunRadius = sunRadius,
+            sunAlpha = sunAlpha,
+            sunRotationDegrees = sunRotationDegrees,
+            rayInnerRadius = rayInnerRadius,
+            rayLength = rayLength,
+            rayStrokeRatio = rayStrokeRatio,
+            sunCutoutFillAlpha = sunCutoutFillAlpha,
+            sunCutoutStrokeAlpha = sunCutoutStrokeAlpha,
+            boltAlpha = boltAlpha,
+            boltCenterY = boltCenterY,
+            boltScale = boltScale,
+            raindrops = listOf(
+                MoodWeatherRaindrop(
+                    originX = dropOriginX[0],
+                    originY = dropOriginY[0],
+                    length = dropLength[0],
+                    opacity = dropOpacity[0],
+                ),
+                MoodWeatherRaindrop(
+                    originX = dropOriginX[1],
+                    originY = dropOriginY[1],
+                    length = dropLength[1],
+                    opacity = dropOpacity[1],
+                ),
+                MoodWeatherRaindrop(
+                    originX = dropOriginX[2],
+                    originY = dropOriginY[2],
+                    length = dropLength[2],
+                    opacity = dropOpacity[2],
+                ),
+            ),
+        )
+    }
+}
+
+private class MoodWeatherGlyphDrawCache {
+    val morphState = MutableMoodWeatherMorphState()
+    val cloudPath = Path()
+    val boltPath = Path()
+    private var lastSide: Float = -1f
+    var cutoutStroke: Stroke = Stroke(width = 1f, join = StrokeJoin.Round)
+        private set
+    var boltStroke: Stroke = Stroke(width = 1f, join = StrokeJoin.Round)
+        private set
+
+    fun ensureStrokes(side: Float) {
+        if (side != lastSide) {
+            lastSide = side
+            cutoutStroke = Stroke(width = side * 0.075f, join = StrokeJoin.Round)
+            boltStroke = Stroke(width = side * 0.018f, join = StrokeJoin.Round)
         }
     }
 }
@@ -1323,51 +1586,46 @@ private fun populateMoodCloudPath(
     centerY: Float,
     scale: Float,
 ) {
-    path.rewind()
-    path.moveTo(centerX - 0.22f * scale, centerY + 0.20f * scale)
+    val nativePath = path.asAndroidPath()
+    nativePath.rewind()
+    nativePath.moveTo(centerX - 0.22f * scale, centerY + 0.20f * scale)
     val leftRadius = 0.145f * scale
-    val leftCx = centerX - 0.22f * scale
-    val leftCy = centerY + 0.055f * scale
-    path.arcTo(
-        rect = Rect(
-            left = leftCx - leftRadius,
-            top = leftCy - leftRadius,
-            right = leftCx + leftRadius,
-            bottom = leftCy + leftRadius,
-        ),
-        startAngleDegrees = 90f,
-        sweepAngleDegrees = 169.0468f,
-        forceMoveTo = false,
+    val leftLobeCenterX = centerX - 0.22f * scale
+    val leftLobeCenterY = centerY + 0.055f * scale
+    nativePath.arcTo(
+        leftLobeCenterX - leftRadius,
+        leftLobeCenterY - leftRadius,
+        leftLobeCenterX + leftRadius,
+        leftLobeCenterY + leftRadius,
+        90f,
+        169.0468f,
+        false,
     )
     val topRadius = 0.215f * scale
-    val topCx = centerX - 0.035f * scale
-    val topCy = centerY - 0.055f * scale
-    path.arcTo(
-        rect = Rect(
-            left = topCx - topRadius,
-            top = topCy - topRadius,
-            right = topCx + topRadius,
-            bottom = topCy + topRadius,
-        ),
-        startAngleDegrees = 188.6562f,
-        sweepAngleDegrees = 158.0226f,
-        forceMoveTo = false,
+    val topLobeCenterX = centerX - 0.035f * scale
+    val topLobeCenterY = centerY - 0.055f * scale
+    nativePath.arcTo(
+        topLobeCenterX - topRadius,
+        topLobeCenterY - topRadius,
+        topLobeCenterX + topRadius,
+        topLobeCenterY + topRadius,
+        188.6562f,
+        158.0226f,
+        false,
     )
     val rightRadius = 0.155f * scale
-    val rightCx = centerX + 0.215f * scale
-    val rightCy = centerY + 0.045f * scale
-    path.arcTo(
-        rect = Rect(
-            left = rightCx - rightRadius,
-            top = rightCy - rightRadius,
-            right = rightCx + rightRadius,
-            bottom = rightCy + rightRadius,
-        ),
-        startAngleDegrees = 254.7443f,
-        sweepAngleDegrees = 195.2557f,
-        forceMoveTo = false,
+    val rightLobeCenterX = centerX + 0.215f * scale
+    val rightLobeCenterY = centerY + 0.045f * scale
+    nativePath.arcTo(
+        rightLobeCenterX - rightRadius,
+        rightLobeCenterY - rightRadius,
+        rightLobeCenterX + rightRadius,
+        rightLobeCenterY + rightRadius,
+        254.7443f,
+        195.2557f,
+        false,
     )
-    path.close()
+    nativePath.close()
 }
 
 private fun populateLightningBoltPath(
@@ -1389,18 +1647,23 @@ private fun populateLightningBoltPath(
 @Composable
 private fun MoodWeatherMorphGlyph(
     levelProvider: () -> Float,
-    palette: List<Color>,
+    palette: StableList<Color>,
     monochromeTint: Color?,
     isDark: Boolean,
     modifier: Modifier = Modifier,
+    isVisibleProvider: (() -> Boolean)? = null,
 ) {
-    val cloudPath = remember { Path() }
-    val boltPath = remember { Path() }
+    val drawCache = remember { MoodWeatherGlyphDrawCache() }
 
     Canvas(
         modifier = modifier
             .graphicsLayer {
-                compositingStrategy = CompositingStrategy.Offscreen
+                val visible = isVisibleProvider?.invoke() ?: true
+                compositingStrategy = if (visible && MoodWeatherMorphState.requiresSunCutout(levelProvider())) {
+                    CompositingStrategy.Offscreen
+                } else {
+                    CompositingStrategy.Auto
+                }
             }
             .semantics { hideFromAccessibility() },
     ) {
@@ -1408,9 +1671,11 @@ private fun MoodWeatherMorphGlyph(
         if (side <= 0f) {
             return@Canvas
         }
+        drawCache.ensureStrokes(side)
         val originX = (size.width - side) * 0.5f
         val originY = (size.height - side) * 0.5f
-        val state = MoodWeatherMorphState.fromLevel(levelProvider())
+        val state = drawCache.morphState
+        state.updateFromLevel(levelProvider())
         val primaryColor = monochromeTint ?: interpolateMoodColor(state.level, palette)
         val secondaryFactor = if (monochromeTint != null) 0.88f else if (isDark) 0.74f else 0.68f
         val sunSecondaryFactor = if (monochromeTint != null) 0.92f else 0.84f
@@ -1421,12 +1686,16 @@ private fun MoodWeatherMorphGlyph(
             sunCenterPhase,
         )
 
-        populateMoodCloudPath(
-            path = cloudPath,
-            centerX = originX + state.cloudCenterX * side,
-            centerY = originY + state.cloudCenterY * side,
-            scale = side * state.cloudScale,
-        )
+        val needsCloudPath = state.cloudAlpha > 0.005f ||
+            (effectiveSunAlpha > 0.005f && state.sunCutoutFillAlpha > 0.005f)
+        if (needsCloudPath) {
+            populateMoodCloudPath(
+                path = drawCache.cloudPath,
+                centerX = originX + state.cloudCenterX * side,
+                centerY = originY + state.cloudCenterY * side,
+                scale = side * state.cloudScale,
+            )
+        }
 
         if (effectiveSunAlpha > 0.005f) {
             val sunCenter = Offset(
@@ -1465,37 +1734,37 @@ private fun MoodWeatherMorphGlyph(
 
             if (state.sunCutoutFillAlpha > 0.005f) {
                 drawPath(
-                    path = cloudPath,
+                    path = drawCache.cloudPath,
                     color = Color.Black.copy(alpha = state.sunCutoutFillAlpha),
                     blendMode = BlendMode.DstOut,
                 )
                 drawPath(
-                    path = cloudPath,
+                    path = drawCache.cloudPath,
                     color = Color.Black.copy(alpha = state.sunCutoutStrokeAlpha),
-                    style = Stroke(
-                        width = side * 0.075f,
-                        join = StrokeJoin.Round,
-                    ),
+                    style = drawCache.cutoutStroke,
                     blendMode = BlendMode.DstOut,
                 )
             }
         }
 
         val dropStrokeWidth = side * 0.068f
-        for (drop in state.raindrops) {
-            val effectiveAlpha = drop.opacity * secondaryFactor
+        for (dropIndex in 0 until 3) {
+            val effectiveAlpha = state.dropOpacity[dropIndex] * secondaryFactor
             if (effectiveAlpha <= 0.005f) {
                 continue
             }
+            val dropX = state.dropOriginX[dropIndex]
+            val dropY = state.dropOriginY[dropIndex]
+            val dropLen = state.dropLength[dropIndex]
             drawLine(
                 color = primaryColor.copy(alpha = effectiveAlpha),
                 start = Offset(
-                    x = originX + drop.originX * side,
-                    y = originY + drop.originY * side,
+                    x = originX + dropX * side,
+                    y = originY + dropY * side,
                 ),
                 end = Offset(
-                    x = originX + (drop.originX - drop.length * 0.36f) * side,
-                    y = originY + (drop.originY + drop.length) * side,
+                    x = originX + (dropX - dropLen * 0.36f) * side,
+                    y = originY + (dropY + dropLen) * side,
                 ),
                 strokeWidth = dropStrokeWidth,
                 cap = StrokeCap.Round,
@@ -1504,26 +1773,23 @@ private fun MoodWeatherMorphGlyph(
 
         if (state.boltAlpha > 0.005f) {
             populateLightningBoltPath(
-                path = boltPath,
+                path = drawCache.boltPath,
                 centerX = originX + 0.50f * side,
                 centerY = originY + state.boltCenterY * side,
                 scale = side * state.boltScale,
             )
             val boltColor = primaryColor.copy(alpha = state.boltAlpha)
-            drawPath(path = boltPath, color = boltColor)
+            drawPath(path = drawCache.boltPath, color = boltColor)
             drawPath(
-                path = boltPath,
+                path = drawCache.boltPath,
                 color = boltColor,
-                style = Stroke(
-                    width = side * 0.018f,
-                    join = StrokeJoin.Round,
-                ),
+                style = drawCache.boltStroke,
             )
         }
 
         if (state.cloudAlpha > 0.005f) {
             drawPath(
-                path = cloudPath,
+                path = drawCache.cloudPath,
                 color = primaryColor.copy(alpha = state.cloudAlpha),
             )
         }
@@ -1541,11 +1807,17 @@ private fun moodStopIconOpacity(stopProgress: Float, activeProgress: Float?): Fl
 
 @Composable
 private fun WellnessCheckinCard(
+    selectedMood: Int?,
+    selectedTag: String?,
+    note: String,
     isSubmitting: Boolean,
     resetToken: Int,
     isAccessibilityFontScale: Boolean,
+    onSelectedMoodChange: (Int?) -> Unit,
+    onSelectedTagChange: (String?) -> Unit,
+    onNoteChange: (String) -> Unit,
     onClearError: () -> Unit,
-    onSubmitCheckin: suspend (mood: Int, tag: String?, note: String) -> Boolean,
+    onSubmitCheckin: () -> Unit,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -1557,22 +1829,22 @@ private fun WellnessCheckinCard(
     val layoutDirection = LocalLayoutDirection.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val coroutineScope = rememberCoroutineScope()
 
-    var selectedMood by remember { mutableStateOf<Int?>(null) }
     var draggingMood by remember { mutableStateOf<Int?>(null) }
     var dragProgress by remember { mutableStateOf<Float?>(null) }
-    var selectedTag by remember { mutableStateOf<String?>(null) }
-    var note by remember { mutableStateOf("") }
 
     val displayedMood = draggingMood ?: selectedMood
     val isDragging = dragProgress != null
     val targetMorphLevel = dragProgress?.let(MoodSpectrumScale::continuousLevelForProgress)
         ?: selectedMood?.toFloat()
 
-    val morphLevel = remember { Animatable(MoodSpectrumScale.defaultInitialLevel.toFloat()) }
-    val heroPresence = remember { Animatable(0f) }
-    var wasMorphActive by remember { mutableStateOf(false) }
+    val morphLevel = remember {
+        Animatable((selectedMood ?: MoodSpectrumScale.defaultInitialLevel).toFloat())
+    }
+    val moodPreviewPresence = remember {
+        Animatable(if (selectedMood != null) 1f else 0f)
+    }
+    var wasMorphActive by remember { mutableStateOf(selectedMood != null) }
 
     LaunchedEffect(isSubmitting) {
         if (isSubmitting) {
@@ -1582,18 +1854,17 @@ private fun WellnessCheckinCard(
     }
 
     LaunchedEffect(resetToken) {
-        focusManager.clearFocus()
-        selectedMood = null
-        draggingMood = null
-        dragProgress = null
-        selectedTag = null
-        note = ""
+        if (resetToken > 0) {
+            focusManager.clearFocus()
+            draggingMood = null
+            dragProgress = null
+        }
     }
 
     LaunchedEffect(targetMorphLevel, isDragging, reduceMotion) {
         if (targetMorphLevel == null) {
             wasMorphActive = false
-            heroPresence.animateTo(
+            moodPreviewPresence.animateTo(
                 targetValue = 0f,
                 animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
             )
@@ -1604,9 +1875,9 @@ private fun WellnessCheckinCard(
             wasMorphActive = true
             morphLevel.snapTo(targetMorphLevel)
             if (isDragging || reduceMotion) {
-                heroPresence.snapTo(1f)
+                moodPreviewPresence.snapTo(1f)
             } else {
-                heroPresence.animateTo(
+                moodPreviewPresence.animateTo(
                     targetValue = 1f,
                     animationSpec = spring(dampingRatio = 0.80f, stiffness = 420f),
                 )
@@ -1616,8 +1887,8 @@ private fun WellnessCheckinCard(
 
         if (isDragging) {
             morphLevel.snapTo(targetMorphLevel)
-            if (heroPresence.value < 1f) {
-                heroPresence.snapTo(1f)
+            if (moodPreviewPresence.value < 1f) {
+                moodPreviewPresence.snapTo(1f)
             }
         } else {
             coroutineScope {
@@ -1630,9 +1901,9 @@ private fun WellnessCheckinCard(
                         ),
                     )
                 }
-                if (heroPresence.value < 1f) {
+                if (moodPreviewPresence.value < 1f) {
                     launch {
-                        heroPresence.animateTo(
+                        moodPreviewPresence.animateTo(
                             targetValue = 1f,
                             animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
                         )
@@ -1661,16 +1932,16 @@ private fun WellnessCheckinCard(
             shrinkVertically(animationSpec = AppMotion.gentleSpring())
     }
 
-    val dragScale by animateFloatAsState(
+    val dragScaleState = animateFloatAsState(
         targetValue = if (isDragging && !reduceMotion) 1.08f else 1f,
         animationSpec = AppMotion.motionSpec(
             spring(dampingRatio = 0.82f, stiffness = 520f),
             reduceMotion,
         ),
-        label = "moodHeroDragScale",
+        label = "moodPreviewDragScale",
     )
 
-    val thumbDragScale by animateFloatAsState(
+    val thumbDragScaleState = animateFloatAsState(
         targetValue = if (isDragging && !reduceMotion) 1.10f else 1f,
         animationSpec = AppMotion.motionSpec(
             spring(dampingRatio = 0.80f, stiffness = 620f),
@@ -1683,7 +1954,7 @@ private fun WellnessCheckinCard(
         onClearError()
         dragProgress = null
         draggingMood = null
-        selectedMood = level
+        onSelectedMoodChange(level)
     }
 
     fun toggleTappedMood(level: Int) {
@@ -1692,14 +1963,14 @@ private fun WellnessCheckinCard(
         dragProgress = null
         draggingMood = null
         if (selectedMood == level) {
-            selectedMood = null
+            onSelectedMoodChange(null)
             focusManager.clearFocus()
         } else {
-            selectedMood = level
+            onSelectedMoodChange(level)
         }
     }
 
-    val heroGlowModifier = remember(isDark, isHighContrast, spectrumColors, heroPresence, morphLevel) {
+    val moodPreviewGlowModifier = remember(isDark, isHighContrast, spectrumColors, moodPreviewPresence, morphLevel) {
         Modifier.drawWithCache {
             if (isHighContrast || spectrumColors.isEmpty()) {
                 return@drawWithCache onDrawBehind {}
@@ -1737,7 +2008,7 @@ private fun WellnessCheckinCard(
             val maxLevel = MoodSpectrumScale.maxLevel.toFloat()
 
             onDrawBehind {
-                val presence = heroPresence.value
+                val presence = moodPreviewPresence.value
                 if (presence <= 0.005f) {
                     return@onDrawBehind
                 }
@@ -1810,7 +2081,7 @@ private fun WellnessCheckinCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(heroGlowModifier)
+                .then(moodPreviewGlowModifier)
                 .padding(top = 12.dp, bottom = 8.dp),
         ) {
             Column(
@@ -1835,7 +2106,7 @@ private fun WellnessCheckinCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.graphicsLayer {
-                                val idleAlpha = (1f - heroPresence.value).coerceIn(0f, 1f)
+                                val idleAlpha = (1f - moodPreviewPresence.value).coerceIn(0f, 1f)
                                 val idleScale = 0.88f + 0.12f * idleAlpha
                                 alpha = idleAlpha
                                 scaleX = idleScale
@@ -1851,16 +2122,20 @@ private fun WellnessCheckinCard(
                             }
                         }
 
+                        val stableSpectrumColors = remember(spectrumColors) {
+                            StableList(spectrumColors)
+                        }
                         MoodWeatherMorphGlyph(
                             levelProvider = { morphLevel.value },
-                            palette = spectrumColors,
+                            palette = stableSpectrumColors,
                             monochromeTint = null,
                             isDark = isDark,
+                            isVisibleProvider = { moodPreviewPresence.value > 0.005f },
                             modifier = Modifier
                                 .size(56.dp)
                                 .graphicsLayer {
-                                    val presence = heroPresence.value
-                                    val combinedScale = (0.76f + 0.24f * presence) * dragScale
+                                    val presence = moodPreviewPresence.value
+                                    val combinedScale = (0.76f + 0.24f * presence) * dragScaleState.value
                                     alpha = presence
                                     scaleX = combinedScale
                                     scaleY = combinedScale
@@ -1904,7 +2179,7 @@ private fun WellnessCheckinCard(
                                 }
                             },
                             contentAlignment = Alignment.Center,
-                            label = "moodHeroTitle",
+                            label = "moodPreviewTitle",
                         ) { level ->
                             if (level != null) {
                                 Text(
@@ -1929,6 +2204,9 @@ private fun WellnessCheckinCard(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val stableSpectrumTrackColors = remember(spectrumColors) {
+                        StableList(spectrumColors)
+                    }
                     MoodSpectrumTrack(
                         selectedMood = selectedMood,
                         isEnabled = !isSubmitting,
@@ -1936,10 +2214,10 @@ private fun WellnessCheckinCard(
                         isDark = isDark,
                         isHighContrast = isHighContrast,
                         isRtl = layoutDirection == LayoutDirection.Rtl,
-                        spectrumColors = spectrumColors,
+                        spectrumColors = stableSpectrumTrackColors,
                         morphLevelProvider = { morphLevel.value },
-                        heroPresenceProvider = { heroPresence.value },
-                        thumbDragScaleProvider = { thumbDragScale },
+                        moodPreviewPresenceProvider = { moodPreviewPresence.value },
+                        thumbDragScaleProvider = { thumbDragScaleState.value },
                         onDragChanged = { progress, level ->
                             onClearError()
                             dragProgress = progress
@@ -2015,7 +2293,7 @@ private fun WellnessCheckinCard(
                             onClick = {
                                 onClearError()
                                 AppHaptics.selection(view)
-                                selectedMood = null
+                                onSelectedMoodChange(null)
                                 focusManager.clearFocus()
                             },
                         )
@@ -2056,7 +2334,7 @@ private fun WellnessCheckinCard(
                     isAccessibilityFontScale = isAccessibilityFontScale,
                     onToggleTag = { label ->
                         AppHaptics.selection(view)
-                        selectedTag = if (selectedTag == label) null else label
+                        onSelectedTagChange(if (selectedTag == label) null else label)
                         onClearError()
                     },
                 )
@@ -2065,7 +2343,7 @@ private fun WellnessCheckinCard(
                     value = note,
                     onValueChange = { updated ->
                         onClearError()
-                        note = CaseTextFormat.truncateUnicodeScalars(updated, MAX_CHECKIN_NOTE_SCALARS)
+                        onNoteChange(CaseTextFormat.truncateUnicodeScalars(updated, MAX_CHECKIN_NOTE_SCALARS))
                     },
                     placeholder = "Ghi chú ngắn (tùy chọn)",
                     singleLine = true,
@@ -2085,17 +2363,10 @@ private fun WellnessCheckinCard(
                     onClick = {
                         focusManager.clearFocus()
                         keyboardController?.hide()
-                        val moodToSubmit = selectedMood ?: return@ProminentCapsuleButton
-                        val tagToSubmit = selectedTag
-                        val noteToSubmit = note
-                        coroutineScope.launch {
-                            if (onSubmitCheckin(moodToSubmit, tagToSubmit, noteToSubmit)) {
-                                note = ""
-                                selectedTag = null
-                                selectedMood = null
-                                draggingMood = null
-                                dragProgress = null
-                            }
+                        if (selectedMood != null) {
+                            draggingMood = null
+                            dragProgress = null
+                            onSubmitCheckin()
                         }
                     },
                     enabled = selectedMood != null && !isSubmitting,
@@ -2115,9 +2386,9 @@ private fun MoodSpectrumTrack(
     isDark: Boolean,
     isHighContrast: Boolean,
     isRtl: Boolean,
-    spectrumColors: List<Color>,
+    spectrumColors: StableList<Color>,
     morphLevelProvider: () -> Float,
-    heroPresenceProvider: () -> Float,
+    moodPreviewPresenceProvider: () -> Float,
     thumbDragScaleProvider: () -> Float,
     onDragChanged: (progress: Float, level: Int) -> Unit,
     onDragEnded: (level: Int) -> Unit,
@@ -2200,21 +2471,6 @@ private fun MoodSpectrumTrack(
                 if (!isEnabled) {
                     return@pointerInput
                 }
-                detectTapGestures { offset ->
-                    val width = size.width.toFloat()
-                    val progress = MoodSpectrumScale.progressForX(
-                        x = offset.x,
-                        width = width,
-                        inset = currentInsetPx,
-                        isRtl = isRtl,
-                    )
-                    currentOnTapLevel(MoodSpectrumScale.levelForProgress(progress))
-                }
-            }
-            .pointerInput(isEnabled, isRtl) {
-                if (!isEnabled) {
-                    return@pointerInput
-                }
                 var lastDragLevel: Int? = null
                 detectHorizontalDragGestures(
                     onDragStart = { startOffset ->
@@ -2272,12 +2528,21 @@ private fun MoodSpectrumTrack(
                     palette = spectrumColors,
                     monochromeTint = null,
                     isDark = isDark,
+                    isVisibleProvider = {
+                        val presence = moodPreviewPresenceProvider()
+                        val activeProgress = if (presence > 0.01f) {
+                            MoodSpectrumScale.progressForContinuousLevel(morphLevelProvider())
+                        } else {
+                            null
+                        }
+                        moodStopIconOpacity(stopProgress, activeProgress) > 0.005f
+                    },
                     modifier = Modifier
                         .align(AbsoluteAlignment.CenterLeft)
                         .size(stopIconSize)
                         .graphicsLayer {
                             translationX = stopX - stopIconHalfPx
-                            val presence = heroPresenceProvider()
+                            val presence = moodPreviewPresenceProvider()
                             val activeProgress = if (presence > 0.01f) {
                                 MoodSpectrumScale.progressForContinuousLevel(morphLevelProvider())
                             } else {
@@ -2293,7 +2558,7 @@ private fun MoodSpectrumTrack(
                     .align(AbsoluteAlignment.CenterLeft)
                     .size(thumbDiameter)
                     .graphicsLayer {
-                        val presence = heroPresenceProvider()
+                        val presence = moodPreviewPresenceProvider()
                         val progress = MoodSpectrumScale.progressForContinuousLevel(morphLevelProvider())
                         val thumbX = MoodSpectrumScale.centerX(
                             progress = progress,
@@ -2317,33 +2582,49 @@ private fun MoodSpectrumTrack(
                     palette = spectrumColors,
                     monochromeTint = thumbIconColor,
                     isDark = isDark,
+                    isVisibleProvider = { moodPreviewPresenceProvider() > 0.005f },
                     modifier = Modifier.size(24.dp),
                 )
             }
         }
 
-        Row(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .selectableGroup(),
+        ) {
             for (level in MoodSpectrumScale.minLevel..MoodSpectrumScale.maxLevel) {
                 val fullLabel = KeBenTheme.moodLabel(level)
                 val isSelected = selectedMood == level
+                val segmentInteractionSource = remember(level) { MutableInteractionSource() }
+                val isSegmentFocused by segmentInteractionSource.collectIsFocusedAsState()
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .padding(2.dp)
+                        .clip(CircleShape)
+                        .then(
+                            if (isSegmentFocused) {
+                                Modifier.border(
+                                    width = 2.dp,
+                                    color = colors.accentText,
+                                    shape = CircleShape,
+                                )
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .selectable(
+                            selected = isSelected,
+                            enabled = isEnabled,
+                            interactionSource = segmentInteractionSource,
+                            indication = null,
+                            role = Role.RadioButton,
+                            onClick = { currentOnTapLevel(level) },
+                        )
                         .semantics {
                             contentDescription = "$fullLabel, mức $level trên ${MoodSpectrumScale.maxLevel}"
-                            role = Role.RadioButton
-                            selected = isSelected
-                            if (!isEnabled) {
-                                disabled()
-                            }
-                            onClick(label = null) {
-                                if (!isEnabled) {
-                                    return@onClick false
-                                }
-                                currentOnTapLevel(level)
-                                true
-                            }
                         },
                 )
             }
@@ -2682,7 +2963,7 @@ private fun Who5EntrySection(
             .clip(RoundedCornerShape(12.dp))
             .clickable(
                 role = Role.Button,
-                onClickLabel = "Mở thang đo tự nhìn lại WHO-5",
+                onClickLabel = "Mở mục Nhìn lại 2 tuần",
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onOpenWho5,
@@ -2713,7 +2994,7 @@ private fun Who5EntrySection(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
-                text = "Tự nhìn lại WHO-5",
+                text = "Nhìn lại 2 tuần",
                 style = typography.action,
                 color = colors.textPrimary,
             )
@@ -2725,7 +3006,7 @@ private fun Who5EntrySection(
                 )
             } else {
                 Text(
-                    text = "5 câu ngắn về 2 tuần qua",
+                    text = "5 câu hỏi ngắn",
                     style = typography.detail,
                     color = colors.textSecondary,
                 )
@@ -2744,18 +3025,32 @@ private fun Who5EntrySection(
 @Composable
 private fun Who5ResultBanner(
     result: Who5Result,
-    isAccessibilityFontScale: Boolean,
-    onOpenCompanion: () -> Unit,
+    analysis: Who5AnalysisResult?,
+    onOpenCompanionWithWho5: (Who5ChatHandoff) -> Unit,
     onOpenReport: () -> Unit,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
+    val resolvedAnalysis = remember(result, analysis) {
+        if (analysis != null && analysis.assessmentId == result.assessment.id) {
+            analysis
+        } else {
+            Who5AnalysisFallback.build(result)
+        }
+    }
+    val effectiveSuggestCounselor = resolvedAnalysis.suggestCounselor || result.suggestCounselor
     val tint = who5ScoreColor(
         score = result.assessment.totalScore,
-        suggestCounselor = result.suggestCounselor,
+        suggestCounselor = effectiveSuggestCounselor,
         colors = colors,
     )
     val shape = RoundedCornerShape(AppLayout.innerCornerRadius)
+    val handoff = remember(result.assessment.id, resolvedAnalysis.chatOpener) {
+        Who5ChatHandoff(
+            assessmentId = result.assessment.id,
+            openerMessage = resolvedAnalysis.chatOpener,
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -2763,25 +3058,57 @@ private fun Who5ResultBanner(
             .clip(shape)
             .background(tint.copy(alpha = 0.08f), shape)
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = result.guidanceNote,
-            style = typography.detail,
-            color = colors.textPrimary,
-            modifier = Modifier.semantics {
+        Column(
+            modifier = Modifier.semantics(mergeDescendants = true) {
                 liveRegion = LiveRegionMode.Polite
             },
-        )
-
-        if (result.suggestCounselor) {
-            SupportActionButtons(
-                isAccessibilityFontScale = isAccessibilityFontScale,
-                primaryIsCounselor = true,
-                counselorLabel = "Kết nối tư vấn viên",
-                onOpenCompanion = onOpenCompanion,
-                onOpenReport = onOpenReport,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = resolvedAnalysis.headline,
+                style = typography.detailSemibold,
+                color = colors.textPrimary,
             )
+            Text(
+                text = resolvedAnalysis.summary,
+                style = typography.detail,
+                color = colors.textSecondary,
+            )
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ProminentCapsuleButton(
+                text = "Trò chuyện với AI",
+                onClick = { onOpenCompanionWithWho5(handoff) },
+                leadingIcon = {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_keben_sparkle),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (effectiveSuggestCounselor) {
+                SecondaryCapsuleButton(
+                    text = "Nhắn chuyên viên tham vấn",
+                    onClick = onOpenReport,
+                    tint = colors.laneOrange,
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_keben_shield),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 }
@@ -2807,9 +3134,9 @@ private fun LockedWellnessHistoryCard(
 
     val subtitle = when {
         hasSharedPasscode && canUseBiometrics ->
-            "Dùng $biometricLabel để xem nhật ký cảm xúc và WHO-5"
+            "Dùng $biometricLabel để xem nhật ký cảm xúc và Nhìn lại 2 tuần"
         hasSharedPasscode ->
-            "Nhập mã khóa 4 chữ số để xem nhật ký cảm xúc và WHO-5"
+            "Nhập mã khóa 4 chữ số để xem nhật ký cảm xúc và Nhìn lại 2 tuần"
         else ->
             "Tạo mã khóa 4 chữ số để bảo vệ lịch sử của bạn"
     }
@@ -3007,8 +3334,9 @@ private fun LazyListScope.unlockedWellnessHistoryItems(
             key = "mood_trend_strip",
             contentType = "mood_trend_strip",
         ) {
+            val stableTrendBuckets = remember(trendBuckets) { StableList(trendBuckets) }
             MoodTrendStrip(
-                buckets = trendBuckets,
+                buckets = stableTrendBuckets,
                 selectedDays = selectedTrendDays,
                 onSelectDays = onSelectTrendDays,
                 modifier = wellnessSectionModifier.padding(top = 12.dp, bottom = 12.dp),
@@ -3043,8 +3371,9 @@ private fun LazyListScope.unlockedWellnessHistoryItems(
             key = "who5_history_chart",
             contentType = "who5_history_chart",
         ) {
+            val stableAssessments = remember(assessments) { StableList(assessments) }
             Who5HistoryChartContent(
-                assessments = assessments,
+                assessments = stableAssessments,
                 suggestedCounselorAssessmentId = suggestedCounselorAssessmentId,
                 timeVersion = timeVersion,
                 modifier = wellnessSectionModifier.padding(top = 20.dp),
