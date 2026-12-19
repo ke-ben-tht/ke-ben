@@ -1,25 +1,89 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")"
-bin_path="./bin/keben-server"
-needs_build=0
+script_path=$0
+while [ -L "$script_path" ]; do
+	link_target=$(readlink "$script_path")
+	case "$link_target" in
+	/*) script_path=$link_target ;;
+	*) script_path="$(dirname "$script_path")/$link_target" ;;
+	esac
+done
+repo_root=$(cd "$(dirname "$script_path")" && pwd)
+cd "$repo_root"
 
-if [ ! -x "$bin_path" ]; then
-	needs_build=1
-elif [ -n "$(find ./cmd ./internal ./go.mod ./go.sum -type f ! -name '*_test.go' -newer "$bin_path" 2>/dev/null | head -n 1)" ]; then
-	needs_build=1
+lock_helper_script="$repo_root/scripts/keben-build-lock.sh"
+if [ ! -f "$lock_helper_script" ]; then
+	echo "error: missing $lock_helper_script" >&2
+	exit 1
 fi
+. "$lock_helper_script"
 
-if [ "$needs_build" -eq 1 ]; then
-	mkdir -p ./bin
-	staged_binary="./bin/.keben-server.staged.$$"
-	trap 'rm -f "$staged_binary"' EXIT
-	trap 'rm -f "$staged_binary"; exit 130' INT
-	trap 'rm -f "$staged_binary"; exit 143' TERM
-	go build -o "$staged_binary" ./cmd/server
-	mv -f "$staged_binary" "$bin_path"
-	trap - EXIT INT TERM
+bin_dir="./bin"
+bin_path="$bin_dir/keben-server"
+inputs_path="$bin_dir/.keben-server.inputs"
+
+build_pid=""
+staged_binary=""
+staged_inputs=""
+
+binary_is_current() {
+	expected_fingerprint=$1
+	if [ ! -x "$bin_path" ] || [ ! -f "$inputs_path" ]; then
+		return 1
+	fi
+	stored_fingerprint=$(cat "$inputs_path" 2>/dev/null || true)
+	if [ "$stored_fingerprint" != "$expected_fingerprint" ]; then
+		return 1
+	fi
+	if [ -n "$(find ./cmd ./internal ./go.mod ./go.sum -type f ! -name '*_test.go' -newer "$bin_path" 2>/dev/null | head -n 1)" ]; then
+		return 1
+	fi
+	return 0
+}
+
+cleanup_build() {
+	if [ -n "$build_pid" ]; then
+		kill -TERM "$build_pid" 2>/dev/null || true
+		wait "$build_pid" 2>/dev/null || true
+		build_pid=""
+	fi
+	if [ -n "$staged_binary" ]; then
+		rm -f "$staged_binary"
+		staged_binary=""
+	fi
+	if [ -n "$staged_inputs" ]; then
+		rm -f "$staged_inputs"
+		staged_inputs=""
+	fi
+	keben_build_lock_release
+}
+
+current_fingerprint=$(keben_build_inputs_fingerprint "$repo_root")
+if ! binary_is_current "$current_fingerprint"; then
+	trap 'cleanup_build' EXIT
+	trap 'cleanup_build; exit 129' HUP
+	trap 'cleanup_build; exit 130' INT
+	trap 'cleanup_build; exit 131' QUIT
+	trap 'cleanup_build; exit 143' TERM
+
+	keben_build_lock_acquire "$bin_dir"
+	current_fingerprint=$(keben_build_inputs_fingerprint "$repo_root")
+	if ! binary_is_current "$current_fingerprint"; then
+		staged_binary="$bin_dir/.keben-server.staged.$$"
+		staged_inputs="$bin_dir/.keben-server.inputs.staged.$$"
+		go build -trimpath -o "$staged_binary" ./cmd/server &
+		build_pid=$!
+		wait "$build_pid"
+		build_pid=""
+		mv -f "$staged_binary" "$bin_path"
+		staged_binary=""
+		printf '%s\n' "$current_fingerprint" >"$staged_inputs"
+		mv -f "$staged_inputs" "$inputs_path"
+		staged_inputs=""
+	fi
+	cleanup_build
+	trap - EXIT HUP INT QUIT TERM
 fi
 
 exec "$bin_path" "$@"
