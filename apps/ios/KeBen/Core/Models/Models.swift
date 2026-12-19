@@ -165,7 +165,7 @@ struct VerifyPasscodeResponse: Decodable, Equatable, Sendable {
     let valid: Bool
 }
 
-struct AuthRes: Codable, Equatable, Sendable {
+struct AuthResponse: Codable, Equatable, Sendable {
     let user: UserProfile
     let token: String
 }
@@ -617,6 +617,85 @@ struct WHO5Result: Codable, Equatable, Sendable {
     let assessment: WHO5Assessment
     let suggest_counselor: Bool
     let guidance_note: String
+    let previous_total_score: Int?
+    let previous_created_at: String?
+    let score_delta: Int?
+    let deteriorated: Bool?
+
+    init(
+        assessment: WHO5Assessment,
+        suggest_counselor: Bool,
+        guidance_note: String,
+        previous_total_score: Int? = nil,
+        previous_created_at: String? = nil,
+        score_delta: Int? = nil,
+        deteriorated: Bool? = nil
+    ) {
+        self.assessment = assessment
+        self.suggest_counselor = suggest_counselor
+        self.guidance_note = guidance_note
+        self.previous_total_score = previous_total_score
+        self.previous_created_at = previous_created_at
+        self.score_delta = score_delta
+        self.deteriorated = deteriorated
+    }
+}
+
+enum WHO5AnalysisTone: String, Codable, Equatable, Hashable, Sendable {
+    case positive
+    case balanced
+    case supportive
+
+    init(rawTone: String) {
+        let normalized = rawTone.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = Self(rawValue: normalized) ?? .balanced
+    }
+}
+
+struct WHO5AnalysisResult: Codable, Equatable, Sendable {
+    let assessment_id: String
+    let source: String
+    let tone: String
+    let headline: String
+    let summary: String
+    let chat_opener: String
+    let suggest_counselor: Bool
+    let previous_total_score: Int?
+    let previous_created_at: String?
+    let score_delta: Int?
+
+    var resolvedTone: WHO5AnalysisTone {
+        WHO5AnalysisTone(rawTone: tone)
+    }
+
+    init(
+        assessment_id: String,
+        source: String,
+        tone: String,
+        headline: String,
+        summary: String,
+        chat_opener: String,
+        suggest_counselor: Bool,
+        previous_total_score: Int? = nil,
+        previous_created_at: String? = nil,
+        score_delta: Int? = nil
+    ) {
+        self.assessment_id = assessment_id
+        self.source = source
+        self.tone = tone
+        self.headline = headline
+        self.summary = summary
+        self.chat_opener = chat_opener
+        self.suggest_counselor = suggest_counselor
+        self.previous_total_score = previous_total_score
+        self.previous_created_at = previous_created_at
+        self.score_delta = score_delta
+    }
+}
+
+struct WHO5ChatHandoff: Equatable, Hashable, Sendable {
+    let assessmentId: String
+    let openerMessage: String
 }
 
 struct WHO5ListResponse: Codable, Equatable, Sendable {
@@ -629,19 +708,22 @@ struct AITurnRequest: Codable, Equatable, Sendable {
     let message: String
     let flow: String?
     let ai_nickname: String?
+    let who5_assessment_id: String?
 
     init(
         session_id: String? = nil,
         turn_id: String? = nil,
         message: String,
         flow: String? = nil,
-        ai_nickname: String? = nil
+        ai_nickname: String? = nil,
+        who5_assessment_id: String? = nil
     ) {
         self.session_id = session_id
         self.turn_id = turn_id
         self.message = message
         self.flow = flow
         self.ai_nickname = ai_nickname
+        self.who5_assessment_id = who5_assessment_id
     }
 }
 
@@ -1269,6 +1351,7 @@ enum SharedStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: keychainAccount,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -1288,7 +1371,8 @@ enum SharedStore {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
+            kSecAttrAccount as String: keychainAccount,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -1311,7 +1395,8 @@ enum SharedStore {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
+            kSecAttrAccount as String: keychainAccount,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]
         SecItemDelete(query as CFDictionary)
     }
@@ -1319,7 +1404,8 @@ enum SharedStore {
     private static func deleteAllKeychainItems(forService service: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
