@@ -19,6 +19,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -276,7 +277,7 @@ private enum class HoldGestureOutcome {
     CANCELLED_BY_SCROLL,
 }
 
-private object LiquidWavePathBuilder {
+private object HoldFillWavePathBuilder {
     private const val PROGRESS_EPSILON: Double = 0.0001
     private const val COMPLETE_THRESHOLD: Double = 0.9999
     private const val PERIODS_ACROSS_HEIGHT: Double = 1.5
@@ -366,6 +367,11 @@ fun UrgentHoldButton(
     val currentSilentVibrate by rememberUpdatedState(silentVibrate)
     val currentOnTriggered by rememberUpdatedState(onTriggered)
     val currentIsReportSheetPresented by rememberUpdatedState(isReportSheetPresented)
+    val currentReduceMotion by rememberUpdatedState(reduceMotion)
+
+    val focusInteractionSource = remember { MutableInteractionSource() }
+    val isFocused by focusInteractionSource.collectIsFocusedAsState()
+    var pendingActivationKey by remember { mutableStateOf<Key?>(null) }
 
     val haptics = remember(context) { UrgentHaptics(context) }
     val motion = remember { HoldButtonMotion() }
@@ -392,7 +398,7 @@ fun UrgentHoldButton(
         CircleShape
     }
 
-    val borderColor = if (isActiveVisual) {
+    val borderColor = if (isActiveVisual || isFocused) {
         if (isDark) colors.laneRed else colors.prominentRedFill
     } else {
         val idleAlpha = when {
@@ -402,7 +408,11 @@ fun UrgentHoldButton(
         }
         colors.laneRed.copy(alpha = idleAlpha)
     }
-    val borderWidth = if (isActiveVisual) 1.25.dp else 1.dp
+    val borderWidth = when {
+        isFocused -> 2.5.dp
+        isActiveVisual -> 1.25.dp
+        else -> 1.dp
+    }
 
     val accessibilityHoldValue = when (phase) {
         HoldButtonPhase.IDLE -> "Giữ 2,5 giây khi cần giúp ngay"
@@ -426,6 +436,7 @@ fun UrgentHoldButton(
     fun resetHoldState(stopHaptics: Boolean) {
         resetJob?.cancel()
         resetJob = null
+        pendingActivationKey = null
         holdStartMillis = null
         earlyReleaseHint = false
         motion.cancelImmediately()
@@ -482,6 +493,9 @@ fun UrgentHoldButton(
     }
 
     fun completeHoldTrigger() {
+        if (motion.phase != HoldButtonPhase.HOLDING || currentIsReportSheetPresented) {
+            return
+        }
         val nowMillis = currentMonotonicMillis()
         resetJob?.cancel()
         resetJob = null
@@ -490,7 +504,7 @@ fun UrgentHoldButton(
         motion.complete(atMillis = nowMillis)
         phase = motion.phase
         progressState.doubleValue = 1.0
-        pulseState.floatValue = if (reduceMotion) NO_PULSE_FRACTION else motion.pulseFractionOrNegative(nowMillis)
+        pulseState.floatValue = if (currentReduceMotion) NO_PULSE_FRACTION else motion.pulseFractionOrNegative(nowMillis)
         isTimelineActive = true
         haptics.playThreePulseConfirmation(silentMode = currentSilentVibrate)
         currentOnTriggered()
@@ -523,6 +537,12 @@ fun UrgentHoldButton(
     LaunchedEffect(isReportSheetPresented) {
         if (isReportSheetPresented) {
             resetHoldState(stopHaptics = motion.phase == HoldButtonPhase.HOLDING)
+        }
+    }
+
+    LaunchedEffect(isFocused) {
+        if (!isFocused) {
+            pendingActivationKey = null
         }
     }
 
@@ -646,7 +666,7 @@ fun UrgentHoldButton(
                                 }
                             }
                             if (!reduceMotion && currentPulse >= 0f) {
-                                drawCompletionPulseHalo(
+                                drawCompletionPulseRing(
                                     pulseColor = glowColor,
                                     pulseFraction = currentPulse,
                                     isAccessibilityCorner = isAccessibilityFontScale,
@@ -663,20 +683,30 @@ fun UrgentHoldButton(
                     .clip(buttonShape)
                     .background(colors.urgentSurfaceBackground, buttonShape)
                     .border(BorderStroke(borderWidth, borderColor), buttonShape)
-                    .focusable()
+                    .focusable(interactionSource = focusInteractionSource)
                     .onKeyEvent { keyEvent ->
-                        if (
-                            keyEvent.type == KeyEventType.KeyUp &&
-                            (
-                                keyEvent.key == Key.Enter ||
-                                    keyEvent.key == Key.NumPadEnter ||
-                                    keyEvent.key == Key.Spacebar
-                                )
-                        ) {
-                            triggerUrgentAccessibly()
-                            true
-                        } else {
-                            false
+                        val isActivationKey = keyEvent.key == Key.Enter ||
+                            keyEvent.key == Key.NumPadEnter ||
+                            keyEvent.key == Key.Spacebar
+                        if (!isActivationKey) {
+                            return@onKeyEvent false
+                        }
+                        when (keyEvent.type) {
+                            KeyEventType.KeyDown -> {
+                                if (pendingActivationKey == null) {
+                                    pendingActivationKey = keyEvent.key
+                                }
+                                true
+                            }
+                            KeyEventType.KeyUp -> {
+                                val matchesPending = pendingActivationKey == keyEvent.key
+                                pendingActivationKey = null
+                                if (matchesPending) {
+                                    triggerUrgentAccessibly()
+                                }
+                                matchesPending
+                            }
+                            else -> false
                         }
                     }
                     .clearAndSetSemantics {
@@ -702,6 +732,10 @@ fun UrgentHoldButton(
                             var wasCoroutineCancelled = false
                             try {
                                 while (true) {
+                                    if (motion.phase != HoldButtonPhase.HOLDING || currentIsReportSheetPresented) {
+                                        gestureOutcome = HoldGestureOutcome.CANCELLED_BY_SCROLL
+                                        break
+                                    }
                                     val remainingMillis = deadlineMillis - currentMonotonicMillis()
                                     if (remainingMillis <= 0L) {
                                         gestureOutcome = HoldGestureOutcome.COMPLETED
@@ -709,6 +743,10 @@ fun UrgentHoldButton(
                                     }
                                     val pointerEvent = withTimeoutOrNull(remainingMillis) {
                                         awaitPointerEvent()
+                                    }
+                                    if (motion.phase != HoldButtonPhase.HOLDING || currentIsReportSheetPresented) {
+                                        gestureOutcome = HoldGestureOutcome.CANCELLED_BY_SCROLL
+                                        break
                                     }
                                     if (pointerEvent == null) {
                                         gestureOutcome = HoldGestureOutcome.COMPLETED
@@ -735,7 +773,7 @@ fun UrgentHoldButton(
                                 wasCoroutineCancelled = true
                                 throw cancellation
                             } finally {
-                                if (!wasCoroutineCancelled) {
+                                if (!wasCoroutineCancelled && motion.phase == HoldButtonPhase.HOLDING) {
                                     when (gestureOutcome) {
                                         HoldGestureOutcome.COMPLETED -> completeHoldTrigger()
                                         HoldGestureOutcome.RELEASED_EARLY,
@@ -762,7 +800,7 @@ fun UrgentHoldButton(
                             val currentProgress = progressState.doubleValue
                             if (currentProgress > WAVE_EPSILON) {
                                 val waveAmplitudePx = if (reduceMotion) 0f else WAVE_AMPLITUDE_DP.toPx()
-                                LiquidWavePathBuilder.writePath(
+                                HoldFillWavePathBuilder.writePath(
                                     targetPath = wavePath,
                                     width = size.width,
                                     height = size.height,
@@ -1016,7 +1054,7 @@ private fun ImmediateUrgentCapsuleButton(
     }
 }
 
-private fun DrawScope.drawCompletionPulseHalo(
+private fun DrawScope.drawCompletionPulseRing(
     pulseColor: Color,
     pulseFraction: Float,
     isAccessibilityCorner: Boolean,
@@ -1025,21 +1063,21 @@ private fun DrawScope.drawCompletionPulseHalo(
         return
     }
     val expandPx = PULSE_MAX_EXPAND_DP.toPx() * pulseFraction
-    val haloAlpha = (0.42f * (1f - pulseFraction)).coerceIn(0f, 1f)
-    if (haloAlpha <= 0.001f) {
+    val ringAlpha = (0.42f * (1f - pulseFraction)).coerceIn(0f, 1f)
+    if (ringAlpha <= 0.001f) {
         return
     }
-    val haloWidth = size.width + expandPx * 2f
-    val haloHeight = size.height + expandPx * 2f
+    val ringWidth = size.width + expandPx * 2f
+    val ringHeight = size.height + expandPx * 2f
     val cornerRadiusPx = if (isAccessibilityCorner) {
         URGENT_ACCESSIBILITY_CORNER_RADIUS.toPx() + expandPx
     } else {
-        haloHeight * 0.5f
+        ringHeight * 0.5f
     }
     drawRoundRect(
-        color = pulseColor.copy(alpha = haloAlpha),
+        color = pulseColor.copy(alpha = ringAlpha),
         topLeft = Offset(-expandPx, -expandPx),
-        size = Size(haloWidth, haloHeight),
+        size = Size(ringWidth, ringHeight),
         cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
     )
 }

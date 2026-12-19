@@ -1,6 +1,10 @@
 package com.keben.app.features.report
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,6 +80,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -116,6 +121,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.R
@@ -136,6 +144,7 @@ import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.ProtectedEvidenceImage
 import com.keben.app.core.design.ReadingWidthBox
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.design.launchHotlineDial
 import com.keben.app.core.models.CaseCategory
@@ -167,6 +176,7 @@ import java.time.temporal.ChronoUnit
 import java.util.Arrays
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -207,7 +217,7 @@ data class CrossTabReportDraft(
     val initialIsWitness: Boolean = false,
 )
 
-private enum class ReportStep(
+internal enum class ReportStep(
     val shortTitle: String,
     val headingTitle: String,
 ) {
@@ -222,11 +232,11 @@ private val emergencyReportSteps: List<ReportStep> = listOf(
 )
 
 private val categoryRowShape: RoundedCornerShape = RoundedCornerShape(AppLayout.innerCornerRadius)
-private val honestRedLaneNoticeShape: RoundedCornerShape = RoundedCornerShape(14.dp)
+private val emergencyRedLaneNoticeShape: RoundedCornerShape = RoundedCornerShape(14.dp)
 private val customDateTimeButtonShape: RoundedCornerShape =
     RoundedCornerShape(AppLayout.inputCornerRadius)
 
-private enum class OccurredTimePreset(
+internal enum class OccurredTimePreset(
     val shortLabel: String,
     val timeRangeLabel: String,
     val hour: Int,
@@ -238,7 +248,7 @@ private enum class OccurredTimePreset(
 }
 
 @Immutable
-private sealed class OccurredAtMode {
+internal sealed class OccurredAtMode {
     data object Unspecified : OccurredAtMode()
 
     data class Preset(val preset: OccurredTimePreset) : OccurredAtMode()
@@ -251,6 +261,138 @@ private data class OrderedLaneDisplay(
     val lane: CaseLane,
     val shortName: String,
 )
+
+@Stable
+internal class ReportFlowDraftState(
+    initialStep: ReportStep,
+    initialEmergencyFlow: Boolean,
+    initialIsWitness: Boolean,
+    initialCategory: CaseCategory?,
+    initialImminentDanger: Boolean,
+    initialDescription: String,
+    initialLocation: String,
+    initialStagedEvidence: StagedCaseEvidence?,
+    initialAttachmentNote: String,
+    initialSensitiveUnder18: Boolean,
+) {
+    val currentStepState = mutableStateOf(initialStep)
+    val isEmergencyFlowState = mutableStateOf(initialEmergencyFlow)
+    val isWitnessState = mutableStateOf(initialIsWitness)
+    val selectedCategoryState = mutableStateOf(initialCategory)
+    val imminentDangerState = mutableStateOf(initialImminentDanger)
+    val repeatedState = mutableStateOf(false)
+    val sleepOrSchoolFearState = mutableStateOf(false)
+    val saveOnlyState = mutableStateOf(false)
+    val descriptionState = mutableStateOf(initialDescription)
+    val incidentLocationState = mutableStateOf(initialLocation)
+    val occurredAtModeState = mutableStateOf<OccurredAtMode>(OccurredAtMode.Unspecified)
+    val customOccurredDateTimeState = mutableStateOf(ZonedDateTime.now().truncatedTo(ChronoUnit.MINUTES))
+    val occurredContextNoteState = mutableStateOf("")
+    val stagedEvidenceState = mutableStateOf(initialStagedEvidence)
+    val attachmentNoteState = mutableStateOf(initialAttachmentNote)
+    val sensitiveUnder18State = mutableStateOf(initialSensitiveUnder18)
+    val submitErrorMessageState = mutableStateOf<String?>(null)
+    val createdCasePendingAttachmentState = mutableStateOf<CaseItem?>(null)
+    val redInterventionCaseState = mutableStateOf<CaseItem?>(null)
+    val redAttachmentFailureMessageState = mutableStateOf<String?>(null)
+
+    fun wipeSensitiveContent() {
+        stagedEvidenceState.value?.uploadBytes?.let { bytes ->
+            Arrays.fill(bytes, 0.toByte())
+        }
+        stagedEvidenceState.value = null
+        descriptionState.value = ""
+        incidentLocationState.value = ""
+        occurredContextNoteState.value = ""
+        attachmentNoteState.value = ""
+        submitErrorMessageState.value = null
+        createdCasePendingAttachmentState.value = null
+        redInterventionCaseState.value = null
+        redAttachmentFailureMessageState.value = null
+    }
+
+    fun wipeVaultPickedMedia() {
+        val current = stagedEvidenceState.value ?: return
+        if (current.isFromVault) {
+            current.uploadBytes?.let { bytes -> Arrays.fill(bytes, 0.toByte()) }
+            stagedEvidenceState.value = null
+        }
+    }
+
+    fun stripSensitiveUploadBytesIfNeeded() {
+        val isSensitive = sensitiveUnder18State.value ||
+            selectedCategoryState.value == CaseCategory.SENSITIVE_MEDIA
+        if (!isSensitive) {
+            return
+        }
+        val current = stagedEvidenceState.value ?: return
+        if (current.uploadBytes != null || current.vaultSourceItem != null || !current.isSensitiveUnder18) {
+            current.uploadBytes?.let { bytes -> Arrays.fill(bytes, 0.toByte()) }
+            stagedEvidenceState.value = current.strippedForSensitiveMode()
+        }
+    }
+}
+
+@Stable
+internal class ReportFlowDraftViewModel : ViewModel() {
+    private var boundUserId: String? = null
+    private var boundDraftId: String? = null
+    private var activeDraftState: ReportFlowDraftState? = null
+
+    fun stateFor(
+        userId: String?,
+        draftId: String,
+        factory: () -> ReportFlowDraftState,
+    ): ReportFlowDraftState {
+        val existing = activeDraftState
+        if (existing != null && boundUserId == userId && boundDraftId == draftId) {
+            return existing
+        }
+        existing?.wipeSensitiveContent()
+        val created = factory()
+        boundUserId = userId
+        boundDraftId = draftId
+        activeDraftState = created
+        return created
+    }
+
+    fun wipeVaultPickedMedia() {
+        activeDraftState?.wipeVaultPickedMedia()
+    }
+
+    fun stripSensitiveUploadBytesIfNeeded() {
+        activeDraftState?.stripSensitiveUploadBytesIfNeeded()
+    }
+
+    fun clearIfMatches(draftId: String) {
+        if (boundDraftId == draftId) {
+            clearAll()
+        }
+    }
+
+    fun clearAll() {
+        activeDraftState?.wipeSensitiveContent()
+        activeDraftState = null
+        boundDraftId = null
+        boundUserId = null
+    }
+
+    override fun onCleared() {
+        clearAll()
+    }
+}
+
+private tailrec fun Context.findReportActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findReportActivity()
+    else -> null
+}
+
+private tailrec fun Context.findReportViewModelStoreOwner(): ViewModelStoreOwner? = when (this) {
+    is ViewModelStoreOwner -> this
+    is ContextWrapper -> baseContext.findReportViewModelStoreOwner()
+    else -> null
+}
 
 private val orderedLanesDisplay: List<OrderedLaneDisplay> = listOf(
     OrderedLaneDisplay(CaseLane.GREEN, "Lưu"),
@@ -284,8 +426,14 @@ fun ReportFlowSheet(
     val currentOnDismiss by rememberUpdatedState(onDismiss)
 
     val session by appState.session.collectAsStateWithLifecycle()
+    val passcodeLockEpoch by appState.passcodeLockEpoch.collectAsStateWithLifecycle()
     val isVaultUnlocked by vault.isUnlocked.collectAsStateWithLifecycle()
     val isSilentVibrate = session?.prefs?.isSilentVibrateEnabled == true
+    val draftViewModel = remember(context) {
+        context.findReportViewModelStoreOwner()?.let { owner ->
+            ViewModelProvider(owner)[ReportFlowDraftViewModel::class.java]
+        }
+    }
 
     val trimmedSensitiveSha256 = remember(draft.id) {
         draft.initialSensitiveSha256?.trim().orEmpty()
@@ -357,46 +505,63 @@ fun ReportFlowSheet(
         }
     }
 
-    var currentStep by remember(draft.id) { mutableStateOf(initialStep) }
-    var isEmergencyFlow by remember(draft.id) { mutableStateOf(draft.initialImminentDanger) }
-    var isWitness by remember(draft.id) { mutableStateOf(resolvedInitialIsWitness) }
-    var selectedCategory by remember(draft.id) { mutableStateOf(resolvedInitialCategory) }
-    var imminentDanger by remember(draft.id) { mutableStateOf(draft.initialImminentDanger) }
-    var repeated by remember(draft.id) { mutableStateOf(false) }
-    var sleepOrSchoolFear by remember(draft.id) { mutableStateOf(false) }
-    var saveOnly by remember(draft.id) { mutableStateOf(false) }
-    var description by remember(draft.id) { mutableStateOf(resolvedInitialDescription) }
-    var incidentLocation by remember(draft.id) { mutableStateOf(resolvedInitialLocation) }
-    var occurredAtMode by remember(draft.id) {
-        mutableStateOf<OccurredAtMode>(OccurredAtMode.Unspecified)
+    val draftHolder = remember(draftViewModel, draft.id, session?.userId) {
+        val initialSensitiveFlag =
+            resolvedInitialCategory == CaseCategory.SENSITIVE_MEDIA || hasInitialSensitivePayload
+        val factory = {
+            ReportFlowDraftState(
+                initialStep = initialStep,
+                initialEmergencyFlow = draft.initialImminentDanger,
+                initialIsWitness = resolvedInitialIsWitness,
+                initialCategory = resolvedInitialCategory,
+                initialImminentDanger = draft.initialImminentDanger,
+                initialDescription = resolvedInitialDescription,
+                initialLocation = resolvedInitialLocation,
+                initialStagedEvidence = initialSensitiveEvidence,
+                initialAttachmentNote = resolvedInitialAttachmentNote,
+                initialSensitiveUnder18 = initialSensitiveFlag,
+            )
+        }
+        draftViewModel?.stateFor(
+            userId = session?.userId,
+            draftId = draft.id,
+            factory = factory,
+        ) ?: factory()
     }
-    var customOccurredDateTime by remember(draft.id) {
-        mutableStateOf(ZonedDateTime.now().truncatedTo(ChronoUnit.MINUTES))
-    }
-    var occurredContextNote by remember(draft.id) { mutableStateOf("") }
 
-    var stagedEvidence by remember(draft.id) {
-        mutableStateOf<StagedCaseEvidence?>(initialSensitiveEvidence)
-    }
+    var currentStep by draftHolder.currentStepState
+    var isEmergencyFlow by draftHolder.isEmergencyFlowState
+    var isWitness by draftHolder.isWitnessState
+    var selectedCategory by draftHolder.selectedCategoryState
+    var imminentDanger by draftHolder.imminentDangerState
+    var repeated by draftHolder.repeatedState
+    var sleepOrSchoolFear by draftHolder.sleepOrSchoolFearState
+    var saveOnly by draftHolder.saveOnlyState
+    var description by draftHolder.descriptionState
+    var incidentLocation by draftHolder.incidentLocationState
+    var occurredAtMode by draftHolder.occurredAtModeState
+    var customOccurredDateTime by draftHolder.customOccurredDateTimeState
+    var occurredContextNote by draftHolder.occurredContextNoteState
+
+    var stagedEvidence by draftHolder.stagedEvidenceState
     var revealDraftPreview by remember(draft.id) { mutableStateOf(false) }
-    var attachmentNote by remember(draft.id) { mutableStateOf(resolvedInitialAttachmentNote) }
-    var sensitiveUnder18 by remember(draft.id) {
-        mutableStateOf(
-            resolvedInitialCategory == CaseCategory.SENSITIVE_MEDIA || hasInitialSensitivePayload,
-        )
-    }
+    var attachmentNote by draftHolder.attachmentNoteState
+    var sensitiveUnder18 by draftHolder.sensitiveUnder18State
     var isLoadingMedia by remember(draft.id) { mutableStateOf(false) }
     var mediaLoadGeneration by remember(draft.id) { mutableIntStateOf(0) }
     var mediaLoadJob by remember(draft.id) { mutableStateOf<Job?>(null) }
     var isLoadingFromVault by remember(draft.id) { mutableStateOf(false) }
     var photoErrorMessage by remember(draft.id) { mutableStateOf<String?>(null) }
-    var isInBackground by remember(draft.id) { mutableStateOf(false) }
+    val isInBackground = remember(draft.id) { AtomicBoolean(false) }
 
     var isSubmitting by remember(draft.id) { mutableStateOf(false) }
-    var submitErrorMessage by remember(draft.id) { mutableStateOf<String?>(null) }
-    var createdCasePendingAttachment by remember(draft.id) { mutableStateOf<CaseItem?>(null) }
-    var redInterventionCase by remember(draft.id) { mutableStateOf<CaseItem?>(null) }
-    var redAttachmentFailureMessage by remember(draft.id) { mutableStateOf<String?>(null) }
+    var submitErrorMessage by draftHolder.submitErrorMessageState
+    var createdCasePendingAttachment by draftHolder.createdCasePendingAttachmentState
+    var redInterventionCase by draftHolder.redInterventionCaseState
+    var redAttachmentFailureMessage by draftHolder.redAttachmentFailureMessageState
+
+    var initialUserId by remember(draft.id) { mutableStateOf(session?.userId) }
+    var observedLockEpoch by remember(draft.id) { mutableIntStateOf(passcodeLockEpoch) }
 
     var showsVaultPicker by remember(draft.id) { mutableStateOf(false) }
     var showsDialFallbackDialog by remember(draft.id) { mutableStateOf(false) }
@@ -473,13 +638,11 @@ fun ReportFlowSheet(
         }
     }
 
-    val latestStagedEvidence by rememberUpdatedState(stagedEvidence)
-    val latestMediaLoadJob by rememberUpdatedState(mediaLoadJob)
-    val latestEffectiveSensitive by rememberUpdatedState(effectiveSensitiveUnder18)
-    val latestIsInBackground by rememberUpdatedState(isInBackground)
-    val latestIsSubmitting by rememberUpdatedState(isSubmitting)
-    val latestHasUnsavedDraftState by rememberUpdatedState(hasUnsavedDraftState)
-    val latestIsSilentVibrate by rememberUpdatedState(isSilentVibrate)
+    fun currentEffectiveSensitiveUnder18(): Boolean =
+        selectedCategory == CaseCategory.SENSITIVE_MEDIA || sensitiveUnder18
+
+    fun currentIsSilentVibrate(): Boolean =
+        appState.currentSession?.prefs?.isSilentVibrateEnabled == true
 
     fun zeroEvidenceBytes(evidence: StagedCaseEvidence?) {
         evidence?.uploadBytes?.let { bytes ->
@@ -612,11 +775,11 @@ fun ReportFlowSheet(
                     uri = uri,
                     sensitiveUnder18 = sensitiveAtStart,
                 )
-                if (mediaLoadGeneration != generation || latestIsInBackground) {
+                if (mediaLoadGeneration != generation || isInBackground.get()) {
                     zeroEvidenceBytes(loaded)
                     return@launch
                 }
-                val sensitiveNow = latestEffectiveSensitive
+                val sensitiveNow = currentEffectiveSensitiveUnder18()
                 if (sensitiveAtStart && !sensitiveNow) {
                     zeroEvidenceBytes(loaded)
                     zeroEvidenceBytes(stagedEvidence)
@@ -632,7 +795,7 @@ fun ReportFlowSheet(
                 }
                 zeroEvidenceBytes(stagedEvidence)
                 stagedEvidence = finalized
-                if (!sensitiveNow && finalized.uploadBytes == null && finalized.metadataOnlyDueToFormat) {
+                if (!sensitiveNow && !finalized.hasUploadPayload) {
                     photoErrorMessage = CaseEvidenceSupport.metadataOnlyNotice(
                         evidence = finalized,
                         forReportFlow = true,
@@ -645,7 +808,7 @@ fun ReportFlowSheet(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                if (mediaLoadGeneration == generation && !latestIsInBackground) {
+                if (mediaLoadGeneration == generation && !isInBackground.get()) {
                     zeroEvidenceBytes(stagedEvidence)
                     stagedEvidence = null
                     revealDraftPreview = false
@@ -716,13 +879,13 @@ fun ReportFlowSheet(
                 )
                 if (
                     mediaLoadGeneration != generation ||
-                    latestIsInBackground ||
+                    isInBackground.get() ||
                     !vault.isUnlocked.value
                 ) {
                     zeroEvidenceBytes(loaded)
                     return@launch
                 }
-                if (latestEffectiveSensitive) {
+                if (currentEffectiveSensitiveUnder18()) {
                     zeroEvidenceBytes(loaded)
                     zeroEvidenceBytes(stagedEvidence)
                     stagedEvidence = loaded.strippedForSensitiveMode()
@@ -730,7 +893,7 @@ fun ReportFlowSheet(
                     saveOnly = false
                 } else {
                     zeroEvidenceBytes(stagedEvidence)
-                    if (loaded.uploadBytes == null) {
+                    if (!loaded.hasUploadPayload) {
                         stagedEvidence = loaded.copy(
                             blurredPreview = null,
                             clearPreview = null,
@@ -749,7 +912,7 @@ fun ReportFlowSheet(
             } catch (error: Exception) {
                 if (
                     mediaLoadGeneration == generation &&
-                    !latestIsInBackground &&
+                    !isInBackground.get() &&
                     vault.isUnlocked.value
                 ) {
                     photoErrorMessage = resolveReportErrorMessage(error, appState)
@@ -764,6 +927,15 @@ fun ReportFlowSheet(
         }
     }
 
+    fun clearDraftAndDismiss() {
+        mediaLoadJob?.cancel()
+        mediaLoadJob = null
+        zeroEvidenceBytes(stagedEvidence)
+        draftHolder.wipeSensitiveContent()
+        draftViewModel?.clearIfMatches(draft.id)
+        currentOnDismiss()
+    }
+
     fun finishSubmission(created: CaseItem) {
         if (created.needsEmergencySupport) {
             redInterventionCase = created
@@ -772,11 +944,11 @@ fun ReportFlowSheet(
                 caseId = created.id,
                 savedOnly = created.lane == CaseLane.GREEN,
             )
-            if (!latestIsSilentVibrate) {
+            if (!currentIsSilentVibrate()) {
                 AppHaptics.success(view)
             }
             currentOnOpenCase(created)
-            currentOnDismiss()
+            clearDraftAndDismiss()
         }
     }
 
@@ -879,12 +1051,16 @@ fun ReportFlowSheet(
                     ) {
                         evidenceToUpload.copy(
                             uploadBytes = null,
+                            vaultSourceItem = null,
                             blurredPreview = null,
                             clearPreview = null,
                             isSensitiveUnder18 = true,
                         )
                     } else {
-                        evidenceToUpload.copy(uploadBytes = ownedUploadBytes)
+                        evidenceToUpload.copy(
+                            uploadBytes = ownedUploadBytes,
+                            vaultSourceItem = if (uploadedSensitive) null else evidenceToUpload.vaultSourceItem,
+                        )
                     }
                     try {
                         appState.authorized { auth ->
@@ -895,6 +1071,7 @@ fun ReportFlowSheet(
                                 evidence = sanitizedEvidence,
                                 note = attachmentNote,
                                 forceMetadataOnly = uploadedSensitive,
+                                vault = vault,
                             )
                         }
                         appState.invalidateCasesCache()
@@ -936,7 +1113,7 @@ fun ReportFlowSheet(
                             currentStep = ReportStep.DETAILS
                             submitErrorMessage =
                                 "Đã tạo hồ sơ ${targetCase.caseCode}, nhưng chưa gửi được tệp đính kèm: $errorText"
-                            if (!latestIsSilentVibrate) {
+                            if (!currentIsSilentVibrate()) {
                                 AppHaptics.error(view)
                             }
                         }
@@ -951,7 +1128,7 @@ fun ReportFlowSheet(
                 throw cancellation
             } catch (error: Exception) {
                 submitErrorMessage = resolveReportErrorMessage(error, appState)
-                if (!latestIsSilentVibrate) {
+                if (!currentIsSilentVibrate()) {
                     AppHaptics.error(view)
                 }
             } finally {
@@ -961,13 +1138,13 @@ fun ReportFlowSheet(
     }
 
     fun handleRequestClose() {
-        if (latestIsSubmitting) {
+        if (isSubmitting) {
             return
         }
-        if (latestHasUnsavedDraftState.value) {
+        if (hasUnsavedDraftState.value) {
             showsDiscardConfirm = true
         } else {
-            currentOnDismiss()
+            clearDraftAndDismiss()
         }
     }
 
@@ -1002,18 +1179,18 @@ fun ReportFlowSheet(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    isInBackground = false
+                    isInBackground.set(false)
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     revealDraftPreview = false
-                    if (latestEffectiveSensitive) {
+                    if (currentEffectiveSensitiveUnder18()) {
                         stripUploadBytesForSensitiveMode()
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    isInBackground = true
+                    isInBackground.set(true)
                     revealDraftPreview = false
-                    if (latestEffectiveSensitive) {
+                    if (currentEffectiveSensitiveUnder18()) {
                         stripUploadBytesForSensitiveMode()
                     }
                 }
@@ -1026,10 +1203,35 @@ fun ReportFlowSheet(
         }
     }
 
-    DisposableEffect(draft.id) {
+    LaunchedEffect(session?.userId) {
+        val currentUserId = session?.userId
+        if (currentUserId == null || (initialUserId != null && currentUserId != initialUserId)) {
+            draftViewModel?.clearAll()
+            clearDraftAndDismiss()
+        } else if (initialUserId == null) {
+            initialUserId = currentUserId
+        }
+    }
+
+    LaunchedEffect(passcodeLockEpoch) {
+        if (passcodeLockEpoch != observedLockEpoch) {
+            observedLockEpoch = passcodeLockEpoch
+            if (appState.lastLockWasManual.value) {
+                draftViewModel?.clearAll()
+                clearDraftAndDismiss()
+            }
+        }
+    }
+
+    DisposableEffect(draftViewModel, draft.id) {
         onDispose {
-            latestMediaLoadJob?.cancel()
-            zeroEvidenceBytes(latestStagedEvidence)
+            mediaLoadJob?.cancel()
+            val isConfigChange = context.findReportActivity()?.isChangingConfigurations == true
+            if (!isConfigChange) {
+                zeroEvidenceBytes(stagedEvidence)
+                draftHolder.wipeSensitiveContent()
+                draftViewModel?.clearIfMatches(draft.id)
+            }
         }
     }
 
@@ -1043,8 +1245,8 @@ fun ReportFlowSheet(
         confirmValueChange = { targetValue ->
             if (targetValue == SheetValue.Hidden) {
                 when {
-                    latestIsSubmitting -> false
-                    latestHasUnsavedDraftState.value -> {
+                    isSubmitting -> false
+                    hasUnsavedDraftState.value -> {
                         showsDiscardConfirm = true
                         false
                     }
@@ -1069,7 +1271,7 @@ fun ReportFlowSheet(
                 color = elevatedColors.textTertiary.copy(alpha = 0.4f),
             )
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = !isSubmitting,
@@ -1078,13 +1280,27 @@ fun ReportFlowSheet(
     ) {
         ApplyWindowSecureFlag(enabled = true)
 
+        val currentStepIndex = visibleSteps.indexOf(currentStep)
+        val canStepBack = !isSubmitting &&
+            redInterventionCase == null &&
+            createdCasePendingAttachment == null &&
+            currentStepIndex > 0
+        BackHandler(enabled = canStepBack) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+            submitErrorMessage = null
+            val previousIndex = visibleSteps.indexOf(currentStep) - 1
+            if (previousIndex >= 0) {
+                currentStep = visibleSteps[previousIndex]
+            }
+        }
+
         CompositionLocalProvider(LocalKeBenColors provides elevatedColors) {
             val colors = KeBenTheme.colors
             val typography = KeBenTheme.typography
             val scrollState = rememberScrollState()
 
             LaunchedEffect(currentStep) {
-                submitErrorMessage = null
                 scrollState.scrollTo(0)
             }
 
@@ -1149,7 +1365,7 @@ fun ReportFlowSheet(
                         isSensitiveUnder18 = effectiveSensitiveUnder18,
                         onOpenCase = { openedCase ->
                             currentOnOpenCase(openedCase)
-                            currentOnDismiss()
+                            clearDraftAndDismiss()
                         },
                         isSilentVibrate = isSilentVibrate,
                         modifier = Modifier
@@ -1196,23 +1412,29 @@ fun ReportFlowSheet(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
+                                    val stableVisibleSteps = remember(visibleSteps) {
+                                        StableList(visibleSteps)
+                                    }
                                     ReportStepIndicatorBar(
-                                        visibleSteps = visibleSteps,
+                                        visibleSteps = stableVisibleSteps,
                                         currentStep = currentStep,
                                         hasSelectedCategory = selectedCategory != null,
                                         lockedForRetry = createdCasePendingAttachment != null,
                                         isSubmitting = isSubmitting,
-                                        onSelectStep = { nextStep -> currentStep = nextStep },
+                                        onSelectStep = { nextStep ->
+                                            submitErrorMessage = null
+                                            currentStep = nextStep
+                                        },
                                     )
 
                                     ReportStepHeader(
-                                        visibleSteps = visibleSteps,
+                                        visibleSteps = stableVisibleSteps,
                                         currentStep = currentStep,
                                     )
                                 }
 
                                 if (isEmergencyFlow && currentStep == ReportStep.CATEGORY) {
-                                    HonestRedLaneNotice(
+                                    EmergencyRedLaneNotice(
                                         isEmergencyFlow = isEmergencyFlow,
                                         canSwitchToNormal = createdCasePendingAttachment == null,
                                         isSubmitting = isSubmitting,
@@ -1265,7 +1487,7 @@ fun ReportFlowSheet(
                                             enter = noticeEnter,
                                             exit = noticeExit,
                                         ) {
-                                            HonestRedLaneNotice(
+                                            EmergencyRedLaneNotice(
                                                 isEmergencyFlow = isEmergencyFlow,
                                                 canSwitchToNormal =
                                                     createdCasePendingAttachment == null,
@@ -1353,7 +1575,7 @@ fun ReportFlowSheet(
                                             enter = noticeEnter,
                                             exit = noticeExit,
                                         ) {
-                                            HonestRedLaneNotice(
+                                            EmergencyRedLaneNotice(
                                                 isEmergencyFlow = isEmergencyFlow,
                                                 canSwitchToNormal =
                                                     createdCasePendingAttachment == null,
@@ -1507,9 +1729,12 @@ fun ReportFlowSheet(
                         onSubmit = { submitReport() },
                         onOpenPendingCase = { pendingCase ->
                             currentOnOpenCase(pendingCase)
-                            currentOnDismiss()
+                            clearDraftAndDismiss()
                         },
-                        onGoToStep = { nextStep -> currentStep = nextStep },
+                        onGoToStep = { nextStep ->
+                            submitErrorMessage = null
+                            currentStep = nextStep
+                        },
                     )
                 }
             }
@@ -1545,11 +1770,11 @@ fun ReportFlowSheet(
                     onOpenPendingCase = { pendingCase ->
                         showsDiscardConfirm = false
                         currentOnOpenCase(pendingCase)
-                        currentOnDismiss()
+                        clearDraftAndDismiss()
                     },
                     onConfirmDiscard = {
                         showsDiscardConfirm = false
-                        currentOnDismiss()
+                        clearDraftAndDismiss()
                     },
                     onDismiss = { showsDiscardConfirm = false },
                 )
@@ -1599,7 +1824,7 @@ fun ReportFlowSheet(
 
 @Composable
 private fun ReportStepIndicatorBar(
-    visibleSteps: List<ReportStep>,
+    visibleSteps: StableList<ReportStep>,
     currentStep: ReportStep,
     hasSelectedCategory: Boolean,
     lockedForRetry: Boolean,
@@ -1609,14 +1834,15 @@ private fun ReportStepIndicatorBar(
 ) {
     val colors = KeBenTheme.colors
     val reduceMotion = LocalReduceMotion.current
-    val currentIndex = visibleSteps.indexOf(currentStep).coerceAtLeast(0)
+    val stepItems = visibleSteps.items
+    val currentIndex = stepItems.indexOf(currentStep).coerceAtLeast(0)
 
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        visibleSteps.forEachIndexed { index, step ->
+        stepItems.forEachIndexed { index, step ->
             val isReached = index <= currentIndex
             val isCurrent = step == currentStep
             val canJump = !lockedForRetry &&
@@ -1664,13 +1890,14 @@ private fun ReportStepIndicatorBar(
 
 @Composable
 private fun ReportStepHeader(
-    visibleSteps: List<ReportStep>,
+    visibleSteps: StableList<ReportStep>,
     currentStep: ReportStep,
     modifier: Modifier = Modifier,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val currentIndex = visibleSteps.indexOf(currentStep).coerceAtLeast(0)
+    val stepItems = visibleSteps.items
+    val currentIndex = stepItems.indexOf(currentStep).coerceAtLeast(0)
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -1687,11 +1914,11 @@ private fun ReportStepHeader(
         )
 
         Text(
-            text = "${currentIndex + 1}/${visibleSteps.size}",
+            text = "${currentIndex + 1}/${stepItems.size}",
             style = typography.captionSemibold.copy(fontFeatureSettings = "tnum"),
             color = colors.textSecondary,
             modifier = Modifier.semantics {
-                contentDescription = "Bước ${currentIndex + 1} trên ${visibleSteps.size}"
+                contentDescription = "Bước ${currentIndex + 1} trên ${stepItems.size}"
             },
         )
     }
@@ -2045,7 +2272,7 @@ private fun PredictedLaneTitleRow(
 }
 
 @Composable
-private fun HonestRedLaneNotice(
+private fun EmergencyRedLaneNotice(
     isEmergencyFlow: Boolean,
     canSwitchToNormal: Boolean,
     isSubmitting: Boolean,
@@ -2062,7 +2289,7 @@ private fun HonestRedLaneNotice(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = honestRedLaneNoticeShape,
+        shape = emergencyRedLaneNoticeShape,
         color = colors.urgentSurfaceBackground,
         contentColor = colors.textPrimary,
         border = if (isHighContrast) {
@@ -2876,7 +3103,7 @@ private fun ReportAttachmentSection(
                     else -> R.drawable.ic_keben_photo
                 }
                 val metadataSuffix = if (
-                    !effectiveSensitiveUnder18 && stagedEvidence.uploadBytes == null
+                    !effectiveSensitiveUnder18 && !stagedEvidence.hasUploadPayload
                 ) {
                     " · Không gửi tệp gốc"
                 } else {

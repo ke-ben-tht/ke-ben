@@ -22,14 +22,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -84,6 +88,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -421,7 +426,7 @@ fun HomeReportScreen(
         if (pendingCaseId != null && isCurrentlyUnlockedStudent()) {
             currentOnOpenCaseDetail(pendingCaseId)
         } else if (pendingCaseId != null) {
-            val confirmation = appState.consumeReportConfirmation(caseId = pendingCaseId)
+            val confirmation = appState.consumePendingReportConfirmation(caseId = pendingCaseId)
             if (confirmation != null) {
                 statusToast = StatusToastData(
                     message = if (confirmation.savedOnly) {
@@ -636,9 +641,9 @@ fun HomeReportScreen(
         modifier = modifier.fillMaxSize(),
         containerColor = colors.canvasBackground,
         contentColor = colors.textPrimary,
-        contentWindowInsets = WindowInsets.safeDrawing.only(
-            WindowInsetsSides.Horizontal + WindowInsetsSides.Top,
-        ),
+        contentWindowInsets = WindowInsets.safeDrawing
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+            .union(WindowInsets.navigationBars),
         topBar = {
             TopAppBar(
                 title = {
@@ -706,10 +711,15 @@ fun HomeReportScreen(
             )
         },
     ) { innerPadding ->
+        val layoutDirection = LocalLayoutDirection.current
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(
+                    start = innerPadding.calculateStartPadding(layoutDirection),
+                    top = innerPadding.calculateTopPadding(),
+                    end = innerPadding.calculateEndPadding(layoutDirection),
+                )
                 .imePadding()
                 .pullToRefresh(
                     isRefreshing = isRefreshingCases,
@@ -735,7 +745,7 @@ fun HomeReportScreen(
                     start = AppLayout.pageHorizontal,
                     top = 4.dp,
                     end = AppLayout.pageHorizontal,
-                    bottom = AppLayout.pageBottom,
+                    bottom = AppLayout.pageBottom + innerPadding.calculateBottomPadding(),
                 ),
             ) {
                 item(key = "home_large_title", contentType = "large_title") {
