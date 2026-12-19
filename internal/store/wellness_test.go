@@ -88,6 +88,7 @@ func assignCounselorSchool(t *testing.T, st *Store, counselorID, schoolID string
 }
 
 func TestMoodCheckinValidationAndIsolation(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +161,7 @@ func TestMoodCheckinValidationAndIsolation(t *testing.T) {
 }
 
 func TestMoodCheckinSuggestSupport(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("three consecutive low moods", func(t *testing.T) {
@@ -227,6 +229,7 @@ func who5Input(q1, q2, q3, q4, q5 int) WHO5Input {
 }
 
 func TestWHO5AssessmentValidationScoringAndGuidance(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -295,6 +298,7 @@ func TestWHO5AssessmentValidationScoringAndGuidance(t *testing.T) {
 }
 
 func TestSchoolMoodSummaryPrivacyThresholdAndRBAC(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -389,6 +393,7 @@ func TestSchoolMoodSummaryPrivacyThresholdAndRBAC(t *testing.T) {
 }
 
 func TestSchoolMoodSummarySuppressesSparseDays(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -467,6 +472,7 @@ func TestSchoolMoodSummarySuppressesSparseDays(t *testing.T) {
 }
 
 func TestMoodCheckinAdvancedTrendAndNoteDetection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("distressed_note_triggers_on_first_checkin", func(t *testing.T) {
@@ -567,6 +573,7 @@ func TestMoodCheckinAdvancedTrendAndNoteDetection(t *testing.T) {
 }
 
 func TestWHO5LongitudinalDeteriorationAndRepeatedZero(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -647,6 +654,7 @@ func TestWHO5LongitudinalDeteriorationAndRepeatedZero(t *testing.T) {
 }
 
 func TestSchoolMoodSummaryEqualStudentWeightingAndVNDate(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -701,6 +709,7 @@ func TestSchoolMoodSummaryEqualStudentWeightingAndVNDate(t *testing.T) {
 }
 
 func TestSchoolMoodSummaryAggregatesNonMonotonicTimestampsByVNDate(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -759,6 +768,7 @@ func TestSchoolMoodSummaryAggregatesNonMonotonicTimestampsByVNDate(t *testing.T)
 }
 
 func TestWHO5NilFieldsRejectedAndWellnessTimestampsMonotonic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -803,6 +813,7 @@ func TestWHO5NilFieldsRejectedAndWellnessTimestampsMonotonic(t *testing.T) {
 }
 
 func TestSchoolMoodSummaryIgnoresEmptyTimestampForStudentCount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -859,6 +870,7 @@ func TestSchoolMoodSummaryIgnoresEmptyTimestampForStudentCount(t *testing.T) {
 }
 
 func TestMoodSummarySingleflightDeduplicationAndCancelIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -876,7 +888,7 @@ func TestMoodSummarySingleflightDeduplicationAndCancelIsolation(t *testing.T) {
 		}
 	}
 
-	snapExt, ok := st.syncExternalStamp(domMood)
+	snapExt, ok := st.syncExternalStamp(cacheDomainMood)
 	if !ok {
 		t.Fatal("expected cacheable mood summary state")
 	}
@@ -991,5 +1003,84 @@ func TestMoodSummarySingleflightDeduplicationAndCancelIsolation(t *testing.T) {
 	burstResults[0].Daily[0].Date = "caller-mutated"
 	if burstResults[2].Daily[0].Date == "caller-mutated" {
 		t.Fatal("non-View GetSchoolMoodSummary callers shared mutable Daily slice")
+	}
+}
+
+func TestMoodSummaryDaysNormalizationAndAvgRounding(t *testing.T) {
+	t.Parallel()
+	dayCases := []struct {
+		in   int
+		want int
+	}{
+		{-1, defaultSummaryDays},
+		{0, defaultSummaryDays},
+		{1, 7},
+		{7, 7},
+		{13, 14},
+		{14, 14},
+		{29, 30},
+		{30, 30},
+		{60, 90},
+		{200, 90},
+	}
+	for _, tc := range dayCases {
+		if got := NormalizeMoodSummaryDays(tc.in); got != tc.want {
+			t.Fatalf("NormalizeMoodSummaryDays(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	st, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	seedWellnessTestSchool(t, st, "sch_mround", "THPT MRound")
+	staff := seedWellnessTestUser(t, st, "stf_mround", "stfmround", RoleSchoolStaff, "sch_mround")
+	nowStr := FormatTime(time.Now().UTC())
+
+	moods := []int{3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4}
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := range 12 {
+			uid := fmt.Sprintf("stu_mr_%02d", i)
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO users (id, username, name, pass_hash, role, school_id, anon_code, status, created_at)
+				 VALUES (?, ?, ?, 'x', 'student', 'sch_mround', ?, 'active', ?)`,
+				uid, uid, uid, fmt.Sprintf("KB-MR%04d", i), nowStr,
+			); execErr != nil {
+				return execErr
+			}
+			mood := moods[i]
+			if i == 0 {
+				mood = 2
+			}
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO mood_checkins (id, user_id, school_id, mood_level, context_tag, note, created_at)
+				 VALUES (?, ?, 'sch_mround', ?, 'study', '', ?)`,
+				fmt.Sprintf("mc_mr_%02d", i), uid, mood, nowStr,
+			); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := st.GetSchoolMoodSummary(ctx, staff, "sch_mround", 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Days != 14 {
+		t.Fatalf("GetSchoolMoodSummary(13).Days = %d, want 14", summary.Days)
+	}
+	if !summary.SufficientSample || len(summary.Daily) != 1 {
+		t.Fatalf("unexpected mood summary: %+v", summary)
+	}
+	if summary.Daily[0].AvgMood != 3.4 {
+		t.Fatalf("Daily[0].AvgMood = %v, want 3.4 (rounded to 1 decimal)", summary.Daily[0].AvgMood)
 	}
 }

@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -62,9 +61,13 @@ type WHO5Input struct {
 }
 
 type WHO5Result struct {
-	Assessment       WHO5Assessment `json:"assessment"`
-	SuggestCounselor bool           `json:"suggest_counselor"`
-	GuidanceNote     string         `json:"guidance_note"`
+	Assessment         WHO5Assessment `json:"assessment"`
+	SuggestCounselor   bool           `json:"suggest_counselor"`
+	GuidanceNote       string         `json:"guidance_note"`
+	PreviousTotalScore *int           `json:"previous_total_score,omitempty"`
+	PreviousCreatedAt  string         `json:"previous_created_at,omitempty"`
+	ScoreDelta         *int           `json:"score_delta,omitempty"`
+	Deteriorated       bool           `json:"deteriorated,omitempty"`
 }
 
 type DailyMoodStat struct {
@@ -80,6 +83,124 @@ type SchoolMoodSummary struct {
 	SufficientSample bool            `json:"sufficient_sample"`
 	UniqueStudents   int             `json:"unique_students,omitempty"`
 	Daily            []DailyMoodStat `json:"daily"`
+}
+
+type rawRecentMoodRow struct {
+	level int
+	tag   string
+	tsRaw string
+}
+
+type createMoodCheckinOp struct {
+	studentID       string
+	schoolID        string
+	nullableSchool  sql.NullString
+	trendQueryLimit int
+	checkin         MoodCheckin
+	rawRecent       []rawRecentMoodRow
+	checkinNowUTC   time.Time
+}
+
+func (s *Store) execCreateMoodCheckinConn(ctx context.Context, _ *sql.Conn, op *createMoodCheckinOp) error {
+	op.rawRecent = op.rawRecent[:0]
+	wallNow := time.Now().UTC()
+	if op.trendQueryLimit > 1 {
+		latestCreatedAt := ""
+		rows, err := s.stmts.recentMoodLevels.QueryContext(
+			ctx,
+			op.studentID,
+			op.trendQueryLimit-1,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var row rawRecentMoodRow
+			if err := rows.Scan(&row.level, &row.tag, &row.tsRaw); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if latestCreatedAt == "" {
+				latestCreatedAt = row.tsRaw
+			}
+			op.rawRecent = append(op.rawRecent, row)
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return rowsErr
+		}
+		op.checkinNowUTC = clampMonotonicTime(wallNow, latestCreatedAt)
+		s.txFloorUpdates = append(s.txFloorUpdates, writeTimeFloorUpdate{
+			kind:     floorKindMood,
+			key:      op.studentID,
+			microUTC: op.checkinNowUTC.UTC().Truncate(time.Microsecond).UnixMicro(),
+		})
+	} else {
+		candidate, ok := s.tryClampWriteFloorFast(floorKindMood, op.studentID, wallNow)
+		if ok {
+			op.checkinNowUTC = candidate
+		} else {
+			var latestCreatedAt string
+			if s.stmts.rawLatestMoodCheckinCreatedAtTx != nil {
+				raw := s.stmts.rawLatestMoodCheckinCreatedAtTx
+				raw.args[0].Value = op.studentID
+				queryErr := raw.queryOne(ctx, 1, raw.dest[:1])
+				latestCreatedAt = driverValueString(raw.dest[0])
+				raw.clearDest(1)
+				if queryErr != nil && !errors.Is(queryErr, sql.ErrNoRows) {
+					return queryErr
+				}
+			} else {
+				queryErr := s.stmts.latestMoodCheckinCreatedAtTx.QueryRowContext(ctx, op.studentID).Scan(&latestCreatedAt)
+				if queryErr != nil && !errors.Is(queryErr, sql.ErrNoRows) {
+					return queryErr
+				}
+			}
+			op.checkinNowUTC = s.recordWriteFloorRaw(floorKindMood, op.studentID, candidate, latestCreatedAt)
+		}
+	}
+
+	op.checkin.CreatedAt = FormatTime(op.checkinNowUTC)
+
+	if s.stmts.rawInsertMoodCheckin != nil {
+		raw := s.stmts.rawInsertMoodCheckin
+		raw.args[0].Value = op.checkin.ID
+		raw.args[1].Value = op.checkin.UserID
+		if op.schoolID != "" {
+			raw.args[2].Value = op.schoolID
+		} else {
+			raw.args[2].Value = nil
+		}
+		raw.args[3].Value = driverValueForSmallInt(op.checkin.MoodLevel)
+		raw.args[4].Value = driverValueForString(op.checkin.ContextTag)
+		raw.args[5].Value = driverValueForString(op.checkin.Note)
+		raw.args[6].Value = op.checkin.CreatedAt
+		return raw.execArgs(ctx, 7)
+	}
+
+	if _, err := s.stmts.insertMoodCheckin.ExecContext(
+		ctx,
+		op.checkin.ID,
+		op.checkin.UserID,
+		op.nullableSchool,
+		op.checkin.MoodLevel,
+		op.checkin.ContextTag,
+		op.checkin.Note,
+		op.checkin.CreatedAt,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) postCommitCreateMoodCheckin(op *createMoodCheckinOp) {
+	if s.readCache != nil {
+		s.readCache.userMoodVer.bump(op.studentID)
+		if op.schoolID != "" {
+			s.readCache.schoolMoodVer.bump(op.schoolID)
+		}
+	}
 }
 
 func (s *Store) CreateMoodCheckin(ctx context.Context, student User, in MoodCheckinInput) (MoodCheckinResult, error) {
@@ -132,130 +253,49 @@ func (s *Store) CreateMoodCheckin(ctx context.Context, student User, in MoodChec
 		}
 	}
 
-	checkin := MoodCheckin{
-		ID:         checkinID,
-		UserID:     studentID,
-		SchoolID:   schoolID,
-		MoodLevel:  in.MoodLevel,
-		ContextTag: contextTag,
-		Note:       note,
+	op := createMoodCheckinOp{
+		studentID:       studentID,
+		schoolID:        schoolID,
+		nullableSchool:  nullableSchool,
+		trendQueryLimit: trendQueryLimit,
+		checkin: MoodCheckin{
+			ID:         checkinID,
+			UserID:     studentID,
+			SchoolID:   schoolID,
+			MoodLevel:  in.MoodLevel,
+			ContextTag: contextTag,
+			Note:       note,
+		},
 	}
-
-	type rawRecentMoodRow struct {
-		level int
-		tag   string
-		tsRaw string
-	}
-	var rawRecent []rawRecentMoodRow
 	if trendQueryLimit > 1 {
-		rawRecent = make([]rawRecentMoodRow, 0, trendQueryLimit-1)
+		op.rawRecent = make([]rawRecentMoodRow, 0, trendQueryLimit-1)
 	}
-	var checkinNowUTC time.Time
-	if err := s.withWriteConnPostCommit(ctx, domMood, func(ctx context.Context, _ *sql.Conn) error {
-		rawRecent = rawRecent[:0]
-		wallNow := time.Now().UTC()
-		if trendQueryLimit > 1 {
-			latestCreatedAt := ""
-			rows, err := s.stmts.recentMoodLevels.QueryContext(
-				ctx,
-				studentID,
-				trendQueryLimit-1,
-			)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var row rawRecentMoodRow
-				if err := rows.Scan(&row.level, &row.tag, &row.tsRaw); err != nil {
-					_ = rows.Close()
-					return err
-				}
-				if latestCreatedAt == "" {
-					latestCreatedAt = row.tsRaw
-				}
-				rawRecent = append(rawRecent, row)
-			}
-			rowsErr := rows.Err()
-			_ = rows.Close()
-			if rowsErr != nil {
-				return rowsErr
-			}
-			checkinNowUTC = clampMonotonicTime(wallNow, latestCreatedAt)
-			s.txFloorUpdates = append(s.txFloorUpdates, writeTimeFloorUpdate{
-				kind:     floorKindMood,
-				key:      studentID,
-				microUTC: checkinNowUTC.UTC().Truncate(time.Microsecond).UnixMicro(),
-			})
-		} else {
-			var floorErr error
-			checkinNowUTC, floorErr = s.clampWriteFloorMicro(ctx, floorKindMood, studentID, wallNow, func() (string, error) {
-				if s.stmts.rawLatestMoodCheckinCreatedAtTx != nil {
-					raw := s.stmts.rawLatestMoodCheckinCreatedAtTx
-					raw.args[0].Value = studentID
-					var dest [1]driver.Value
-					err := raw.queryOne(ctx, 1, dest[:])
-					if errors.Is(err, sql.ErrNoRows) {
-						return "", nil
-					}
-					if err != nil {
-						return "", err
-					}
-					latestCreatedAt, _ := dest[0].(string)
-					return latestCreatedAt, nil
-				}
-				var latestCreatedAt string
-				err := s.stmts.latestMoodCheckinCreatedAtTx.QueryRowContext(ctx, studentID).Scan(&latestCreatedAt)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return "", err
-				}
-				return latestCreatedAt, nil
-			})
-			if floorErr != nil {
-				return floorErr
-			}
-		}
 
-		checkin.CreatedAt = FormatTime(checkinNowUTC)
-
-		if s.stmts.rawInsertMoodCheckin != nil {
-			raw := s.stmts.rawInsertMoodCheckin
-			raw.args[0].Value = checkin.ID
-			raw.args[1].Value = checkin.UserID
-			if schoolID != "" {
-				raw.args[2].Value = schoolID
-			} else {
-				raw.args[2].Value = nil
-			}
-			raw.args[3].Value = int64(checkin.MoodLevel)
-			raw.args[4].Value = checkin.ContextTag
-			raw.args[5].Value = checkin.Note
-			raw.args[6].Value = checkin.CreatedAt
-			return raw.execArgs(ctx, 7)
-		}
-
-		if _, err := s.stmts.insertMoodCheckin.ExecContext(
-			ctx,
-			checkin.ID,
-			checkin.UserID,
-			nullableSchool,
-			checkin.MoodLevel,
-			checkin.ContextTag,
-			checkin.Note,
-			checkin.CreatedAt,
-		); err != nil {
-			return err
-		}
-		return nil
-	}, func() {
-		if s.readCache != nil {
-			s.readCache.userMoodVer.bump(studentID)
-			if schoolID != "" {
-				s.readCache.schoolMoodVer.bump(schoolID)
-			}
-		}
-	}); err != nil {
-		return MoodCheckinResult{}, err
+	var lb leaderWriteBatch
+	started, beginErr := s.tryBeginLeaderWrite(ctx, &lb, cacheDomainMood)
+	if beginErr != nil {
+		return MoodCheckinResult{}, beginErr
 	}
+	if started {
+		defer s.finishLeaderWrite(&lb)
+		opErr := s.execCreateMoodCheckinConn(ctx, s.writeConn, &op)
+		committed, commitErr := s.commitLeaderWrite(ctx, &lb, cacheDomainMood, opErr)
+		if commitErr != nil {
+			return MoodCheckinResult{}, commitErr
+		}
+		if committed {
+			s.postCommitCreateMoodCheckin(&op)
+		}
+		s.finishLeaderWrite(&lb)
+	} else {
+		if err := enqueueWriteConnOp(s, ctx, cacheDomainMood, cacheDomainMood, &op, (*Store).execCreateMoodCheckinConn, (*Store).postCommitCreateMoodCheckin); err != nil {
+			return MoodCheckinResult{}, err
+		}
+	}
+
+	checkin := op.checkin
+	rawRecent := op.rawRecent
+	checkinNowUTC := op.checkinNowUTC
 
 	var recentSamples []moodTrendSample
 	if trendQueryLimit > 0 {
@@ -444,7 +484,7 @@ func (s *Store) listMoodCheckins(ctx context.Context, studentID string, limit in
 	limit = ClampWellnessLimit(limit)
 
 	cacheKey := userLimitCacheKey{userID: cleanID, limit: limit}
-	snapExt, cacheable := s.syncExternalStamp(domMood)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainMood)
 	var snapEpoch uint64
 	var snapScoped uint64
 	if cacheable {
@@ -497,10 +537,28 @@ func (s *Store) listMoodCheckins(ctx context.Context, studentID string, limit in
 	}
 	if cacheable {
 		s.readCache.putMoodCheckins(cacheKey, snapExt, snapEpoch, snapScoped, checkins, func() bool {
-			return s.canCommitScopedWrite(domMood, snapExt, snapEpoch, &s.globalMoodEpoch, cleanID, &s.readCache.userMoodVer, snapScoped)
+			return s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, cleanID, &s.readCache.userMoodVer, snapScoped)
 		})
 	}
 	return checkins, nil
+}
+
+func ValidateWHO5Input(in WHO5Input) ([5]int, int, error) {
+	rawScores := [5]*int{in.Q1, in.Q2, in.Q3, in.Q4, in.Q5}
+	var scores [5]int
+	totalScore := 0
+	for index, scorePtr := range rawScores {
+		if scorePtr == nil {
+			return [5]int{}, 0, fmt.Errorf("%w: q%d is required", ErrValidation, index+1)
+		}
+		score := *scorePtr
+		if score < 0 || score > 5 {
+			return [5]int{}, 0, fmt.Errorf("%w: q%d must be between 0 and 5", ErrValidation, index+1)
+		}
+		scores[index] = score
+		totalScore += score
+	}
+	return scores, totalScore, nil
 }
 
 func (s *Store) CreateWHO5Assessment(ctx context.Context, student User, in WHO5Input) (WHO5Result, error) {
@@ -512,19 +570,9 @@ func (s *Store) CreateWHO5Assessment(ctx context.Context, student User, in WHO5I
 		return WHO5Result{}, fmt.Errorf("%w: student id is required", ErrValidation)
 	}
 
-	rawScores := [5]*int{in.Q1, in.Q2, in.Q3, in.Q4, in.Q5}
-	var scores [5]int
-	totalScore := 0
-	for index, scorePtr := range rawScores {
-		if scorePtr == nil {
-			return WHO5Result{}, fmt.Errorf("%w: q%d is required", ErrValidation, index+1)
-		}
-		score := *scorePtr
-		if score < 0 || score > 5 {
-			return WHO5Result{}, fmt.Errorf("%w: q%d must be between 0 and 5", ErrValidation, index+1)
-		}
-		scores[index] = score
-		totalScore += score
+	scores, totalScore, err := ValidateWHO5Input(in)
+	if err != nil {
+		return WHO5Result{}, err
 	}
 
 	assessmentID, err := NewID("who5")
@@ -544,11 +592,11 @@ func (s *Store) CreateWHO5Assessment(ctx context.Context, student User, in WHO5I
 	}
 
 	var previousAssessment *WHO5Assessment
-	if err := s.withWriteConnPostCommit(ctx, domWHO5, func(ctx context.Context, _ *sql.Conn) error {
+	if err := s.withWriteConnPostCommit(ctx, cacheDomainWHO5, func(ctx context.Context, _ *sql.Conn) error {
 		previousAssessment = nil
 		var prev WHO5Assessment
 		prevCreatedAt := ""
-		prevErr := s.stmts.prevWHO5.QueryRowContext(
+		prevErr := s.stmts.previousWHO5.QueryRowContext(
 			ctx,
 			studentID,
 		).Scan(&prev.Q1, &prev.Q2, &prev.Q3, &prev.Q4, &prev.Q5, &prev.TotalScore, &prev.CreatedAt)
@@ -582,23 +630,94 @@ func (s *Store) CreateWHO5Assessment(ctx context.Context, student User, in WHO5I
 		return WHO5Result{}, err
 	}
 
-	suggestCounselor, deteriorated := evaluateWHO5Support(assessment, previousAssessment)
-	return WHO5Result{
+	recentPrev := recentPreviousWHO5(assessment, previousAssessment)
+	suggestCounselor, deteriorated := evaluateWHO5Support(assessment, recentPrev)
+	result := WHO5Result{
 		Assessment:       assessment,
 		SuggestCounselor: suggestCounselor,
 		GuidanceNote:     who5GuidanceNote(suggestCounselor, deteriorated),
-	}, nil
+		Deteriorated:     deteriorated,
+	}
+	if recentPrev != nil {
+		prevTotal := recentPrev.TotalScore
+		delta := assessment.TotalScore - prevTotal
+		result.PreviousTotalScore = &prevTotal
+		result.PreviousCreatedAt = recentPrev.CreatedAt
+		result.ScoreDelta = &delta
+	}
+	return result, nil
+}
+
+func (s *Store) GetWHO5AssessmentWithPrevious(ctx context.Context, studentID, assessmentID string) (WHO5Assessment, *WHO5Assessment, error) {
+	cleanStudentID := strings.TrimSpace(studentID)
+	if cleanStudentID == "" {
+		return WHO5Assessment{}, nil, fmt.Errorf("%w: student id is required", ErrValidation)
+	}
+	cleanAssessmentID := strings.TrimSpace(assessmentID)
+	if cleanAssessmentID == "" {
+		return WHO5Assessment{}, nil, fmt.Errorf("%w: assessment id is required", ErrValidation)
+	}
+
+	var current WHO5Assessment
+	err := s.stmts.who5ByIDForUser.QueryRowContext(ctx, cleanAssessmentID, cleanStudentID).Scan(
+		&current.ID,
+		&current.UserID,
+		&current.Q1,
+		&current.Q2,
+		&current.Q3,
+		&current.Q4,
+		&current.Q5,
+		&current.TotalScore,
+		&current.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return WHO5Assessment{}, nil, ErrNotFound
+		}
+		return WHO5Assessment{}, nil, err
+	}
+
+	var previous WHO5Assessment
+	prevErr := s.stmts.previousWHO5Before.QueryRowContext(ctx, cleanStudentID, current.CreatedAt, current.ID).Scan(
+		&previous.ID,
+		&previous.UserID,
+		&previous.Q1,
+		&previous.Q2,
+		&previous.Q3,
+		&previous.Q4,
+		&previous.Q5,
+		&previous.TotalScore,
+		&previous.CreatedAt,
+	)
+	if prevErr != nil {
+		if errors.Is(prevErr, sql.ErrNoRows) {
+			return current, nil, nil
+		}
+		return WHO5Assessment{}, nil, prevErr
+	}
+	return current, recentPreviousWHO5(current, &previous), nil
+}
+
+func recentPreviousWHO5(current WHO5Assessment, previous *WHO5Assessment) *WHO5Assessment {
+	if previous == nil {
+		return nil
+	}
+	if current.CreatedAt != "" && previous.CreatedAt != "" {
+		currTime, currErr := ParseTime(current.CreatedAt)
+		prevTime, prevErr := ParseTime(previous.CreatedAt)
+		if currErr == nil && prevErr == nil && currTime.Sub(prevTime) > who5ComparisonMaxAge {
+			return nil
+		}
+	}
+	return previous
+}
+
+func EvaluateWHO5Support(current WHO5Assessment, previous *WHO5Assessment) (suggestCounselor bool, deteriorated bool) {
+	return evaluateWHO5Support(current, previous)
 }
 
 func evaluateWHO5Support(current WHO5Assessment, previous *WHO5Assessment) (suggestCounselor bool, deteriorated bool) {
-	recentPrev := previous
-	if recentPrev != nil && current.CreatedAt != "" && recentPrev.CreatedAt != "" {
-		currTime, currErr := ParseTime(current.CreatedAt)
-		prevTime, prevErr := ParseTime(recentPrev.CreatedAt)
-		if currErr == nil && prevErr == nil && currTime.Sub(prevTime) > who5ComparisonMaxAge {
-			recentPrev = nil
-		}
-	}
+	recentPrev := recentPreviousWHO5(current, previous)
 
 	dropped := recentPrev != nil && recentPrev.TotalScore-current.TotalScore >= who5DeteriorationMinDrop
 	severeDrop := recentPrev != nil &&
@@ -626,9 +745,9 @@ func evaluateWHO5Support(current WHO5Assessment, previous *WHO5Assessment) (sugg
 	return false, false
 }
 
-func countZeroWHO5Items(a WHO5Assessment) int {
+func countZeroWHO5Items(assessment WHO5Assessment) int {
 	zeros := 0
-	for _, score := range [5]int{a.Q1, a.Q2, a.Q3, a.Q4, a.Q5} {
+	for _, score := range [5]int{assessment.Q1, assessment.Q2, assessment.Q3, assessment.Q4, assessment.Q5} {
 		if score == 0 {
 			zeros++
 		}
@@ -670,7 +789,7 @@ func (s *Store) listWHO5Assessments(ctx context.Context, studentID string, limit
 	limit = ClampWellnessLimit(limit)
 
 	cacheKey := userLimitCacheKey{userID: cleanID, limit: limit}
-	snapExt, cacheable := s.syncExternalStamp(domWHO5)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainWHO5)
 	var snapEpoch uint64
 	var snapScoped uint64
 	if cacheable {
@@ -721,7 +840,7 @@ func (s *Store) listWHO5Assessments(ctx context.Context, studentID string, limit
 	}
 	if cacheable {
 		s.readCache.putWHO5Assessments(cacheKey, snapExt, snapEpoch, snapScoped, assessments, func() bool {
-			return s.canCommitScopedWrite(domWHO5, snapExt, snapEpoch, &s.globalWHO5Epoch, cleanID, &s.readCache.userWHO5Ver, snapScoped)
+			return s.canCommitScopedWrite(cacheDomainWHO5, snapExt, snapEpoch, &s.globalWHO5Epoch, cleanID, &s.readCache.userWHO5Ver, snapScoped)
 		})
 	}
 	return assessments, nil
@@ -735,22 +854,38 @@ func (s *Store) GetSchoolMoodSummaryView(ctx context.Context, actor User, school
 	return s.getSchoolMoodSummary(ctx, actor, schoolID, days, true)
 }
 
+func NormalizeMoodSummaryDays(days int) int {
+	if days <= 0 {
+		return defaultSummaryDays
+	}
+	switch {
+	case days <= 7:
+		return 7
+	case days <= 14:
+		return 14
+	case days <= 30:
+		return 30
+	default:
+		return MaxSummaryDays
+	}
+}
+
+func roundMoodAverage(avg float64) float64 {
+	return math.Round(avg*10) / 10
+}
+
 func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID string, days int, readOnlyView bool) (SchoolMoodSummary, error) {
 	targetSchoolID, err := s.resolveSchoolSummaryAccess(ctx, actor, schoolID)
 	if err != nil {
 		return SchoolMoodSummary{}, err
 	}
 
-	if days <= 0 {
-		days = defaultSummaryDays
-	} else if days > MaxSummaryDays {
-		days = MaxSummaryDays
-	}
+	days = NormalizeMoodSummaryDays(days)
 
-	cutoff := FormatTime(time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour))
+	cutoff := vnMidnightWindowCutoff(time.Now(), days)
 
 	cacheKey := schoolDaysCacheKey{schoolID: targetSchoolID, days: days}
-	snapExt, cacheable := s.syncExternalStamp(domMood)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainMood)
 	var snapEpoch uint64
 	var snapScoped uint64
 	if cacheable {
@@ -773,7 +908,7 @@ func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID s
 			epoch:     snapEpoch,
 			scopedVer: snapScoped,
 		}
-		res, reused, flightErr := s.readCache.moodSummaryFlight.do(ctx, flightKey, cutoff, func(flightCtx context.Context) (SchoolMoodSummary, string, error) {
+		summary, reused, flightErr := s.readCache.moodSummaryFlight.do(ctx, flightKey, cutoff, func(flightCtx context.Context) (SchoolMoodSummary, string, error) {
 			computed, earliestCreatedAt, queryErr := s.querySchoolMoodSummary(flightCtx, targetSchoolID, cutoff, days)
 			if queryErr != nil {
 				return SchoolMoodSummary{}, "", queryErr
@@ -786,7 +921,7 @@ func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID s
 				earliestCreatedAt: earliestCreatedAt,
 				summary:           computed,
 			}, func() bool {
-				return s.canCommitScopedWrite(domMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
+				return s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
 			})
 			return computed, earliestCreatedAt, nil
 		})
@@ -795,9 +930,9 @@ func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID s
 		}
 		if reused {
 			if readOnlyView {
-				return res, nil
+				return summary, nil
 			}
-			return cloneMoodSummary(res), nil
+			return cloneMoodSummary(summary), nil
 		}
 		computed, earliestCreatedAt, queryErr := s.querySchoolMoodSummary(ctx, targetSchoolID, cutoff, days)
 		if queryErr != nil {
@@ -811,7 +946,7 @@ func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID s
 			earliestCreatedAt: earliestCreatedAt,
 			summary:           computed,
 		}, func() bool {
-			return s.canCommitScopedWrite(domMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
+			return s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
 		})
 		return computed, nil
 	}
@@ -949,7 +1084,7 @@ func (s *Store) querySchoolMoodSummary(ctx context.Context, targetSchoolID, cuto
 		}
 		daily = append(daily, DailyMoodStat{
 			Date:         formatVNDateKey(bucket.dateKey),
-			AvgMood:      bucket.weightedMeanSum / float64(bucket.uniqueStudents),
+			AvgMood:      roundMoodAverage(bucket.weightedMeanSum / float64(bucket.uniqueStudents)),
 			CheckinCount: bucket.count,
 		})
 	}
@@ -1117,7 +1252,7 @@ func (s *Store) getSchoolMoodSummaryFallback(ctx context.Context, targetSchoolID
 		}
 		daily = append(daily, DailyMoodStat{
 			Date:         dayLabel,
-			AvgMood:      bucket.weightedMeanSum / float64(bucket.uniqueStudents),
+			AvgMood:      roundMoodAverage(bucket.weightedMeanSum / float64(bucket.uniqueStudents)),
 			CheckinCount: bucket.count,
 		})
 	}
@@ -1199,7 +1334,7 @@ func (s *Store) resolveSchoolOrAdminTargetSchoolIDRead(ctx context.Context, acto
 }
 
 func (s *Store) schoolExistsRead(ctx context.Context, schoolID string) (bool, error) {
-	snapExt, cacheable := s.syncExternalStamp(domSchool)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainSchool)
 	snapSchool := s.schoolGen.Load()
 	if cacheable {
 		if found, ok := s.readCache.getSchoolExists(schoolID, snapExt, snapSchool); ok {
@@ -1220,7 +1355,7 @@ func (s *Store) schoolExistsRead(ctx context.Context, schoolID string) (bool, er
 			domGen: snapSchool,
 			value:  found,
 		}, func() bool {
-			return s.canCommitCacheWrite(domSchool, snapExt, snapSchool, &s.schoolGen)
+			return s.canCommitCacheWrite(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen)
 		})
 	}
 	return found, nil
