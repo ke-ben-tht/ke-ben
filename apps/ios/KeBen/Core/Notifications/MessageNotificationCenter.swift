@@ -698,6 +698,19 @@ struct MessageSyncOutcome: Equatable, Sendable {
 
 @MainActor
 @Observable
+private final class PerCaseRealtimeState {
+    var eventSequence = 0
+    var isUnread = false
+}
+
+@MainActor
+@Observable
+private final class PerFriendUnreadState {
+    var isUnread = false
+}
+
+@MainActor
+@Observable
 final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
     static let shared = MessageNotificationCenter()
     nonisolated static let messageCategoryIdentifier = "keben.message"
@@ -712,6 +725,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     private static let maxDetailChecksPerSync = 5
     private static let minimumForegroundSyncGap: TimeInterval = 3
     private static let backgroundRefreshInterval: TimeInterval = 15 * 60
+    private static let maxTrackedPerCaseStates = 256
+    private static let maxTrackedPerFriendUnreadStates = 512
 
     private(set) var unreadFriendIDs: Set<String> = []
     private(set) var unreadCaseIDs: Set<String> = []
@@ -724,7 +739,161 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     private(set) var isPasscodeLocked = true
     private(set) var isInAppTrackingEnabled = false
     private(set) var caseEventNonce = 0
+    private(set) var caseListEventSequence = 0
     private(set) var lastUpdatedCaseID: String?
+    private(set) var realtimeStateEpoch = 0
+
+    @ObservationIgnored private var caseRealtimeStates: [String: PerCaseRealtimeState] = [:]
+    @ObservationIgnored private var friendUnreadStates: [String: PerFriendUnreadState] = [:]
+    @ObservationIgnored private var hasEvictedCaseState = false
+    @ObservationIgnored private var hasEvictedFriendUnreadState = false
+
+    func caseEventSequence(for caseID: String) -> Int {
+        _ = realtimeStateEpoch
+        return caseRealtimeState(for: caseID).eventSequence
+    }
+
+    func isFriendUnread(_ friendshipID: String) -> Bool {
+        _ = realtimeStateEpoch
+        return friendUnreadState(for: friendshipID).isUnread
+    }
+
+    func isCaseUnread(_ caseID: String) -> Bool {
+        _ = realtimeStateEpoch
+        return caseRealtimeState(for: caseID).isUnread
+    }
+
+    private func caseRealtimeState(for caseID: String) -> PerCaseRealtimeState {
+        if let existing = caseRealtimeStates[caseID] {
+            return existing
+        }
+        if caseRealtimeStates.count >= Self.maxTrackedPerCaseStates {
+            let activeCaseID: String?
+            if case .caseThread(let id) = activeThread {
+                activeCaseID = id
+            } else {
+                activeCaseID = nil
+            }
+            let candidates = caseRealtimeStates.filter { $0.key != activeCaseID }
+            if let evictedID = candidates
+                .filter({ !$0.value.isUnread })
+                .min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key
+                ?? candidates.min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key
+                ?? caseRealtimeStates.min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key {
+                caseRealtimeStates.removeValue(forKey: evictedID)
+                hasEvictedCaseState = true
+            }
+        }
+        let created = PerCaseRealtimeState()
+        created.isUnread = unreadCaseIDs.contains(caseID)
+        caseRealtimeStates[caseID] = created
+        return created
+    }
+
+    private func friendUnreadState(for friendshipID: String) -> PerFriendUnreadState {
+        if let existing = friendUnreadStates[friendshipID] {
+            return existing
+        }
+        if friendUnreadStates.count >= Self.maxTrackedPerFriendUnreadStates {
+            let activeFriendID: String?
+            if case .friend(let id) = activeThread {
+                activeFriendID = id
+            } else {
+                activeFriendID = nil
+            }
+            let candidates = friendUnreadStates.filter { $0.key != activeFriendID }
+            if let evictedID = candidates.first(where: { !$0.value.isUnread })?.key
+                ?? candidates.keys.first
+                ?? friendUnreadStates.keys.first {
+                friendUnreadStates.removeValue(forKey: evictedID)
+                hasEvictedFriendUnreadState = true
+            }
+        }
+        let created = PerFriendUnreadState()
+        created.isUnread = unreadFriendIDs.contains(friendshipID)
+        friendUnreadStates[friendshipID] = created
+        return created
+    }
+
+    private func applyUnreadFriendIDs(_ next: Set<String>) {
+        let previous = unreadFriendIDs
+        guard previous != next else { return }
+        unreadFriendIDs = next
+        var shouldBumpEpoch = false
+        for removedID in previous.subtracting(next) {
+            if let state = friendUnreadStates[removedID] {
+                if state.isUnread {
+                    state.isUnread = false
+                }
+            } else if hasEvictedFriendUnreadState {
+                shouldBumpEpoch = true
+            }
+        }
+        for addedID in next.subtracting(previous) {
+            if let state = friendUnreadStates[addedID] {
+                if !state.isUnread {
+                    state.isUnread = true
+                }
+            } else if hasEvictedFriendUnreadState {
+                shouldBumpEpoch = true
+            }
+        }
+        if shouldBumpEpoch {
+            realtimeStateEpoch &+= 1
+        }
+    }
+
+    private func applyUnreadCaseIDs(_ next: Set<String>) {
+        let previous = unreadCaseIDs
+        guard previous != next else { return }
+        unreadCaseIDs = next
+        var shouldBumpEpoch = false
+        for removedID in previous.subtracting(next) {
+            if let state = caseRealtimeStates[removedID] {
+                if state.isUnread {
+                    state.isUnread = false
+                }
+            } else if hasEvictedCaseState {
+                shouldBumpEpoch = true
+            }
+        }
+        for addedID in next.subtracting(previous) {
+            if let state = caseRealtimeStates[addedID] {
+                if !state.isUnread {
+                    state.isUnread = true
+                }
+            } else if hasEvictedCaseState {
+                shouldBumpEpoch = true
+            }
+        }
+        if shouldBumpEpoch {
+            realtimeStateEpoch &+= 1
+        }
+    }
+
+    private func resetScopedRealtimeStates() {
+        let hadTrackedStates = !caseRealtimeStates.isEmpty
+            || !friendUnreadStates.isEmpty
+            || hasEvictedCaseState
+            || hasEvictedFriendUnreadState
+        for state in caseRealtimeStates.values {
+            if state.isUnread {
+                state.isUnread = false
+            }
+        }
+        caseRealtimeStates.removeAll()
+        for state in friendUnreadStates.values {
+            if state.isUnread {
+                state.isUnread = false
+            }
+        }
+        friendUnreadStates.removeAll()
+        hasEvictedCaseState = false
+        hasEvictedFriendUnreadState = false
+        if hadTrackedStates {
+            realtimeStateEpoch &+= 1
+        }
+    }
 
     private var effectiveDiscreetFriendMode: Bool {
         isDiscreetFriendMode || isPasscodeLocked
@@ -838,7 +1007,6 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         hasConfiguredLaunch = true
 
         migrateLegacySnapshotsIfAvailable()
-        NotificationSoundPlayer.shared.preloadIfNeeded()
 
         let center = UNUserNotificationCenter.current()
         let replyAction = UNTextInputNotificationAction(
@@ -908,6 +1076,12 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     func syncUserPreferences(_ prefs: UserPreferences) {
         isSoundEnabled = prefs.isNotificationSoundEnabled
         isDiscreetFriendMode = prefs.isDiscreetNotificationsEnabled
+        preloadSoundIfActiveAndEnabled()
+    }
+
+    func preloadSoundIfActiveAndEnabled() {
+        guard isSoundEnabled, UIApplication.shared.applicationState == .active else { return }
+        NotificationSoundPlayer.shared.preloadIfNeeded()
     }
 
     func dismissBanner() {
@@ -943,6 +1117,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         flushPendingSnapshot(synchronous: false)
         boundUserID = nextUserID
         activeThread = nil
+        lastUpdatedCaseID = nil
+        resetScopedRealtimeStates()
         isSyncing = false
         resumeInFlightSyncWaiters(matchingEpoch: nil, with: nil)
         lastSyncStartedAt = .distantPast
@@ -950,8 +1126,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         guard let nextUserID else {
             tracker = MessageNotificationTracker()
             trackerMutationVersion &+= 1
-            unreadFriendIDs = []
-            unreadCaseIDs = []
+            applyUnreadFriendIDs([])
+            applyUnreadCaseIDs([])
             isEnabled = false
             isInAppTrackingEnabled = false
             isPermissionDenied = false
@@ -975,8 +1151,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
 
         tracker = MessageNotificationTracker(snapshot: loadSnapshot(for: nextUserID))
         trackerMutationVersion &+= 1
-        unreadFriendIDs = tracker.unreadFriendIDs
-        unreadCaseIDs = tracker.unreadCaseIDs
+        applyUnreadFriendIDs(tracker.unreadFriendIDs)
+        applyUnreadCaseIDs(tracker.unreadCaseIDs)
         isInAppTrackingEnabled = readEnabledPreference(for: nextUserID) != false
 
         Task {
@@ -984,7 +1160,11 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         }
     }
 
-    func bindSessionAsync(_ session: AuthSession?) async {
+    func bindSessionDeferred(_ session: AuthSession?) {
+        _ = startDeferredSessionBind(session)
+    }
+
+    private func startDeferredSessionBind(_ session: AuthSession?) -> (userID: String, epoch: Int, task: Task<Void, Never>)? {
         let candidateUserID = session?.role == "student" ? session?.userID : nil
         if let candidateUserID,
            candidateUserID == boundUserID,
@@ -993,15 +1173,14 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             if let session, session.role == "student" {
                 syncUserPreferences(session.prefs)
             }
-            await pendingLoad.task.value
-            return
+            return pendingLoad
         }
-        guard let nextUserID = prepareSessionSwitch(to: session) else { return }
+        guard let nextUserID = prepareSessionSwitch(to: session) else { return nil }
 
         tracker = MessageNotificationTracker()
         trackerMutationVersion &+= 1
-        unreadFriendIDs = []
-        unreadCaseIDs = []
+        applyUnreadFriendIDs([])
+        applyUnreadCaseIDs([])
         isInAppTrackingEnabled = readEnabledPreference(for: nextUserID) != false
 
         let bindEpoch = syncEpoch
@@ -1023,23 +1202,26 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             }
             if self.trackerMutationVersion == versionAtStart, let decodedSnapshot {
                 self.tracker = MessageNotificationTracker(snapshot: decodedSnapshot)
-                self.unreadFriendIDs = self.tracker.unreadFriendIDs
-                self.unreadCaseIDs = self.tracker.unreadCaseIDs
+                self.applyUnreadFriendIDs(self.tracker.unreadFriendIDs)
+                self.applyUnreadCaseIDs(self.tracker.unreadCaseIDs)
             }
+            await self.refreshAuthorizationState(for: nextUserID)
         }
-        pendingSnapshotLoad = (userID: nextUserID, epoch: bindEpoch, task: loadTask)
-        await loadTask.value
+        let pending = (userID: nextUserID, epoch: bindEpoch, task: loadTask)
+        pendingSnapshotLoad = pending
+        return pending
+    }
 
-        guard boundUserID == nextUserID, syncEpoch == bindEpoch else { return }
-        Task {
-            await refreshAuthorizationState(for: nextUserID)
-        }
+    func bindSessionAsync(_ session: AuthSession?) async {
+        guard let pending = startDeferredSessionBind(session) else { return }
+        await pending.task.value
     }
 
     func clearForSignOut(userID: String?) {
         syncEpoch += 1
         needsFriendsReconcile = true
         friendsReconcileEpoch += 1
+        dismissBanner()
         pendingSnapshotLoad?.task.cancel()
         pendingSnapshotLoad = nil
         friendDetailFailureBackoff.removeAll()
@@ -1051,9 +1233,13 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         boundUserID = nil
         tracker = MessageNotificationTracker()
         trackerMutationVersion &+= 1
-        unreadFriendIDs = []
-        unreadCaseIDs = []
+        applyUnreadFriendIDs([])
+        applyUnreadCaseIDs([])
+        resetScopedRealtimeStates()
         activeThread = nil
+        lastUpdatedCaseID = nil
+        isSoundEnabled = true
+        isDiscreetFriendMode = false
         isEnabled = false
         isInAppTrackingEnabled = false
         isPermissionDenied = false
@@ -1135,8 +1321,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             isPermissionDenied = false
             tracker = MessageNotificationTracker()
             trackerMutationVersion &+= 1
-            unreadFriendIDs = []
-            unreadCaseIDs = []
+            applyUnreadFriendIDs([])
+            applyUnreadCaseIDs([])
             deleteSnapshot(for: userID)
             cancelBackgroundRefresh()
             await Self.removeAllMessageNotifications()
@@ -1223,7 +1409,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             persistSnapshot(tracker.snapshot, for: userID)
         }
         if outcome.unreadChanged {
-            unreadFriendIDs = tracker.unreadFriendIDs
+            applyUnreadFriendIDs(tracker.unreadFriendIDs)
         }
         if activeBanner?.route.thread == .friend(friendshipID) {
             dismissBanner()
@@ -1250,7 +1436,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             persistSnapshot(tracker.snapshot, for: userID)
         }
         if outcome.unreadChanged {
-            unreadCaseIDs = tracker.unreadCaseIDs
+            applyUnreadCaseIDs(tracker.unreadCaseIDs)
         }
         if activeBanner?.route.thread == .caseThread(caseID) {
             dismissBanner()
@@ -1315,7 +1501,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             persistSnapshot(tracker.snapshot, for: userID)
         }
         if outcome.unreadChanged {
-            unreadFriendIDs = tracker.unreadFriendIDs
+            applyUnreadFriendIDs(tracker.unreadFriendIDs)
         }
         let badgeCount = totalUnreadCount
         if outcome.shouldNotify {
@@ -1356,7 +1542,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             persistSnapshot(tracker.snapshot, for: userID)
         }
         if outcome.unreadChanged {
-            unreadFriendIDs = tracker.unreadFriendIDs
+            applyUnreadFriendIDs(tracker.unreadFriendIDs)
         }
         if let banner = activeBanner, banner.route.thread == .friend(friendshipID) {
             if outcome.matchesNotifiedOrLatest
@@ -1384,12 +1570,32 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         api: APIClient
     ) async {
         guard boundUserID == session.userID else { return }
+        caseEventNonce &+= 1
+        caseListEventSequence &+= 1
         if event.type == "resync" {
             lastUpdatedCaseID = nil
+            for state in caseRealtimeStates.values {
+                state.eventSequence = caseListEventSequence
+            }
+            if hasEvictedCaseState {
+                realtimeStateEpoch &+= 1
+            }
         } else if let cid = event.case_id, !cid.isEmpty {
             lastUpdatedCaseID = cid
+            let existed = caseRealtimeStates[cid] != nil
+            caseRealtimeState(for: cid).eventSequence = caseListEventSequence
+            if !existed && hasEvictedCaseState {
+                realtimeStateEpoch &+= 1
+            }
+        } else {
+            lastUpdatedCaseID = nil
+            for state in caseRealtimeStates.values {
+                state.eventSequence = caseListEventSequence
+            }
+            if hasEvictedCaseState {
+                realtimeStateEpoch &+= 1
+            }
         }
-        caseEventNonce &+= 1
 
         guard isInAppTrackingEnabled, let caseID = event.case_id, !caseID.isEmpty else { return }
 
@@ -1399,9 +1605,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             if changed {
                 trackerMutationVersion &+= 1
                 persistSnapshot(tracker.snapshot, for: session.userID)
-                if unreadCaseIDs != tracker.unreadCaseIDs {
-                    unreadCaseIDs = tracker.unreadCaseIDs
-                }
+                applyUnreadCaseIDs(tracker.unreadCaseIDs)
             }
             if activeBanner?.route.thread == .caseThread(caseID) {
                 dismissBanner()
@@ -1427,7 +1631,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             persistSnapshot(tracker.snapshot, for: session.userID)
         }
         if outcome.unreadChanged {
-            unreadCaseIDs = tracker.unreadCaseIDs
+            applyUnreadCaseIDs(tracker.unreadCaseIDs)
         }
         let badgeCount = totalUnreadCount
         if outcome.shouldNotify {
@@ -1455,9 +1659,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         guard changed else { return }
         trackerMutationVersion &+= 1
         persistSnapshot(tracker.snapshot, for: userID)
-        if unreadFriendIDs != tracker.unreadFriendIDs {
-            unreadFriendIDs = tracker.unreadFriendIDs
-        }
+        applyUnreadFriendIDs(tracker.unreadFriendIDs)
         let notificationIDs = MessageThreadKey.friend(friendshipID).allNotificationIdentifiers
         await removeNotificationsHandler(notificationIDs)
         await syncBadgeCount(isEnabled ? totalUnreadCount : 0, force: false)
@@ -1855,12 +2057,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             trackerMutationVersion &+= 1
             persistSnapshot(tracker.snapshot, for: expectedUserID)
         }
-        if unreadFriendIDs != tracker.unreadFriendIDs {
-            unreadFriendIDs = tracker.unreadFriendIDs
-        }
-        if unreadCaseIDs != tracker.unreadCaseIDs {
-            unreadCaseIDs = tracker.unreadCaseIDs
-        }
+        applyUnreadFriendIDs(tracker.unreadFriendIDs)
+        applyUnreadCaseIDs(tracker.unreadCaseIDs)
 
         if !notificationIDsToRemove.isEmpty {
             await removeNotificationsHandler(notificationIDsToRemove)
@@ -1954,12 +2152,16 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
                 cancelBackgroundRefresh()
                 return true
             }
+            guard !Task.isCancelled else { return false }
             await bindSessionAsync(session)
+            guard !Task.isCancelled else { return false }
             await refreshAuthorizationState(for: session.userID)
+            guard !Task.isCancelled else { return false }
             guard isEnabled else {
                 cancelBackgroundRefresh()
                 return true
             }
+            scheduleBackgroundRefreshIfNeeded(for: session)
             var hitAuthTermination = false
             let outcome = await syncNow(
                 using: APIClient.shared,
@@ -1978,12 +2180,14 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
                     }
                 }
             )
-            flushPendingSnapshot(synchronous: true)
             if hitAuthTermination {
                 cancelBackgroundRefresh()
                 return false
             }
-            scheduleBackgroundRefreshIfNeeded(for: session)
+            guard !Task.isCancelled else {
+                return false
+            }
+            await flushPendingSnapshotAsync()
             return outcome.hadAnySuccess
         }
     }
@@ -2111,6 +2315,34 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
 
     private func promptedInContextKey(for userID: String) -> String {
         "keben.msg.prompted.\(userID)"
+    }
+
+    func flushPendingSnapshotAsync() async {
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        persistTask?.cancel()
+        persistTask = nil
+        guard let snapshot = pendingPersistSnapshot,
+              let userID = pendingPersistUserID else {
+            await snapshotWriter.drainAsync()
+            return
+        }
+        pendingPersistSnapshot = nil
+        pendingPersistUserID = nil
+        let legacyKey = snapshotKey(for: userID)
+        let writer = snapshotWriter
+        await Task.detached(priority: .utility) {
+            if let encoded = try? SharedJSONCodec.persistence.encode(snapshot) {
+                await writer.writeIfLatestAsync(
+                    encoded,
+                    forUserID: userID,
+                    legacyKey: legacyKey,
+                    generation: generation
+                )
+            } else {
+                await writer.drainAsync()
+            }
+        }.value
     }
 
     func flushPendingSnapshot(synchronous: Bool = false) {
@@ -2609,7 +2841,6 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
     private let defaults: UserDefaults
     private let directoryURL: URL
     private let ioQueue = DispatchQueue(label: "keben.notifications.snapshot", qos: .utility)
-    private let migrationQueue = DispatchQueue(label: "keben.notifications.snapshot.migration", qos: .background)
     private let generationLock = OSAllocatedUnfairLock(initialState: [String: UInt64]())
 
     init(defaults: UserDefaults, directoryURL: URL) {
@@ -2618,8 +2849,15 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
     }
 
     func drain() {
-        migrationQueue.sync {}
         ioQueue.sync {}
+    }
+
+    func drainAsync() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ioQueue.async {
+                continuation.resume()
+            }
+        }
     }
 
     func readData(forUserID userID: String, legacyKey: String) -> Data? {
@@ -2717,7 +2955,7 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
     }
 
     func migrateLegacyUserDefaultsSnapshotsAsync() {
-        migrationQueue.async { [self] in
+        ioQueue.async { [self] in
             let keys = self.defaults.dictionaryRepresentation().keys.filter {
                 $0.hasPrefix(Self.legacySnapshotPrefix)
             }
@@ -2731,19 +2969,17 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
                     self.defaults.removeObject(forKey: key)
                     continue
                 }
-                self.ioQueue.sync {
-                    if self.hasRecordedGeneration(forUserID: userID) {
-                        self.defaults.removeObject(forKey: key)
-                        return
-                    }
-                    let targetURL = self.snapshotFileURL(forUserID: userID)
-                    if FileManager.default.fileExists(atPath: targetURL.path) {
-                        self.defaults.removeObject(forKey: key)
-                        return
-                    }
-                    if self.writeProtectedFile(legacyData, to: targetURL) {
-                        self.defaults.removeObject(forKey: key)
-                    }
+                if self.hasRecordedGeneration(forUserID: userID) {
+                    self.defaults.removeObject(forKey: key)
+                    continue
+                }
+                let targetURL = self.snapshotFileURL(forUserID: userID)
+                if FileManager.default.fileExists(atPath: targetURL.path) {
+                    self.defaults.removeObject(forKey: key)
+                    continue
+                }
+                if self.writeProtectedFile(legacyData, to: targetURL) {
+                    self.defaults.removeObject(forKey: key)
                 }
             }
         }

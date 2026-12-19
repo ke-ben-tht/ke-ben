@@ -17,13 +17,14 @@ enum NotificationSoundKind: String, Sendable {
 
 private final class NotificationSoundAudioWorker: @unchecked Sendable {
     private var players: [NotificationSoundKind: [AVAudioPlayer]] = [:]
-    private var hasConfiguredSession = false
+    private var hasConfiguredCategory = false
+    private var hasActivatedSession = false
     private var lastIncomingPlayTime: ContinuousClock.Instant?
     private let minimumIncomingGap: Duration = .milliseconds(180)
     private let maxVoicesPerKind = 2
 
     func preloadIfNeeded() {
-        configureSessionIfNeeded()
+        configureSessionIfNeeded(activate: false)
         for kind in [NotificationSoundKind.inAppNotify, .incomingPop, .outgoingSend] {
             _ = availablePlayer(for: kind)
         }
@@ -31,7 +32,8 @@ private final class NotificationSoundAudioWorker: @unchecked Sendable {
 
     func resetAfterMediaServicesReset() {
         players.removeAll()
-        hasConfiguredSession = false
+        hasConfiguredCategory = false
+        hasActivatedSession = false
     }
 
     func play(_ kind: NotificationSoundKind, force: Bool) {
@@ -43,14 +45,15 @@ private final class NotificationSoundAudioWorker: @unchecked Sendable {
             lastIncomingPlayTime = now
         }
 
-        configureSessionIfNeeded()
+        configureSessionIfNeeded(activate: true)
         guard let audioPlayer = availablePlayer(for: kind) else { return }
         audioPlayer.volume = kind.defaultVolume
         audioPlayer.currentTime = 0
         if !audioPlayer.play() {
-            hasConfiguredSession = false
+            hasConfiguredCategory = false
+            hasActivatedSession = false
             evictPlayer(audioPlayer, for: kind)
-            configureSessionIfNeeded()
+            configureSessionIfNeeded(activate: true)
             guard let retryPlayer = availablePlayer(for: kind) else { return }
             retryPlayer.volume = kind.defaultVolume
             retryPlayer.currentTime = 0
@@ -68,12 +71,16 @@ private final class NotificationSoundAudioWorker: @unchecked Sendable {
         }
     }
 
-    private func configureSessionIfNeeded() {
-        guard !hasConfiguredSession else { return }
+    private func configureSessionIfNeeded(activate: Bool) {
         let session = AVAudioSession.sharedInstance()
-        if (try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])) != nil {
+        if !hasConfiguredCategory {
+            if (try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])) != nil {
+                hasConfiguredCategory = true
+            }
+        }
+        if activate && hasConfiguredCategory && !hasActivatedSession {
             try? session.setActive(true)
-            hasConfiguredSession = true
+            hasActivatedSession = true
         }
     }
 

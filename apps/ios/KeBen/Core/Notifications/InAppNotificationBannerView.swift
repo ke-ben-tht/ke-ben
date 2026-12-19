@@ -86,7 +86,7 @@ struct InAppNotificationBannerView: View {
         )
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(banner.title). \(banner.body)")
-        .accessibilityHint("Chạm để mở cuộc trò chuyện.")
+        .accessibilityHint(banner.isFriend ? "Chạm để mở cuộc trò chuyện." : "Chạm để mở hồ sơ.")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: "Đóng") {
             onDismiss()
@@ -112,7 +112,8 @@ struct InAppNotificationBannerView: View {
                     .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             } else {
                 Image(systemName: banner.isFriend ? "message.fill" : "shield.lefthalf.filled")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.callout.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                     .foregroundStyle(banner.isFriend ? AppTheme.accentText : AppTheme.statusInfo)
                     .accessibilityHidden(true)
             }
