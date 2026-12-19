@@ -74,42 +74,42 @@ private val blinkOpenSpec: FiniteAnimationSpec<Float> = tween(
     easing = LinearOutSlowInEasing,
 )
 private val neutralEyesClosedPose: ShieldFacePose = ShieldFacePose.Neutral.withEyesClosed(closed = true)
-private val driverIdleLeftFirstPoseA: ShieldFacePose = ShieldFacePose.glance(
+private val driverIdleLeftFirstLookLeftPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = -52f,
     eyeY = -10f,
     tiltDegrees = -2.0f,
 )
-private val driverIdleLeftFirstPoseB: ShieldFacePose = ShieldFacePose.glance(
+private val driverIdleLeftFirstLookRightPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = 54f,
     eyeY = -10f,
     tiltDegrees = 2.2f,
 )
-private val driverIdleRightFirstPoseA: ShieldFacePose = ShieldFacePose.glance(
+private val driverIdleRightFirstLookDownRightPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = 52f,
     eyeY = 8f,
     tiltDegrees = 2.0f,
 )
-private val driverIdleRightFirstPoseB: ShieldFacePose = ShieldFacePose.glance(
+private val driverIdleRightFirstLookUpLeftPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = -48f,
     eyeY = -16f,
     tiltDegrees = -1.8f,
 )
-private val introGlancePose1: ShieldFacePose = ShieldFacePose.glance(
+private val introGlanceLeftPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = -57f,
     eyeY = -10f,
     tiltDegrees = -2.0f,
 )
-private val introGlancePose2: ShieldFacePose = ShieldFacePose.glance(
+private val introGlanceRightPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = 59f,
     eyeY = -10f,
     tiltDegrees = 2.2f,
 )
-private val introGlancePose3: ShieldFacePose = ShieldFacePose.glance(
+private val introGlanceDownRightPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = 57f,
     eyeY = 8f,
     tiltDegrees = 2.0f,
 )
-private val introGlancePose4: ShieldFacePose = ShieldFacePose.glance(
+private val introGlanceUpLeftPose: ShieldFacePose = ShieldFacePose.glance(
     eyeX = -53f,
     eyeY = -18f,
     tiltDegrees = -1.8f,
@@ -469,10 +469,6 @@ class ShieldWatchDriver(
             }
             runIdleDodgeLocked(side = side, now = now, autoSettle = true)
         }
-    }
-
-    fun poked(offsetX: Float = 0f) {
-        poke(offsetX = offsetX)
     }
 
     fun triggerLookAway(forcedSide: Int? = null) {
@@ -894,8 +890,8 @@ class ShieldWatchDriver(
         leftFirst: Boolean,
         token: Long,
     ): Boolean {
-        val firstPose = if (leftFirst) driverIdleLeftFirstPoseA else driverIdleRightFirstPoseA
-        val secondPose = if (leftFirst) driverIdleLeftFirstPoseB else driverIdleRightFirstPoseB
+        val firstPose = if (leftFirst) driverIdleLeftFirstLookLeftPose else driverIdleRightFirstLookDownRightPose
+        val secondPose = if (leftFirst) driverIdleLeftFirstLookRightPose else driverIdleRightFirstLookUpLeftPose
 
         if (!applyIdlePose(firstPose, token)) {
             return false
@@ -1128,9 +1124,9 @@ fun rememberIntroShieldIdlePose(
         }
         repeat(introIdleCycleCount) {
             delay(1200L)
-            idlePose = introGlancePose1
+            idlePose = introGlanceLeftPose
             delay(850L)
-            idlePose = introGlancePose2
+            idlePose = introGlanceRightPose
             delay(950L)
             idlePose = ShieldFacePose.Neutral
             delay(500L)
@@ -1139,9 +1135,9 @@ fun rememberIntroShieldIdlePose(
             idlePose = ShieldFacePose.Neutral
 
             delay(1800L)
-            idlePose = introGlancePose3
+            idlePose = introGlanceDownRightPose
             delay(750L)
-            idlePose = introGlancePose4
+            idlePose = introGlanceUpLeftPose
             delay(850L)
             idlePose = ShieldFacePose.Neutral
             delay(400L)
@@ -1159,112 +1155,6 @@ fun rememberIntroShieldIdlePose(
     return if (shouldAnimate) idlePose else ShieldFacePose.Neutral
 }
 
-private class RenderedShieldPoseCache(initialPose: ShieldFacePose) {
-    private var cachedPose: ShieldFacePose = initialPose
-
-    fun resolve(
-        eyeOffsetX: Float,
-        eyeOffsetY: Float,
-        eyeScaleX: Float,
-        eyeScaleY: Float,
-        smileOffsetX: Float,
-        smileOffsetY: Float,
-        smileScaleX: Float,
-        smileScaleY: Float,
-        smileCurve: Float,
-        bodyTiltDegrees: Float,
-        bodyOffsetX: Float,
-        bodyOffsetY: Float,
-        targetPose: ShieldFacePose,
-    ): ShieldFacePose {
-        val current = cachedPose
-        if (
-            matchesPose(
-                pose = current,
-                eyeOffsetX = eyeOffsetX,
-                eyeOffsetY = eyeOffsetY,
-                eyeScaleX = eyeScaleX,
-                eyeScaleY = eyeScaleY,
-                smileOffsetX = smileOffsetX,
-                smileOffsetY = smileOffsetY,
-                smileScaleX = smileScaleX,
-                smileScaleY = smileScaleY,
-                smileCurve = smileCurve,
-                bodyTiltDegrees = bodyTiltDegrees,
-                bodyOffsetX = bodyOffsetX,
-                bodyOffsetY = bodyOffsetY,
-            )
-        ) {
-            return current
-        }
-        if (
-            matchesPose(
-                pose = targetPose,
-                eyeOffsetX = eyeOffsetX,
-                eyeOffsetY = eyeOffsetY,
-                eyeScaleX = eyeScaleX,
-                eyeScaleY = eyeScaleY,
-                smileOffsetX = smileOffsetX,
-                smileOffsetY = smileOffsetY,
-                smileScaleX = smileScaleX,
-                smileScaleY = smileScaleY,
-                smileCurve = smileCurve,
-                bodyTiltDegrees = bodyTiltDegrees,
-                bodyOffsetX = bodyOffsetX,
-                bodyOffsetY = bodyOffsetY,
-            )
-        ) {
-            cachedPose = targetPose
-            return targetPose
-        }
-        val next = ShieldFacePose(
-            eyeOffsetX = eyeOffsetX,
-            eyeOffsetY = eyeOffsetY,
-            eyeScaleX = eyeScaleX,
-            eyeScaleY = eyeScaleY,
-            smileOffsetX = smileOffsetX,
-            smileOffsetY = smileOffsetY,
-            smileScaleX = smileScaleX,
-            smileScaleY = smileScaleY,
-            smileCurve = smileCurve,
-            bodyTiltDegrees = bodyTiltDegrees,
-            bodyOffsetX = bodyOffsetX,
-            bodyOffsetY = bodyOffsetY,
-        )
-        cachedPose = next
-        return next
-    }
-
-    private fun matchesPose(
-        pose: ShieldFacePose,
-        eyeOffsetX: Float,
-        eyeOffsetY: Float,
-        eyeScaleX: Float,
-        eyeScaleY: Float,
-        smileOffsetX: Float,
-        smileOffsetY: Float,
-        smileScaleX: Float,
-        smileScaleY: Float,
-        smileCurve: Float,
-        bodyTiltDegrees: Float,
-        bodyOffsetX: Float,
-        bodyOffsetY: Float,
-    ): Boolean {
-        return pose.eyeOffsetX == eyeOffsetX &&
-            pose.eyeOffsetY == eyeOffsetY &&
-            pose.eyeScaleX == eyeScaleX &&
-            pose.eyeScaleY == eyeScaleY &&
-            pose.smileOffsetX == smileOffsetX &&
-            pose.smileOffsetY == smileOffsetY &&
-            pose.smileScaleX == smileScaleX &&
-            pose.smileScaleY == smileScaleY &&
-            pose.smileCurve == smileCurve &&
-            pose.bodyTiltDegrees == bodyTiltDegrees &&
-            pose.bodyOffsetX == bodyOffsetX &&
-            pose.bodyOffsetY == bodyOffsetY
-    }
-}
-
 @Composable
 fun AnimatedKeBenVectorMark(
     pose: ShieldFacePose,
@@ -1278,7 +1168,6 @@ fun AnimatedKeBenVectorMark(
     val isStatic = reduceMotion || isInspection
 
     val pathCache = remember { ShieldMarkPathCache() }
-    val poseCache = remember { RenderedShieldPoseCache(pose) }
     val eyeOffsetX = remember { Animatable(pose.eyeOffsetX) }
     val eyeOffsetY = remember { Animatable(pose.eyeOffsetY) }
     val eyeScaleX = remember { Animatable(pose.eyeScaleX) }
@@ -1360,10 +1249,16 @@ fun AnimatedKeBenVectorMark(
             .size(size)
             .semantics { hideFromAccessibility() },
     ) {
-        val renderedPose = if (isStatic) {
-            pose
+        if (isStatic) {
+            drawKeBenShieldMark(
+                pose = pose,
+                color = color,
+                strokeScale = strokeScale,
+                cache = pathCache,
+            )
         } else {
-            poseCache.resolve(
+            drawKeBenShieldMark(
+                color = color,
                 eyeOffsetX = eyeOffsetX.value,
                 eyeOffsetY = eyeOffsetY.value,
                 eyeScaleX = eyeScaleX.value,
@@ -1376,14 +1271,9 @@ fun AnimatedKeBenVectorMark(
                 bodyTiltDegrees = bodyTiltDegrees.value,
                 bodyOffsetX = bodyOffsetX.value,
                 bodyOffsetY = bodyOffsetY.value,
-                targetPose = pose,
+                strokeScale = strokeScale,
+                cache = pathCache,
             )
         }
-        drawKeBenShieldMark(
-            pose = renderedPose,
-            color = color,
-            strokeScale = strokeScale,
-            cache = pathCache,
-        )
     }
 }

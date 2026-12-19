@@ -9,14 +9,17 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -33,7 +36,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -57,6 +62,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
@@ -109,11 +119,11 @@ private const val stage1WordmarkMinSizeSp = 34f
 private const val stage1WordmarkMaxFontScale = 1.30f
 private const val accessibilityFocusDelayMillis = 120L
 
-private val orbGlowOuterColor = Color(0xFF2EADFF)
-private val lightMainInkColor = Color(0xFF17171C)
-private val darkMainInkColor = Color(0xFFF5F5F5)
-private val lightHintInkColor = Color(0xFF0A2E80)
-private val lightHighContrastHintInkColor = Color(0xFF051A52)
+private val emblemGlowColor = Color(0xFF2EADFF)
+private val lightPrimaryTextColor = Color(0xFF17171C)
+private val darkPrimaryTextColor = Color(0xFFF5F5F5)
+private val lightActionHintColor = Color(0xFF0A2E80)
+private val lightHighContrastActionHintColor = Color(0xFF051A52)
 
 @Composable
 fun IntroScreen(
@@ -132,9 +142,9 @@ fun IntroScreen(
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val isLifecycleResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
 
-    val engine = rememberOrbPhysicsEngine()
+    val engine = rememberIntroMotionEngine()
     val horizonDriver = rememberBinaryHorizonDriver()
-    val orbFrameState = engine.frame.collectAsStateWithLifecycle()
+    val motionFrameState = engine.frame.collectAsStateWithLifecycle()
 
     val currentOnLogin by rememberUpdatedState(onLogin)
     val currentOnRegister by rememberUpdatedState(onRegister)
@@ -147,15 +157,15 @@ fun IntroScreen(
     val handleLogin = remember { { currentOnLogin() } }
     val handleRegister = remember { { currentOnRegister() } }
 
-    val showsActions by remember(orbFrameState) {
-        derivedStateOf { orbFrameState.value.showsActions }
+    val showsActions by remember(motionFrameState) {
+        derivedStateOf { motionFrameState.value.showsActions }
     }
-    val orbTapCount by remember(orbFrameState) {
-        derivedStateOf { orbFrameState.value.orbTapCount }
+    val emblemTapCount by remember(motionFrameState) {
+        derivedStateOf { motionFrameState.value.emblemTapCount }
     }
 
     var previousShowsActions by remember { mutableStateOf(engine.showsActions) }
-    var previousOrbTapCount by remember { mutableIntStateOf(engine.orbTapCount) }
+    var previousEmblemTapCount by remember { mutableIntStateOf(engine.emblemTapCount) }
     var hasTriggeredEntranceWave by remember { mutableStateOf(false) }
 
     LaunchedEffect(engine, isLifecycleResumed) {
@@ -203,11 +213,11 @@ fun IntroScreen(
         previousShowsActions = showsActions
     }
 
-    LaunchedEffect(orbTapCount) {
-        if (orbTapCount > previousOrbTapCount) {
+    LaunchedEffect(emblemTapCount) {
+        if (emblemTapCount > previousEmblemTapCount) {
             AppHaptics.lightImpact(hostView)
         }
-        previousOrbTapCount = orbTapCount
+        previousEmblemTapCount = emblemTapCount
     }
 
     BoxWithConstraints(
@@ -225,22 +235,22 @@ fun IntroScreen(
         val needsScrollableStage2 = maxHeight < stage2ScrollableHeightThresholdDp.dp ||
             density.fontScale >= stage2ScrollableFontScaleThreshold
 
-        val spanDp = orbSpanDp(viewportWidthDp, viewportHeightDp)
-        val stage2DiameterDp = orbStage2DiameterDp(spanDp)
-        val stage2CenterYPx = orbBaseYDp(viewportHeightDp, 1f) * densityPx
-        val stage2OrbBottomDp = orbBaseYDp(viewportHeightDp, 1f) + max(22f, orbRadiusDp(spanDp, 1f))
-        val stage2TopInsetDp = max(safeTopDp + 12f, stage2OrbBottomDp + 12f)
-        val stage1DomeHeightDp = max(viewportHeightDp - orbTopYDp(viewportHeightDp, spanDp, 0f), 96f)
+        val spanDp = introEmblemSpanDp(viewportWidthDp, viewportHeightDp)
+        val stage2DiameterDp = introSettledDiameterDp(spanDp)
+        val stage2CenterYPx = introEmblemCenterYDp(viewportHeightDp, 1f) * densityPx
+        val stage2EmblemBottomDp = introEmblemCenterYDp(viewportHeightDp, 1f) + max(22f, introEmblemRadiusDp(spanDp, 1f))
+        val stage2TopInsetDp = max(safeTopDp + 12f, stage2EmblemBottomDp + 12f)
+        val stage1DomeHeightDp = max(viewportHeightDp - introEmblemTopYDp(viewportHeightDp, spanDp, 0f), 96f)
         var shaderRenderFailed by remember { mutableStateOf(false) }
         val handleShaderUnavailable = remember { { shaderRenderFailed = true } }
-        val canUseParabolicShader = rememberCanUseParabolicLiquidGlassShader()
+        val canUseParabolicShader = rememberCanUseParabolicDomeShader()
         val useParabolicShader = !shaderRenderFailed && canUseParabolicShader
         val accentColor = KeBenTheme.colors.accent
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .parabolicLiquidGlassBackdropEffect(
+                .parabolicDomeBackdropEffect(
                     enabled = useParabolicShader,
                     viewportWidthDp = viewportWidthDp,
                     viewportHeightDp = viewportHeightDp,
@@ -248,8 +258,8 @@ fun IntroScreen(
                     densityPx = densityPx,
                     isDark = isDark,
                     isHighContrast = isHighContrast,
-                    glowColor = orbGlowOuterColor,
-                    orbFrameState = orbFrameState,
+                    glowColor = emblemGlowColor,
+                    motionFrameState = motionFrameState,
                     onEffectUnavailable = handleShaderUnavailable,
                 ),
         ) {
@@ -258,8 +268,8 @@ fun IntroScreen(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            IntroShieldHaloHost(
-                orbFrameState = orbFrameState,
+            IntroShieldRingsHost(
+                motionFrameState = motionFrameState,
                 spanDp = spanDp,
                 stage2CenterYPx = stage2CenterYPx,
                 isDark = isDark,
@@ -270,12 +280,12 @@ fun IntroScreen(
                 safeTopDp = safeTopDp,
                 spanDp = spanDp,
                 compactHeight = compactHeight,
-                orbFrameState = orbFrameState,
+                motionFrameState = motionFrameState,
             )
         }
 
         if (!useParabolicShader) {
-            ParabolicLiquidGlassFallbackLayer(
+            ParabolicDomeFallbackLayer(
                 viewportWidthDp = viewportWidthDp,
                 viewportHeightDp = viewportHeightDp,
                 spanDp = spanDp,
@@ -283,8 +293,8 @@ fun IntroScreen(
                 isDark = isDark,
                 isHighContrast = isHighContrast,
                 accentColor = accentColor,
-                glowColor = orbGlowOuterColor,
-                orbFrameState = orbFrameState,
+                glowColor = emblemGlowColor,
+                motionFrameState = motionFrameState,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -297,19 +307,19 @@ fun IntroScreen(
         ) {
             Box(
                 modifier = Modifier.graphicsLayer {
-                    val frame = orbFrameState.value
-                    val baseCenterYDp = orbBaseYDp(viewportHeightDp, frame.progress)
+                    val frame = motionFrameState.value
+                    val baseCenterYDp = introEmblemCenterYDp(viewportHeightDp, frame.progress)
                     translationX = frame.offsetXDp * densityPx
                     translationY = (baseCenterYDp - viewportHeightDp * 0.5f + frame.offsetYDp) * densityPx
                 },
                 contentAlignment = Alignment.Center,
             ) {
-                IntroOrbMarkLayer(
-                    orbFrameState = orbFrameState,
+                IntroEmblemMarkLayer(
+                    motionFrameState = motionFrameState,
                     spanDp = spanDp,
                     stage2DiameterDp = stage2DiameterDp,
                     animated = showsActions && isLifecycleResumed,
-                    restartTrigger = orbTapCount,
+                    restartTrigger = emblemTapCount,
                 )
             }
         }
@@ -426,7 +436,7 @@ fun IntroScreen(
             stage1DomeHeightDp = stage1DomeHeightDp,
             stage2TopInsetDp = stage2TopInsetDp,
             safeBottomDp = safeBottomDp,
-            orbFrameState = orbFrameState,
+            motionFrameState = motionFrameState,
             interactive = showsActions,
             isLifecycleResumed = isLifecycleResumed,
             onContinue = handleContinue,
@@ -453,29 +463,29 @@ fun IntroScreen(
 }
 
 @Composable
-private fun IntroShieldHaloHost(
-    orbFrameState: State<OrbFrame>,
+private fun IntroShieldRingsHost(
+    motionFrameState: State<IntroMotionFrame>,
     spanDp: Float,
     stage2CenterYPx: Float,
     isDark: Boolean,
 ) {
-    val showsHalo by remember(orbFrameState) {
+    val showsRings by remember(motionFrameState) {
         derivedStateOf {
-            val frame = orbFrameState.value
-            frame.bloom * orbSmoothStep(OrbHaloRevealStart, 0.96f, frame.progress) > 0.002f
+            val frame = motionFrameState.value
+            frame.ringsReveal * introSmoothStep(INTRO_RINGS_REVEAL_START, 0.96f, frame.progress) > 0.002f
         }
     }
-    if (showsHalo) {
-        val amountProvider = remember(orbFrameState) {
+    if (showsRings) {
+        val amountProvider = remember(motionFrameState) {
             {
-                val frame = orbFrameState.value
-                frame.bloom * orbSmoothStep(OrbHaloRevealStart, 0.96f, frame.progress)
+                val frame = motionFrameState.value
+                frame.ringsReveal * introSmoothStep(INTRO_RINGS_REVEAL_START, 0.96f, frame.progress)
             }
         }
-        val driftTimeProvider = remember(orbFrameState) {
-            { orbFrameState.value.driftTime }
+        val driftTimeProvider = remember(motionFrameState) {
+            { motionFrameState.value.driftTime }
         }
-        OrbShieldHaloLayer(
+        IntroShieldRingsLayer(
             spanDp = spanDp,
             stage2CenterYPx = stage2CenterYPx,
             amountProvider = amountProvider,
@@ -487,16 +497,16 @@ private fun IntroShieldHaloHost(
 }
 
 @Composable
-private fun IntroOrbMarkLayer(
-    orbFrameState: State<OrbFrame>,
+private fun IntroEmblemMarkLayer(
+    motionFrameState: State<IntroMotionFrame>,
     spanDp: Float,
     stage2DiameterDp: Float,
     animated: Boolean,
     restartTrigger: Int,
 ) {
-    val showsMark by remember(orbFrameState) {
+    val showsMark by remember(motionFrameState) {
         derivedStateOf {
-            orbSmoothStep(0.74f, 0.96f, orbFrameState.value.progress) > 0.002f
+            introSmoothStep(0.74f, 0.96f, motionFrameState.value.progress) > 0.002f
         }
     }
     if (!showsMark) {
@@ -511,13 +521,13 @@ private fun IntroOrbMarkLayer(
         size = (stage2DiameterDp * 0.56f).dp,
         color = KeBenTheme.colors.mark,
         modifier = Modifier.graphicsLayer {
-            val progress = orbFrameState.value.progress
-            val markAlpha = orbSmoothStep(0.74f, 0.96f, progress)
-            val radiusDp = orbRadiusDp(spanDp, progress)
+            val progress = motionFrameState.value.progress
+            val markAlpha = introSmoothStep(0.74f, 0.96f, progress)
+            val radiusDp = introEmblemRadiusDp(spanDp, progress)
             val diameterDp = max(radiusDp * 2f, 44f)
-            val orbScale = diameterDp / stage2DiameterDp
+            val emblemScale = diameterDp / stage2DiameterDp
             val markScale = if (markAlpha > 0.005f) {
-                (0.76f + 0.24f * markAlpha) * orbScale
+                (0.76f + 0.24f * markAlpha) * emblemScale
             } else {
                 1f
             }
@@ -555,7 +565,7 @@ private fun IntroTitlesLayer(
     safeTopDp: Float,
     spanDp: Float,
     compactHeight: Boolean,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
 ) {
     val isDark = KeBenTheme.isDark
     val isHighContrast = KeBenTheme.isHighContrast
@@ -565,25 +575,25 @@ private fun IntroTitlesLayer(
     val densityPx = density.density
     val fontScale = density.fontScale
 
-    val showsStage1Title by remember(orbFrameState) {
+    val showsStage1Title by remember(motionFrameState) {
         derivedStateOf {
-            (1f - orbSmoothStep(0.34f, 0.56f, orbFrameState.value.progress)) > 0.01f
+            (1f - introSmoothStep(0.34f, 0.56f, motionFrameState.value.progress)) > 0.01f
         }
     }
-    val isStage1Accessible by remember(orbFrameState) {
+    val isStage1Accessible by remember(motionFrameState) {
         derivedStateOf {
-            (1f - orbSmoothStep(0.34f, 0.56f, orbFrameState.value.progress)) >= 0.5f
+            (1f - introSmoothStep(0.34f, 0.56f, motionFrameState.value.progress)) >= 0.5f
         }
     }
 
-    val inkMain = when {
+    val primaryTextColor = when {
         isHighContrast -> colors.textPrimary
-        isDark -> darkMainInkColor
-        else -> lightMainInkColor
+        isDark -> darkPrimaryTextColor
+        else -> lightPrimaryTextColor
     }
 
     val wordmarkYDp = if (compactHeight) {
-        max(safeTopDp + 40f, orbTopYDp(viewportHeightDp, spanDp, 0f) * 0.50f)
+        max(safeTopDp + 40f, introEmblemTopYDp(viewportHeightDp, spanDp, 0f) * 0.50f)
     } else {
         viewportHeightDp * 0.44f
     }
@@ -617,7 +627,7 @@ private fun IntroTitlesLayer(
             Text(
                 text = "Kề Bên",
                 style = wordmarkStyle,
-                color = inkMain,
+                color = primaryTextColor,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
@@ -632,7 +642,7 @@ private fun IntroTitlesLayer(
                         }
                     }
                     .graphicsLayer {
-                        val introFade = orbSmoothStep(0.34f, 0.56f, orbFrameState.value.progress)
+                        val introFade = introSmoothStep(0.34f, 0.56f, motionFrameState.value.progress)
                         alpha = (1f - introFade).coerceIn(0f, 1f)
                         translationY = -10f * introFade * densityPx
                     }
@@ -651,7 +661,7 @@ private fun IntroActionControls(
     stage1DomeHeightDp: Float,
     stage2TopInsetDp: Float,
     safeBottomDp: Float,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
     interactive: Boolean,
     isLifecycleResumed: Boolean,
     onContinue: () -> Unit,
@@ -666,49 +676,52 @@ private fun IntroActionControls(
     val currentOnContinue by rememberUpdatedState(onContinue)
     var wasInteractive by remember { mutableStateOf(interactive) }
 
-    val showsHint by remember(orbFrameState) {
+    val showsHint by remember(motionFrameState) {
         derivedStateOf {
-            (1f - orbSmoothStep(0f, 0.14f, orbFrameState.value.progress)) > 0.01f
+            (1f - introSmoothStep(0f, 0.14f, motionFrameState.value.progress)) > 0.01f
         }
     }
-    val isHintInteractive by remember(orbFrameState) {
+    val isHintInteractive by remember(motionFrameState) {
         derivedStateOf {
-            (1f - orbSmoothStep(0f, 0.14f, orbFrameState.value.progress)) > 0.5f
+            (1f - introSmoothStep(0f, 0.14f, motionFrameState.value.progress)) > 0.5f
         }
     }
-    val showsStage2Content by remember(orbFrameState) {
+    val showsStage2Content by remember(motionFrameState) {
         derivedStateOf {
-            orbSmoothStep(0.84f, 1f, orbFrameState.value.progress) > 0.01f
+            introSmoothStep(0.84f, 1f, motionFrameState.value.progress) > 0.01f
         }
     }
-    val isStage2TitleAccessible by remember(orbFrameState) {
+    val isStage2TitleAccessible by remember(motionFrameState) {
         derivedStateOf {
-            orbSmoothStep(0.86f, 0.96f, orbFrameState.value.progress) >= 0.5f
+            introSmoothStep(0.86f, 0.96f, motionFrameState.value.progress) >= 0.5f
         }
     }
 
-    val inkMain = when {
+    val primaryTextColor = when {
         isHighContrast -> colors.textPrimary
-        isDark -> darkMainInkColor
-        else -> lightMainInkColor
+        isDark -> darkPrimaryTextColor
+        else -> lightPrimaryTextColor
     }
-    val inkSub = if (isDark) {
+    val secondaryTextColor = if (isDark) {
         Color.White.copy(alpha = if (isHighContrast) 0.90f else 0.76f)
     } else {
         Color.Black.copy(alpha = if (isHighContrast) 0.80f else 0.62f)
     }
-    val hintInk = if (isDark) {
+    val actionHintColor = if (isDark) {
         Color.White.copy(alpha = if (isHighContrast) 1.0f else 0.90f)
     } else if (isHighContrast) {
-        lightHighContrastHintInkColor
+        lightHighContrastActionHintColor
     } else {
-        lightHintInkColor
+        lightActionHintColor
     }
+
+    var shouldFocusLoginOnStage2 by remember { mutableStateOf(false) }
 
     LaunchedEffect(interactive) {
         if (!wasInteractive && interactive) {
             val accessibilityManager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-            if (accessibilityManager?.isTouchExplorationEnabled == true) {
+            if (shouldFocusLoginOnStage2 || accessibilityManager?.isTouchExplorationEnabled == true) {
+                shouldFocusLoginOnStage2 = false
                 delay(accessibilityFocusDelayMillis)
                 runCatching { loginFocusRequester.requestFocus() }
             }
@@ -721,15 +734,62 @@ private fun IntroActionControls(
         contentAlignment = Alignment.BottomCenter,
     ) {
         if (showsHint) {
-            val hintSemanticsModifier = if (isHintInteractive) {
-                Modifier.semantics(mergeDescendants = true) {
-                    role = Role.Button
-                    contentDescription = "Tiếp tục"
-                    onClick {
-                        currentOnContinue()
-                        true
-                    }
+            val hintInteractionSource = remember { MutableInteractionSource() }
+            val isHintFocused by hintInteractionSource.collectIsFocusedAsState()
+            var pendingHintActivationKey by remember { mutableStateOf<Key?>(null) }
+
+            LaunchedEffect(isHintFocused, isHintInteractive) {
+                if (!isHintFocused || !isHintInteractive) {
+                    pendingHintActivationKey = null
                 }
+            }
+
+            val hintSemanticsModifier = if (isHintInteractive) {
+                Modifier
+                    .then(
+                        if (isHintFocused) {
+                            Modifier.border(
+                                width = 2.dp,
+                                color = Color.White,
+                                shape = CircleShape,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .focusable(
+                        enabled = true,
+                        interactionSource = hintInteractionSource,
+                    )
+                    .onKeyEvent { keyEvent ->
+                        val isActivationKey = keyEvent.key == Key.Enter ||
+                            keyEvent.key == Key.NumPadEnter ||
+                            keyEvent.key == Key.Spacebar ||
+                            keyEvent.key == Key.DirectionCenter
+                        if (!isActivationKey) {
+                            false
+                        } else if (keyEvent.type == KeyEventType.KeyDown) {
+                            if (keyEvent.nativeKeyEvent.repeatCount == 0) {
+                                pendingHintActivationKey = keyEvent.key
+                            }
+                            true
+                        } else if (keyEvent.type == KeyEventType.KeyUp && pendingHintActivationKey == keyEvent.key) {
+                            pendingHintActivationKey = null
+                            shouldFocusLoginOnStage2 = true
+                            currentOnContinue()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = "Tiếp tục"
+                        onClick {
+                            currentOnContinue()
+                            true
+                        }
+                    }
             } else {
                 Modifier.clearAndSetSemantics { hideFromAccessibility() }
             }
@@ -742,7 +802,7 @@ private fun IntroActionControls(
             val arrowFloatState = if (reduceMotion || !isHintInteractive || !isLifecycleResumed) {
                 null
             } else {
-                val floatTransition = rememberInfiniteTransition(label = "parabolicArrowFloat")
+                val floatTransition = rememberInfiniteTransition(label = "introSwipeArrowFloat")
                 floatTransition.animateFloat(
                     initialValue = 0f,
                     targetValue = -2.5f,
@@ -750,7 +810,7 @@ private fun IntroActionControls(
                         animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
                         repeatMode = RepeatMode.Reverse,
                     ),
-                    label = "parabolicArrowOffset",
+                    label = "introSwipeArrowOffset",
                 )
             }
             val handleBarColor = Color.White.copy(alpha = if (isHighContrast) 0.94f else 0.78f)
@@ -764,8 +824,8 @@ private fun IntroActionControls(
                         minHeight = 56.dp,
                     )
                     .graphicsLayer {
-                        val frame = orbFrameState.value
-                        alpha = (1f - orbSmoothStep(0f, 0.14f, frame.progress)).coerceIn(0f, 1f)
+                        val frame = motionFrameState.value
+                        alpha = (1f - introSmoothStep(0f, 0.14f, frame.progress)).coerceIn(0f, 1f)
                         translationY = (
                             frame.offsetYDp + frame.domeApexOffsetDp * 0.45f - frame.progress * 36f
                             ) * densityPx
@@ -781,7 +841,7 @@ private fun IntroActionControls(
                         .background(color = handleBarColor, shape = CircleShape)
                         .semantics { hideFromAccessibility() },
                 )
-                ParabolicUpArrow(
+                IntroSwipeUpArrow(
                     color = arrowColor,
                     modifier = Modifier.graphicsLayer {
                         translationY = (arrowFloatState?.value ?: 0f) * densityPx
@@ -811,16 +871,16 @@ private fun IntroActionControls(
                     verticalArrangement = Arrangement.spacedBy(if (compactHeight) 14.dp else 20.dp),
                 ) {
                     Stage2TitleBlock(
-                        inkMain = inkMain,
-                        inkSub = inkSub,
+                        primaryTextColor = primaryTextColor,
+                        secondaryTextColor = secondaryTextColor,
                         densityPx = densityPx,
-                        orbFrameState = orbFrameState,
+                        motionFrameState = motionFrameState,
                         isAccessible = isStage2TitleAccessible,
                     )
                     Stage2ActionButtons(
-                        hintInk = hintInk,
+                        actionHintColor = actionHintColor,
                         densityPx = densityPx,
-                        orbFrameState = orbFrameState,
+                        motionFrameState = motionFrameState,
                         interactive = interactive,
                         loginFocusRequester = loginFocusRequester,
                         onLogin = onLogin,
@@ -838,17 +898,17 @@ private fun IntroActionControls(
                 ) {
                     Spacer(modifier = Modifier.weight(1f))
                     Stage2TitleBlock(
-                        inkMain = inkMain,
-                        inkSub = inkSub,
+                        primaryTextColor = primaryTextColor,
+                        secondaryTextColor = secondaryTextColor,
                         densityPx = densityPx,
-                        orbFrameState = orbFrameState,
+                        motionFrameState = motionFrameState,
                         isAccessible = isStage2TitleAccessible,
                     )
                     Spacer(modifier = Modifier.weight(2f))
                     Stage2ActionButtons(
-                        hintInk = hintInk,
+                        actionHintColor = actionHintColor,
                         densityPx = densityPx,
-                        orbFrameState = orbFrameState,
+                        motionFrameState = motionFrameState,
                         interactive = interactive,
                         loginFocusRequester = loginFocusRequester,
                         onLogin = onLogin,
@@ -862,10 +922,10 @@ private fun IntroActionControls(
 
 @Composable
 private fun Stage2TitleBlock(
-    inkMain: Color,
-    inkSub: Color,
+    primaryTextColor: Color,
+    secondaryTextColor: Color,
     densityPx: Float,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
     isAccessible: Boolean,
 ) {
     val typography = KeBenTheme.typography
@@ -884,7 +944,7 @@ private fun Stage2TitleBlock(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer {
-                val titleAlpha = orbSmoothStep(0.86f, 0.96f, orbFrameState.value.progress)
+                val titleAlpha = introSmoothStep(0.86f, 0.96f, motionFrameState.value.progress)
                 alpha = titleAlpha
                 translationY = 10f * (1f - titleAlpha) * densityPx
             },
@@ -893,7 +953,7 @@ private fun Stage2TitleBlock(
         Text(
             text = "Kề Bên",
             style = typography.title,
-            color = inkMain,
+            color = primaryTextColor,
             textAlign = TextAlign.Center,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
@@ -905,7 +965,7 @@ private fun Stage2TitleBlock(
         Text(
             text = "An toàn và kín đáo để lên tiếng",
             style = typography.detail,
-            color = inkSub,
+            color = secondaryTextColor,
             textAlign = TextAlign.Center,
             maxLines = 4,
             overflow = TextOverflow.Ellipsis,
@@ -918,9 +978,9 @@ private fun Stage2TitleBlock(
 
 @Composable
 private fun Stage2ActionButtons(
-    hintInk: Color,
+    actionHintColor: Color,
     densityPx: Float,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
     interactive: Boolean,
     loginFocusRequester: FocusRequester,
     onLogin: () -> Unit,
@@ -932,7 +992,6 @@ private fun Stage2ActionButtons(
     } else {
         Modifier.clearAndSetSemantics { hideFromAccessibility() }
     }
-    val registerInteractionSource = remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
@@ -940,7 +999,7 @@ private fun Stage2ActionButtons(
             .fillMaxWidth()
             .padding(horizontal = 24.dp)
             .graphicsLayer {
-                val actionAlpha = orbSmoothStep(0.84f, 1f, orbFrameState.value.progress)
+                val actionAlpha = introSmoothStep(0.84f, 1f, motionFrameState.value.progress)
                 alpha = actionAlpha
                 translationY = (1f - actionAlpha) * 18f * densityPx
             }
@@ -957,30 +1016,23 @@ private fun Stage2ActionButtons(
                 .focusRequester(loginFocusRequester),
         )
 
-        Box(
+        TextButton(
+            onClick = onRegister,
+            enabled = interactive,
+            shape = CircleShape,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            colors = ButtonDefaults.textButtonColors(
+                contentColor = actionHintColor,
+                disabledContentColor = actionHintColor,
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = AppLayout.minTouchTarget)
-                .then(
-                    if (interactive) {
-                        Modifier
-                            .clickable(
-                                interactionSource = registerInteractionSource,
-                                indication = null,
-                                role = Role.Button,
-                                onClick = onRegister,
-                            )
-                    } else {
-                        Modifier
-                    },
-                )
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            contentAlignment = Alignment.Center,
+                .defaultMinSize(minHeight = AppLayout.minTouchTarget),
         ) {
             Text(
                 text = "Đăng ký bằng mã mời",
                 style = typography.detailSemibold,
-                color = hintInk,
+                color = actionHintColor,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -990,7 +1042,7 @@ private fun Stage2ActionButtons(
 }
 
 @Composable
-private fun ParabolicUpArrow(
+private fun IntroSwipeUpArrow(
     color: Color,
     modifier: Modifier = Modifier,
 ) {

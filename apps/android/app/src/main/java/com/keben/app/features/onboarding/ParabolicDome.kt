@@ -1,6 +1,7 @@
 package com.keben.app.features.onboarding
 
 import android.graphics.LinearGradient as AndroidLinearGradient
+import android.graphics.Matrix as AndroidMatrix
 import android.graphics.RenderEffect as AndroidRenderEffect
 import android.graphics.RuntimeShader
 import android.graphics.Shader as AndroidShader
@@ -12,8 +13,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
@@ -35,25 +39,34 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import com.keben.app.core.design.BinaryHorizonSlowFrameTracker
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 
 private const val parabolicMorphStartProgress = 0.04f
 private const val parabolicMorphEndProgress = 0.84f
-private const val parabolicOceanFadeStartProgress = 0.04f
-private const val parabolicOceanFadeEndProgress = 0.64f
+private const val parabolicTintFadeStartProgress = 0.04f
+private const val parabolicTintFadeEndProgress = 0.64f
 private const val parabolicBevelMinDp = 8f
 private const val parabolicBevelMaxDp = 50f
 private const val parabolicRefractionMinDp = 12f
 private const val parabolicRefractionMaxDp = 82f
-private const val parabolicBaseAberrMinDp = 4f
-private const val parabolicBaseAberrMaxDp = 7f
-private const val parabolicPullAberrMinDp = 16f
-private const val parabolicPullAberrMaxDp = 23f
+private const val parabolicBaseAberrationMinDp = 4f
+private const val parabolicBaseAberrationMaxDp = 7f
+private const val parabolicPullAberrationMinDp = 16f
+private const val parabolicPullAberrationMaxDp = 23f
 private const val parabolicMinDomeHeightDp = 96f
 private const val parabolicHalfWidthHeightFactor = 2.35f
 private const val parabolicHalfWidthViewportRatio = 0.495f
@@ -73,27 +86,27 @@ private const val uniformSlotDomeBounds = 2
 private const val uniformSlotParabolaOrigin = 3
 private const val uniformSlotParabolaSolver = 4
 private const val uniformSlotParabolaGate = 5
-private const val uniformSlotWaveGeom = 6
-private const val uniformSlotCircleGeom = 7
-private const val uniformSlotMorphGeom = 8
-private const val uniformSlotShadowGeom = 9
-private const val uniformSlotLensGeom = 10
-private const val uniformSlotOpticsGeom = 11
-private const val uniformSlotAberrGeom = 12
-private const val uniformSlotRimGeom = 13
-private const val uniformSlotGlowGeom = 14
+private const val uniformSlotWaveParams = 6
+private const val uniformSlotCircleParams = 7
+private const val uniformSlotMorphParams = 8
+private const val uniformSlotShadowParams = 9
+private const val uniformSlotLensParams = 10
+private const val uniformSlotOpticsParams = 11
+private const val uniformSlotAberrationParams = 12
+private const val uniformSlotRimParams = 13
+private const val uniformSlotGlowParams = 14
 private const val uniformSlotThemeShadowAndContact = 15
 private const val uniformSlotThemeWhiteAndKeyFill = 16
-private const val uniformSlotThemeMidBlueAndSheen = 17
+private const val uniformSlotThemeMidBlueAndHighlight = 17
 private const val uniformSlotThemeDeltaBlue = 18
 private const val uniformSlotGlowTint = 19
 private const val uniformSlotBlendStyle = 20
-private const val uniformSlotClearFaceCoeff = 21
-private const val uniformSlotClearFaceBias = 22
-private const val uniformSlotOceanCrestStyle = 23
-private const val uniformSlotOceanDeltaStyle = 24
+private const val uniformSlotSurfaceToneCoefficients = 21
+private const val uniformSlotSurfaceToneBias = 22
+private const val uniformSlotTintTopStyle = 23
+private const val uniformSlotTintDeltaStyle = 24
 
-private val parabolicLiquidGlassAgslSource = """
+private val parabolicDomeAgslSource = """
     uniform shader backdrop;
     uniform float4 viewportMetrics;
     uniform float4 densityMetrics;
@@ -101,25 +114,25 @@ private val parabolicLiquidGlassAgslSource = """
     uniform float4 parabolaOrigin;
     uniform float4 parabolaSolver;
     uniform float4 parabolaGate;
-    uniform float4 waveGeom;
-    uniform float4 circleGeom;
-    uniform float4 morphGeom;
-    uniform float4 shadowGeom;
-    uniform float4 lensGeom;
-    uniform float4 opticsGeom;
-    uniform float4 aberrGeom;
-    uniform float4 rimGeom;
-    uniform float4 glowGeom;
+    uniform float4 waveParams;
+    uniform float4 circleParams;
+    uniform float4 morphParams;
+    uniform float4 shadowParams;
+    uniform float4 lensParams;
+    uniform float4 opticsParams;
+    uniform float4 aberrationParams;
+    uniform float4 rimParams;
+    uniform float4 glowParams;
     uniform half4 themeShadowAndContact;
     uniform half4 themeWhiteAndKeyFill;
-    uniform half4 themeMidBlueAndSheen;
+    uniform half4 themeMidBlueAndHighlight;
     uniform half4 themeDeltaBlue;
     uniform half4 glowTint;
     uniform half4 blendStyle;
-    uniform half4 clearFaceCoeff;
-    uniform half4 clearFaceBias;
-    uniform half4 oceanCrestStyle;
-    uniform half4 oceanDeltaStyle;
+    uniform half4 surfaceToneCoefficients;
+    uniform half4 surfaceToneBias;
+    uniform half4 tintTopStyle;
+    uniform half4 tintDeltaStyle;
 
     half saturateHalf(half value) {
         return clamp(value, half(0.0), half(1.0));
@@ -129,15 +142,15 @@ private val parabolicLiquidGlassAgslSource = """
         return value * value * (half(3.0) - half(2.0) * value);
     }
 
-    half appleShadowProfile(float normalizedDistance) {
+    half domeShadowFalloff(float normalizedDistance) {
         half clampedDist = half(clamp(normalizedDistance, -2.0, 2.0));
         half distSq = clampedDist * clampedDist;
         half poly = ((half(0.002954483) * distSq - half(0.034454346)) * distSq + half(0.16821289)) * distSq - half(0.56054688);
         return saturateHalf(poly * clampedDist + half(0.5));
     }
 
-    float solveParabolaRoot(float yNorm, float qTerm) {
-        float pTerm = yNorm * parabolaSolver.y - parabolaSolver.z;
+    float solveParabolaRoot(float normalizedY, float qTerm) {
+        float pTerm = normalizedY * parabolaSolver.y - parabolaSolver.z;
         float discriminant = qTerm * qTerm - pTerm * pTerm * pTerm;
         if (discriminant > 0.0) {
             float cubeArg = qTerm + sqrt(discriminant);
@@ -151,21 +164,21 @@ private val parabolicLiquidGlassAgslSource = """
         return chebPoly * sqrtP;
     }
 
-    float sdNormalizedParabolaFromRoot(float xAbs, float yNorm, float parabolaRoot) {
-        float kNorm = parabolaSolver.x;
-        float2 curveDelta = float2(xAbs - parabolaRoot, yNorm - kNorm * parabolaRoot * parabolaRoot);
+    float signedDistanceNormalizedParabolaFromRoot(float xAbs, float normalizedY, float parabolaRoot) {
+        float normalizedCurvature = parabolaSolver.x;
+        float2 curveDelta = float2(xAbs - parabolaRoot, normalizedY - normalizedCurvature * parabolaRoot * parabolaRoot);
         float dist = length(curveDelta);
-        return yNorm > kNorm * xAbs * xAbs ? -dist : dist;
+        return normalizedY > normalizedCurvature * xAbs * xAbs ? -dist : dist;
     }
 
     float2 clampSampleCoord(float2 coord) {
         return clamp(coord, float2(0.5), viewportMetrics.xy);
     }
 
-    half3 sampleAppleBlur(half3 centerRgb, float2 baseCoord, bool useReduced) {
+    half3 sampleBackdropBlur(half3 centerRgb, float2 baseCoord, bool useReduced) {
         float2 clampedBase = clampSampleCoord(baseCoord);
-        float inner = lensGeom.w;
-        float outer = opticsGeom.w;
+        float inner = lensParams.w;
+        float outer = opticsParams.w;
         float4 xOff = clamp(
             baseCoord.xxxx + float4(-inner, inner, -outer, outer),
             float4(0.5),
@@ -194,7 +207,7 @@ private val parabolicLiquidGlassAgslSource = """
         return centerRgb * half(0.105497) + axial * half(0.090186) + diagonal * half(0.077098) + farTaps * half(0.056341);
     }
 
-    half3 sampleAppleSpectralAberration(float2 centerPx, float2 stepPx) {
+    half3 sampleChromaticAberration(float2 centerPx, float2 stepPx) {
         float2 stepQuarter = stepPx * 0.25;
         float2 stepHalf = stepPx * 0.5;
         float2 stepThreeQuarters = stepPx * 0.75;
@@ -224,19 +237,19 @@ private val parabolicLiquidGlassAgslSource = """
         return half3(redChannel, greenChannel, blueChannel);
     }
 
-    half3 applyAppleClearFace(half3 rgb) {
+    half3 applyClearSurfaceTone(half3 rgb) {
         half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
-        if (clearFaceCoeff.w > half(0.5)) {
-            half compress = half(1.0) - luma * clearFaceCoeff.x;
-            half chromaScale = clearFaceCoeff.z * compress * (half(1.30) - half(0.30) * compress);
+        if (surfaceToneCoefficients.w > half(0.5)) {
+            half compress = half(1.0) - luma * surfaceToneCoefficients.x;
+            half chromaScale = surfaceToneCoefficients.z * compress * (half(1.30) - half(0.30) * compress);
             return clamp(
-                clearFaceBias.rgb + half3(clearFaceCoeff.y * compress * luma) + (rgb - half3(luma)) * chromaScale,
+                surfaceToneBias.rgb + half3(surfaceToneCoefficients.y * compress * luma) + (rgb - half3(luma)) * chromaScale,
                 half3(0.0),
                 half3(1.0)
             );
         }
         return clamp(
-            rgb * clearFaceCoeff.x + half3(luma * clearFaceCoeff.y + clearFaceCoeff.z),
+            rgb * surfaceToneCoefficients.x + half3(luma * surfaceToneCoefficients.y + surfaceToneCoefficients.z),
             half3(0.0),
             half3(1.0)
         );
@@ -248,36 +261,36 @@ private val parabolicLiquidGlassAgslSource = """
             return backdrop.eval(fragCoord);
         }
 
-        float morph = morphGeom.x;
-        float shadowCutoff = shadowGeom.x;
-        float sd = 0.0;
+        float morph = morphParams.x;
+        float shadowCutoff = shadowParams.x;
+        float signedDistance = 0.0;
         float2 circleDelta = float2(0.0);
         float circleDist = 0.0;
-        float sdCircle = 0.0;
-        float sdBottom = 0.0;
+        float signedDistanceCircle = 0.0;
+        float signedDistanceBottom = 0.0;
         float smaxWeight = 1.0;
-        float uNorm = 0.0;
-        float pNormY = 0.0;
+        float normalizedX = 0.0;
+        float parabolaNormalizedY = 0.0;
         float xAbs = 0.0;
         float qTerm = 0.0;
-        float paraRoot = 0.0;
+        float parabolaRoot = 0.0;
         float waveShiftPx = 0.0;
-        float uClamped = 0.0;
-        float waveDistU = 0.0;
+        float clampedNormalizedX = 0.0;
+        float waveDistanceNormalized = 0.0;
         float waveEnvelope = 0.0;
         float waveCosPhase = 0.0;
         float wavePhase = 0.0;
         bool hasRipple = false;
-        bool waveActive = waveGeom.w > 0.5;
+        bool waveActive = waveParams.w > 0.5;
 
         if (morph >= 0.999) {
-            circleDelta = fragCoord - circleGeom.xy;
+            circleDelta = fragCoord - circleParams.xy;
             float distSq = dot(circleDelta, circleDelta);
-            if (distSq > circleGeom.w) {
+            if (distSq > circleParams.w) {
                 return backdrop.eval(fragCoord);
             }
             circleDist = sqrt(distSq);
-            sd = circleDist - circleGeom.z;
+            signedDistance = circleDist - circleParams.z;
         } else {
             float deltaX = fragCoord.x - parabolaOrigin.x;
             float apexLowerBound = parabolaGate.x - fragCoord.y;
@@ -288,91 +301,91 @@ private val parabolicLiquidGlassAgslSource = """
                 }
                 float deltaXSq = deltaX * deltaX;
                 float tangentVal = parabolaGate.y * deltaXSq + apexLowerBound;
-                if (tangentVal > 0.0 && tangentVal * tangentVal > shadowGeom.y * (1.0 + parabolaGate.z * deltaXSq)) {
+                if (tangentVal > 0.0 && tangentVal * tangentVal > shadowParams.y * (1.0 + parabolaGate.z * deltaXSq)) {
                     return backdrop.eval(fragCoord);
                 }
             } else {
-                circleDelta = fragCoord - circleGeom.xy;
+                circleDelta = fragCoord - circleParams.xy;
                 circleDist = length(circleDelta);
-                sdCircle = circleDist - circleGeom.z;
-                float paraThreshold = (shadowCutoff - morph * sdCircle) * morphGeom.y;
-                sdBottom = fragCoord.y - morphGeom.z;
-                if (max(apexLowerBound, sdBottom) > paraThreshold) {
+                signedDistanceCircle = circleDist - circleParams.z;
+                float parabolaThreshold = (shadowCutoff - morph * signedDistanceCircle) * morphParams.y;
+                signedDistanceBottom = fragCoord.y - morphParams.z;
+                if (max(apexLowerBound, signedDistanceBottom) > parabolaThreshold) {
                     return backdrop.eval(fragCoord);
                 }
                 float deltaXSq = deltaX * deltaX;
                 float tangentVal = parabolaGate.y * deltaXSq + apexLowerBound;
                 if (tangentVal > 0.0) {
-                    if (paraThreshold <= 0.0 ||
-                        tangentVal * tangentVal > paraThreshold * paraThreshold * (1.0 + parabolaGate.z * deltaXSq)) {
+                    if (parabolaThreshold <= 0.0 ||
+                        tangentVal * tangentVal > parabolaThreshold * parabolaThreshold * (1.0 + parabolaGate.z * deltaXSq)) {
                         return backdrop.eval(fragCoord);
                     }
                 }
             }
 
-            uNorm = deltaX * parabolaOrigin.w;
+            normalizedX = deltaX * parabolaOrigin.w;
             if (waveActive) {
-                uClamped = clamp(uNorm, -1.25, 1.25);
-                float crest = waveGeom.x * (1.0 - 0.22 * uClamped * uClamped);
-                if (abs(waveGeom.y) > 0.001) {
+                clampedNormalizedX = clamp(normalizedX, -1.25, 1.25);
+                float crest = waveParams.x * (1.0 - 0.22 * clampedNormalizedX * clampedNormalizedX);
+                if (abs(waveParams.y) > 0.001) {
                     hasRipple = true;
-                    waveDistU = uClamped - waveGeom.z;
-                    waveEnvelope = exp(-1.45 * waveDistU * waveDistU);
-                    wavePhase = 6.5973446 * waveDistU;
+                    waveDistanceNormalized = clampedNormalizedX - waveParams.z;
+                    waveEnvelope = exp(-1.45 * waveDistanceNormalized * waveDistanceNormalized);
+                    wavePhase = 6.5973446 * waveDistanceNormalized;
                     waveCosPhase = cos(wavePhase);
-                    waveShiftPx = crest + waveGeom.y * waveCosPhase * waveEnvelope;
+                    waveShiftPx = crest + waveParams.y * waveCosPhase * waveEnvelope;
                 } else {
                     waveShiftPx = crest;
                 }
             }
 
-            pNormY = (fragCoord.y - parabolaOrigin.y - waveShiftPx) * parabolaOrigin.w;
-            xAbs = abs(uNorm);
+            parabolaNormalizedY = (fragCoord.y - parabolaOrigin.y - waveShiftPx) * parabolaOrigin.w;
+            xAbs = abs(normalizedX);
             qTerm = xAbs * parabolaSolver.w;
-            paraRoot = solveParabolaRoot(pNormY, qTerm);
-            float sdPara = sdNormalizedParabolaFromRoot(xAbs, pNormY, paraRoot) * parabolaOrigin.z;
+            parabolaRoot = solveParabolaRoot(parabolaNormalizedY, qTerm);
+            float signedDistanceParabola = signedDistanceNormalizedParabolaFromRoot(xAbs, parabolaNormalizedY, parabolaRoot) * parabolaOrigin.z;
 
             if (morph <= 0.001) {
-                sd = sdPara;
+                signedDistance = signedDistanceParabola;
             } else {
-                float invSafeBottomK = 1.0 / morphGeom.w;
-                smaxWeight = clamp(0.5 - 0.5 * (sdBottom - sdPara) * invSafeBottomK, 0.0, 1.0);
-                float closedPara = mix(sdBottom, sdPara, smaxWeight) + morphGeom.w * smaxWeight * (1.0 - smaxWeight);
-                sd = mix(closedPara, sdCircle, morph);
+                float inverseBottomRoundRadius = 1.0 / morphParams.w;
+                smaxWeight = clamp(0.5 - 0.5 * (signedDistanceBottom - signedDistanceParabola) * inverseBottomRoundRadius, 0.0, 1.0);
+                float closedParabola = mix(signedDistanceBottom, signedDistanceParabola, smaxWeight) + morphParams.w * smaxWeight * (1.0 - smaxWeight);
+                signedDistance = mix(closedParabola, signedDistanceCircle, morph);
             }
         }
 
         half4 rawBackdrop = backdrop.eval(fragCoord);
-        if (sd > shadowCutoff) {
+        if (signedDistance > shadowCutoff) {
             return rawBackdrop;
         }
 
-        float coverage = clamp(0.5 - sd * viewportMetrics.z, 0.0, 1.0);
+        float coverage = clamp(0.5 - signedDistance * viewportMetrics.z, 0.0, 1.0);
 
         half3 backdropRgb = rawBackdrop.rgb;
         if (coverage < 1.0) {
-            float shiftedSd;
+            float shiftedSignedDistance;
             if (morph >= 0.999) {
-                shiftedSd = length(float2(circleDelta.x, circleDelta.y - shadowGeom.w)) - circleGeom.z;
+                shiftedSignedDistance = length(float2(circleDelta.x, circleDelta.y - shadowParams.w)) - circleParams.z;
             } else {
-                float shiftedPNormY = pNormY - shadowGeom.w * parabolaOrigin.w;
-                float shiftedRoot = solveParabolaRoot(shiftedPNormY, qTerm);
-                float shiftedPara = sdNormalizedParabolaFromRoot(xAbs, shiftedPNormY, shiftedRoot) * parabolaOrigin.z;
+                float shiftedParabolaNormalizedY = parabolaNormalizedY - shadowParams.w * parabolaOrigin.w;
+                float shiftedRoot = solveParabolaRoot(shiftedParabolaNormalizedY, qTerm);
+                float shiftedParabola = signedDistanceNormalizedParabolaFromRoot(xAbs, shiftedParabolaNormalizedY, shiftedRoot) * parabolaOrigin.z;
                 if (morph <= 0.001) {
-                    shiftedSd = shiftedPara;
+                    shiftedSignedDistance = shiftedParabola;
                 } else {
-                    float shiftedBottom = sdBottom - shadowGeom.w;
-                    float invSafeBottomK = 1.0 / morphGeom.w;
-                    float shiftedWeight = clamp(0.5 - 0.5 * (shiftedBottom - shiftedPara) * invSafeBottomK, 0.0, 1.0);
-                    float shiftedClosed = mix(shiftedBottom, shiftedPara, shiftedWeight)
-                        + morphGeom.w * shiftedWeight * (1.0 - shiftedWeight);
-                    float shiftedCircle = length(float2(circleDelta.x, circleDelta.y - shadowGeom.w)) - circleGeom.z;
-                    shiftedSd = mix(shiftedClosed, shiftedCircle, morph);
+                    float shiftedBottom = signedDistanceBottom - shadowParams.w;
+                    float inverseBottomRoundRadius = 1.0 / morphParams.w;
+                    float shiftedWeight = clamp(0.5 - 0.5 * (shiftedBottom - shiftedParabola) * inverseBottomRoundRadius, 0.0, 1.0);
+                    float shiftedClosed = mix(shiftedBottom, shiftedParabola, shiftedWeight)
+                        + morphParams.w * shiftedWeight * (1.0 - shiftedWeight);
+                    float shiftedCircle = length(float2(circleDelta.x, circleDelta.y - shadowParams.w)) - circleParams.z;
+                    shiftedSignedDistance = mix(shiftedClosed, shiftedCircle, morph);
                 }
             }
-            half dropProfile = appleShadowProfile(shiftedSd * shadowGeom.z);
-            half contactAo = sd < densityMetrics.y
-                ? half(exp2(max(sd, 0.0) * densityMetrics.z))
+            half dropProfile = domeShadowFalloff(shiftedSignedDistance * shadowParams.z);
+            half contactAo = signedDistance < densityMetrics.y
+                ? half(exp2(max(signedDistance, 0.0) * densityMetrics.z))
                 : half(0.0);
             half totalShadow = clamp(
                 dropProfile * blendStyle.x + contactAo * themeShadowAndContact.w,
@@ -386,28 +399,28 @@ private val parabolicLiquidGlassAgslSource = """
             return half4(clamp(backdropRgb, half3(0.0), half3(rawBackdrop.a)), rawBackdrop.a);
         }
 
-        float inward = max(-sd, 0.0);
+        float inward = max(-signedDistance, 0.0);
         float2 outward2D = float2(0.0, -1.0);
-        if (inward < aberrGeom.w) {
+        if (inward < aberrationParams.w) {
             if (morph >= 0.999) {
                 outward2D = circleDist > 1e-6 ? (circleDelta / circleDist) : float2(0.0, -1.0);
             } else {
-                float slope = 2.0 * parabolaSolver.x * sign(uNorm) * paraRoot;
+                float slope = 2.0 * parabolaSolver.x * sign(normalizedX) * parabolaRoot;
                 float2 gradNorm = float2(slope, -1.0) * inversesqrt(1.0 + slope * slope);
                 float waveSlope = 0.0;
-                if (waveActive && abs(uNorm) < 1.25) {
-                    float dWaveDu = -0.44 * waveGeom.x * uClamped;
+                if (waveActive && abs(normalizedX) < 1.25) {
+                    float waveDerivativeX = -0.44 * waveParams.x * clampedNormalizedX;
                     if (hasRipple) {
-                        dWaveDu -= waveGeom.y * waveEnvelope * (6.5973446 * sin(wavePhase) + 2.9 * waveDistU * waveCosPhase);
+                        waveDerivativeX -= waveParams.y * waveEnvelope * (6.5973446 * sin(wavePhase) + 2.9 * waveDistanceNormalized * waveCosPhase);
                     }
-                    waveSlope = dWaveDu * parabolaOrigin.w;
+                    waveSlope = waveDerivativeX * parabolaOrigin.w;
                 }
-                float2 gradPara = float2(gradNorm.x - gradNorm.y * waveSlope, gradNorm.y);
+                float2 parabolaGradient = float2(gradNorm.x - gradNorm.y * waveSlope, gradNorm.y);
                 float2 grad;
                 if (morph <= 0.001) {
-                    grad = gradPara;
+                    grad = parabolaGradient;
                 } else {
-                    float2 gradClosed = mix(float2(0.0, 1.0), gradPara, smaxWeight);
+                    float2 gradClosed = mix(float2(0.0, 1.0), parabolaGradient, smaxWeight);
                     float2 gradCircle = circleDist > 1e-6 ? (circleDelta / circleDist) : float2(0.0, -1.0);
                     grad = mix(gradClosed, gradCircle, morph);
                 }
@@ -419,39 +432,39 @@ private val parabolicLiquidGlassAgslSource = """
         float verticalT = 0.0;
         float2 innerCoord = fragCoord;
         if (morph >= 0.999) {
-            innerCoord += circleDelta * lensGeom.x;
+            innerCoord += circleDelta * lensParams.x;
         } else {
             float localApexY = parabolaOrigin.y + waveShiftPx;
             verticalT = clamp((fragCoord.y - localApexY) * parabolaGate.w, 0.0, 1.0);
             innerCoord += float2(
-                clamp(uNorm, -1.0, 1.0) * lensGeom.y,
-                (1.0 - verticalT) * lensGeom.z
+                clamp(normalizedX, -1.0, 1.0) * lensParams.y,
+                (1.0 - verticalT) * lensParams.z
             );
             if (morph > 0.001) {
-                innerCoord += circleDelta * lensGeom.x;
+                innerCoord += circleDelta * lensParams.x;
             }
         }
 
-        if (inward < opticsGeom.x) {
-            float dispRatio = inward * opticsGeom.y;
-            float innerDisp = opticsGeom.z - opticsGeom.z * sqrt(max(0.0, (2.0 - dispRatio) * dispRatio));
+        if (inward < opticsParams.x) {
+            float dispRatio = inward * opticsParams.y;
+            float innerDisp = opticsParams.z - opticsParams.z * sqrt(max(0.0, (2.0 - dispRatio) * dispRatio));
             innerCoord -= outward2D * innerDisp;
         }
 
-        float aberrProfile = 0.0;
-        if (aberrGeom.x > 0.05 && inward < aberrGeom.z) {
-            float aberrRatio = inward * aberrGeom.y;
-            aberrProfile = 1.0 - sqrt(max(0.0, (2.0 - aberrRatio) * aberrRatio));
+        float aberrationProfile = 0.0;
+        if (aberrationParams.x > 0.05 && inward < aberrationParams.z) {
+            float aberrationRatio = inward * aberrationParams.y;
+            aberrationProfile = 1.0 - sqrt(max(0.0, (2.0 - aberrationRatio) * aberrationRatio));
         }
 
         half3 innerRgb;
-        if (aberrProfile > 0.015) {
-            innerRgb = sampleAppleSpectralAberration(innerCoord, outward2D * (aberrGeom.x * aberrProfile));
+        if (aberrationProfile > 0.015) {
+            innerRgb = sampleChromaticAberration(innerCoord, outward2D * (aberrationParams.x * aberrationProfile));
             if (blendStyle.w > half(0.0)) {
-                half aberrLuma = dot(innerRgb, half3(0.2126, 0.7152, 0.0722));
-                half chromaDelta = blendStyle.w * half(aberrProfile);
+                half aberrationLuma = dot(innerRgb, half3(0.2126, 0.7152, 0.0722));
+                half chromaDelta = blendStyle.w * half(aberrationProfile);
                 innerRgb = clamp(
-                    innerRgb + (innerRgb - half3(aberrLuma)) * chromaDelta,
+                    innerRgb + (innerRgb - half3(aberrationLuma)) * chromaDelta,
                     half3(0.0),
                     half3(1.0)
                 );
@@ -460,89 +473,89 @@ private val parabolicLiquidGlassAgslSource = """
             innerRgb = backdrop.eval(clampSampleCoord(innerCoord)).rgb;
         }
 
-        half blurMixRatio = half(clamp(inward * opticsGeom.y * 0.83333333 - 0.375, 0.0, 1.0));
+        half blurMixRatio = half(clamp(inward * opticsParams.y * 0.83333333 - 0.375, 0.0, 1.0));
         half baseBlurMix = smoothCubicHalf(blurMixRatio) * blendStyle.y;
         half wideMix = blendStyle.z;
 
-        bool oceanActive = clearFaceBias.w > half(0.0);
-        half3 oceanTransmitMul = half3(1.0);
-        half whiteLusterAlpha = half(0.0);
+        bool tintActive = surfaceToneBias.w > half(0.0);
+        half3 tintTransmissionScale = half3(1.0);
+        half topHighlightOpacity = half(0.0);
         half blueAlpha = half(0.0);
         half deepRamp = half(0.0);
         bool useReducedBlur = false;
 
-        if (oceanActive) {
+        if (tintActive) {
             half rimInsetMask = smoothCubicHalf(half(clamp(inward * densityMetrics.x, 0.0, 1.0)));
             half blueRamp = smoothCubicHalf(half(clamp(verticalT * 1.72413793 - 0.41379310, 0.0, 1.0))) * rimInsetMask;
             deepRamp = smoothCubicHalf(half(clamp(verticalT * 2.0 - 0.96, 0.0, 1.0)));
             half transmitRatio = smoothCubicHalf(half(clamp(verticalT * 1.66666667 - 0.30, 0.0, 1.0)));
-            oceanTransmitMul = oceanCrestStyle.rgb + oceanDeltaStyle.rgb * transmitRatio;
+            tintTransmissionScale = tintTopStyle.rgb + tintDeltaStyle.rgb * transmitRatio;
 
-            half crestLuster = half(1.0) - smoothCubicHalf(half(clamp(verticalT * 2.08333333, 0.0, 1.0)));
+            half topHighlightWeight = half(1.0) - smoothCubicHalf(half(clamp(verticalT * 2.08333333, 0.0, 1.0)));
             half whiteRise = smoothCubicHalf(half(clamp(verticalT * 3.125 - 0.0625, 0.0, 1.0)));
             half whiteFall = half(1.0) - smoothCubicHalf(half(clamp(verticalT * 2.5 - 0.8, 0.0, 1.0)));
-            whiteLusterAlpha = crestLuster * oceanCrestStyle.w + (whiteRise * whiteFall) * oceanDeltaStyle.w;
-            blueAlpha = blueRamp * clearFaceBias.w;
+            topHighlightOpacity = topHighlightWeight * tintTopStyle.w + (whiteRise * whiteFall) * tintDeltaStyle.w;
+            blueAlpha = blueRamp * surfaceToneBias.w;
 
-            float attenuationBlue = float((half(1.0) - blueAlpha) * (half(1.0) - whiteLusterAlpha) * oceanTransmitMul.b);
+            float attenuationBlue = float((half(1.0) - blueAlpha) * (half(1.0) - topHighlightOpacity) * tintTransmissionScale.b);
             float effectiveWideWeight = attenuationBlue * float((half(1.0) - wideMix) * baseBlurMix + wideMix);
             useReducedBlur = inward >= viewportMetrics.w && effectiveWideWeight <= 0.00663;
         }
 
-        half3 wideFill = sampleAppleBlur(rawBackdrop.rgb, fragCoord, useReducedBlur);
+        half3 wideFill = sampleBackdropBlur(rawBackdrop.rgb, fragCoord, useReducedBlur);
         innerRgb = mix(innerRgb, wideFill, baseBlurMix);
 
-        half3 glassBodyRgb = applyAppleClearFace(innerRgb);
-        glassBodyRgb = mix(glassBodyRgb, applyAppleClearFace(wideFill), wideMix);
+        half3 surfaceRgb = applyClearSurfaceTone(innerRgb);
+        surfaceRgb = mix(surfaceRgb, applyClearSurfaceTone(wideFill), wideMix);
 
-        if (oceanActive) {
-            half3 refractedCrystal = glassBodyRgb * oceanTransmitMul;
-            half3 crystalToWhite = mix(refractedCrystal, themeWhiteAndKeyFill.rgb, whiteLusterAlpha);
-            half3 siriBlue = themeMidBlueAndSheen.rgb + themeDeltaBlue.rgb * deepRamp;
-            glassBodyRgb = mix(crystalToWhite, siriBlue, blueAlpha);
+        if (tintActive) {
+            half3 transmittedRgb = surfaceRgb * tintTransmissionScale;
+            half3 highlightedRgb = mix(transmittedRgb, themeWhiteAndKeyFill.rgb, topHighlightOpacity);
+            half3 domeAccentBlue = themeMidBlueAndHighlight.rgb + themeDeltaBlue.rgb * deepRamp;
+            surfaceRgb = mix(highlightedRgb, domeAccentBlue, blueAlpha);
         }
 
-        if (glowGeom.w > 0.0) {
-            float2 glowDelta = (fragCoord - glowGeom.xy) * glowGeom.z;
+        if (glowParams.w > 0.0) {
+            float2 glowDelta = (fragCoord - glowParams.xy) * glowParams.z;
             float glowDistSq = dot(glowDelta, glowDelta);
             if (glowDistSq < 1.0) {
                 half glowRatio = half(clamp((sqrt(glowDistSq) - 0.15) * 1.17647059, 0.0, 1.0));
-                half glowAlpha = (half(1.0) - smoothCubicHalf(glowRatio)) * half(glowGeom.w);
-                glassBodyRgb = mix(glassBodyRgb, glowTint.rgb, glowAlpha);
+                half glowAlpha = (half(1.0) - smoothCubicHalf(glowRatio)) * half(glowParams.w);
+                surfaceRgb = mix(surfaceRgb, glowTint.rgb, glowAlpha);
             }
         }
 
         float absOutY = abs(outward2D.y);
-        if (inward < rimGeom.w && absOutY > 0.17364818) {
+        if (inward < rimParams.w && absOutY > 0.17364818) {
             float sharpEdge = 0.0;
             if (inward < densityMetrics.w) {
-                float sharpRatio = inward * rimGeom.x;
+                float sharpRatio = inward * rimParams.x;
                 float sharpFade = 1.0 - sharpRatio * sharpRatio * (3.0 - 2.0 * sharpRatio);
                 sharpFade *= sharpFade;
                 float sharpRaw = sharpFade * min((absOutY - 0.17364818) * 1.21014063, 1.0);
                 sharpEdge = sharpRaw / (1.65 - 0.65 * sharpRaw);
             }
             float diffuseEdge = 0.0;
-            if (inward < rimGeom.y && absOutY > 0.5591929) {
-                float diffRatio = 1.0 - inward * rimGeom.z;
-                float diffFade = diffRatio * diffRatio * diffRatio;
-                float diffRaw = diffFade * min((absOutY - 0.5591929) * 2.26856600, 1.0);
-                diffuseEdge = diffRaw / (2.8 - 1.8 * diffRaw);
+            if (inward < rimParams.y && absOutY > 0.5591929) {
+                float diffuseRatio = 1.0 - inward * rimParams.z;
+                float diffuseFade = diffuseRatio * diffuseRatio * diffuseRatio;
+                float diffuseRaw = diffuseFade * min((absOutY - 0.5591929) * 2.26856600, 1.0);
+                diffuseEdge = diffuseRaw / (2.8 - 1.8 * diffuseRaw);
             }
             half highlightFactor = saturateHalf(half(sharpEdge * 0.72 + diffuseEdge * 0.48)) * themeWhiteAndKeyFill.w;
-            glassBodyRgb = clamp(
-                glassBodyRgb * (half3(1.0) + highlightFactor * (half3(3.0) - half(2.0) * glassBodyRgb)),
+            surfaceRgb = clamp(
+                surfaceRgb * (half3(1.0) + highlightFactor * (half3(3.0) - half(2.0) * surfaceRgb)),
                 half3(0.0),
                 half3(1.0)
             );
-            half edgeSheen = min(
-                half(sharpEdge) * themeMidBlueAndSheen.w + half(diffuseEdge) * half(0.22),
+            half rimHighlightMix = min(
+                half(sharpEdge) * themeMidBlueAndHighlight.w + half(diffuseEdge) * half(0.22),
                 half(0.92)
             );
-            glassBodyRgb = mix(glassBodyRgb, half3(0.95, 0.985, 1.0), edgeSheen);
+            surfaceRgb = mix(surfaceRgb, half3(0.95, 0.985, 1.0), rimHighlightMix);
         }
 
-        half3 composedRgb = mix(backdropRgb, glassBodyRgb * rawBackdrop.a, half(coverage));
+        half3 composedRgb = mix(backdropRgb, surfaceRgb * rawBackdrop.a, half(coverage));
         return half4(clamp(composedRgb, half3(0.0), half3(rawBackdrop.a)), rawBackdrop.a);
     }
 """.trimIndent()
@@ -556,7 +569,7 @@ internal data class ParabolicDomeMetrics(
     val circleCenterYPx: Float,
     val circleRadiusPx: Float,
     val morph: Float,
-    val oceanWeight: Float,
+    val tintWeight: Float,
     val bottomPlaneYPx: Float,
     val bottomRoundRadiusPx: Float,
     val bevelPx: Float,
@@ -580,7 +593,7 @@ private class MutableParabolicDomeMetrics {
     var circleCenterYPx: Float = 0f
     var circleRadiusPx: Float = 0f
     var morph: Float = 0f
-    var oceanWeight: Float = 0f
+    var tintWeight: Float = 0f
     var bottomPlaneYPx: Float = 0f
     var bottomRoundRadiusPx: Float = 0f
     var bevelPx: Float = 0f
@@ -603,7 +616,7 @@ private class MutableParabolicDomeMetrics {
         circleCenterYPx = circleCenterYPx,
         circleRadiusPx = circleRadiusPx,
         morph = morph,
-        oceanWeight = oceanWeight,
+        tintWeight = tintWeight,
         bottomPlaneYPx = bottomPlaneYPx,
         bottomRoundRadiusPx = bottomRoundRadiusPx,
         bevelPx = bevelPx,
@@ -620,7 +633,7 @@ private class MutableParabolicDomeMetrics {
 }
 
 internal fun evaluateParabolicWaveShiftPx(
-    uNorm: Float,
+    normalizedX: Float,
     apexBouncePx: Float,
     ripplePx: Float,
     waveCenterNorm: Float,
@@ -629,12 +642,12 @@ internal fun evaluateParabolicWaveShiftPx(
     if (waveAttenuation <= 0.001f || (abs(apexBouncePx) + abs(ripplePx)) <= 0.01f) {
         return 0f
     }
-    val uClamped = uNorm.coerceIn(-1.25f, 1.25f)
-    val crest = apexBouncePx * max(0f, 1f - parabolicApexArchAttenuation * uClamped * uClamped)
+    val clampedNormalizedX = normalizedX.coerceIn(-1.25f, 1.25f)
+    val crest = apexBouncePx * max(0f, 1f - parabolicApexArchAttenuation * clampedNormalizedX * clampedNormalizedX)
     val capillary = if (abs(ripplePx) > 0.001f) {
-        val distU = uClamped - waveCenterNorm
-        val envelope = exp(-parabolicCapillaryWaveEnvelope * distU * distU)
-        ripplePx * cos(parabolicCapillaryWaveFrequency * distU) * envelope
+        val waveDistance = clampedNormalizedX - waveCenterNorm
+        val envelope = exp(-parabolicCapillaryWaveEnvelope * waveDistance * waveDistance)
+        ripplePx * cos(parabolicCapillaryWaveFrequency * waveDistance) * envelope
     } else {
         0f
     }
@@ -642,18 +655,18 @@ internal fun evaluateParabolicWaveShiftPx(
 }
 
 private fun evaluateEffectiveParabolicWaveShiftPx(
-    uNorm: Float,
-    effApexPx: Float,
-    effRipplePx: Float,
-    waveCenterNorm: Float,
+    normalizedX: Float,
+    effectiveApexPx: Float,
+    effectiveRipplePx: Float,
+    effectiveWaveCenterNormalized: Float,
     hasNonZeroRipple: Boolean,
 ): Float {
-    val uClamped = uNorm.coerceIn(-1.25f, 1.25f)
-    var shift = effApexPx * (1f - parabolicApexArchAttenuation * uClamped * uClamped)
+    val clampedNormalizedX = normalizedX.coerceIn(-1.25f, 1.25f)
+    var shift = effectiveApexPx * (1f - parabolicApexArchAttenuation * clampedNormalizedX * clampedNormalizedX)
     if (hasNonZeroRipple) {
-        val distU = uClamped - waveCenterNorm
-        shift += effRipplePx * cos(parabolicCapillaryWaveFrequency * distU) *
-            exp(-parabolicCapillaryWaveEnvelope * distU * distU)
+        val waveDistance = clampedNormalizedX - effectiveWaveCenterNormalized
+        shift += effectiveRipplePx * cos(parabolicCapillaryWaveFrequency * waveDistance) *
+            exp(-parabolicCapillaryWaveEnvelope * waveDistance * waveDistance)
     }
     return shift
 }
@@ -671,13 +684,13 @@ private fun computeParabolicDomeMetricsInto(
     viewportHeightDp: Float,
     spanDp: Float,
     densityPx: Float,
-    frame: OrbFrame,
+    frame: IntroMotionFrame,
     isHighContrast: Boolean,
     target: MutableParabolicDomeMetrics,
 ) {
     val progress = frame.progress.coerceIn(0f, 1f)
     val morph = parabolicSmootherStep(parabolicMorphStartProgress, parabolicMorphEndProgress, progress)
-    val oceanWeight = 1f - parabolicSmootherStep(parabolicOceanFadeStartProgress, parabolicOceanFadeEndProgress, progress)
+    val tintWeight = 1f - parabolicSmootherStep(parabolicTintFadeStartProgress, parabolicTintFadeEndProgress, progress)
 
     val safeDensity = max(densityPx, 0.5f)
     val widthPx = max(viewportWidthDp * safeDensity, 1f)
@@ -685,9 +698,9 @@ private fun computeParabolicDomeMetricsInto(
     val offsetXPx = frame.offsetXDp * safeDensity
     val offsetYPx = frame.offsetYDp * safeDensity
 
-    val stage1ApexDp = orbTopYDp(viewportHeightDp, spanDp, 0f)
-    val currentBaseYDp = orbBaseYDp(viewportHeightDp, progress)
-    val currentRadiusDp = max(orbRadiusDp(spanDp, progress), 22f)
+    val stage1ApexDp = introEmblemTopYDp(viewportHeightDp, spanDp, 0f)
+    val currentBaseYDp = introEmblemCenterYDp(viewportHeightDp, progress)
+    val currentRadiusDp = max(introEmblemRadiusDp(spanDp, progress), 22f)
     val currentApexDp = currentBaseYDp - currentRadiusDp
     val parabolaApexYPx = currentApexDp * safeDensity + offsetYPx
 
@@ -738,17 +751,19 @@ private fun computeParabolicDomeMetricsInto(
         ).coerceIn(0f, 1f)
     val aberrationBoost = max(pullLiftBell, pullMotionEnergy)
     val stage1RestWeight = 1f - parabolicSmootherStep(0.60f, 0.88f, progress)
-    val stage1BaseAberrPx = min(
-        max(effectiveSizePx * 0.030f, parabolicBaseAberrMinDp * safeDensity),
-        parabolicBaseAberrMaxDp * safeDensity,
+    val stage1BaseAberrationPx = min(
+        max(effectiveSizePx * 0.030f, parabolicBaseAberrationMinDp * safeDensity),
+        parabolicBaseAberrationMaxDp * safeDensity,
     ) * stage1RestWeight
-    val pullMaxAberrPx = min(
-        max(effectiveSizePx * 0.105f, parabolicPullAberrMinDp * safeDensity),
-        parabolicPullAberrMaxDp * safeDensity,
+    val pullMaxAberrationPx = min(
+        max(effectiveSizePx * 0.105f, parabolicPullAberrationMinDp * safeDensity),
+        parabolicPullAberrationMaxDp * safeDensity,
     ) * aberrationBoost
-    val aberrationPx = max(stage1BaseAberrPx, pullMaxAberrPx)
+    val aberrationPx = max(stage1BaseAberrationPx, pullMaxAberrationPx)
 
-    val glowOpacity = (if (isHighContrast) frame.charge * 0.35f else frame.charge).coerceIn(0f, 1f)
+    val glowOpacity = (
+        if (isHighContrast) frame.innerGlowIntensity * 0.35f else frame.innerGlowIntensity
+        ).coerceIn(0f, 1f)
     val glowLift = parabolicSmootherStep(0f, 0.42f, progress)
     val waveAttenuation = (1f - morph).coerceIn(0f, 1f)
 
@@ -760,7 +775,7 @@ private fun computeParabolicDomeMetricsInto(
     target.circleCenterYPx = circleCenterYPx
     target.circleRadiusPx = circleRadiusPx
     target.morph = morph
-    target.oceanWeight = oceanWeight
+    target.tintWeight = tintWeight
     target.bottomPlaneYPx = bottomPlaneYPx
     target.bottomRoundRadiusPx = bottomRoundRadiusPx
     target.bevelPx = bevelPx
@@ -780,7 +795,7 @@ internal fun computeParabolicDomeMetrics(
     viewportHeightDp: Float,
     spanDp: Float,
     densityPx: Float,
-    frame: OrbFrame,
+    frame: IntroMotionFrame,
     isHighContrast: Boolean,
 ): ParabolicDomeMetrics {
     val metrics = MutableParabolicDomeMetrics()
@@ -797,7 +812,7 @@ internal fun computeParabolicDomeMetrics(
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private object ParabolicLiquidGlassShaderCache {
+private object ParabolicDomeShaderCache {
     private val cacheLock = Any()
     private var spareShader: RuntimeShader? = null
     private var hasVerifiedCompilation: Boolean = false
@@ -812,13 +827,16 @@ private object ParabolicLiquidGlassShaderCache {
             return true
         }
         try {
-            val compiled = RuntimeShader(parabolicLiquidGlassAgslSource)
+            val compiled = RuntimeShader(parabolicDomeAgslSource)
             hasVerifiedCompilation = true
             if (spareShader == null) {
                 spareShader = compiled
             }
             true
-        } catch (_: RuntimeException) {
+        } catch (error: Throwable) {
+            if (error is CancellationException) {
+                throw error
+            }
             compilationFailed = true
             false
         }
@@ -834,10 +852,13 @@ private object ParabolicLiquidGlassShaderCache {
             return pooled
         }
         try {
-            val compiled = RuntimeShader(parabolicLiquidGlassAgslSource)
+            val compiled = RuntimeShader(parabolicDomeAgslSource)
             hasVerifiedCompilation = true
             compiled
-        } catch (_: RuntimeException) {
+        } catch (error: Throwable) {
+            if (error is CancellationException) {
+                throw error
+            }
             compilationFailed = true
             null
         }
@@ -860,7 +881,7 @@ private object ParabolicLiquidGlassShaderCache {
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private class ParabolicLiquidGlassEffectCache(
+private class ParabolicDomeEffectCache(
     val runtimeShader: RuntimeShader,
 ) {
     private val scratchMetrics = MutableParabolicDomeMetrics()
@@ -870,6 +891,13 @@ private class ParabolicLiquidGlassEffectCache(
     private var hasCachedInputs: Boolean = false
 
     private var lastLayerWidthPx: Float = 0f
+    @Volatile
+    var renderedFrameSequence: Long = 0L
+        private set
+
+    fun recordRenderedFrame() {
+        renderedFrameSequence += 1L
+    }
     private var lastLayerHeightPx: Float = 0f
     private var lastViewportWidthDp: Float = 0f
     private var lastViewportHeightDp: Float = 0f
@@ -879,7 +907,7 @@ private class ParabolicLiquidGlassEffectCache(
     private var lastIsHighContrast: Boolean = false
     private var lastGlowColorBits: Long = 0L
     private var lastFrameProgress: Float = 0f
-    private var lastFrameCharge: Float = 0f
+    private var lastFrameInnerGlowIntensity: Float = 0f
     private var lastFrameOffsetXDp: Float = 0f
     private var lastFrameOffsetYDp: Float = 0f
     private var lastFrameDomeApexOffsetDp: Float = 0f
@@ -904,7 +932,7 @@ private class ParabolicLiquidGlassEffectCache(
         isDark: Boolean,
         isHighContrast: Boolean,
         glowColor: Color,
-        frame: OrbFrame,
+        frame: IntroMotionFrame,
     ): RenderEffect {
         val glowColorBits = glowColor.value.toLong()
         val existingEffect = cachedEffect
@@ -920,7 +948,7 @@ private class ParabolicLiquidGlassEffectCache(
             lastIsHighContrast == isHighContrast &&
             lastGlowColorBits == glowColorBits &&
             lastFrameProgress == frame.progress &&
-            lastFrameCharge == frame.charge &&
+            lastFrameInnerGlowIntensity == frame.innerGlowIntensity &&
             lastFrameOffsetXDp == frame.offsetXDp &&
             lastFrameOffsetYDp == frame.offsetYDp &&
             lastFrameDomeApexOffsetDp == frame.domeApexOffsetDp &&
@@ -942,46 +970,46 @@ private class ParabolicLiquidGlassEffectCache(
 
         val safeDensity = max(densityPx, 0.5f)
         val morph = scratchMetrics.morph
-        val oceanWeight = scratchMetrics.oceanWeight
+        val tintWeight = scratchMetrics.tintWeight
         val isPureCircle = morph >= 0.999f
         val isPureParabola = morph <= 0.001f
 
         val clampMaxX = max(layerWidthPx - 0.5f, 0.5f)
         val clampMaxY = max(layerHeightPx - 0.5f, 0.5f)
-        val invAaWidth = 1f / max(1f, safeDensity * 0.48f)
+        val inverseAntiAliasWidth = 1f / max(1f, safeDensity * 0.48f)
         val eightDensity = 8f * safeDensity
-        val invEightDensity = 1f / eightDensity
-        val contactAoMaxSd = 14f * safeDensity
+        val inverseEightDensity = 1f / eightDensity
+        val contactAoMaxSignedDistance = 14f * safeDensity
         val contactAoExp2Scale = parabolicContactAoExp2Constant / safeDensity
         val sharpHeightPx = (if (isHighContrast) 2.4f else 1.9f) * safeDensity
-        val invSharpHeightPx = 1f / sharpHeightPx
+        val inverseSharpHeightPx = 1f / sharpHeightPx
 
         val shadowRadius = max((11f + 10f * morph) * safeDensity, 1f)
         val shadowOffsetY = (-1.5f + 9.5f * morph) * safeDensity
         val shadowCutoff = shadowRadius * 1.88f + abs(shadowOffsetY)
         val shadowCutoffSq = shadowCutoff * shadowCutoff
-        val invShadowRadius = 1f / shadowRadius
+        val inverseShadowRadius = 1f / shadowRadius
 
         val halfWidth = max(scratchMetrics.parabolaHalfWidthPx, 1f)
-        val invHalfWidth = 1f / halfWidth
+        val inverseHalfWidth = 1f / halfWidth
         val domeHeight = max(scratchMetrics.parabolaDomeHeightPx, 1f)
-        val invDomeHeight = 1f / domeHeight
-        val kNorm = domeHeight * invHalfWidth
-        val inverseK = 1f / max(kNorm, 0.0001f)
-        val ikThird = inverseK * 0.33333334f
-        val sixthIkSq = inverseK * inverseK * 0.16666667f
-        val qScale = 0.25f * inverseK * inverseK
-        val kPx = domeHeight * invHalfWidth * invHalfWidth
-        val fourKPxSq = 4f * kPx * kPx
+        val inverseDomeHeight = 1f / domeHeight
+        val normalizedCurvature = domeHeight * inverseHalfWidth
+        val inverseCurvature = 1f / max(normalizedCurvature, 0.0001f)
+        val inverseCurvatureThird = inverseCurvature * 0.33333334f
+        val inverseCurvatureSquaredSixth = inverseCurvature * inverseCurvature * 0.16666667f
+        val qScale = 0.25f * inverseCurvature * inverseCurvature
+        val curvaturePx = domeHeight * inverseHalfWidth * inverseHalfWidth
+        val fourTimesCurvaturePxSquared = 4f * curvaturePx * curvaturePx
 
         val waveActive = !isPureCircle &&
             scratchMetrics.waveAttenuation > 0.001f &&
             (abs(scratchMetrics.apexBouncePx) + abs(scratchMetrics.ripplePx)) > 0.01f
-        val effApexPx = if (waveActive) scratchMetrics.apexBouncePx * scratchMetrics.waveAttenuation else 0f
-        val effRipplePx = if (waveActive) scratchMetrics.ripplePx * scratchMetrics.waveAttenuation else 0f
-        val effWaveCenterNorm = if (waveActive && abs(effRipplePx) > 0.001f) scratchMetrics.waveCenterNorm else 0f
+        val effectiveApexPx = if (waveActive) scratchMetrics.apexBouncePx * scratchMetrics.waveAttenuation else 0f
+        val effectiveRipplePx = if (waveActive) scratchMetrics.ripplePx * scratchMetrics.waveAttenuation else 0f
+        val effectiveWaveCenterNormalized = if (waveActive && abs(effectiveRipplePx) > 0.001f) scratchMetrics.waveCenterNorm else 0f
         val waveShiftMinPx = if (waveActive) {
-            (if (effApexPx >= 0f) effApexPx * 0.65625f else effApexPx) - abs(effRipplePx)
+            (if (effectiveApexPx >= 0f) effectiveApexPx * 0.65625f else effectiveApexPx) - abs(effectiveRipplePx)
         } else {
             0f
         }
@@ -999,7 +1027,7 @@ private class ParabolicLiquidGlassEffectCache(
             boundsMaxY = scratchMetrics.circleCenterYPx + maxCircleBound + 2f
         } else if (isPureParabola) {
             val depthAtBottom = max(layerHeightPx + shadowCutoff - yApexMinPx, 0f)
-            val spanX = sqrt(depthAtBottom / max(kPx, 1e-12f)) + shadowCutoff
+            val spanX = sqrt(depthAtBottom / max(curvaturePx, 1e-12f)) + shadowCutoff
             boundsMinX = scratchMetrics.parabolaCenterXPx - spanX - 2f
             boundsMinY = yApexMinPx - shadowCutoff - 2f
             boundsMaxX = scratchMetrics.parabolaCenterXPx + spanX + 2f
@@ -1011,18 +1039,18 @@ private class ParabolicLiquidGlassEffectCache(
             val minY = oneMinusMorph * yApexMinPx + morph * circleTopY - shadowCutoff
             val maxY = oneMinusMorph * scratchMetrics.bottomPlaneYPx + morph * circleBottomY + shadowCutoff
             val depthAtMaxY = max(maxY - yApexMinPx, 0f)
-            val tangentX = max(sqrt(depthAtMaxY / max(kPx, 1e-12f)), halfWidth * 0.25f)
-            val tangentSlope = 2f * kPx * tangentX
+            val tangentX = max(sqrt(depthAtMaxY / max(curvaturePx, 1e-12f)), halfWidth * 0.25f)
+            val tangentSlope = 2f * curvaturePx * tangentX
             val tangentNormalX = tangentSlope / sqrt(1f + tangentSlope * tangentSlope)
-            val paraWeightX = oneMinusMorph * tangentNormalX
-            val combinedWeightX = paraWeightX + morph
+            val parabolaWeightX = oneMinusMorph * tangentNormalX
+            val combinedWeightX = parabolaWeightX + morph
             val minX = (
-                paraWeightX * (scratchMetrics.parabolaCenterXPx - tangentX) +
+                parabolaWeightX * (scratchMetrics.parabolaCenterXPx - tangentX) +
                     morph * (scratchMetrics.circleCenterXPx - scratchMetrics.circleRadiusPx) -
                     shadowCutoff
                 ) / combinedWeightX
             val maxX = (
-                paraWeightX * (scratchMetrics.parabolaCenterXPx + tangentX) +
+                parabolaWeightX * (scratchMetrics.parabolaCenterXPx + tangentX) +
                     morph * (scratchMetrics.circleCenterXPx + scratchMetrics.circleRadiusPx) +
                     shadowCutoff
                 ) / combinedWeightX
@@ -1033,7 +1061,7 @@ private class ParabolicLiquidGlassEffectCache(
         }
 
         val innerHeightPx = max(scratchMetrics.bevelPx, 4f)
-        val invInnerHeightPx = 1f / innerHeightPx
+        val inverseInnerHeightPx = 1f / innerHeightPx
         val innerAmountPx = max(scratchMetrics.thicknessPx, 1f)
 
         val blurStepPx = (1.6f + 0.6f * morph) * safeDensity
@@ -1041,26 +1069,26 @@ private class ParabolicLiquidGlassEffectCache(
         val blurOuterPx = blurStepPx * 3.920676f
 
         val circleLensFactor = if (isPureParabola) 0f else -0.07f * morph
-        val paraLensXScale = if (isPureCircle) 0f else -16f * safeDensity * (1f - morph)
-        val paraLensYScale = if (isPureCircle) 0f else 18f * safeDensity * (1f - morph)
+        val parabolaLensXScale = if (isPureCircle) 0f else -16f * safeDensity * (1f - morph)
+        val parabolaLensYScale = if (isPureCircle) 0f else 18f * safeDensity * (1f - morph)
 
         val rawAberrationPx = max(scratchMetrics.aberrationPx, 0f)
         val clampedAberrationBoost = scratchMetrics.aberrationBoost.coerceIn(0f, 1f)
         val aberrationActive = rawAberrationPx > 0.05f
         val effectiveAberrationPx = if (aberrationActive) rawAberrationPx else 0f
-        val aberrHeightPx = max(innerHeightPx * (0.85f + 0.40f * clampedAberrationBoost), 16f * safeDensity)
-        val invAberrHeightPx = if (aberrationActive) 1f / aberrHeightPx else 0f
-        val aberrCutoffPx = if (aberrationActive) aberrHeightPx * 0.82744566f else 0f
-        val aberrChromaScale = if (aberrationActive && clampedAberrationBoost > 0.01f) {
+        val aberrationHeightPx = max(innerHeightPx * (0.85f + 0.40f * clampedAberrationBoost), 16f * safeDensity)
+        val inverseAberrationHeightPx = if (aberrationActive) 1f / aberrationHeightPx else 0f
+        val aberrationCutoffPx = if (aberrationActive) aberrationHeightPx * 0.82744566f else 0f
+        val aberrationChromaScale = if (aberrationActive && clampedAberrationBoost > 0.01f) {
             0.36f * clampedAberrationBoost
         } else {
             0f
         }
 
-        val diffHeightPx = max(min(innerHeightPx * 0.42f, 11f * safeDensity), 1f)
-        val invDiffHeightPx = 1f / diffHeightPx
-        val rimMaxHeightPx = max(sharpHeightPx, diffHeightPx)
-        val outwardCutoffPx = max(innerHeightPx, max(aberrCutoffPx, rimMaxHeightPx))
+        val diffuseHeightPx = max(min(innerHeightPx * 0.42f, 11f * safeDensity), 1f)
+        val inverseDiffuseHeightPx = 1f / diffuseHeightPx
+        val rimMaxHeightPx = max(sharpHeightPx, diffuseHeightPx)
+        val outwardCutoffPx = max(innerHeightPx, max(aberrationCutoffPx, rimMaxHeightPx))
 
         val glowActive = scratchMetrics.glowOpacity > 0.001f && morph > 0.12f
         val glowCenterXPx = if (glowActive) scratchMetrics.circleCenterXPx else 0f
@@ -1069,9 +1097,9 @@ private class ParabolicLiquidGlassEffectCache(
         } else {
             0f
         }
-        val invGlowRadius = if (glowActive) 1f / max(scratchMetrics.circleRadiusPx * 1.04f, 1f) else 0f
+        val inverseGlowRadius = if (glowActive) 1f / max(scratchMetrics.circleRadiusPx * 1.04f, 1f) else 0f
         val glowScale = if (glowActive) {
-            scratchMetrics.glowOpacity * orbSmoothStep(0.12f, 0.55f, morph) * 0.34f
+            scratchMetrics.glowOpacity * introSmoothStep(0.12f, 0.55f, morph) * 0.34f
         } else {
             0f
         }
@@ -1093,82 +1121,82 @@ private class ParabolicLiquidGlassEffectCache(
         val baseBlurMaxWeight = 0.04f + 0.03f * morph
         val wideMix = 0.03f + 0.03f * morph
 
-        val clearCoeff0: Float
-        val clearCoeff1: Float
-        val clearCoeff2: Float
-        val clearDarkFlag: Float
-        val clearBiasR: Float
-        val clearBiasG: Float
-        val clearBiasB: Float
+        val toneCoefficient0: Float
+        val toneCoefficient1: Float
+        val toneCoefficient2: Float
+        val toneDarkModeFlag: Float
+        val toneBiasRed: Float
+        val toneBiasGreen: Float
+        val toneBiasBlue: Float
         if (isDark) {
             val maxLumaComp = 0.22f + 0.12f * morph
-            val veil = 0.04f + ((if (isHighContrast) 0.14f else 0.08f) - 0.04f) * morph
-            val oneMinusVeil = 1f - veil
-            clearCoeff0 = maxLumaComp
-            clearCoeff1 = oneMinusVeil * 1.045f
-            clearCoeff2 = oneMinusVeil * 1.32f
-            clearDarkFlag = 1f
-            clearBiasR = oneMinusVeil * 0.055f + veil * 0.10f
-            clearBiasG = oneMinusVeil * 0.055f + veil * 0.22f
-            clearBiasB = oneMinusVeil * 0.055f + veil * 0.38f
+            val tintStrength = 0.04f + ((if (isHighContrast) 0.14f else 0.08f) - 0.04f) * morph
+            val remainingBackdropWeight = 1f - tintStrength
+            toneCoefficient0 = maxLumaComp
+            toneCoefficient1 = remainingBackdropWeight * 1.045f
+            toneCoefficient2 = remainingBackdropWeight * 1.32f
+            toneDarkModeFlag = 1f
+            toneBiasRed = remainingBackdropWeight * 0.055f + tintStrength * 0.10f
+            toneBiasGreen = remainingBackdropWeight * 0.055f + tintStrength * 0.22f
+            toneBiasBlue = remainingBackdropWeight * 0.055f + tintStrength * 0.38f
         } else {
             val lumaFloor = 0.04f + 0.06f * morph
-            val whiteVeil = 0.04f + ((if (isHighContrast) 0.18f else 0.10f) - 0.04f) * morph
-            val oneMinusVeil = 1f - whiteVeil
-            clearCoeff0 = oneMinusVeil * 1.28f
-            clearCoeff1 = oneMinusVeil * (-0.24f - lumaFloor)
-            clearCoeff2 = oneMinusVeil * lumaFloor + whiteVeil
-            clearDarkFlag = 0f
-            clearBiasR = 0f
-            clearBiasG = 0f
-            clearBiasB = 0f
+            val lightTintStrength = 0.04f + ((if (isHighContrast) 0.18f else 0.10f) - 0.04f) * morph
+            val remainingBackdropWeight = 1f - lightTintStrength
+            toneCoefficient0 = remainingBackdropWeight * 1.28f
+            toneCoefficient1 = remainingBackdropWeight * (-0.24f - lumaFloor)
+            toneCoefficient2 = remainingBackdropWeight * lumaFloor + lightTintStrength
+            toneDarkModeFlag = 0f
+            toneBiasRed = 0f
+            toneBiasGreen = 0f
+            toneBiasBlue = 0f
         }
 
-        val oceanActive = !isPureCircle && oceanWeight > 0.001f
-        val oceanBlueOpacityWeight = if (oceanActive) {
-            (if (isHighContrast) 0.94f else 0.90f) * oceanWeight
+        val tintActive = !isPureCircle && tintWeight > 0.001f
+        val tintBlueOpacityWeight = if (tintActive) {
+            (if (isHighContrast) 0.94f else 0.90f) * tintWeight
         } else {
             0f
         }
-        val oceanCrestMulR: Float
-        val oceanCrestMulG: Float
-        val oceanCrestMulB: Float
-        val oceanCrestLusterWeight: Float
-        val oceanDeltaMulR: Float
-        val oceanDeltaMulG: Float
-        val oceanDeltaMulB: Float
-        val oceanBandLusterWeight: Float
-        if (oceanActive) {
-            val crestR = if (isDark) 0.90f else 0.92f
-            val crestG = if (isDark) 0.96f else 0.97f
-            val crestB = 1f
-            val deepR = if (isDark) 0.18f else 0.22f
-            val deepG = if (isDark) 0.46f else 0.50f
-            val deepB = if (isDark) 0.90f else 0.92f
-            oceanCrestMulR = 1f + oceanWeight * (crestR - 1f)
-            oceanCrestMulG = 1f + oceanWeight * (crestG - 1f)
-            oceanCrestMulB = 1f + oceanWeight * (crestB - 1f)
-            oceanDeltaMulR = oceanWeight * (deepR - crestR)
-            oceanDeltaMulG = oceanWeight * (deepG - crestG)
-            oceanDeltaMulB = oceanWeight * (deepB - crestB)
-            oceanCrestLusterWeight = (if (isDark) 0.24f else 0.34f) * oceanWeight
-            oceanBandLusterWeight = (if (isDark) 0.26f else 0.32f) * oceanWeight
+        val tintTopScaleRed: Float
+        val tintTopScaleGreen: Float
+        val tintTopScaleBlue: Float
+        val tintTopHighlightWeight: Float
+        val tintDeltaScaleRed: Float
+        val tintDeltaScaleGreen: Float
+        val tintDeltaScaleBlue: Float
+        val tintBandHighlightWeight: Float
+        if (tintActive) {
+            val topRed = if (isDark) 0.90f else 0.92f
+            val topGreen = if (isDark) 0.96f else 0.97f
+            val topBlue = 1f
+            val deepRed = if (isDark) 0.18f else 0.22f
+            val deepGreen = if (isDark) 0.46f else 0.50f
+            val deepBlue = if (isDark) 0.90f else 0.92f
+            tintTopScaleRed = 1f + tintWeight * (topRed - 1f)
+            tintTopScaleGreen = 1f + tintWeight * (topGreen - 1f)
+            tintTopScaleBlue = 1f + tintWeight * (topBlue - 1f)
+            tintDeltaScaleRed = tintWeight * (deepRed - topRed)
+            tintDeltaScaleGreen = tintWeight * (deepGreen - topGreen)
+            tintDeltaScaleBlue = tintWeight * (deepBlue - topBlue)
+            tintTopHighlightWeight = (if (isDark) 0.24f else 0.34f) * tintWeight
+            tintBandHighlightWeight = (if (isDark) 0.26f else 0.32f) * tintWeight
         } else {
-            oceanCrestMulR = 0f
-            oceanCrestMulG = 0f
-            oceanCrestMulB = 0f
-            oceanCrestLusterWeight = 0f
-            oceanDeltaMulR = 0f
-            oceanDeltaMulG = 0f
-            oceanDeltaMulB = 0f
-            oceanBandLusterWeight = 0f
+            tintTopScaleRed = 0f
+            tintTopScaleGreen = 0f
+            tintTopScaleBlue = 0f
+            tintTopHighlightWeight = 0f
+            tintDeltaScaleRed = 0f
+            tintDeltaScaleGreen = 0f
+            tintDeltaScaleBlue = 0f
+            tintBandHighlightWeight = 0f
         }
 
         var anyUniformDirty = false
-        if (setUniformIfChanged(uniformSlotViewportMetrics, "viewportMetrics", clampMaxX, clampMaxY, invAaWidth, eightDensity)) {
+        if (setUniformIfChanged(uniformSlotViewportMetrics, "viewportMetrics", clampMaxX, clampMaxY, inverseAntiAliasWidth, eightDensity)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotDensityMetrics, "densityMetrics", invEightDensity, contactAoMaxSd, contactAoExp2Scale, sharpHeightPx)) {
+        if (setUniformIfChanged(uniformSlotDensityMetrics, "densityMetrics", inverseEightDensity, contactAoMaxSignedDistance, contactAoExp2Scale, sharpHeightPx)) {
             anyUniformDirty = true
         }
         if (setUniformIfChanged(uniformSlotDomeBounds, "domeBounds", boundsMinX, boundsMinY, boundsMaxX, boundsMaxY)) {
@@ -1180,7 +1208,7 @@ private class ParabolicLiquidGlassEffectCache(
                 if (isPureCircle) 0f else scratchMetrics.parabolaCenterXPx,
                 if (isPureCircle) 0f else scratchMetrics.parabolaApexYPx,
                 if (isPureCircle) 0f else halfWidth,
-                if (isPureCircle) 0f else invHalfWidth,
+                if (isPureCircle) 0f else inverseHalfWidth,
             )
         ) {
             anyUniformDirty = true
@@ -1188,9 +1216,9 @@ private class ParabolicLiquidGlassEffectCache(
         if (setUniformIfChanged(
                 uniformSlotParabolaSolver,
                 "parabolaSolver",
-                if (isPureCircle) 0f else kNorm,
-                if (isPureCircle) 0f else ikThird,
-                if (isPureCircle) 0f else sixthIkSq,
+                if (isPureCircle) 0f else normalizedCurvature,
+                if (isPureCircle) 0f else inverseCurvatureThird,
+                if (isPureCircle) 0f else inverseCurvatureSquaredSixth,
                 if (isPureCircle) 0f else qScale,
             )
         ) {
@@ -1200,19 +1228,19 @@ private class ParabolicLiquidGlassEffectCache(
                 uniformSlotParabolaGate,
                 "parabolaGate",
                 if (isPureCircle) 0f else yApexMinPx,
-                if (isPureCircle) 0f else kPx,
-                if (isPureCircle) 0f else fourKPxSq,
-                if (isPureCircle) 0f else invDomeHeight,
+                if (isPureCircle) 0f else curvaturePx,
+                if (isPureCircle) 0f else fourTimesCurvaturePxSquared,
+                if (isPureCircle) 0f else inverseDomeHeight,
             )
         ) {
             anyUniformDirty = true
         }
         if (setUniformIfChanged(
-                uniformSlotWaveGeom,
-                "waveGeom",
-                effApexPx,
-                effRipplePx,
-                effWaveCenterNorm,
+                uniformSlotWaveParams,
+                "waveParams",
+                effectiveApexPx,
+                effectiveRipplePx,
+                effectiveWaveCenterNormalized,
                 if (waveActive) 1f else 0f,
             )
         ) {
@@ -1220,8 +1248,8 @@ private class ParabolicLiquidGlassEffectCache(
         }
         val maxCircleRadius = scratchMetrics.circleRadiusPx + shadowCutoff
         if (setUniformIfChanged(
-                uniformSlotCircleGeom,
-                "circleGeom",
+                uniformSlotCircleParams,
+                "circleParams",
                 if (isPureParabola) 0f else scratchMetrics.circleCenterXPx,
                 if (isPureParabola) 0f else scratchMetrics.circleCenterYPx,
                 if (isPureParabola) 0f else scratchMetrics.circleRadiusPx,
@@ -1232,8 +1260,8 @@ private class ParabolicLiquidGlassEffectCache(
         }
         val isMidMorph = !isPureCircle && !isPureParabola
         if (setUniformIfChanged(
-                uniformSlotMorphGeom,
-                "morphGeom",
+                uniformSlotMorphParams,
+                "morphParams",
                 morph,
                 if (isMidMorph) 1f / (1f - morph) else 0f,
                 if (isMidMorph) scratchMetrics.bottomPlaneYPx else 0f,
@@ -1242,22 +1270,22 @@ private class ParabolicLiquidGlassEffectCache(
         ) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotShadowGeom, "shadowGeom", shadowCutoff, shadowCutoffSq, invShadowRadius, shadowOffsetY)) {
+        if (setUniformIfChanged(uniformSlotShadowParams, "shadowParams", shadowCutoff, shadowCutoffSq, inverseShadowRadius, shadowOffsetY)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotLensGeom, "lensGeom", circleLensFactor, paraLensXScale, paraLensYScale, blurInnerPx)) {
+        if (setUniformIfChanged(uniformSlotLensParams, "lensParams", circleLensFactor, parabolaLensXScale, parabolaLensYScale, blurInnerPx)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotOpticsGeom, "opticsGeom", innerHeightPx, invInnerHeightPx, innerAmountPx, blurOuterPx)) {
+        if (setUniformIfChanged(uniformSlotOpticsParams, "opticsParams", innerHeightPx, inverseInnerHeightPx, innerAmountPx, blurOuterPx)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotAberrGeom, "aberrGeom", effectiveAberrationPx, invAberrHeightPx, aberrCutoffPx, outwardCutoffPx)) {
+        if (setUniformIfChanged(uniformSlotAberrationParams, "aberrationParams", effectiveAberrationPx, inverseAberrationHeightPx, aberrationCutoffPx, outwardCutoffPx)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotRimGeom, "rimGeom", invSharpHeightPx, diffHeightPx, invDiffHeightPx, rimMaxHeightPx)) {
+        if (setUniformIfChanged(uniformSlotRimParams, "rimParams", inverseSharpHeightPx, diffuseHeightPx, inverseDiffuseHeightPx, rimMaxHeightPx)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotGlowGeom, "glowGeom", glowCenterXPx, glowCenterYPx, invGlowRadius, glowScale)) {
+        if (setUniformIfChanged(uniformSlotGlowParams, "glowParams", glowCenterXPx, glowCenterYPx, inverseGlowRadius, glowScale)) {
             anyUniformDirty = true
         }
         if (setUniformIfChanged(
@@ -1283,8 +1311,8 @@ private class ParabolicLiquidGlassEffectCache(
             anyUniformDirty = true
         }
         if (setUniformIfChanged(
-                uniformSlotThemeMidBlueAndSheen,
-                "themeMidBlueAndSheen",
+                uniformSlotThemeMidBlueAndHighlight,
+                "themeMidBlueAndHighlight",
                 if (isDark) 0.055f else 0.065f,
                 if (isDark) 0.375f else 0.415f,
                 if (isDark) 0.920f else 0.945f,
@@ -1307,19 +1335,19 @@ private class ParabolicLiquidGlassEffectCache(
         if (setUniformIfChanged(uniformSlotGlowTint, "glowTint", glowColor.red, glowColor.green, glowColor.blue, 1f)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotBlendStyle, "blendStyle", dropOpacity, baseBlurMaxWeight, wideMix, aberrChromaScale)) {
+        if (setUniformIfChanged(uniformSlotBlendStyle, "blendStyle", dropOpacity, baseBlurMaxWeight, wideMix, aberrationChromaScale)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotClearFaceCoeff, "clearFaceCoeff", clearCoeff0, clearCoeff1, clearCoeff2, clearDarkFlag)) {
+        if (setUniformIfChanged(uniformSlotSurfaceToneCoefficients, "surfaceToneCoefficients", toneCoefficient0, toneCoefficient1, toneCoefficient2, toneDarkModeFlag)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotClearFaceBias, "clearFaceBias", clearBiasR, clearBiasG, clearBiasB, oceanBlueOpacityWeight)) {
+        if (setUniformIfChanged(uniformSlotSurfaceToneBias, "surfaceToneBias", toneBiasRed, toneBiasGreen, toneBiasBlue, tintBlueOpacityWeight)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotOceanCrestStyle, "oceanCrestStyle", oceanCrestMulR, oceanCrestMulG, oceanCrestMulB, oceanCrestLusterWeight)) {
+        if (setUniformIfChanged(uniformSlotTintTopStyle, "tintTopStyle", tintTopScaleRed, tintTopScaleGreen, tintTopScaleBlue, tintTopHighlightWeight)) {
             anyUniformDirty = true
         }
-        if (setUniformIfChanged(uniformSlotOceanDeltaStyle, "oceanDeltaStyle", oceanDeltaMulR, oceanDeltaMulG, oceanDeltaMulB, oceanBandLusterWeight)) {
+        if (setUniformIfChanged(uniformSlotTintDeltaStyle, "tintDeltaStyle", tintDeltaScaleRed, tintDeltaScaleGreen, tintDeltaScaleBlue, tintBandHighlightWeight)) {
             anyUniformDirty = true
         }
 
@@ -1341,7 +1369,7 @@ private class ParabolicLiquidGlassEffectCache(
         lastIsHighContrast = isHighContrast
         lastGlowColorBits = glowColorBits
         lastFrameProgress = frame.progress
-        lastFrameCharge = frame.charge
+        lastFrameInnerGlowIntensity = frame.innerGlowIntensity
         lastFrameOffsetXDp = frame.offsetXDp
         lastFrameOffsetYDp = frame.offsetYDp
         lastFrameDomeApexOffsetDp = frame.domeApexOffsetDp
@@ -1381,7 +1409,7 @@ private class ParabolicLiquidGlassEffectCache(
 }
 
 @Composable
-internal fun rememberCanUseParabolicLiquidGlassShader(): Boolean {
+internal fun rememberCanUseParabolicDomeShader(): Boolean {
     if (LocalInspectionMode.current || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         return false
     }
@@ -1390,17 +1418,17 @@ internal fun rememberCanUseParabolicLiquidGlassShader(): Boolean {
         return false
     }
     return remember {
-        canCompileParabolicLiquidGlassShaderApi33()
+        canCompileParabolicDomeShaderApi33()
     }
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private fun canCompileParabolicLiquidGlassShaderApi33(): Boolean {
-    return ParabolicLiquidGlassShaderCache.canCompile()
+private fun canCompileParabolicDomeShaderApi33(): Boolean {
+    return ParabolicDomeShaderCache.canCompile()
 }
 
 @Composable
-internal fun Modifier.parabolicLiquidGlassBackdropEffect(
+internal fun Modifier.parabolicDomeBackdropEffect(
     enabled: Boolean,
     viewportWidthDp: Float,
     viewportHeightDp: Float,
@@ -1409,13 +1437,13 @@ internal fun Modifier.parabolicLiquidGlassBackdropEffect(
     isDark: Boolean,
     isHighContrast: Boolean,
     glowColor: Color,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
     onEffectUnavailable: () -> Unit = {},
 ): Modifier {
     if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         return this
     }
-    return applyParabolicLiquidGlassEffectApi33(
+    return applyParabolicDomeEffectApi33(
         viewportWidthDp = viewportWidthDp,
         viewportHeightDp = viewportHeightDp,
         spanDp = spanDp,
@@ -1423,14 +1451,14 @@ internal fun Modifier.parabolicLiquidGlassBackdropEffect(
         isDark = isDark,
         isHighContrast = isHighContrast,
         glowColor = glowColor,
-        orbFrameState = orbFrameState,
+        motionFrameState = motionFrameState,
         onEffectUnavailable = onEffectUnavailable,
     )
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
-private fun Modifier.applyParabolicLiquidGlassEffectApi33(
+private fun Modifier.applyParabolicDomeEffectApi33(
     viewportWidthDp: Float,
     viewportHeightDp: Float,
     spanDp: Float,
@@ -1438,14 +1466,17 @@ private fun Modifier.applyParabolicLiquidGlassEffectApi33(
     isDark: Boolean,
     isHighContrast: Boolean,
     glowColor: Color,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
     onEffectUnavailable: () -> Unit,
 ): Modifier {
     val hostView = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
+    val isLifecycleResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val currentOnEffectUnavailable = rememberUpdatedState(onEffectUnavailable)
     val effectCache = remember {
-        ParabolicLiquidGlassShaderCache.checkoutShader()?.let { shader ->
-            ParabolicLiquidGlassEffectCache(shader)
+        ParabolicDomeShaderCache.checkoutShader()?.let { shader ->
+            ParabolicDomeEffectCache(shader)
         }
     }
     if (effectCache == null) {
@@ -1457,7 +1488,53 @@ private fun Modifier.applyParabolicLiquidGlassEffectApi33(
     DisposableEffect(effectCache) {
         onDispose {
             effectCache.clear()
-            ParabolicLiquidGlassShaderCache.returnShader(effectCache.runtimeShader)
+            ParabolicDomeShaderCache.returnShader(effectCache.runtimeShader)
+        }
+    }
+
+    LaunchedEffect(effectCache, motionFrameState, isLifecycleResumed) {
+        if (!isLifecycleResumed) {
+            return@LaunchedEffect
+        }
+        val slowFrameTracker = BinaryHorizonSlowFrameTracker(
+            warmupFrames = BinaryHorizonSlowFrameTracker.defaultWarmupFrames,
+        )
+        while (coroutineContext.isActive && !effectCache.hasReportedFailure) {
+            snapshotFlow { motionFrameState.value }.drop(1).first()
+            var previousVsyncNanos = 0L
+            var observedSequence = effectCache.renderedFrameSequence
+            var consecutiveIdleFrames = 0
+            slowFrameTracker.reset()
+            while (coroutineContext.isActive && !effectCache.hasReportedFailure && consecutiveIdleFrames < 3) {
+                val frameNanos = withFrameNanos { it }
+                val currentSequence = effectCache.renderedFrameSequence
+                val renderedNewFrame = currentSequence != observedSequence
+                observedSequence = currentSequence
+                if (renderedNewFrame) {
+                    consecutiveIdleFrames = 0
+                    if (previousVsyncNanos != 0L) {
+                        val frameDurationNanos = frameNanos - previousVsyncNanos
+                        if (
+                            slowFrameTracker.recordFrame(
+                                frameDurationNanos = frameDurationNanos,
+                                isActivelyAnimating = true,
+                            )
+                        ) {
+                            ParabolicDomeShaderCache.markDegraded()
+                            if (!effectCache.hasReportedFailure) {
+                                effectCache.hasReportedFailure = true
+                                currentOnEffectUnavailable.value()
+                            }
+                            break
+                        }
+                    }
+                    previousVsyncNanos = frameNanos
+                } else {
+                    consecutiveIdleFrames += 1
+                    previousVsyncNanos = 0L
+                    slowFrameTracker.reset()
+                }
+            }
         }
     }
 
@@ -1466,7 +1543,7 @@ private fun Modifier.applyParabolicLiquidGlassEffectApi33(
             renderEffect = null
             return@graphicsLayer
         }
-        val frame = orbFrameState.value
+        val frame = motionFrameState.value
         val bound = try {
             effectCache.obtainRenderEffect(
                 layerWidthPx = size.width,
@@ -1480,22 +1557,27 @@ private fun Modifier.applyParabolicLiquidGlassEffectApi33(
                 glowColor = glowColor,
                 frame = frame,
             )
-        } catch (_: RuntimeException) {
+        } catch (error: Throwable) {
+            if (error is CancellationException) {
+                throw error
+            }
             null
         }
         if (bound == null) {
-            ParabolicLiquidGlassShaderCache.markDegraded()
+            ParabolicDomeShaderCache.markDegraded()
             if (!effectCache.hasReportedFailure) {
                 effectCache.hasReportedFailure = true
                 hostView.post { currentOnEffectUnavailable.value() }
             }
+        } else {
+            effectCache.recordRenderedFrame()
         }
         renderEffect = bound
     }
 }
 
 @Composable
-internal fun ParabolicLiquidGlassFallbackLayer(
+internal fun ParabolicDomeFallbackLayer(
     viewportWidthDp: Float,
     viewportHeightDp: Float,
     spanDp: Float,
@@ -1504,7 +1586,7 @@ internal fun ParabolicLiquidGlassFallbackLayer(
     isHighContrast: Boolean,
     accentColor: Color,
     glowColor: Color,
-    orbFrameState: State<OrbFrame>,
+    motionFrameState: State<IntroMotionFrame>,
     modifier: Modifier = Modifier,
 ) {
     Spacer(
@@ -1515,7 +1597,7 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                 val scratchMetrics = MutableParabolicDomeMetrics()
                 var hasComputedMetrics = false
                 var lastProgress = 0f
-                var lastCharge = 0f
+                var lastInnerGlowIntensity = 0f
                 var lastOffsetXDp = 0f
                 var lastOffsetYDp = 0f
                 var lastDomeApexOffsetDp = 0f
@@ -1539,11 +1621,11 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                     width = (if (isHighContrast) 1.8f else 1.35f) * densityPx,
                     cap = StrokeCap.Round,
                 )
-                val innerSheenStroke = Stroke(
+                val innerTopHighlightStroke = Stroke(
                     width = 10f * densityPx,
                     cap = StrokeCap.Round,
                 )
-                val innerCrystalRimStroke = Stroke(
+                val innerHighlightRimStroke = Stroke(
                     width = (if (isHighContrast) 3.2f else 2.6f) * densityPx,
                     cap = StrokeCap.Round,
                 )
@@ -1556,22 +1638,22 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                 )
                 val domeFillStops = floatArrayOf(0.00f, 0.24f, 0.56f, 1.00f)
 
-                val domeCrystalRimColors = intArrayOf(
+                val domeHighlightRimColors = intArrayOf(
                     Color(0xFFEBF9FF).copy(alpha = if (isHighContrast) 0.92f else 0.78f).toArgb(),
                     Color(0xFFC2EBFF).copy(alpha = 0.32f).toArgb(),
                     Color.Transparent.toArgb(),
                 )
-                val domeCrystalRimStops = floatArrayOf(0.00f, 0.55f, 1.00f)
+                val domeHighlightRimStops = floatArrayOf(0.00f, 0.55f, 1.00f)
 
-                val orbOuterRimColors = intArrayOf(
+                val emblemOuterRimColors = intArrayOf(
                     Color.White.copy(alpha = if (isDark) 0.78f else 0.92f).toArgb(),
                     Color.White.copy(alpha = 0.06f).toArgb(),
                     Color.White.copy(alpha = 0.06f).toArgb(),
                     Color.White.copy(alpha = if (isDark) 0.76f else 0.90f).toArgb(),
                 )
-                val orbOuterRimStops = floatArrayOf(0.00f, 0.46f, 0.54f, 1.00f)
+                val emblemOuterRimStops = floatArrayOf(0.00f, 0.46f, 0.54f, 1.00f)
 
-                val domeInnerSheenBrush = Brush.verticalGradient(
+                val domeTopHighlightBrush = Brush.verticalGradient(
                     0f to Color(0xFFDCF5FF).copy(alpha = if (isDark) 0.44f else 0.52f),
                     1f to Color.Transparent,
                     startY = 0f,
@@ -1584,7 +1666,7 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                 } else {
                     if (isDark) 0.24f else 0.12f
                 }
-                val orbShadowBrush = Brush.radialGradient(
+                val emblemShadowBrush = Brush.radialGradient(
                     0.42f to shadowTintColor.copy(alpha = shadowInnerAlpha),
                     0.70f to shadowTintColor.copy(alpha = shadowInnerAlpha * 0.38f),
                     1.0f to Color.Transparent,
@@ -1592,7 +1674,7 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                     radius = parabolicCanonicalUnitRadius,
                 )
 
-                val orbBodyBrush = Brush.linearGradient(
+                val emblemBodyBrush = Brush.linearGradient(
                     colors = if (isDark) {
                         listOf(
                             Color(0xFF1A2233).copy(alpha = 0.64f),
@@ -1608,29 +1690,57 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                     end = Offset(parabolicCanonicalUnitRadius, parabolicCanonicalUnitRadius),
                 )
 
-                val orbGlowLocalRadius = parabolicCanonicalUnitRadius * 1.02f
-                val orbGlowBrush = Brush.radialGradient(
+                val emblemGlowLocalRadius = parabolicCanonicalUnitRadius * 1.02f
+                val emblemGlowBrush = Brush.radialGradient(
                     0f to glowColor.copy(alpha = 0.28f),
                     0.72f to glowColor.copy(alpha = 0.42f),
                     1f to Color.Transparent,
                     center = Offset.Zero,
-                    radius = orbGlowLocalRadius,
+                    radius = emblemGlowLocalRadius,
                 )
 
-                var cachedDomeGradientSpanY = -1f
-                var cachedDomeFillBrush: ShaderBrush? = null
-                var cachedDomeCrystalRimBrush: ShaderBrush? = null
+                val shaderMatrix = AndroidMatrix()
+                val domeFillShader = AndroidLinearGradient(
+                    0f,
+                    0f,
+                    0f,
+                    1f,
+                    domeFillColors,
+                    domeFillStops,
+                    AndroidShader.TileMode.CLAMP,
+                )
+                val domeFillBrush = ShaderBrush(domeFillShader)
+                val domeHighlightRimShader = AndroidLinearGradient(
+                    0f,
+                    0f,
+                    0f,
+                    1f,
+                    domeHighlightRimColors,
+                    domeHighlightRimStops,
+                    AndroidShader.TileMode.CLAMP,
+                )
+                val domeHighlightRimBrush = ShaderBrush(domeHighlightRimShader)
+                val emblemOuterRimShader = AndroidLinearGradient(
+                    0f,
+                    -1f,
+                    0f,
+                    1f,
+                    emblemOuterRimColors,
+                    emblemOuterRimStops,
+                    AndroidShader.TileMode.CLAMP,
+                )
+                val emblemOuterRimBrush = ShaderBrush(emblemOuterRimShader)
 
-                var cachedOrbRimRadiusPx = -1f
-                var cachedOrbOuterRimBrush: ShaderBrush? = null
+                var cachedDomeGradientSpanY = -1f
+                var cachedEmblemRimRadiusPx = -1f
 
                 var hasCachedDomePath = false
                 var cachedDomeCenterX = 0f
                 var cachedDomeHalfWidth = 0f
                 var cachedDomeHeight = 0f
-                var cachedDomeEffApexPx = 0f
-                var cachedDomeEffRipplePx = 0f
-                var cachedDomeWaveCenterNorm = 0f
+                var cachedDomeEffectiveApexPx = 0f
+                var cachedDomeEffectiveRipplePx = 0f
+                var cachedDomeWaveCenterNormalized = 0f
                 var cachedDomeCenterApexShift = 0f
                 var cachedDomeMaxEdgeLocalY = 0f
                 var cachedDomeBottomLocalY = 0f
@@ -1639,10 +1749,10 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                     if (size.width <= 1f || size.height <= 1f) {
                         return@onDrawBehind
                     }
-                    val frame = orbFrameState.value
+                    val frame = motionFrameState.value
                     if (!hasComputedMetrics ||
                         lastProgress != frame.progress ||
-                        lastCharge != frame.charge ||
+                        lastInnerGlowIntensity != frame.innerGlowIntensity ||
                         lastOffsetXDp != frame.offsetXDp ||
                         lastOffsetYDp != frame.offsetYDp ||
                         lastDomeApexOffsetDp != frame.domeApexOffsetDp ||
@@ -1659,7 +1769,7 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                             target = scratchMetrics,
                         )
                         lastProgress = frame.progress
-                        lastCharge = frame.charge
+                        lastInnerGlowIntensity = frame.innerGlowIntensity
                         lastOffsetXDp = frame.offsetXDp
                         lastOffsetYDp = frame.offsetYDp
                         lastDomeApexOffsetDp = frame.domeApexOffsetDp
@@ -1672,24 +1782,24 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                     if (domeAlpha > 0.005f) {
                         val waveActive = scratchMetrics.waveAttenuation > 0.001f &&
                             (abs(scratchMetrics.apexBouncePx) + abs(scratchMetrics.ripplePx)) > 0.01f
-                        val effApexPx = if (waveActive) {
+                        val effectiveApexPx = if (waveActive) {
                             scratchMetrics.apexBouncePx * scratchMetrics.waveAttenuation
                         } else {
                             0f
                         }
-                        val effRipplePx = if (waveActive) {
+                        val effectiveRipplePx = if (waveActive) {
                             scratchMetrics.ripplePx * scratchMetrics.waveAttenuation
                         } else {
                             0f
                         }
-                        val hasNonZeroRipple = abs(effRipplePx) > 0.001f
-                        val effWaveCenterNorm = if (hasNonZeroRipple) scratchMetrics.waveCenterNorm else 0f
+                        val hasNonZeroRipple = abs(effectiveRipplePx) > 0.001f
+                        val effectiveWaveCenterNormalized = if (hasNonZeroRipple) scratchMetrics.waveCenterNorm else 0f
                         val centerApexShift = if (waveActive) {
                             evaluateEffectiveParabolicWaveShiftPx(
-                                uNorm = 0f,
-                                effApexPx = effApexPx,
-                                effRipplePx = effRipplePx,
-                                waveCenterNorm = effWaveCenterNorm,
+                                normalizedX = 0f,
+                                effectiveApexPx = effectiveApexPx,
+                                effectiveRipplePx = effectiveRipplePx,
+                                effectiveWaveCenterNormalized = effectiveWaveCenterNormalized,
                                 hasNonZeroRipple = hasNonZeroRipple,
                             )
                         } else {
@@ -1706,17 +1816,17 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                             cachedDomeCenterX != centerX ||
                             cachedDomeHalfWidth != halfWidth ||
                             cachedDomeHeight != domeHeight ||
-                            cachedDomeEffApexPx != effApexPx ||
-                            cachedDomeEffRipplePx != effRipplePx ||
-                            cachedDomeWaveCenterNorm != effWaveCenterNorm ||
+                            cachedDomeEffectiveApexPx != effectiveApexPx ||
+                            cachedDomeEffectiveRipplePx != effectiveRipplePx ||
+                            cachedDomeWaveCenterNormalized != effectiveWaveCenterNormalized ||
                             cachedDomeCenterApexShift != centerApexShift ||
                             cachedDomeBottomLocalY < max(minRequiredBottomLocalY, cachedDomeMaxEdgeLocalY + 24f * densityPx)
 
                         if (needsPathRebuild) {
                             val bleedPx = 2f * densityPx
-                            val uLeft = min(-1f, (-bleedPx - centerX) / halfWidth)
-                            val uRight = max(1f, (size.width + bleedPx - centerX) / halfWidth)
-                            val maxAbsU = max(abs(uLeft), abs(uRight))
+                            val leftNormalizedX = min(-1f, (-bleedPx - centerX) / halfWidth)
+                            val rightNormalizedX = max(1f, (size.width + bleedPx - centerX) / halfWidth)
+                            val maxAbsNormalizedX = max(abs(leftNormalizedX), abs(rightNormalizedX))
                             val hasRipple = abs(scratchMetrics.ripplePx) > 0.15f * densityPx &&
                                 scratchMetrics.waveAttenuation > 0.001f
 
@@ -1724,15 +1834,15 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                             parabolaRimPath.rewind()
                             val maxEdgeLocalY: Float
                             val buildBottomLocalY: Float
-                            if (hasRipple || (maxAbsU > 1.25f && waveActive)) {
-                                val leftX = centerX + uLeft * halfWidth
-                                val rightX = centerX + uRight * halfWidth
+                            if (hasRipple || (maxAbsNormalizedX > 1.25f && waveActive)) {
+                                val leftX = centerX + leftNormalizedX * halfWidth
+                                val rightX = centerX + rightNormalizedX * halfWidth
                                 val leftEdgeShift = if (waveActive) {
                                     evaluateEffectiveParabolicWaveShiftPx(
-                                        uNorm = uLeft,
-                                        effApexPx = effApexPx,
-                                        effRipplePx = effRipplePx,
-                                        waveCenterNorm = effWaveCenterNorm,
+                                        normalizedX = leftNormalizedX,
+                                        effectiveApexPx = effectiveApexPx,
+                                        effectiveRipplePx = effectiveRipplePx,
+                                        effectiveWaveCenterNormalized = effectiveWaveCenterNormalized,
                                         hasNonZeroRipple = hasNonZeroRipple,
                                     )
                                 } else {
@@ -1740,17 +1850,17 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                                 }
                                 val rightEdgeShift = if (waveActive) {
                                     evaluateEffectiveParabolicWaveShiftPx(
-                                        uNorm = uRight,
-                                        effApexPx = effApexPx,
-                                        effRipplePx = effRipplePx,
-                                        waveCenterNorm = effWaveCenterNorm,
+                                        normalizedX = rightNormalizedX,
+                                        effectiveApexPx = effectiveApexPx,
+                                        effectiveRipplePx = effectiveRipplePx,
+                                        effectiveWaveCenterNormalized = effectiveWaveCenterNormalized,
                                         hasNonZeroRipple = hasNonZeroRipple,
                                     )
                                 } else {
                                     0f
                                 }
-                                val leftStartLocalY = domeHeight * uLeft * uLeft + leftEdgeShift - centerApexShift
-                                val rightEndLocalY = domeHeight * uRight * uRight + rightEdgeShift - centerApexShift
+                                val leftStartLocalY = domeHeight * leftNormalizedX * leftNormalizedX + leftEdgeShift - centerApexShift
+                                val rightEndLocalY = domeHeight * rightNormalizedX * rightNormalizedX + rightEdgeShift - centerApexShift
                                 maxEdgeLocalY = max(leftStartLocalY, rightEndLocalY)
                                 val neededBottomLocalY = max(minRequiredBottomLocalY, maxEdgeLocalY + 24f * densityPx)
                                 buildBottomLocalY = max(neededBottomLocalY, size.height + 160f * densityPx)
@@ -1759,28 +1869,28 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                                 parabolaFillPath.lineTo(leftX, leftStartLocalY)
                                 parabolaRimPath.moveTo(leftX, leftStartLocalY)
 
-                                val invSegments = 1f / parabolicFallbackWaveSegments.toFloat()
-                                val uStep = (uRight - uLeft) * invSegments
-                                val xStep = uStep * halfWidth
-                                var sampleU = uLeft
+                                val inverseSegments = 1f / parabolicFallbackWaveSegments.toFloat()
+                                val normalizedStepX = (rightNormalizedX - leftNormalizedX) * inverseSegments
+                                val stepPxX = normalizedStepX * halfWidth
+                                var sampleNormalizedX = leftNormalizedX
                                 var sampleX = leftX
                                 for (step in 1 until parabolicFallbackWaveSegments) {
-                                    sampleU += uStep
-                                    sampleX += xStep
+                                    sampleNormalizedX += normalizedStepX
+                                    sampleX += stepPxX
                                     val shift = if (waveActive) {
-                                        val uClamped = sampleU.coerceIn(-1.25f, 1.25f)
-                                        var waveOffset = effApexPx * (1f - parabolicApexArchAttenuation * uClamped * uClamped)
+                                        val clampedNormalizedX = sampleNormalizedX.coerceIn(-1.25f, 1.25f)
+                                        var waveOffset = effectiveApexPx * (1f - parabolicApexArchAttenuation * clampedNormalizedX * clampedNormalizedX)
                                         if (hasNonZeroRipple) {
-                                            val distU = uClamped - effWaveCenterNorm
-                                            waveOffset += effRipplePx *
-                                                cos(parabolicCapillaryWaveFrequency * distU) *
-                                                exp(-parabolicCapillaryWaveEnvelope * distU * distU)
+                                            val waveDistance = clampedNormalizedX - effectiveWaveCenterNormalized
+                                            waveOffset += effectiveRipplePx *
+                                                cos(parabolicCapillaryWaveFrequency * waveDistance) *
+                                                exp(-parabolicCapillaryWaveEnvelope * waveDistance * waveDistance)
                                         }
                                         waveOffset
                                     } else {
                                         0f
                                     }
-                                    val sampleLocalY = domeHeight * sampleU * sampleU + shift - centerApexShift
+                                    val sampleLocalY = domeHeight * sampleNormalizedX * sampleNormalizedX + shift - centerApexShift
                                     parabolaFillPath.lineTo(sampleX, sampleLocalY)
                                     parabolaRimPath.lineTo(sampleX, sampleLocalY)
                                 }
@@ -1789,11 +1899,11 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                                 parabolaFillPath.lineTo(rightX, buildBottomLocalY)
                                 parabolaFillPath.close()
                             } else {
-                                val leftX = centerX - maxAbsU * halfWidth
-                                val rightX = centerX + maxAbsU * halfWidth
-                                val archAtten = max(0f, 1f - parabolicApexArchAttenuation * maxAbsU * maxAbsU)
-                                val edgeLocalY = domeHeight * maxAbsU * maxAbsU + effApexPx * archAtten - centerApexShift
-                                val bezierApexLocalY = effApexPx - centerApexShift
+                                val leftX = centerX - maxAbsNormalizedX * halfWidth
+                                val rightX = centerX + maxAbsNormalizedX * halfWidth
+                                val archAttenuation = max(0f, 1f - parabolicApexArchAttenuation * maxAbsNormalizedX * maxAbsNormalizedX)
+                                val edgeLocalY = domeHeight * maxAbsNormalizedX * maxAbsNormalizedX + effectiveApexPx * archAttenuation - centerApexShift
+                                val bezierApexLocalY = effectiveApexPx - centerApexShift
                                 val controlLocalY = 2f * bezierApexLocalY - edgeLocalY
                                 maxEdgeLocalY = edgeLocalY
                                 val neededBottomLocalY = max(minRequiredBottomLocalY, edgeLocalY + 24f * densityPx)
@@ -1822,51 +1932,20 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                             cachedDomeCenterX = centerX
                             cachedDomeHalfWidth = halfWidth
                             cachedDomeHeight = domeHeight
-                            cachedDomeEffApexPx = effApexPx
-                            cachedDomeEffRipplePx = effRipplePx
-                            cachedDomeWaveCenterNorm = effWaveCenterNorm
+                            cachedDomeEffectiveApexPx = effectiveApexPx
+                            cachedDomeEffectiveRipplePx = effectiveRipplePx
+                            cachedDomeWaveCenterNormalized = effectiveWaveCenterNormalized
                             cachedDomeCenterApexShift = centerApexShift
                             cachedDomeMaxEdgeLocalY = maxEdgeLocalY
                             cachedDomeBottomLocalY = buildBottomLocalY
                             hasCachedDomePath = true
                         }
 
-                        val existingDomeFillBrush = cachedDomeFillBrush
-                        val existingDomeCrystalRimBrush = cachedDomeCrystalRimBrush
-                        val domeFillBrush: ShaderBrush
-                        val domeCrystalRimBrush: ShaderBrush
-                        if (existingDomeFillBrush == null ||
-                            existingDomeCrystalRimBrush == null ||
-                            cachedDomeGradientSpanY != domeGradientSpanY
-                        ) {
-                            domeFillBrush = ShaderBrush(
-                                AndroidLinearGradient(
-                                    0f,
-                                    0f,
-                                    0f,
-                                    domeGradientSpanY,
-                                    domeFillColors,
-                                    domeFillStops,
-                                    AndroidShader.TileMode.CLAMP,
-                                ),
-                            )
-                            domeCrystalRimBrush = ShaderBrush(
-                                AndroidLinearGradient(
-                                    0f,
-                                    0f,
-                                    0f,
-                                    domeGradientSpanY,
-                                    domeCrystalRimColors,
-                                    domeCrystalRimStops,
-                                    AndroidShader.TileMode.CLAMP,
-                                ),
-                            )
-                            cachedDomeFillBrush = domeFillBrush
-                            cachedDomeCrystalRimBrush = domeCrystalRimBrush
+                        if (cachedDomeGradientSpanY != domeGradientSpanY) {
+                            shaderMatrix.setScale(1f, domeGradientSpanY)
+                            domeFillShader.setLocalMatrix(shaderMatrix)
+                            domeHighlightRimShader.setLocalMatrix(shaderMatrix)
                             cachedDomeGradientSpanY = domeGradientSpanY
-                        } else {
-                            domeFillBrush = existingDomeFillBrush
-                            domeCrystalRimBrush = existingDomeCrystalRimBrush
                         }
 
                         translate(left = 0f, top = apexTopY) {
@@ -1879,22 +1958,22 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                             clipPath(parabolaFillPath) {
                                 drawPath(
                                     path = parabolaRimPath,
-                                    brush = domeInnerSheenBrush,
+                                    brush = domeTopHighlightBrush,
                                     alpha = domeAlpha,
-                                    style = innerSheenStroke,
+                                    style = innerTopHighlightStroke,
                                 )
                                 drawPath(
                                     path = parabolaRimPath,
-                                    brush = domeCrystalRimBrush,
+                                    brush = domeHighlightRimBrush,
                                     alpha = domeAlpha,
-                                    style = innerCrystalRimStroke,
+                                    style = innerHighlightRimStroke,
                                 )
                             }
                         }
                     }
 
-                    val orbAlpha = parabolicSmootherStep(0.16f, 0.66f, scratchMetrics.morph)
-                    if (orbAlpha > 0.005f) {
+                    val emblemAlpha = parabolicSmootherStep(0.16f, 0.66f, scratchMetrics.morph)
+                    if (emblemAlpha > 0.005f) {
                         val centerX = scratchMetrics.circleCenterXPx
                         val centerY = scratchMetrics.circleCenterYPx
                         val radius = max(scratchMetrics.circleRadiusPx, 1f)
@@ -1908,10 +1987,10 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                                 pivot = Offset.Zero,
                             ) {
                                 drawCircle(
-                                    brush = orbShadowBrush,
+                                    brush = emblemShadowBrush,
                                     radius = parabolicCanonicalUnitRadius,
                                     center = Offset.Zero,
-                                    alpha = orbAlpha,
+                                    alpha = emblemAlpha,
                                 )
                             }
                         }
@@ -1923,21 +2002,21 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                                 pivot = Offset.Zero,
                             ) {
                                 drawCircle(
-                                    brush = orbBodyBrush,
+                                    brush = emblemBodyBrush,
                                     radius = parabolicCanonicalUnitRadius,
                                     center = Offset.Zero,
-                                    alpha = orbAlpha,
+                                    alpha = emblemAlpha,
                                 )
 
-                                val effectiveGlowAlpha = scratchMetrics.glowOpacity * orbAlpha
+                                val effectiveGlowAlpha = scratchMetrics.glowOpacity * emblemAlpha
                                 if (effectiveGlowAlpha > 0.004f) {
                                     val glowOffsetLocalY = (-0.14f + 0.14f * scratchMetrics.glowLift) *
                                         (parabolicCanonicalUnitRadius * 2f)
                                     clipPath(unitCircleClipPath) {
                                         translate(left = 0f, top = glowOffsetLocalY) {
                                             drawCircle(
-                                                brush = orbGlowBrush,
-                                                radius = orbGlowLocalRadius,
+                                                brush = emblemGlowBrush,
+                                                radius = emblemGlowLocalRadius,
                                                 center = Offset.Zero,
                                                 alpha = effectiveGlowAlpha,
                                             )
@@ -1946,25 +2025,16 @@ internal fun ParabolicLiquidGlassFallbackLayer(
                                 }
                             }
 
-                            if (cachedOrbOuterRimBrush == null || cachedOrbRimRadiusPx != radius) {
-                                cachedOrbOuterRimBrush = ShaderBrush(
-                                    AndroidLinearGradient(
-                                        0f,
-                                        -radius,
-                                        0f,
-                                        radius,
-                                        orbOuterRimColors,
-                                        orbOuterRimStops,
-                                        AndroidShader.TileMode.CLAMP,
-                                    ),
-                                )
-                                cachedOrbRimRadiusPx = radius
+                            if (cachedEmblemRimRadiusPx != radius) {
+                                shaderMatrix.setScale(1f, radius)
+                                emblemOuterRimShader.setLocalMatrix(shaderMatrix)
+                                cachedEmblemRimRadiusPx = radius
                             }
                             drawCircle(
-                                brush = cachedOrbOuterRimBrush,
+                                brush = emblemOuterRimBrush,
                                 radius = radius - outerRimStroke.width * 0.5f,
                                 center = Offset.Zero,
-                                alpha = orbAlpha,
+                                alpha = emblemAlpha,
                                 style = outerRimStroke,
                             )
                         }
