@@ -52,14 +52,14 @@ export function readDeviceEnvironment(): DeviceEnvironmentSnapshot {
     if (typeof navigator === 'undefined') {
         return { userAgent: '' };
     }
-    const nav = navigator as NavigatorWithUserAgentData;
-    const uaData = nav.userAgentData;
+    const browserNavigator = navigator as NavigatorWithUserAgentData;
+    const userAgentData = browserNavigator.userAgentData;
     return {
-        userAgent: nav.userAgent ?? '',
-        platform: nav.platform ?? '',
-        maxTouchPoints: typeof nav.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0,
-        userAgentDataMobile: typeof uaData?.mobile === 'boolean' ? uaData.mobile : undefined,
-        userAgentDataPlatform: typeof uaData?.platform === 'string' ? uaData.platform : undefined,
+        userAgent: browserNavigator.userAgent ?? '',
+        platform: browserNavigator.platform ?? '',
+        maxTouchPoints: typeof browserNavigator.maxTouchPoints === 'number' ? browserNavigator.maxTouchPoints : 0,
+        userAgentDataMobile: typeof userAgentData?.mobile === 'boolean' ? userAgentData.mobile : undefined,
+        userAgentDataPlatform: typeof userAgentData?.platform === 'string' ? userAgentData.platform : undefined,
         hasCoarsePointer: matchesMedia('(pointer: coarse)'),
         hasFinePointer: matchesMedia('(any-pointer: fine)'),
     };

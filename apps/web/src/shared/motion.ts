@@ -1,10 +1,10 @@
-import { useLayoutEffect } from 'react';
+import { useEffect, useLayoutEffect, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 
 const MOTION_ALLOWED = '(prefers-reduced-motion: no-preference)';
 const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
 
-let cachedMatchMediaFn: typeof window.matchMedia | undefined;
+let cachedMatchMedia: typeof window.matchMedia | undefined;
 let cachedReducedMotionQuery: MediaQueryList | null = null;
 let cachedMotionAllowedQuery: MediaQueryList | null = null;
 let activeTransitionId = 0;
@@ -20,13 +20,13 @@ function clearTransitionInterrupt(): void {
 
 function syncMediaQueryCache(): void {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-        cachedMatchMediaFn = undefined;
+        cachedMatchMedia = undefined;
         cachedReducedMotionQuery = null;
         cachedMotionAllowedQuery = null;
         return;
     }
-    if (cachedMatchMediaFn !== window.matchMedia) {
-        cachedMatchMediaFn = window.matchMedia;
+    if (cachedMatchMedia !== window.matchMedia) {
+        cachedMatchMedia = window.matchMedia;
         cachedReducedMotionQuery = window.matchMedia(REDUCED_MOTION);
         cachedMotionAllowedQuery = window.matchMedia(MOTION_ALLOWED);
     }
@@ -52,6 +52,28 @@ export function isMotionAllowed(): boolean {
     return Boolean(cachedMotionAllowedQuery?.matches);
 }
 
+export function usePrefersReducedMotion(): boolean {
+    const [reduced, setReduced] = useState<boolean>(() => prefersReducedMotion());
+
+    useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+            return;
+        }
+        const media = window.matchMedia(REDUCED_MOTION);
+        if (!media) {
+            return;
+        }
+        setReduced(media.matches);
+        const handleChange = (event: MediaQueryListEvent) => {
+            setReduced(event.matches);
+        };
+        media.addEventListener?.('change', handleChange);
+        return () => media.removeEventListener?.('change', handleChange);
+    }, []);
+
+    return reduced;
+}
+
 export function runViewTransition(
     kind: 'theme' | 'route',
     update: () => void,
@@ -62,8 +84,8 @@ export function runViewTransition(
         return false;
     }
 
-    const doc = document as ViewTransitionDocument;
-    if (typeof doc.startViewTransition !== 'function') {
+    const viewTransitionDocument = document as ViewTransitionDocument;
+    if (typeof viewTransitionDocument.startViewTransition !== 'function') {
         update();
         return false;
     }
@@ -76,7 +98,7 @@ export function runViewTransition(
     document.documentElement.dataset.transition = kind;
     let transition: ViewTransitionLike | undefined;
     try {
-        transition = doc.startViewTransition(() => {
+        transition = viewTransitionDocument.startViewTransition(() => {
             flushSync(update);
         });
     } catch {
@@ -108,22 +130,29 @@ export function runViewTransition(
         transition?.ready?.catch(() => {});
     }
 
-    transition?.finished
-        ?.finally(() => {
-            if (activeTransitionId === transitionId) {
-                clearTransitionInterrupt();
-                activeTransition = null;
-                if (document.documentElement.dataset.transition === kind) {
-                    delete document.documentElement.dataset.transition;
-                }
+    const cleanupTransition = () => {
+        if (activeTransitionId === transitionId) {
+            clearTransitionInterrupt();
+            activeTransition = null;
+            if (document.documentElement.dataset.transition === kind) {
+                delete document.documentElement.dataset.transition;
             }
-        })
-        .catch(() => {});
+        }
+    };
+
+    if (transition?.finished && typeof transition.finished.finally === 'function') {
+        transition.finished.finally(cleanupTransition).catch(() => {});
+    } else {
+        cleanupTransition();
+    }
 
     return true;
 }
 
-export function usePageEntrance(view: string) {
+export function usePageEntrance(
+    view: string,
+    containerRef?: RefObject<ParentNode | null>,
+) {
     useLayoutEffect(() => {
         if (
             typeof window === 'undefined' ||
@@ -133,7 +162,11 @@ export function usePageEntrance(view: string) {
         ) {
             return;
         }
-        const elements = document.querySelectorAll<HTMLElement>('[data-page-enter]');
+        const root: ParentNode | null = containerRef ? containerRef.current : document;
+        if (!root) {
+            return;
+        }
+        const elements = root.querySelectorAll<HTMLElement>('[data-page-enter]');
         if (!elements.length) {
             return;
         }
@@ -161,7 +194,7 @@ export function usePageEntrance(view: string) {
                 animation.cancel();
             }
         };
-    }, [view]);
+    }, [containerRef, view]);
 }
 
 export function scrollWorkspaceToTop() {

@@ -236,3 +236,105 @@ it('tracks pinned scroll offset without immediate write-then-read container.scro
         cancelRafSpy.mockRestore();
     }
 });
+
+it('unpins on small upward window scrolls within threshold and observes late-mounted covers without child getComputedStyle', () => {
+    const queuedFrames: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+        queuedFrames.push(callback);
+        return queuedFrames.length;
+    });
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    const getComputedStyleSpy = vi.spyOn(window, 'getComputedStyle');
+    const originalResizeObserver = globalThis.ResizeObserver;
+    const originalScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    const observedTargets = new Set<Element>();
+    let resizeCallback: ResizeObserverCallback | null = null;
+    globalThis.ResizeObserver = class {
+        constructor(callback: ResizeObserverCallback) {
+            resizeCallback = callback;
+        }
+        observe(target: Element) {
+            observedTargets.add(target);
+        }
+        unobserve(target: Element) {
+            observedTargets.delete(target);
+        }
+        disconnect() {
+            observedTargets.clear();
+        }
+    } as unknown as typeof ResizeObserver;
+
+    let currentScrollY = 400;
+    Object.defineProperty(window, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+    });
+
+    try {
+        const scrollBy = vi.fn();
+        Object.defineProperty(document, 'scrollingElement', { configurable: true, value: { scrollBy } });
+        const container = document.createElement('div');
+        const message = document.createElement('div');
+        const end = document.createElement('div');
+        container.append(message, end);
+        document.body.append(container);
+
+        let endBottom = window.innerHeight;
+        end.getBoundingClientRect = () => rect(endBottom - 1, 1);
+
+        const { result } = renderHook(() => useStickToBottom<HTMLDivElement>());
+        act(() => {
+            result.current.endRef.current = end;
+            result.current.setContainer(container);
+        });
+
+        act(() => {
+            window.dispatchEvent(new Event('scroll'));
+            while (queuedFrames.length > 0) {
+                queuedFrames.shift()?.(16);
+            }
+        });
+        expect(result.current.isPinned).toBe(true);
+
+        currentScrollY = 370;
+        endBottom = window.innerHeight + 30;
+        act(() => {
+            window.dispatchEvent(new Event('scroll'));
+            while (queuedFrames.length > 0) {
+                queuedFrames.shift()?.(32);
+            }
+        });
+        expect(result.current.isPinned).toBe(false);
+
+        const lateCover = document.createElement('div');
+        lateCover.setAttribute('data-covers-scroll-end', '');
+        lateCover.getBoundingClientRect = () => rect(window.innerHeight - 120, 120);
+        document.body.append(lateCover);
+
+        act(() => {
+            result.current.scrollToBottom(true);
+        });
+        expect(observedTargets.has(lateCover)).toBe(true);
+
+        getComputedStyleSpy.mockClear();
+        scrollBy.mockClear();
+        act(() => {
+            resizeCallback?.([{ target: message } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+            while (queuedFrames.length > 0) {
+                queuedFrames.shift()?.(48);
+            }
+        });
+        expect(getComputedStyleSpy).not.toHaveBeenCalled();
+        expect(scrollBy).toHaveBeenCalledTimes(1);
+    } finally {
+        globalThis.ResizeObserver = originalResizeObserver;
+        if (originalScrollY) {
+            Object.defineProperty(window, 'scrollY', originalScrollY);
+        } else {
+            Reflect.deleteProperty(window, 'scrollY');
+        }
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+        getComputedStyleSpy.mockRestore();
+    }
+});

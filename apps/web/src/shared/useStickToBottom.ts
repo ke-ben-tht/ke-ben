@@ -4,6 +4,7 @@ import { prefersReducedMotion } from './motion';
 export const STICK_TO_BOTTOM_THRESHOLD_PX = 96;
 const SMOOTH_SCROLL_MAX_DISTANCE_PX = 1600;
 const COVERS_SCROLL_END_SELECTOR = '[data-covers-scroll-end]';
+const MAX_OBSERVED_TRAILING_CHILDREN = 4;
 
 export interface StickToBottom<T extends HTMLElement> {
     containerRef: RefObject<T | null>;
@@ -49,6 +50,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     const endRef = useRef<HTMLDivElement | null>(null);
     const coversRef = useRef<Element[]>([]);
     const coversDirtyRef = useRef(true);
+    const onCoversRefreshedRef = useRef<((covers: readonly Element[]) => void) | null>(null);
     const hasInternalOverflowStyleRef = useRef(false);
     const overflowStyleDirtyRef = useRef(true);
     const [container, setContainerState] = useState<T | null>(null);
@@ -93,6 +95,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         const queried = Array.from(document.querySelectorAll(COVERS_SCROLL_END_SELECTOR));
         coversRef.current = queried;
         coversDirtyRef.current = false;
+        onCoversRefreshedRef.current?.(queried);
         return queried;
     }, []);
 
@@ -176,10 +179,10 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         settledRef.current = false;
         coversDirtyRef.current = true;
         refreshInternalOverflowStyle(container);
-        resolveCovers();
         let lastContainerOffset: number | undefined;
         let lastWindowOffset: number | undefined;
         let movedUpSinceFlush = false;
+        let movedUpWindowSinceFlush = false;
         let cancelFollowFrame: (() => void) | null = null;
         let cancelContainerScrollFrame: (() => void) | null = null;
         let cancelWindowScrollFrame: (() => void) | null = null;
@@ -192,6 +195,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
                 cancelFollowFrame = null;
                 if (isPinnedRef.current) {
                     movedUpSinceFlush = false;
+                    movedUpWindowSinceFlush = false;
                     const nextOffset = stick(true);
                     if (nextOffset !== undefined) {
                         lastContainerOffset = nextOffset;
@@ -207,9 +211,75 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
             });
         };
 
-        const handleResize = () => {
+        const observedCovers = new Set<Element>();
+        const observedTrailingChildren = new Set<Element>();
+
+        const syncCoverObservations = (covers: readonly Element[]) => {
+            if (!resizeObserver) {
+                return;
+            }
+            const targetCovers = scrollsInternally(container) ? [] : covers;
+            const nextSet = new Set(targetCovers);
+            for (const existing of observedCovers) {
+                if (!nextSet.has(existing)) {
+                    resizeObserver.unobserve(existing);
+                    observedCovers.delete(existing);
+                }
+            }
+            for (const cover of targetCovers) {
+                if (!observedCovers.has(cover)) {
+                    observedCovers.add(cover);
+                    resizeObserver.observe(cover);
+                }
+            }
+        };
+
+        const syncTrailingChildren = () => {
+            if (!resizeObserver) {
+                return;
+            }
+            const desired = new Set<Element>();
+            const childCount = container.children.length;
+            const startIndex = Math.max(0, childCount - MAX_OBSERVED_TRAILING_CHILDREN);
+            for (let index = startIndex; index < childCount; index += 1) {
+                desired.add(container.children[index]);
+            }
+            if (endRef.current && endRef.current.isConnected) {
+                desired.add(endRef.current);
+            }
+            for (const existing of observedTrailingChildren) {
+                if (!desired.has(existing)) {
+                    resizeObserver.unobserve(existing);
+                    observedTrailingChildren.delete(existing);
+                }
+            }
+            for (const target of desired) {
+                if (!observedTrailingChildren.has(target)) {
+                    observedTrailingChildren.add(target);
+                    resizeObserver.observe(target);
+                }
+            }
+        };
+
+        const handleViewportOrContainerResize = () => {
             coversDirtyRef.current = true;
             refreshInternalOverflowStyle(container);
+            syncCoverObservations(resolveCovers());
+            follow();
+        };
+
+        const handleResizeEntries: ResizeObserverCallback = (entries) => {
+            let containerResized = false;
+            for (let index = 0; index < entries.length; index += 1) {
+                if (entries[index].target === container) {
+                    containerResized = true;
+                    break;
+                }
+            }
+            if (containerResized) {
+                handleViewportOrContainerResize();
+                return;
+            }
             follow();
         };
 
@@ -261,16 +331,19 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
                 return;
             }
             const offset = window.scrollY;
-            const movedUp = lastWindowOffset !== undefined && offset < lastWindowOffset - 1;
+            const movedUp =
+                movedUpWindowSinceFlush ||
+                (lastWindowOffset !== undefined && offset < lastWindowOffset - 1);
+            movedUpWindowSinceFlush = false;
             lastWindowOffset = offset;
             const distance =
                 (endRef.current ?? container).getBoundingClientRect().bottom -
                 measureVisibleBottom(resolveCovers());
             const scrolledPast = distance < -window.innerHeight / 2;
-            if (distance <= threshold && !scrolledPast) {
-                setPinned(true);
-            } else if (movedUp || scrolledPast) {
+            if ((movedUp && distance > 4) || scrolledPast) {
                 setPinned(false);
+            } else if (distance <= threshold) {
+                setPinned(true);
             }
         };
 
@@ -284,62 +357,41 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
             ) {
                 return;
             }
+            const offset = window.scrollY;
+            if (lastWindowOffset !== undefined && offset < lastWindowOffset - 1) {
+                movedUpWindowSinceFlush = true;
+            }
             if (cancelWindowScrollFrame) {
                 return;
             }
             cancelWindowScrollFrame = scheduleFrame(flushWindowScroll);
         };
 
-        const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(handleResize) : null;
-        const observedDirectChildren = new WeakSet<Element>();
-        const observeDirectChildren = () => {
-            if (!resizeObserver) {
-                return;
-            }
-            for (let index = 0; index < container.children.length; index += 1) {
-                const child = container.children[index];
-                if (!observedDirectChildren.has(child)) {
-                    observedDirectChildren.add(child);
-                    resizeObserver.observe(child);
-                }
-            }
-        };
+        const resizeObserver =
+            typeof ResizeObserver === 'function' ? new ResizeObserver(handleResizeEntries) : null;
+        onCoversRefreshedRef.current = syncCoverObservations;
 
+        const initialCovers = resolveCovers();
         if (resizeObserver) {
             resizeObserver.observe(container);
-            observeDirectChildren();
-            if (!scrollsInternally(container)) {
-                for (const cover of coversRef.current) {
-                    resizeObserver.observe(cover);
-                }
-            }
+            syncTrailingChildren();
+            syncCoverObservations(initialCovers);
         }
 
         const mutationObserver =
             typeof MutationObserver === 'function'
-                ? new MutationObserver((records) => {
-                      if (resizeObserver) {
-                          for (const record of records) {
-                              for (let index = 0; index < record.removedNodes.length; index += 1) {
-                                  const node = record.removedNodes[index];
-                                  if (node instanceof Element) {
-                                      resizeObserver.unobserve(node);
-                                      observedDirectChildren.delete(node);
-                                  }
-                              }
-                          }
-                          observeDirectChildren();
-                      }
-                      follow();
-                  })
+                ? new MutationObserver(() => {
+                    syncTrailingChildren();
+                    follow();
+                })
                 : null;
         mutationObserver?.observe(container, { childList: true });
 
         container.addEventListener('scroll', handleContainerScroll, { passive: true });
         window.addEventListener('scroll', handleWindowScroll, { passive: true });
-        window.addEventListener('resize', handleResize, { passive: true });
+        window.addEventListener('resize', handleViewportOrContainerResize, { passive: true });
         const visualViewport = typeof window !== 'undefined' ? window.visualViewport : null;
-        visualViewport?.addEventListener('resize', handleResize);
+        visualViewport?.addEventListener('resize', handleViewportOrContainerResize);
         if (isPinnedRef.current) {
             const nextOffset = stick(true);
             if (nextOffset !== undefined) {
@@ -348,15 +400,18 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         }
 
         return () => {
+            onCoversRefreshedRef.current = null;
             cancelFollowFrame?.();
             cancelContainerScrollFrame?.();
             cancelWindowScrollFrame?.();
             mutationObserver?.disconnect();
             resizeObserver?.disconnect();
+            observedCovers.clear();
+            observedTrailingChildren.clear();
             container.removeEventListener('scroll', handleContainerScroll);
             window.removeEventListener('scroll', handleWindowScroll);
-            window.removeEventListener('resize', handleResize);
-            visualViewport?.removeEventListener('resize', handleResize);
+            window.removeEventListener('resize', handleViewportOrContainerResize);
+            visualViewport?.removeEventListener('resize', handleViewportOrContainerResize);
             coversRef.current = [];
             coversDirtyRef.current = true;
             hasInternalOverflowStyleRef.current = false;
