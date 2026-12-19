@@ -1,3 +1,5 @@
+import os
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -11,7 +13,7 @@ private enum StudentTab: Hashable {
 private enum ActiveStudentSheet: Identifiable {
     case settings
     case profile
-    case passcodeForProfile
+    case passcodeForProfile(biometricNotice: String?)
     case friendSearch(initialQuery: String, autoOpenScanner: Bool, preflight: FriendLookupPreflight?)
     case report(CrossTabReportDraft)
 
@@ -57,7 +59,33 @@ private struct FriendRealtimeConnectionKey: Equatable {
 }
 
 private final class BackgroundTaskBox: @unchecked Sendable {
-    var taskID: UIBackgroundTaskIdentifier = .invalid
+    private struct State {
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        var didExpire = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func store(_ taskID: UIBackgroundTaskIdentifier) -> Bool {
+        lock.withLock { state in
+            if state.didExpire {
+                return false
+            }
+            state.taskID = taskID
+            return true
+        }
+    }
+
+    func claimForEnd(expired: Bool = false) -> UIBackgroundTaskIdentifier {
+        lock.withLock { state in
+            if expired {
+                state.didExpire = true
+            }
+            let captured = state.taskID
+            state.taskID = .invalid
+            return captured
+        }
+    }
 }
 
 struct ContentView: View {
@@ -77,10 +105,14 @@ struct ContentView: View {
     @State private var pendingOpenCaseID: String?
     @State private var pendingOpenCaseIDAfterSheetDismiss: String?
     @State private var pendingFriendDestination: FriendDestination?
+    @State private var pendingWHO5Handoff: WHO5ChatHandoff?
     @State private var pendingFriendSearchCode: String?
-    @State private var backgroundedAt: Date?
+    @State private var backgroundedAtUptime: TimeInterval?
+    @State private var needsSessionRestoreOnActive = false
     @State private var backgroundLockTask: Task<Void, Never>?
-    @State private var backgroundLockTaskID: UIBackgroundTaskIdentifier = .invalid
+    @State private var backgroundLockTaskBox: BackgroundTaskBox?
+    @State private var isScreenCaptured = ContentView.isAnyConnectedSceneCaptured()
+    @ScaledMetric(relativeTo: .largeTitle) private var privacyShieldIconSize: CGFloat = 42
 
     init() {
         let initialApp = AppState()
@@ -99,7 +131,9 @@ struct ContentView: View {
                                 app: app,
                                 vault: vault,
                                 appearance: $appearance,
-                                onOpenProfile: { presentProfileSheet() }
+                                onOpenProfile: { biometricNotice in
+                                    presentProfileSheet(biometricNotice: biometricNotice)
+                                }
                             )
                             .preferredColorScheme(appearance.colorScheme)
                         case .profile:
@@ -110,13 +144,14 @@ struct ContentView: View {
                                 }
                             )
                             .preferredColorScheme(appearance.colorScheme)
-                        case .passcodeForProfile:
+                        case .passcodeForProfile(let biometricNotice):
                             PasscodeSheet(
                                 app: app,
                                 vault: vault,
                                 mode: hasSharedPasscode ? .unlock : .setup,
                                 reason: "Nhập mã 4 số để mở hồ sơ của bạn.",
-                                biometricReason: "Mở khóa Hồ sơ của bạn."
+                                biometricReason: "Mở khóa Hồ sơ của bạn.",
+                                initialErrorMessage: biometricNotice
                             ) {
                                 app.unlockPasscodeSession()
                                 pendingSheet = .profile
@@ -130,6 +165,7 @@ struct ContentView: View {
                                 preflightLookup: preflight,
                                 onFriendsChanged: { app.bumpFriendsRefresh() },
                                 onOpenFriendChat: { friendshipID in
+                                    pendingWHO5Handoff = nil
                                     pendingFriendDestination = .friend(friendshipID)
                                     pendingTabAfterSheetDismiss = .friends
                                     activeSheet = nil
@@ -166,31 +202,60 @@ struct ContentView: View {
         }
         .background(
             PrivacyShieldWindowPresenter(
-                isPresented: scenePhase != .active && app.session != nil,
-                appearance: appearance
+                isEnabled: true,
+                shouldShieldOnInactive: app.session != nil,
+                isPresented: (scenePhase != .active && app.session != nil) || isScreenCaptured,
+                isScreenCaptureProtected: isScreenCaptured,
+                appearance: appearance,
+                onScreenCaptureChange: { captured in
+                    if isScreenCaptured != captured {
+                        isScreenCaptured = captured
+                    }
+                    if captured {
+                        vault.lock()
+                    }
+                }
             ) {
                 privacyShield
             }
         )
+        .onChange(of: isScreenCaptured) { _, captured in
+            if captured {
+                vault.lock()
+            }
+        }
+        .onChange(of: app.lastTrustedServerDate) { _, serverDate in
+            if let serverDate {
+                vault.reconcileTrustedServerDate(serverDate)
+            }
+        }
         .environment(\.font, AppTheme.font(.body, legibilityWeight: legibilityWeight))
         .environment(\.locale, Locale(identifier: "vi_VN"))
         .preferredColorScheme(appearance.colorScheme)
         .tint(AppTheme.accent)
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
-                let enteredAt = Date()
-                backgroundedAt = enteredAt
+                let enteredAtUptime = EvidenceVaultStore.defaultMonotonicUptime()
+                backgroundedAtUptime = enteredAtUptime
                 backgroundLockTask?.cancel()
                 endBackgroundLockTaskIfNeeded()
                 let taskBox = BackgroundTaskBox()
+                backgroundLockTaskBox = taskBox
                 let startedTaskID = UIApplication.shared.beginBackgroundTask(withName: "VaultAutoLock") {
+                    let expiredID = taskBox.claimForEnd(expired: true)
                     let expireLock: @MainActor () -> Void = {
                         vault.lock()
                         app.lockPasscodeSession(manual: false)
+                        needsSessionRestoreOnActive = true
                         backgroundLockTask?.cancel()
                         backgroundLockTask = nil
-                        backgroundedAt = nil
-                        endBackgroundLockTask(matching: taskBox.taskID)
+                        backgroundedAtUptime = nil
+                        if backgroundLockTaskBox === taskBox {
+                            backgroundLockTaskBox = nil
+                        }
+                        if expiredID != .invalid {
+                            UIApplication.shared.endBackgroundTask(expiredID)
+                        }
                     }
                     if Thread.isMainThread {
                         MainActor.assumeIsolated {
@@ -204,17 +269,24 @@ struct ContentView: View {
                         }
                     }
                 }
-                taskBox.taskID = startedTaskID
-                backgroundLockTaskID = startedTaskID
+                if !taskBox.store(startedTaskID) {
+                    if startedTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(startedTaskID)
+                    }
+                    if backgroundLockTaskBox === taskBox {
+                        backgroundLockTaskBox = nil
+                    }
+                }
                 backgroundLockTask = Task {
                     defer {
-                        endBackgroundLockTask(matching: taskBox.taskID)
+                        endBackgroundLockTask(in: taskBox)
                     }
                     try? await Task.sleep(for: .seconds(Self.backgroundAutoLockGraceSeconds))
                     guard !Task.isCancelled, scenePhase == .background else { return }
                     vault.lock()
                     app.lockPasscodeSession(manual: false)
-                    backgroundedAt = nil
+                    needsSessionRestoreOnActive = true
+                    backgroundedAtUptime = nil
                     backgroundLockTask = nil
                 }
                 app.notifications.setActiveThread(nil)
@@ -222,33 +294,44 @@ struct ContentView: View {
                 app.notifications.flushPendingSnapshot(synchronous: false)
                 app.notifications.scheduleBackgroundRefreshIfNeeded(for: app.session)
             } else if newPhase == .inactive {
-                if let enteredAt = backgroundedAt,
-                   Date().timeIntervalSince(enteredAt) >= Self.backgroundAutoLockGraceSeconds {
+                if let enteredAtUptime = backgroundedAtUptime,
+                   EvidenceVaultStore.defaultMonotonicUptime() - enteredAtUptime >= Self.backgroundAutoLockGraceSeconds {
                     backgroundLockTask?.cancel()
                     backgroundLockTask = nil
-                    backgroundedAt = nil
+                    backgroundedAtUptime = nil
                     vault.lock()
                     app.lockPasscodeSession(manual: false)
+                    needsSessionRestoreOnActive = true
                     endBackgroundLockTaskIfNeeded()
                 }
             } else if newPhase == .active {
                 backgroundLockTask?.cancel()
                 backgroundLockTask = nil
                 endBackgroundLockTaskIfNeeded()
-                var didAutoLockInBackground = false
-                if let enteredAt = backgroundedAt {
-                    backgroundedAt = nil
-                    if Date().timeIntervalSince(enteredAt) >= Self.backgroundAutoLockGraceSeconds {
+                if let enteredAtUptime = backgroundedAtUptime {
+                    backgroundedAtUptime = nil
+                    if EvidenceVaultStore.defaultMonotonicUptime() - enteredAtUptime >= Self.backgroundAutoLockGraceSeconds {
                         vault.lock()
                         app.lockPasscodeSession(manual: false)
-                        didAutoLockInBackground = true
+                        needsSessionRestoreOnActive = true
                     }
                 }
+                isScreenCaptured = Self.isAnyConnectedSceneCaptured()
+                if isScreenCaptured {
+                    vault.lock()
+                }
+                let shouldRestoreSession = needsSessionRestoreOnActive
+                needsSessionRestoreOnActive = false
                 let restoredPendingSession = app.reloadPendingKeychainSessionIfNeeded()
+                app.notifications.preloadSoundIfActiveAndEnabled()
                 Task {
+                    await vault.hydrateInitialStateIfNeeded()
                     await vault.refreshBiometryStateAsync()
-                    if restoredPendingSession || didAutoLockInBackground {
+                    if restoredPendingSession || shouldRestoreSession {
                         await app.restoreSession()
+                        if let serverDate = app.lastTrustedServerDate {
+                            vault.reconcileTrustedServerDate(serverDate)
+                        }
                     }
                     await app.notifications.refreshAuthorizationState(for: app.session?.userID)
                 }
@@ -266,14 +349,23 @@ struct ContentView: View {
             SharedStore.clearKeychainOnFreshInstallIfNeeded(
                 isProtectedDataAvailable: isProtectedDataAvailable
             )
+            EvidenceVaultStore.purgeOrphanedTemporaryArtifactsOnLaunchIfNeeded(
+                isProtectedDataAvailable: isProtectedDataAvailable
+            )
             app.notifications.migrateLegacySnapshotsIfAvailable(
                 isProtectedDataAvailable: isProtectedDataAvailable
             )
-            if app.reloadPendingKeychainSessionIfNeeded() {
-                Task {
+            let restoredSession = app.reloadPendingKeychainSessionIfNeeded()
+            Task {
+                await vault.hydrateInitialStateIfNeeded()
+                if restoredSession {
                     await app.restoreSession()
+                    if let serverDate = app.lastTrustedServerDate {
+                        vault.reconcileTrustedServerDate(serverDate)
+                    }
                     await app.notifications.refreshAuthorizationState(for: app.session?.userID)
                 }
+                reconcileServerPasscodeState()
             }
         }
         .onChange(of: legibilityWeight) { _, newWeight in
@@ -283,7 +375,8 @@ struct ContentView: View {
             if oldUserID != newUserID {
                 backgroundLockTask?.cancel()
                 backgroundLockTask = nil
-                backgroundedAt = nil
+                backgroundedAtUptime = nil
+                needsSessionRestoreOnActive = false
                 endBackgroundLockTaskIfNeeded()
                 activeSheet?.cancelPreflightIfAny()
                 pendingSheet?.cancelPreflightIfAny()
@@ -302,6 +395,7 @@ struct ContentView: View {
                 pendingOpenCaseID = nil
                 pendingOpenCaseIDAfterSheetDismiss = nil
                 pendingFriendDestination = nil
+                pendingWHO5Handoff = nil
                 pendingTabAfterSheetDismiss = nil
             }
             if newUserID == nil {
@@ -309,6 +403,7 @@ struct ContentView: View {
                 pendingSheet?.cancelPreflightIfAny()
                 activeSheet = nil
                 pendingSheet = nil
+                pendingWHO5Handoff = nil
                 selectedTab = .home
             } else {
                 reconcileServerPasscodeState()
@@ -323,6 +418,9 @@ struct ContentView: View {
             if unlocked {
                 consumePendingFriendSearchCodeIfReady(routeIfLocked: false)
             } else if requiresPasscodeForFriends {
+                if app.lastLockWasManual {
+                    pendingWHO5Handoff = nil
+                }
                 if case .friendSearch = activeSheet {
                     activeSheet?.cancelPreflightIfAny()
                     activeSheet = nil
@@ -342,7 +440,13 @@ struct ContentView: View {
         .onChange(of: app.notifications.pendingRoute) { _, _ in
             consumePendingNotificationRoute()
         }
+        .onChange(of: app.passcodeLockEpoch) { _, _ in
+            if !app.isPasscodeUnlocked && app.lastLockWasManual {
+                pendingWHO5Handoff = nil
+            }
+        }
         .onAppear {
+            app.notifications.preloadSoundIfActiveAndEnabled()
             consumePendingNotificationRoute()
         }
         .task(id: MessageNotificationPollKey(
@@ -381,12 +485,12 @@ struct ContentView: View {
             serverHost: app.session?.serverHost,
             shouldRun: scenePhase != .background
                 && app.session?.role == "student"
-                && (app.isPasscodeUnlocked || app.notifications.isInAppTrackingEnabled)
+                && app.isPasscodeUnlocked
         )) {
             guard scenePhase != .background,
                   let auth = app.session,
                   auth.role == "student",
-                  app.isPasscodeUnlocked || app.notifications.isInAppTrackingEnabled else {
+                  app.isPasscodeUnlocked else {
                 return
             }
             await app.runFriendRealtime(for: auth)
@@ -410,6 +514,9 @@ struct ContentView: View {
         .task {
             await vault.hydrateInitialStateIfNeeded()
             await app.restoreSession()
+            if let serverDate = app.lastTrustedServerDate {
+                vault.reconcileTrustedServerDate(serverDate)
+            }
             reconcileServerPasscodeState()
         }
     }
@@ -420,16 +527,37 @@ struct ContentView: View {
                 .ignoresSafeArea()
             VStack(spacing: 14) {
                 Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 42, weight: .semibold))
+                    .font(.system(size: privacyShieldIconSize, weight: .semibold))
                     .foregroundStyle(AppTheme.accentText)
+                    .accessibilityHidden(true)
                 Text("Kề Bên")
                     .font(AppTheme.font(.title2, weight: .semibold))
                     .foregroundStyle(.primary)
+                if isScreenCaptured {
+                    Text("Nội dung tạm ẩn khi đang ghi hoặc chia sẻ màn hình.")
+                        .font(AppTheme.detail)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
             }
             .padding(.horizontal, 24)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Màn hình bảo vệ riêng tư Kề Bên")
+        .accessibilityLabel(
+            isScreenCaptured
+                ? "Màn hình bảo vệ riêng tư Kề Bên. Nội dung tạm ẩn khi đang ghi hoặc chia sẻ màn hình."
+                : "Màn hình bảo vệ riêng tư Kề Bên"
+        )
+    }
+
+    private static func isAnyConnectedSceneCaptured() -> Bool {
+        for connectedScene in UIApplication.shared.connectedScenes {
+            if let windowScene = connectedScene as? UIWindowScene,
+               windowScene.traitCollection.sceneCaptureState == .active {
+                return true
+            }
+        }
+        return false
     }
 
     @ViewBuilder
@@ -486,7 +614,8 @@ struct ContentView: View {
                 app: app,
                 vault: vault,
                 isTabVisible: selectedTab == .wellness,
-                onOpenCompanion: {
+                onOpenCompanion: { handoff in
+                    pendingWHO5Handoff = handoff
                     pendingFriendDestination = .companion
                     selectedTab = .friends
                 },
@@ -510,6 +639,7 @@ struct ContentView: View {
                 vault: vault,
                 isTabVisible: selectedTab == .friends,
                 pendingOpenDestination: $pendingFriendDestination,
+                pendingWHO5Handoff: $pendingWHO5Handoff,
                 onOpenSettings: { presentSheet(.settings) },
                 onOpenProfile: { presentProfileSheet() },
                 onTriggerRedReport: {
@@ -563,16 +693,22 @@ struct ContentView: View {
     }
 
     private func endBackgroundLockTaskIfNeeded() {
-        guard backgroundLockTaskID != .invalid else { return }
-        let taskID = backgroundLockTaskID
-        backgroundLockTaskID = .invalid
-        UIApplication.shared.endBackgroundTask(taskID)
+        guard let box = backgroundLockTaskBox else { return }
+        backgroundLockTaskBox = nil
+        let taskID = box.claimForEnd()
+        if taskID != .invalid {
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
     }
 
-    private func endBackgroundLockTask(matching taskID: UIBackgroundTaskIdentifier) {
-        guard taskID != .invalid, backgroundLockTaskID == taskID else { return }
-        backgroundLockTaskID = .invalid
-        UIApplication.shared.endBackgroundTask(taskID)
+    private func endBackgroundLockTask(in box: BackgroundTaskBox) {
+        if backgroundLockTaskBox === box {
+            backgroundLockTaskBox = nil
+        }
+        let taskID = box.claimForEnd()
+        if taskID != .invalid {
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
     }
 
     private var requiresPasscodeForFriends: Bool {
@@ -583,10 +719,10 @@ struct ContentView: View {
         (app.session?.hasPasscode ?? false) || vault.hasSharedPasscode
     }
 
-    private func presentProfileSheet() {
+    private func presentProfileSheet(biometricNotice: String? = nil) {
         guard app.session?.role == "student" else { return }
         guard app.isPasscodeUnlocked else {
-            presentSheet(.passcodeForProfile)
+            presentSheet(.passcodeForProfile(biometricNotice: biometricNotice))
             return
         }
         presentSheet(.profile)
@@ -717,6 +853,7 @@ struct ContentView: View {
             targetTab = .home
         case .friend(let friendshipID):
             caseIDToOpen = nil
+            pendingWHO5Handoff = nil
             pendingFriendDestination = .friend(friendshipID)
             targetTab = .friends
         }
@@ -797,6 +934,7 @@ private struct FriendsTabBadgeHost: View {
     var vault: EvidenceVaultStore
     var isTabVisible: Bool
     @Binding var pendingOpenDestination: FriendDestination?
+    @Binding var pendingWHO5Handoff: WHO5ChatHandoff?
     var onOpenSettings: () -> Void
     var onOpenProfile: () -> Void
     var onTriggerRedReport: () -> Void
@@ -809,6 +947,7 @@ private struct FriendsTabBadgeHost: View {
             vault: vault,
             isTabVisible: isTabVisible,
             pendingOpenDestination: $pendingOpenDestination,
+            pendingWHO5Handoff: $pendingWHO5Handoff,
             onOpenSettings: onOpenSettings,
             onOpenProfile: onOpenProfile,
             onTriggerRedReport: onTriggerRedReport,
@@ -822,29 +961,262 @@ private struct FriendsTabBadgeHost: View {
 @MainActor
 private final class WindowObserverView: UIView {
     var onWindowChange: ((UIWindow?) -> Void)?
+    var onSceneCaptureStateChange: ((Bool) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        registerForTraitChanges([UITraitSceneCaptureState.self]) { (self: WindowObserverView, _) in
+            self.onSceneCaptureStateChange?(self.traitCollection.sceneCaptureState == .active)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         onWindowChange?(window)
+        onSceneCaptureStateChange?(traitCollection.sceneCaptureState == .active)
     }
 }
 
 @MainActor
 private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresentable {
+    let isEnabled: Bool
+    let shouldShieldOnInactive: Bool
     let isPresented: Bool
+    let isScreenCaptureProtected: Bool
     let appearance: AppAppearance
+    let onScreenCaptureChange: (Bool) -> Void
     @ViewBuilder let shieldContent: () -> ShieldContent
 
+    @MainActor
     final class Coordinator {
-        var shieldWindow: UIWindow?
-        var latestIsPresented = false
-        var latestAppearance: AppAppearance = .system
-        var latestContentBuilder: (() -> ShieldContent)?
-        var lastAppliedAppearance: AppAppearance?
-        var lastAppliedSceneID: ObjectIdentifier?
-        var lastAppliedWindowID: ObjectIdentifier?
+        private var shieldWindow: UIWindow?
+        private weak var observedWindow: UIWindow?
+        private var latestIsEnabled = false
+        private var latestShouldShieldOnInactive = false
+        private var latestIsPresented = false
+        private var latestIsScreenCaptureProtected = false
+        private var isLifecycleInactive = false
+        private var isScreenCaptured = false
+        private var latestAppearance: AppAppearance = .system
+        private var latestContentBuilder: (() -> ShieldContent)?
+        private var latestOnScreenCaptureChange: ((Bool) -> Void)?
+        private var lastAppliedAppearance: AppAppearance?
+        private var lastAppliedCaptureState = false
+        private var lastAppliedSceneID: ObjectIdentifier?
+        private var lastAppliedWindowID: ObjectIdentifier?
+        private struct WeakWindow {
+            weak var value: UIWindow?
+        }
 
-        @MainActor
+        private var hiddenUnderlyingWindows: [ObjectIdentifier: WeakWindow] = [:]
+        nonisolated(unsafe) private var lifecycleObserverTokens: [NSObjectProtocol] = []
+
+        deinit {
+            let tokens = lifecycleObserverTokens
+            for token in tokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
+        private func installLifecycleObserversIfNeeded() {
+            guard lifecycleObserverTokens.isEmpty else { return }
+            let center = NotificationCenter.default
+
+            let willResignToken = center.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleLifecycleDeactivated()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleLifecycleDeactivated()
+                        }
+                    }
+                }
+            }
+
+            let didEnterBackgroundToken = center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleLifecycleDeactivated()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleLifecycleDeactivated()
+                        }
+                    }
+                }
+            }
+
+            let sceneWillDeactivateToken = center.addObserver(
+                forName: UIScene.willDeactivateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                if Thread.isMainThread {
+                    let senderID = (notification.object as? AnyObject).map { ObjectIdentifier($0) }
+                    MainActor.assumeIsolated {
+                        self?.handleSceneDeactivated(sceneID: senderID)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleLifecycleDeactivated()
+                        }
+                    }
+                }
+            }
+
+            let didBecomeActiveToken = center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleLifecycleActivated()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleLifecycleActivated()
+                        }
+                    }
+                }
+            }
+
+            let sceneDidActivateToken = center.addObserver(
+                forName: UIScene.didActivateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                if Thread.isMainThread {
+                    let senderID = (notification.object as? AnyObject).map { ObjectIdentifier($0) }
+                    MainActor.assumeIsolated {
+                        self?.handleSceneActivated(sceneID: senderID)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleLifecycleActivated()
+                        }
+                    }
+                }
+            }
+
+            lifecycleObserverTokens = [
+                willResignToken,
+                didEnterBackgroundToken,
+                sceneWillDeactivateToken,
+                didBecomeActiveToken,
+                sceneDidActivateToken
+            ]
+        }
+
+        private func currentScreenCapturedState() -> Bool {
+            if let window = observedWindow {
+                return window.traitCollection.sceneCaptureState == .active
+            }
+            for connectedScene in UIApplication.shared.connectedScenes {
+                if let windowScene = connectedScene as? UIWindowScene,
+                   windowScene.traitCollection.sceneCaptureState == .active {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func shouldPresentShield() -> Bool {
+            let inactiveProtection = latestShouldShieldOnInactive && isLifecycleInactive
+            let captureProtection = isScreenCaptured || latestIsScreenCaptureProtected
+            return latestIsEnabled && (latestIsPresented || inactiveProtection || captureProtection)
+        }
+
+        private func restoreUnderlyingWindowAccessibility() {
+            guard !hiddenUnderlyingWindows.isEmpty else { return }
+            for entry in hiddenUnderlyingWindows.values {
+                entry.value?.accessibilityElementsHidden = false
+            }
+            hiddenUnderlyingWindows.removeAll()
+        }
+
+        private func hideShieldWindow() {
+            let wasVisible = shieldWindow.map { !$0.isHidden } ?? false
+            shieldWindow?.isUserInteractionEnabled = false
+            shieldWindow?.isHidden = true
+            restoreUnderlyingWindowAccessibility()
+            if wasVisible {
+                UIAccessibility.post(notification: .screenChanged, argument: nil)
+            }
+        }
+
+        private func applyCurrentShieldVisibility() {
+            guard latestIsEnabled, let scene = observedWindow?.windowScene else {
+                hideShieldWindow()
+                return
+            }
+            if shouldPresentShield() {
+                showShieldSynchronously(in: scene)
+            } else {
+                hideShieldWindow()
+            }
+        }
+
+        private func handleSceneDeactivated(sceneID: ObjectIdentifier?) {
+            if let currentScene = observedWindow?.windowScene,
+               let sceneID,
+               ObjectIdentifier(currentScene) != sceneID {
+                return
+            }
+            handleLifecycleDeactivated()
+        }
+
+        private func handleSceneActivated(sceneID: ObjectIdentifier?) {
+            if let currentScene = observedWindow?.windowScene,
+               let sceneID,
+               ObjectIdentifier(currentScene) != sceneID {
+                return
+            }
+            handleLifecycleActivated()
+        }
+
+        private func handleLifecycleDeactivated() {
+            isLifecycleInactive = true
+            applyCurrentShieldVisibility()
+        }
+
+        private func handleLifecycleActivated() {
+            isLifecycleInactive = false
+            let captured = currentScreenCapturedState()
+            isScreenCaptured = captured
+            latestOnScreenCaptureChange?(captured)
+            applyCurrentShieldVisibility()
+        }
+
+        func handleSceneCaptureTraitChanged(isCaptured: Bool) {
+            isScreenCaptured = isCaptured
+            latestOnScreenCaptureChange?(isCaptured)
+            if let scene = observedWindow?.windowScene, shouldPresentShield() {
+                _ = ensurePrewarmedShieldWindow(in: scene, contentNeedsRefresh: true)
+            }
+            applyCurrentShieldVisibility()
+        }
+
         func applyAppearanceIfNeeded(to scene: UIWindowScene?, fallbackWindow: UIWindow?) {
             let sceneID = scene.map { ObjectIdentifier($0) }
             let windowID = fallbackWindow.map { ObjectIdentifier($0) }
@@ -866,74 +1238,181 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
             }
         }
 
-        @MainActor
-        func update(
-            window: UIWindow?,
-            isPresented: Bool,
-            appearance: AppAppearance,
-            contentBuilder: @escaping () -> ShieldContent
-        ) {
-            let appearanceChanged = latestAppearance != appearance
-            latestIsPresented = isPresented
-            latestAppearance = appearance
-            latestContentBuilder = contentBuilder
-            let scene = window?.windowScene
-            applyAppearanceIfNeeded(to: scene, fallbackWindow: window)
-
-            if !isPresented {
-                if shieldWindow != nil {
-                    shieldWindow?.isHidden = true
-                    shieldWindow?.rootViewController = nil
-                    shieldWindow?.windowScene = nil
-                    shieldWindow = nil
-                }
-                return
+        private func destroyShieldWindow() {
+            let wasVisible = shieldWindow.map { !$0.isHidden } ?? false
+            shieldWindow?.isHidden = true
+            shieldWindow?.rootViewController = nil
+            shieldWindow?.windowScene = nil
+            shieldWindow = nil
+            restoreUnderlyingWindowAccessibility()
+            if wasVisible {
+                UIAccessibility.post(notification: .screenChanged, argument: nil)
             }
-            guard let scene else { return }
-            if let existingWindow = shieldWindow {
-                if appearanceChanged {
-                    existingWindow.overrideUserInterfaceStyle = appearance.userInterfaceStyle
-                    if let host = existingWindow.rootViewController as? UIHostingController<AnyView> {
-                        let styledContent = contentBuilder().preferredColorScheme(appearance.colorScheme)
+        }
+
+        @discardableResult
+        private func ensurePrewarmedShieldWindow(
+            in scene: UIWindowScene,
+            contentNeedsRefresh: Bool
+        ) -> UIWindow? {
+            if let existingWindow = shieldWindow, existingWindow.windowScene === scene {
+                if contentNeedsRefresh {
+                    existingWindow.overrideUserInterfaceStyle = latestAppearance.userInterfaceStyle
+                    existingWindow.backgroundColor = AppTheme.canvasUIColor
+                    existingWindow.accessibilityViewIsModal = true
+                    if let host = existingWindow.rootViewController as? UIHostingController<AnyView>,
+                       let contentBuilder = latestContentBuilder {
+                        let styledContent = contentBuilder().preferredColorScheme(latestAppearance.colorScheme)
+                        host.view.backgroundColor = AppTheme.canvasUIColor
                         host.rootView = AnyView(styledContent)
                     }
                 }
-                existingWindow.isHidden = false
-                return
+                return existingWindow
             }
-            let styledContent = contentBuilder().preferredColorScheme(appearance.colorScheme)
+            if shieldWindow != nil {
+                destroyShieldWindow()
+            }
+            guard let contentBuilder = latestContentBuilder else { return nil }
+            let styledContent = contentBuilder().preferredColorScheme(latestAppearance.colorScheme)
             let createdWindow = UIWindow(windowScene: scene)
             createdWindow.windowLevel = .alert + 1
-            createdWindow.backgroundColor = .clear
-            createdWindow.overrideUserInterfaceStyle = appearance.userInterfaceStyle
+            createdWindow.backgroundColor = AppTheme.canvasUIColor
+            createdWindow.isOpaque = true
+            createdWindow.accessibilityViewIsModal = true
+            createdWindow.overrideUserInterfaceStyle = latestAppearance.userInterfaceStyle
+            createdWindow.isUserInteractionEnabled = false
             let host = UIHostingController(rootView: AnyView(styledContent))
-            host.view.backgroundColor = .clear
+            host.view.backgroundColor = AppTheme.canvasUIColor
+            host.view.isOpaque = true
             createdWindow.rootViewController = host
-            createdWindow.isHidden = false
+            createdWindow.frame = scene.coordinateSpace.bounds
+            createdWindow.isHidden = true
+            createdWindow.layoutIfNeeded()
             shieldWindow = createdWindow
+            return createdWindow
         }
 
-        @MainActor
+        private func showShieldSynchronously(in scene: UIWindowScene) {
+            guard let window = ensurePrewarmedShieldWindow(in: scene, contentNeedsRefresh: false) else {
+                return
+            }
+            let wasHidden = window.isHidden
+            let isCaptureActive = isScreenCaptured || latestIsScreenCaptureProtected
+            if isCaptureActive || wasHidden {
+                for sceneWindow in scene.windows where sceneWindow !== window {
+                    sceneWindow.endEditing(true)
+                }
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+            }
+            for sceneWindow in scene.windows where sceneWindow !== window {
+                if !sceneWindow.accessibilityElementsHidden {
+                    sceneWindow.accessibilityElementsHidden = true
+                }
+                hiddenUnderlyingWindows[ObjectIdentifier(sceneWindow)] = WeakWindow(value: sceneWindow)
+            }
+            window.frame = scene.coordinateSpace.bounds
+            window.overrideUserInterfaceStyle = latestAppearance.userInterfaceStyle
+            window.backgroundColor = AppTheme.canvasUIColor
+            window.accessibilityViewIsModal = true
+            window.isUserInteractionEnabled = isCaptureActive
+            if let host = window.rootViewController {
+                host.view.backgroundColor = AppTheme.canvasUIColor
+            }
+            window.isHidden = false
+            window.layoutIfNeeded()
+            window.rootViewController?.view.layoutIfNeeded()
+            CATransaction.flush()
+            if wasHidden {
+                UIAccessibility.post(notification: .screenChanged, argument: window)
+            }
+        }
+
+        func update(
+            window: UIWindow?,
+            isEnabled: Bool,
+            shouldShieldOnInactive: Bool,
+            isPresented: Bool,
+            isScreenCaptureProtected: Bool,
+            appearance: AppAppearance,
+            onScreenCaptureChange: @escaping (Bool) -> Void,
+            contentBuilder: @escaping () -> ShieldContent
+        ) {
+            installLifecycleObserversIfNeeded()
+            let appearanceChanged = latestAppearance != appearance
+            let captureStateChanged = lastAppliedCaptureState != isScreenCaptureProtected
+            observedWindow = window
+            latestIsEnabled = isEnabled
+            latestShouldShieldOnInactive = shouldShieldOnInactive
+            latestIsPresented = isPresented
+            latestIsScreenCaptureProtected = isScreenCaptureProtected
+            latestAppearance = appearance
+            latestOnScreenCaptureChange = onScreenCaptureChange
+            latestContentBuilder = contentBuilder
+            lastAppliedCaptureState = isScreenCaptureProtected
+            isScreenCaptured = currentScreenCapturedState()
+            let scene = window?.windowScene
+            applyAppearanceIfNeeded(to: scene, fallbackWindow: window)
+
+            if !isEnabled {
+                isLifecycleInactive = false
+                isScreenCaptured = false
+                destroyShieldWindow()
+                return
+            }
+
+            guard let scene else { return }
+            if !isPresented && scene.activationState == .foregroundActive && UIApplication.shared.applicationState == .active {
+                isLifecycleInactive = false
+            }
+
+            _ = ensurePrewarmedShieldWindow(
+                in: scene,
+                contentNeedsRefresh: appearanceChanged || captureStateChanged
+            )
+            if shouldPresentShield() {
+                showShieldSynchronously(in: scene)
+            } else {
+                hideShieldWindow()
+            }
+        }
+
         func refreshForWindow(_ window: UIWindow?) {
-            guard let builder = latestContentBuilder else {
+            observedWindow = window
+            guard let builder = latestContentBuilder,
+                  let captureCallback = latestOnScreenCaptureChange else {
                 applyAppearanceIfNeeded(to: window?.windowScene, fallbackWindow: window)
                 return
             }
             update(
                 window: window,
+                isEnabled: latestIsEnabled,
+                shouldShieldOnInactive: latestShouldShieldOnInactive,
                 isPresented: latestIsPresented,
+                isScreenCaptureProtected: latestIsScreenCaptureProtected,
                 appearance: latestAppearance,
+                onScreenCaptureChange: captureCallback,
                 contentBuilder: builder
             )
         }
 
-        @MainActor
         func tearDown() {
-            shieldWindow?.isHidden = true
-            shieldWindow?.rootViewController = nil
-            shieldWindow?.windowScene = nil
-            shieldWindow = nil
+            let tokens = lifecycleObserverTokens
+            lifecycleObserverTokens.removeAll()
+            for token in tokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+            isLifecycleInactive = false
+            isScreenCaptured = false
+            lastAppliedCaptureState = false
+            observedWindow = nil
+            destroyShieldWindow()
             latestContentBuilder = nil
+            latestOnScreenCaptureChange = nil
             lastAppliedAppearance = nil
             lastAppliedSceneID = nil
             lastAppliedWindowID = nil
@@ -952,6 +1431,9 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
         view.onWindowChange = { window in
             coordinator.refreshForWindow(window)
         }
+        view.onSceneCaptureStateChange = { captured in
+            coordinator.handleSceneCaptureTraitChanged(isCaptured: captured)
+        }
         return view
     }
 
@@ -960,16 +1442,24 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
         uiView.onWindowChange = { window in
             coordinator.refreshForWindow(window)
         }
+        uiView.onSceneCaptureStateChange = { captured in
+            coordinator.handleSceneCaptureTraitChanged(isCaptured: captured)
+        }
         coordinator.update(
             window: uiView.window,
+            isEnabled: isEnabled,
+            shouldShieldOnInactive: shouldShieldOnInactive,
             isPresented: isPresented,
+            isScreenCaptureProtected: isScreenCaptureProtected,
             appearance: appearance,
+            onScreenCaptureChange: onScreenCaptureChange,
             contentBuilder: shieldContent
         )
     }
 
     static func dismantleUIView(_ uiView: WindowObserverView, coordinator: Coordinator) {
         uiView.onWindowChange = nil
+        uiView.onSceneCaptureStateChange = nil
         coordinator.tearDown()
     }
 }

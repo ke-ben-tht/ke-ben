@@ -13,6 +13,7 @@ struct FriendRealtimeEnvelope: Equatable, Sendable {
 @Observable
 private final class PeerFriendshipState {
     var eventSequence = 0
+    var isPeerTyping = false
 }
 
 @MainActor
@@ -24,7 +25,7 @@ final class FriendRealtimeHub {
     private(set) var isConnected = false
     private(set) var eventSequence = 0
     private(set) var reconnectNonce = 0
-    private var typingFriendshipIDs: Set<String> = []
+    private(set) var stateEpoch = 0
 
     @ObservationIgnored private var activeUserID: String?
     @ObservationIgnored private var lastEventID: String?
@@ -32,8 +33,11 @@ final class FriendRealtimeHub {
     @ObservationIgnored private var ringBuffer: [FriendRealtimeEnvelope?] = Array(repeating: nil, count: maxBufferedEvents)
     @ObservationIgnored private var ringHeadIndex = 0
     @ObservationIgnored private var ringCount = 0
+    @ObservationIgnored private var activeTypingFriendshipIDs: Set<String> = []
     @ObservationIgnored private var typingExpiryTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var friendshipStates: [String: PeerFriendshipState] = [:]
+    @ObservationIgnored private var pinnedFriendshipID: String?
+    @ObservationIgnored private var hasEvictedTrackedState = false
 
     var earliestSequence: Int {
         guard ringCount > 0 else { return 0 }
@@ -41,16 +45,54 @@ final class FriendRealtimeHub {
     }
 
     var trackedFriendshipStateCount: Int {
+        friendshipStates.values.reduce(0) { partial, state in
+            partial + (state.eventSequence > 0 ? 1 : 0)
+        }
+    }
+
+    var allocatedFriendshipStateCount: Int {
         friendshipStates.count
     }
 
-    private func friendshipState(for friendshipID: String) -> PeerFriendshipState {
+    func setPinnedFriendship(_ friendshipID: String?) {
+        pinnedFriendshipID = friendshipID
+    }
+
+    func clearPinnedFriendship(ifMatching friendshipID: String) {
+        if pinnedFriendshipID == friendshipID {
+            pinnedFriendshipID = nil
+        }
+    }
+
+    private func selectEvictionCandidateID() -> String? {
+        let nonPinned = friendshipStates.filter { $0.key != pinnedFriendshipID }
+        if let nonTyping = nonPinned
+            .filter({ !$0.value.isPeerTyping })
+            .min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key {
+            return nonTyping
+        }
+        if let fallbackNonPinned = nonPinned
+            .min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key {
+            return fallbackNonPinned
+        }
+        return friendshipStates.min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key
+    }
+
+    private func friendshipState(for friendshipID: String, allowObservableMutation: Bool) -> PeerFriendshipState {
         if let existing = friendshipStates[friendshipID] {
             return existing
         }
         if friendshipStates.count >= Self.maxTrackedFriendshipStates,
-           let evictedID = friendshipStates.min(by: { $0.value.eventSequence < $1.value.eventSequence })?.key {
-            friendshipStates.removeValue(forKey: evictedID)
+           let evictedID = selectEvictionCandidateID() {
+            typingExpiryTasks[evictedID]?.cancel()
+            typingExpiryTasks.removeValue(forKey: evictedID)
+            activeTypingFriendshipIDs.remove(evictedID)
+            if let evictedState = friendshipStates.removeValue(forKey: evictedID),
+               allowObservableMutation,
+               evictedState.isPeerTyping {
+                evictedState.isPeerTyping = false
+            }
+            hasEvictedTrackedState = true
         }
         let created = PeerFriendshipState()
         friendshipStates[friendshipID] = created
@@ -77,11 +119,13 @@ final class FriendRealtimeHub {
     }
 
     func isPeerTyping(_ friendshipID: String) -> Bool {
-        typingFriendshipIDs.contains(friendshipID)
+        _ = stateEpoch
+        return friendshipState(for: friendshipID, allowObservableMutation: false).isPeerTyping
     }
 
     func eventSequence(for friendshipID: String) -> Int {
-        friendshipState(for: friendshipID).eventSequence
+        _ = stateEpoch
+        return friendshipState(for: friendshipID, allowObservableMutation: false).eventSequence
     }
 
     func events(after sequence: Int) -> [FriendRealtimeEnvelope] {
@@ -164,14 +208,43 @@ final class FriendRealtimeHub {
         activeUserID == userID ? lastEventID : nil
     }
 
+    func bindUser(_ userID: String?) {
+        guard let userID, !userID.isEmpty else {
+            resetForSignOut()
+            return
+        }
+        prepareForStream(userID: userID)
+    }
+
     func prepareForStream(userID: String) {
-        if activeUserID != userID {
-            activeUserID = userID
-            lastEventID = nil
-            hasConnectedOnceForActiveUser = false
-            clearRingBuffer()
-            clearAllTyping()
+        guard activeUserID != userID else { return }
+        let previousUserID = activeUserID
+        activeUserID = userID
+        lastEventID = nil
+        hasConnectedOnceForActiveUser = false
+        clearRingBuffer()
+        clearAllTyping()
+        if previousUserID == nil {
+            for state in friendshipStates.values {
+                if state.eventSequence != 0 {
+                    state.eventSequence = 0
+                }
+                if state.isPeerTyping {
+                    state.isPeerTyping = false
+                }
+            }
+            if hasEvictedTrackedState {
+                hasEvictedTrackedState = false
+                stateEpoch &+= 1
+            }
+        } else {
+            let hadTrackedStates = !friendshipStates.isEmpty || hasEvictedTrackedState
+            pinnedFriendshipID = nil
             friendshipStates.removeAll()
+            hasEvictedTrackedState = false
+            if hadTrackedStates {
+                stateEpoch &+= 1
+            }
         }
     }
 
@@ -195,13 +268,19 @@ final class FriendRealtimeHub {
     }
 
     func resetForSignOut() {
+        let hadTrackedStates = !friendshipStates.isEmpty || hasEvictedTrackedState
         isConnected = false
         activeUserID = nil
         lastEventID = nil
         hasConnectedOnceForActiveUser = false
+        pinnedFriendshipID = nil
         clearRingBuffer()
         clearAllTyping()
         friendshipStates.removeAll()
+        hasEvictedTrackedState = false
+        if hadTrackedStates {
+            stateEpoch &+= 1
+        }
     }
 
     func handleIncoming(event: FriendSSEEvent, eventID: String?, userID: String) {
@@ -223,13 +302,13 @@ final class FriendRealtimeHub {
             return
         case "friend_message":
             if let message = event.message, !message.is_mine {
-                let fid = event.friendship_id ?? message.friendship_id
-                clearPeerTyping(friendshipID: fid)
+                let friendshipID = event.friendship_id ?? message.friendship_id
+                clearPeerTyping(friendshipID: friendshipID)
             }
         case "friendship_updated":
-            if event.action == "removed", let fid = event.friendship_id {
-                clearPeerTyping(friendshipID: fid)
-                removedFriendshipID = fid
+            if event.action == "removed", let friendshipID = event.friendship_id {
+                clearPeerTyping(friendshipID: friendshipID)
+                removedFriendshipID = friendshipID
             }
         default:
             break
@@ -246,6 +325,9 @@ final class FriendRealtimeHub {
         if let removedFriendshipID {
             if let removedState = friendshipStates.removeValue(forKey: removedFriendshipID) {
                 removedState.eventSequence = eventSequence
+                hasEvictedTrackedState = true
+            } else if hasEvictedTrackedState {
+                stateEpoch &+= 1
             }
             return
         }
@@ -255,19 +337,32 @@ final class FriendRealtimeHub {
             for state in friendshipStates.values {
                 state.eventSequence = eventSequence
             }
+            if hasEvictedTrackedState {
+                stateEpoch &+= 1
+            }
         } else if let targetID {
-            friendshipState(for: targetID).eventSequence = eventSequence
+            let existed = friendshipStates[targetID] != nil
+            friendshipState(for: targetID, allowObservableMutation: true).eventSequence = eventSequence
+            if !existed && hasEvictedTrackedState {
+                stateEpoch &+= 1
+            }
         }
     }
 
     private func markPeerTyping(friendshipID: String, expiresInMs: Int?) {
         typingExpiryTasks[friendshipID]?.cancel()
-        if !typingFriendshipIDs.contains(friendshipID) {
-            typingFriendshipIDs.insert(friendshipID)
+        activeTypingFriendshipIDs.insert(friendshipID)
+        let existed = friendshipStates[friendshipID] != nil
+        let state = friendshipState(for: friendshipID, allowObservableMutation: true)
+        if !state.isPeerTyping {
+            state.isPeerTyping = true
         }
-        let ttlMs = max(1000, min(15_000, expiresInMs ?? 4500))
+        if !existed && hasEvictedTrackedState {
+            stateEpoch &+= 1
+        }
+        let expiryMilliseconds = max(1000, min(15_000, expiresInMs ?? 4500))
         typingExpiryTasks[friendshipID] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(ttlMs))
+            try? await Task.sleep(for: .milliseconds(expiryMilliseconds))
             guard !Task.isCancelled else { return }
             self?.clearPeerTyping(friendshipID: friendshipID)
         }
@@ -276,7 +371,14 @@ final class FriendRealtimeHub {
     private func clearPeerTyping(friendshipID: String) {
         typingExpiryTasks[friendshipID]?.cancel()
         typingExpiryTasks.removeValue(forKey: friendshipID)
-        typingFriendshipIDs.remove(friendshipID)
+        let wasTyping = activeTypingFriendshipIDs.remove(friendshipID) != nil
+        if let state = friendshipStates[friendshipID] {
+            if state.isPeerTyping {
+                state.isPeerTyping = false
+            }
+        } else if wasTyping && hasEvictedTrackedState {
+            stateEpoch &+= 1
+        }
     }
 
     private func clearAllTyping() {
@@ -284,8 +386,14 @@ final class FriendRealtimeHub {
             task.cancel()
         }
         typingExpiryTasks.removeAll()
-        if !typingFriendshipIDs.isEmpty {
-            typingFriendshipIDs.removeAll()
+        if !activeTypingFriendshipIDs.isEmpty {
+            let typingIDs = activeTypingFriendshipIDs
+            activeTypingFriendshipIDs.removeAll()
+            for friendshipID in typingIDs {
+                if let state = friendshipStates[friendshipID], state.isPeerTyping {
+                    state.isPeerTyping = false
+                }
+            }
         }
     }
 }
@@ -303,6 +411,7 @@ final class AppState {
     private(set) var signingIn = false
     private(set) var friendsRefreshNonce = 0
     private(set) var authoritativeProfileSyncNonce = 0
+    private(set) var lastTrustedServerDate: Date?
     @ObservationIgnored private var authoritativeProfileUserID: String?
     var pendingReportConfirmation: (caseID: String, savedOnly: Bool)?
 
@@ -353,6 +462,7 @@ final class AppState {
     @ObservationIgnored private var caseRealtimeGeneration: UInt64 = 0
     @ObservationIgnored private var caseLastEventID: String?
     @ObservationIgnored private var caseLastEventUserID: String?
+    @ObservationIgnored private var hasConnectedCaseStreamForActiveUser = false
 
     init(
         api: APIClient = .shared,
@@ -366,7 +476,8 @@ final class AppState {
         if let initialSession {
             self.session = initialSession
             self.sessionPendingKeychainUnlock = false
-            notifications.bindSession(initialSession)
+            friendRealtime.bindUser(initialSession.role == "student" ? initialSession.userID : nil)
+            notifications.bindSessionDeferred(initialSession)
             return
         }
         SharedStore.clearKeychainOnFreshInstallIfNeeded(
@@ -376,14 +487,16 @@ final class AppState {
         case .loaded(let loadedSession):
             self.session = loadedSession
             self.sessionPendingKeychainUnlock = false
-            notifications.bindSession(loadedSession)
+            friendRealtime.bindUser(loadedSession.role == "student" ? loadedSession.userID : nil)
+            notifications.bindSessionDeferred(loadedSession)
         case .interactionNotAllowed:
             self.session = nil
             self.sessionPendingKeychainUnlock = true
         case .notFound:
             self.session = nil
             self.sessionPendingKeychainUnlock = false
-            notifications.bindSession(nil)
+            friendRealtime.bindUser(nil)
+            notifications.bindSessionDeferred(nil)
         }
     }
 
@@ -399,13 +512,15 @@ final class AppState {
             authoritativeProfileUserID = nil
             session = loadedSession
             sessionPendingKeychainUnlock = false
-            notifications.bindSession(loadedSession)
+            friendRealtime.bindUser(loadedSession.role == "student" ? loadedSession.userID : nil)
+            notifications.bindSessionDeferred(loadedSession)
             return true
         case .interactionNotAllowed:
             return false
         case .notFound:
             sessionPendingKeychainUnlock = false
-            notifications.bindSession(nil)
+            friendRealtime.bindUser(nil)
+            notifications.bindSessionDeferred(nil)
             return false
         }
     }
@@ -453,6 +568,10 @@ final class AppState {
             if updated != session {
                 session = updated
                 SharedStore.save(updated)
+            }
+            friendRealtime.bindUser(updated.role == "student" ? updated.userID : nil)
+            if let serverDate = api.latestServerDate {
+                lastTrustedServerDate = serverDate
             }
             markAuthoritativeProfileSynced(for: updated.userID)
             await notifications.bindSessionAsync(updated)
@@ -577,7 +696,12 @@ final class AppState {
         lastLockWasManual = manual
         isPasscodeUnlocked = false
         passcodeLockEpoch &+= 1
+        friendRealtimeGeneration &+= 1
+        pendingFriendReconcileTask?.cancel()
+        pendingFriendReconcileTask = nil
+        friendRealtime.handleDisconnected()
         notifications.setPasscodeLocked(true)
+        notifications.requestFriendsReconcile()
     }
 
     func bumpFriendsRefresh() {
@@ -585,7 +709,7 @@ final class AppState {
     }
 
     func runFriendRealtime(for auth: AuthSession) async {
-        guard auth.role == "student" else { return }
+        guard auth.role == "student", isPasscodeUnlocked else { return }
         friendRealtimeGeneration &+= 1
         let streamGeneration = friendRealtimeGeneration
         friendRealtime.prepareForStream(userID: auth.userID)
@@ -601,6 +725,7 @@ final class AppState {
         let stream = api.friendEventStream(for: auth, lastEventID: resumeID)
         for await update in stream {
             guard !Task.isCancelled,
+                  isPasscodeUnlocked,
                   friendRealtimeGeneration == streamGeneration,
                   session?.token == auth.token,
                   session?.userID == auth.userID else {
@@ -622,26 +747,26 @@ final class AppState {
             case .event(let eventID, let event):
                 friendRealtime.handleIncoming(event: event, eventID: eventID, userID: auth.userID)
                 if event.type == "friend_message", let message = event.message {
-                    let fid = event.friendship_id ?? message.friendship_id
+                    let friendshipID = event.friendship_id ?? message.friendship_id
                     await notifications.handleRealtimeFriendMessage(
                         message,
-                        friendshipID: fid,
+                        friendshipID: friendshipID,
                         userID: auth.userID
                     )
                 } else if event.type == "friend_message_recalled",
-                          let fid = event.friendship_id ?? event.message?.friendship_id {
+                          let friendshipID = event.friendship_id ?? event.message?.friendship_id {
                     let messageID = event.message_id ?? event.message?.id
                     await notifications.handleRealtimeFriendMessageRecalled(
-                        friendshipID: fid,
+                        friendshipID: friendshipID,
                         messageID: messageID,
                         isLatestMessage: event.is_latest_message == true,
                         userID: auth.userID
                     )
                 } else if event.type == "friendship_updated",
                           event.action == "removed",
-                          let fid = event.friendship_id {
+                          let friendshipID = event.friendship_id {
                     await notifications.handleRealtimeFriendshipRemoved(
-                        friendshipID: fid,
+                        friendshipID: friendshipID,
                         userID: auth.userID
                     )
                 } else if event.type == "resync" {
@@ -658,6 +783,7 @@ final class AppState {
         if caseLastEventUserID != auth.userID {
             caseLastEventUserID = auth.userID
             caseLastEventID = nil
+            hasConnectedCaseStreamForActiveUser = false
         }
         defer {
             if caseRealtimeGeneration == streamGeneration {
@@ -672,24 +798,53 @@ final class AppState {
                   session?.userID == auth.userID else {
                 break
             }
-            switch update {
-            case .connected(let isReconnect):
-                if isReconnect {
-                    invalidateCasesCache()
-                    scheduleCaseReconnectSync(for: auth, generation: streamGeneration)
-                }
-            case .disconnected:
-                break
-            case .unauthorized(let apiError):
-                handleAuthTerminationIfNeeded(apiError)
+            let shouldContinue = await processCaseRealtimeUpdate(
+                update,
+                for: auth,
+                generation: streamGeneration
+            )
+            if !shouldContinue {
                 return
-            case .event(let eventID, let event):
-                if let eventID, !eventID.isEmpty, caseLastEventUserID == auth.userID {
-                    caseLastEventID = eventID
-                }
-                invalidateCasesCache()
-                await dispatchRealtimeCaseEvent(event, auth: auth, generation: streamGeneration)
             }
+        }
+    }
+
+    @discardableResult
+    func processCaseRealtimeUpdate(
+        _ update: CaseStreamUpdate,
+        for auth: AuthSession,
+        generation: UInt64? = nil
+    ) async -> Bool {
+        let activeGeneration = generation ?? caseRealtimeGeneration
+        if caseLastEventUserID != auth.userID {
+            caseLastEventUserID = auth.userID
+            caseLastEventID = nil
+            hasConnectedCaseStreamForActiveUser = false
+        }
+        switch update {
+        case .connected(let isReconnect):
+            let shouldReconcile = isReconnect || hasConnectedCaseStreamForActiveUser
+            hasConnectedCaseStreamForActiveUser = true
+            if shouldReconcile {
+                invalidateCasesCache()
+                scheduleCaseReconnectSync(for: auth, generation: activeGeneration)
+            }
+            return true
+        case .disconnected:
+            return true
+        case .unauthorized(let apiError):
+            handleAuthTerminationIfNeeded(apiError)
+            return false
+        case .event(let eventID, let event):
+            if let eventID, !eventID.isEmpty, caseLastEventUserID == auth.userID {
+                caseLastEventID = eventID
+            }
+            invalidateCasesCache()
+            await dispatchRealtimeCaseEvent(event, auth: auth, generation: activeGeneration)
+            if event.type == "resync" {
+                scheduleCaseReconnectSync(for: auth, generation: activeGeneration)
+            }
+            return true
         }
     }
 
@@ -1048,6 +1203,7 @@ final class AppState {
         friendRealtime.resetForSignOut()
         caseLastEventID = nil
         caseLastEventUserID = nil
+        hasConnectedCaseStreamForActiveUser = false
         invalidateCasesCache(restartActiveFetch: false)
         authoritativeProfileUserID = nil
         session = nil
@@ -1069,7 +1225,7 @@ final class AppState {
 
     private func authenticate(
         fallbackUsername: String,
-        operation: () async throws -> AuthRes
+        operation: () async throws -> AuthResponse
     ) async {
         guard !signingIn, session == nil else { return }
         signingIn = true
@@ -1084,11 +1240,15 @@ final class AppState {
                 token: auth.token,
                 serverHost: APIClient.defaultHost
             )
-            await api.clearETagCache()
+            await api.clearETagCache(activatingToken: next.token)
             sessionMutationEpoch += 1
             SharedStore.save(next)
             notifications.setPasscodeLocked(true)
             await notifications.bindSessionAsync(next)
+            friendRealtime.bindUser(next.role == "student" ? next.userID : nil)
+            if let serverDate = api.latestServerDate {
+                lastTrustedServerDate = serverDate
+            }
             session = next
             markAuthoritativeProfileSynced(for: next.userID)
             sessionPendingKeychainUnlock = false
@@ -1150,6 +1310,7 @@ final class AppState {
         friendRealtime.resetForSignOut()
         caseLastEventID = nil
         caseLastEventUserID = nil
+        hasConnectedCaseStreamForActiveUser = false
         invalidateCasesCache(restartActiveFetch: false)
         Task { [api] in
             await api.clearETagCache(matchingToken: tokenToClear)

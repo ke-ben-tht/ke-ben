@@ -10,6 +10,9 @@ final class KeBenAppDelegate: NSObject, UIApplicationDelegate {
         SharedStore.clearKeychainOnFreshInstallIfNeeded(
             isProtectedDataAvailable: application.isProtectedDataAvailable
         )
+        EvidenceVaultStore.purgeOrphanedTemporaryArtifactsOnLaunchIfNeeded(
+            isProtectedDataAvailable: application.isProtectedDataAvailable
+        )
         MessageNotificationCenter.shared.configureOnLaunch()
         return true
     }
