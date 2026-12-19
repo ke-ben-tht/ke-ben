@@ -1,12 +1,17 @@
-package keben_e2e
+package e2e
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"os"
@@ -17,7 +22,8 @@ import (
 	"time"
 )
 
-func TestT2_PasscodeSetupRotationAndBruteForceLockout(t *testing.T) {
+func TestPasscodeSetupRotationAndBruteForceLockout(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Passcode E2E", "thpt", "PASSCD11", 0, 0)
 	primaryStudent := env.registerStudent(t, school.InviteCode.Code, "pc_primary", "pass1234", "Primary")
@@ -139,7 +145,8 @@ func TestT2_PasscodeSetupRotationAndBruteForceLockout(t *testing.T) {
 	assertPasscodeLocked("rotation blocked during lockout", statusCode, respHeaders, rawBody)
 }
 
-func TestT2_PasskeysOriginValidationAndPasscodeBoundaries(t *testing.T) {
+func TestPasskeysOriginValidationAndPasscodeBoundaries(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Passkey E2E", "thpt", "PKEY1111", 0, 0)
 	student := env.registerStudent(t, school.InviteCode.Code, "pk_student", "pass1234", "Passkey Student")
@@ -213,7 +220,8 @@ func TestT2_PasskeysOriginValidationAndPasscodeBoundaries(t *testing.T) {
 	}
 }
 
-func TestT2_WebPushSSRFAllowlistAndUserIsolation(t *testing.T) {
+func TestWebPushSSRFAllowlistAndUserIsolation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Push E2E", "thpt", "PUSH1111", 0, 0)
 	studentA := env.registerStudent(t, school.InviteCode.Code, "push_stu_a", "pass1234", "Push A")
@@ -316,7 +324,8 @@ func TestT2_WebPushSSRFAllowlistAndUserIsolation(t *testing.T) {
 	assertStatus(t, statusCode, http.StatusOK, rawBody, "student A final cleanup delete")
 }
 
-func TestT2_StudentClosedCaseDeletionEvidenceCleanupAndSSE(t *testing.T) {
+func TestStudentClosedCaseDeletionEvidenceCleanupAndSSE(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Delete Case E2E", "thpt", "DELCS111", 0, 0)
 	ownerStudent := env.registerStudent(t, school.InviteCode.Code, "del_owner", "pass1234", "Owner")
@@ -398,7 +407,8 @@ func TestT2_StudentClosedCaseDeletionEvidenceCleanupAndSSE(t *testing.T) {
 	}
 }
 
-func TestT2_StudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
+func TestStudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	schoolA := env.CLIAddSchool(t, "THPT SSE School A", "thpt", "SSEAAA11", 0, 0)
 	schoolB := env.CLIAddSchool(t, "THPT SSE School B", "thpt", "SSEBBB11", 0, 0)
@@ -445,7 +455,7 @@ func TestT2_StudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
 	})
 
 	_ = env.patchCounselorCase(t, counselorAAuth.Token, caseA.ID, counselorCasePatchRequest{
-		Status: strPtr("accepted"),
+		Status: ptr("accepted"),
 	})
 	_ = studentStreamA.WaitEvent(t, 5*time.Second, func(event apiCaseEvent) bool {
 		return event.Type == "case_updated" && event.CaseID == caseA.ID
@@ -464,7 +474,7 @@ func TestT2_StudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
 		Description: "Vu viec truong B can chuyen truong",
 	})
 	_ = env.patchCounselorCase(t, counselorBAuth.Token, caseSchoolB.ID, counselorCasePatchRequest{
-		EscalatedToSchool: boolPtr(true),
+		EscalatedToSchool: ptr(true),
 	})
 	statusCode, rawBody = env.doJSON(t, http.MethodPost, "/api/counselor/cases/"+caseSchoolB.ID+"/messages", counselorBAuth.Token, "", map[string]string{
 		"body": "Cap nhat truong B",
@@ -479,7 +489,7 @@ func TestT2_StudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
 	})
 
 	_ = env.patchCounselorCase(t, counselorAAuth.Token, caseA.ID, counselorCasePatchRequest{
-		EscalatedToSchool: boolPtr(true),
+		EscalatedToSchool: ptr(true),
 	})
 	escalatedEvent := staffStreamA.WaitEvent(t, 5*time.Second, func(event apiCaseEvent) bool {
 		return event.Type == "case_updated" && event.CaseID == caseA.ID
@@ -497,7 +507,8 @@ func TestT2_StudentAndSchoolStaffCaseSSEIsolation(t *testing.T) {
 	})
 }
 
-func TestT2_AdminHTTPMutationsSchoolScopingAndSessionRevocation(t *testing.T) {
+func TestAdminHTTPMutationsSchoolScopingAndSessionRevocation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	schoolA := env.CLIAddSchool(t, "THPT Admin Scope A", "thpt", "ADMAAA11", 0, 0)
 	schoolB := env.CLIAddSchool(t, "THPT Admin Scope B", "thpt", "ADMBBB11", 0, 0)
@@ -614,4 +625,179 @@ func TestT2_AdminHTTPMutationsSchoolScopingAndSessionRevocation(t *testing.T) {
 	}, nil)
 	assertStatus(t, statusCode, http.StatusUnauthorized, rawBody, "old password rejected after HTTP reset")
 	_ = env.login(t, staffA.User.Username, "resetpass99")
+}
+
+func buildMinimalJPEGWithEXIFGPS(t *testing.T) []byte {
+	t.Helper()
+	canvas := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	canvas.SetRGBA(0, 0, color.RGBA{R: 20, G: 80, B: 140, A: 255})
+	canvas.SetRGBA(1, 1, color.RGBA{R: 220, G: 190, B: 160, A: 255})
+	var baseBuf bytes.Buffer
+	if err := jpeg.Encode(&baseBuf, canvas, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("encode base jpeg: %v", err)
+	}
+	baseBytes := baseBuf.Bytes()
+	if len(baseBytes) < 4 || baseBytes[0] != 0xFF || baseBytes[1] != 0xD8 {
+		t.Fatalf("unexpected encoded jpeg header: %x", baseBytes[:min(len(baseBytes), 4)])
+	}
+
+	exifPayload := []byte("Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\x01\x00\x25\x88\x04\x00\x01\x00\x00\x00\x1a\x00\x00\x00GPSInfo\x0021.0285N,105.8542E\x00iPhone16Pro")
+	segmentLength := uint16(2 + len(exifPayload))
+	var out bytes.Buffer
+	out.Grow(len(baseBytes) + 4 + len(exifPayload))
+	out.Write(baseBytes[:2])
+	out.Write([]byte{0xFF, 0xE1})
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], segmentLength)
+	out.Write(lenBuf[:])
+	out.Write(exifPayload)
+	out.Write(baseBytes[2:])
+	return out.Bytes()
+}
+
+func assertJPEGHasNoMetadataMarkers(t *testing.T, data []byte) {
+	t.Helper()
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		t.Fatalf("persisted file is not a valid JPEG SOI: len=%d", len(data))
+	}
+	offset := 2
+	for offset < len(data) {
+		if data[offset] != 0xFF {
+			t.Fatalf("unexpected non-marker byte 0x%02x at JPEG offset %d", data[offset], offset)
+		}
+		for offset < len(data) && data[offset] == 0xFF {
+			offset++
+		}
+		if offset >= len(data) {
+			break
+		}
+		marker := data[offset]
+		offset++
+		if marker == 0xD9 || marker == 0xDA {
+			break
+		}
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if offset+2 > len(data) {
+			t.Fatalf("truncated JPEG segment header at marker 0x%02x", marker)
+		}
+		segLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+		if segLen < 2 || offset+segLen > len(data) {
+			t.Fatalf("invalid JPEG segment length %d at marker 0x%02x", segLen, marker)
+		}
+		if marker == 0xE1 || (marker >= 0xE3 && marker <= 0xEF) || marker == 0xFE {
+			t.Fatalf("persisted JPEG retained forbidden metadata marker 0xFF 0x%02X", marker)
+		}
+		offset += segLen
+	}
+}
+
+func TestAttachmentUploadStripsJPEGEXIFGPSMetadataOnDisk(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	school := env.CLIAddSchool(t, "THPT EXIF Strip", "thpt", "EXIF1111", 0, 0)
+	student := env.registerStudent(t, school.InviteCode.Code, "exif_stu", "pass1234", "HS EXIF")
+	createdCase := env.createCase(t, student.Token, createCaseRequest{
+		Category:    "cyberbullying",
+		Description: "Gui anh chup man hinh co du lieu vi tri",
+	})
+
+	jpegWithEXIF := buildMinimalJPEGWithEXIFGPS(t)
+	if !bytes.Contains(jpegWithEXIF, []byte{0xFF, 0xE1}) || !bytes.Contains(jpegWithEXIF, []byte("GPSInfo")) {
+		t.Fatalf("test JPEG fixture missing APP1 EXIF GPS payload")
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(jpegWithEXIF)); err != nil {
+		t.Fatalf("test JPEG fixture must decode cleanly before upload: %v", err)
+	}
+
+	var attachment apiCaseAttachment
+	statusCode, rawBody := env.doMultipart(t, "/api/cases/"+createdCase.ID+"/attachments", student.Token, map[string]string{
+		"metadata_note": "Anh chup minh chung",
+	}, []multipartFilePart{
+		{FieldName: "file", FileName: "schoolyard.jpg", ContentType: "image/jpeg", Data: jpegWithEXIF},
+	}, &attachment)
+	assertStatus(t, statusCode, http.StatusCreated, rawBody, "upload JPEG with APP1 EXIF GPS")
+	if attachment.SensitiveUnder18 || attachment.FilePath == "" {
+		t.Fatalf("expected non-sensitive persisted JPEG attachment, got %+v", attachment)
+	}
+
+	evidencePath := filepath.Join(env.DataDir, "evidence", createdCase.ID, attachment.ID)
+	persisted, err := os.ReadFile(evidencePath)
+	if err != nil {
+		t.Fatalf("read persisted JPEG evidence at %s: %v", evidencePath, err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(persisted)); err != nil {
+		t.Fatalf("persisted sanitized JPEG must remain decodable: %v", err)
+	}
+	assertJPEGHasNoMetadataMarkers(t, persisted)
+
+	forbiddenMarkers := [][]byte{
+		{0xFF, 0xE1},
+		[]byte("Exif"),
+		[]byte("GPSInfo"),
+		[]byte("21.0285N,105.8542E"),
+		[]byte("iPhone16Pro"),
+	}
+	for _, needle := range forbiddenMarkers {
+		if bytes.Contains(persisted, needle) {
+			t.Fatalf("persisted JPEG at %s leaked EXIF/GPS bytes %q", evidencePath, needle)
+		}
+	}
+	if attachment.SHA256Hash != sha256Hex(persisted) || attachment.SHA256Hash == sha256Hex(jpegWithEXIF) {
+		t.Fatalf("expected stored sha256_hash to match sanitized bytes on disk (got=%q sanitized=%q raw=%q)", attachment.SHA256Hash, sha256Hex(persisted), sha256Hex(jpegWithEXIF))
+	}
+}
+
+func TestIntimateMediaFileNameEmptyNoteEscalatesRedAndWritesZeroEvidence(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	school := env.CLIAddSchool(t, "THPT Intimate Filename", "thpt", "INTFN111", 0, 0)
+	counselor := env.CLIAddStaff(t, "intfn_cns", "pass1234", school.School.ID, "TVV", true)
+	counselorAuth := env.login(t, counselor.User.Username, "pass1234")
+	student := env.registerStudent(t, school.InviteCode.Code, "intfn_stu", "pass1234", "HS")
+
+	sse := env.openSSE(t, counselorAuth.Token)
+
+	pngHeader := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52}
+	intimatePayload := append(append([]byte(nil), pngHeader...), bytes.Repeat([]byte("SEC02-INTIMATE-NEVER-ON-DISK"), 3500)...)
+	fileNames := []string{"anh_nong_cua_em.png", "anhNongCuaEm.png"}
+
+	for idx, fileName := range fileNames {
+		createdCase := env.createCase(t, student.Token, createCaseRequest{
+			Category:    "other",
+			Description: fmt.Sprintf("Em muon gui them thong tin ho tro %d", idx+1),
+		})
+		if createdCase.Lane == "red" {
+			t.Fatalf("expected benign initial case lane != red for %q, got %+v", fileName, createdCase)
+		}
+
+		var attachment apiCaseAttachment
+		statusCode, rawBody := env.doMultipartOrdered(t, "/api/cases/"+createdCase.ID+"/attachments", student.Token, []orderedMultipartPart{
+			{FieldName: "metadata_note", Value: ""},
+			{File: &multipartFilePart{FieldName: "file", FileName: fileName, ContentType: "image/png", Data: intimatePayload}},
+		}, &attachment)
+		assertStatus(t, statusCode, http.StatusCreated, rawBody, "intimate filename upload "+fileName)
+		if !attachment.SensitiveUnder18 || attachment.FilePath != "" || attachment.SHA256Hash != sha256Hex(intimatePayload) {
+			t.Fatalf("intimate filename %q must stay metadata-only without disk path: %+v", fileName, attachment)
+		}
+
+		var detail apiCaseDetail
+		statusCode, rawBody = env.doJSON(t, http.MethodGet, "/api/cases/"+createdCase.ID, student.Token, "", nil, &detail)
+		assertStatus(t, statusCode, http.StatusOK, rawBody, "get case after intimate filename "+fileName)
+		if detail.Case.Lane != "red" {
+			t.Fatalf("expected lane=red for intimate filename %q, got %q", fileName, detail.Case.Lane)
+		}
+
+		sse.WaitEvent(t, 5*time.Second, func(ev apiCaseEvent) bool {
+			return ev.Type == "red_case_escalated" && ev.CaseID == createdCase.ID
+		})
+		env.Webhook.WaitForEvents(t, idx+1, 5*time.Second)
+
+		assertNoSensitiveMediaStored(t, env.DataDir, intimatePayload)
+		evidenceDir := filepath.Join(env.DataDir, "evidence")
+		if _, statErr := os.Stat(evidenceDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected zero bytes and no evidence dir for intimate filename %q, stat(%s) err=%v", fileName, evidenceDir, statErr)
+		}
+	}
 }
