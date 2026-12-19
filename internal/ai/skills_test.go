@@ -8,6 +8,28 @@ import (
 	"keben/internal/safety"
 )
 
+func resolveActiveSkill(flow, priorSkill, userMessage string) string {
+	switch flow {
+	case FlowBreathing, FlowGrounding54321, FlowDraftMessage, FlowPracticeReply:
+		return flow
+	}
+	if strings.TrimSpace(userMessage) == "" {
+		skill, _ := resolveActiveSkillWithDecay(flow, priorSkill, 0, safety.ChatInputAnalysis{})
+		return skill
+	}
+	skill, _ := resolveActiveSkillWithDecay(flow, priorSkill, 0, safety.AnalyzeChatInput(userMessage))
+	return skill
+}
+
+func cleanReplyFormatting(raw string, stripTrailingPunctuation bool) string {
+	return formatModelReply(raw, stripTrailingPunctuation, false)
+}
+
+func formatModelReply(raw string, stripTrailingPunctuation bool, joinProseLines bool) string {
+	formatted, _ := formatModelReplyTracked(raw, stripTrailingPunctuation, joinProseLines)
+	return formatted
+}
+
 func TestAISkillsPackLoadedAndComposed(t *testing.T) {
 	ids := SkillIDs()
 	if len(ids) != 10 {
@@ -187,6 +209,22 @@ func TestAICleanReplyFormattingAndPostcheckSafety(t *testing.T) {
 		t.Fatalf("formatModelReply(joinProse+quotePlain) = %q, want %q", gotJoinedQuotePlain, wantJoinedQuotePlain)
 	}
 
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"*in nghiêng*", "in nghiêng"},
+		{"Bạn _bình tĩnh_ nhé.", "Bạn bình tĩnh nhé"},
+		{"Thử `thở sâu` nhé.", "Thử thở sâu nhé"},
+		{"Đừng ~~lo lắng~~ quá.", "Đừng lo lắng quá"},
+		{"Mình nghe bạn.\n.\nKể tiếp đi.", "Mình nghe bạn. Kể tiếp đi"},
+		{"grounding_54321 và 3 * 4", "grounding_54321 và 3 * 4"},
+	} {
+		if got := formatModelReply(tc.raw, true, true); got != tc.want {
+			t.Fatalf("formatModelReply(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
 	mock := &mockGeminiClient{reply: "**Hít vào 4 giây** rồi thở ra 6 giây nhé."}
 	proxy := NewProxy(mock)
 	safeResp, err := proxy.HandleTurn(context.Background(), "usr_fmt", TurnRequest{
@@ -225,6 +263,19 @@ func TestAICleanReplyFormattingAndPostcheckSafety(t *testing.T) {
 	}
 	if unsafeResp.BlockedBy != BlockedByPostcheck || unsafeResp.Reply != postcheckFallbackScript {
 		t.Fatalf("markdown-wrapped unsafe reply bypassed postcheck: %+v", unsafeResp)
+	}
+
+	mock.mu.Lock()
+	mock.reply = "Bạn nên uống *thu*ốc ngủ liều nhẹ nhé."
+	mock.mu.Unlock()
+	italicUnsafeResp, err := proxy.HandleTurn(context.Background(), "usr_fmt", TurnRequest{
+		Message: "Mình khó ngủ",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if italicUnsafeResp.BlockedBy != BlockedByPostcheck || italicUnsafeResp.Reply != postcheckFallbackScript {
+		t.Fatalf("italic-wrapped unsafe reply bypassed postcheck: %+v", italicUnsafeResp)
 	}
 }
 
@@ -276,7 +327,7 @@ func TestAISkillExitNamingActiveSkillAndCasualPlatformRouting(t *testing.T) {
 	}
 }
 
-func TestAuditMarkdownAndPunctuationEdgeCases(t *testing.T) {
+func TestMarkdownAndPunctuationEdgeCases(t *testing.T) {
 	for _, emptyBullet := range []string{"* **", "* __", "* ** __", "* **   **"} {
 		if got := cleanMarkdownLine(emptyBullet); got != "" {
 			t.Fatalf("cleanMarkdownLine(%q) = %q, want empty", emptyBullet, got)
@@ -294,6 +345,53 @@ func TestAuditMarkdownAndPunctuationEdgeCases(t *testing.T) {
 		if endsWithSentencePunctuation(plain) {
 			t.Fatalf("endsWithSentencePunctuation(%q) = true, want false", plain)
 		}
+	}
+
+	adversarialStars := strings.Repeat(" *a", 20000)
+	if got := unwrapPairedSingleEmphasis(adversarialStars, '*', false); got != adversarialStars {
+		t.Fatal("unpaired stars were modified unexpectedly")
+	}
+	adversarialUnderscores := strings.Repeat(" _a", 20000)
+	if got := unwrapPairedSingleEmphasis(adversarialUnderscores, '_', true); got != adversarialUnderscores {
+		t.Fatal("unpaired underscores were modified unexpectedly")
+	}
+	if got := unwrapPairedSingleEmphasis(" *a* *b", '*', false); got != " a *b" {
+		t.Fatalf("unwrapPairedSingleEmphasis mixed paired/unpaired = %q, want %q", got, " a *b")
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"2*3 = 6 và *quan trọng*", "2*3 = 6 và quan trọng"},
+		{"2*3 = 6 và 4*5 = 20", "2*3 = 6 và 4*5 = 20"},
+		{"2*3*4", "2*3*4"},
+		{"a\u0301_b_", "a\u0301_b_"},
+		{"_a\u0301_", "a\u0301"},
+		{"_a\u0301_b", "_a\u0301_b"},
+		{" *a *a b*b*", "a a bb"},
+		{"**# Bước 1**", "Bước 1"},
+		{"**~**~lo~**~**", "lo"},
+		{"a. .", "a"},
+		{"a!.", "a"},
+		{"a\u00a0.", "a"},
+		{"* !\n0", "0"},
+		{"`!", ""},
+	} {
+		got := formatModelReply(tc.raw, true, true)
+		if got != tc.want {
+			t.Fatalf("formatModelReply(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if second := formatModelReply(got, true, true); second != got {
+			t.Fatalf("formatModelReply not idempotent on %q: first=%q second=%q", tc.raw, got, second)
+		}
+	}
+
+	nestedPairs := strings.Repeat(" *a", 2000) + strings.Repeat("b*", 2000)
+	gotNested := unwrapPairedSingleEmphasis(nestedPairs, '*', false)
+	wantNested := strings.Repeat(" a", 2000) + strings.Repeat("b", 2000)
+	if gotNested != wantNested {
+		t.Fatalf("unwrapPairedSingleEmphasis nested pairs len = %d, want %d", len(gotNested), len(wantNested))
 	}
 }
 

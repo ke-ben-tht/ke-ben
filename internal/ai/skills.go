@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"keben/internal/safety"
 )
@@ -20,6 +22,8 @@ const (
 	SkillCyberbullying   = "cyberbullying"
 	SkillWitnessHelp     = "witness_help"
 	SkillCounselorBridge = "counselor_bridge"
+	SkillWHO5Analysis    = "who5_analysis"
+	SkillWHO5Handoff     = "who5_handoff"
 )
 
 //go:embed skills/*.md
@@ -59,8 +63,10 @@ type promptTemplate struct {
 }
 
 var (
-	loadedSkills    = loadEmbeddedSkills()
-	promptTemplates = buildPromptTemplates(loadedSkills)
+	loadedSkills      = loadEmbeddedSkills()
+	who5AnalysisSkill = loadEmbeddedSkill(SkillWHO5Analysis)
+	who5HandoffSkill  = loadEmbeddedSkill(SkillWHO5Handoff)
+	promptTemplates   = buildPromptTemplates(loadedSkills)
 )
 
 func routableSkillIndex(activeSkill string) int {
@@ -84,18 +90,22 @@ func routableSkillIndex(activeSkill string) int {
 	}
 }
 
+func loadEmbeddedSkill(id string) string {
+	raw, err := embeddedSkillsFS.ReadFile("skills/" + id + ".md")
+	if err != nil {
+		panic(fmt.Sprintf("ai: missing embedded skill %q: %v", id, err))
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		panic(fmt.Sprintf("ai: empty embedded skill %q", id))
+	}
+	return trimmed
+}
+
 func loadEmbeddedSkills() map[string]string {
 	skills := make(map[string]string, len(orderedSkillIDs))
 	for _, id := range orderedSkillIDs {
-		raw, err := embeddedSkillsFS.ReadFile("skills/" + id + ".md")
-		if err != nil {
-			panic(fmt.Sprintf("ai: missing embedded skill %q: %v", id, err))
-		}
-		trimmed := strings.TrimSpace(string(raw))
-		if trimmed == "" {
-			panic(fmt.Sprintf("ai: empty embedded skill %q", id))
-		}
-		skills[id] = trimmed
+		skills[id] = loadEmbeddedSkill(id)
 	}
 	return skills
 }
@@ -151,23 +161,9 @@ func buildPromptTemplates(skills map[string]string) [routableSkillCount][2]promp
 }
 
 func encodeNicknameJSONBody(cleanNickname string) string {
-	var nickBuf [256]byte
-	nickEncoded := appendJSONString(nickBuf[:0], cleanNickname)
+	var nicknameBuf [256]byte
+	nickEncoded := appendJSONString(nicknameBuf[:0], cleanNickname)
 	return string(nickEncoded[1 : len(nickEncoded)-1])
-}
-
-func composeSystemPromptJSON(skillIdx, variant int, cleanNickname string) string {
-	tmpl := &promptTemplates[skillIdx][variant]
-	if cleanNickname == DefaultAINickname {
-		return tmpl.defaultFullJSON
-	}
-	nickBody := encodeNicknameJSONBody(cleanNickname)
-	var builder strings.Builder
-	builder.Grow(len(tmpl.prefixJSON) + len(nickBody) + len(tmpl.suffixJSON))
-	builder.WriteString(tmpl.prefixJSON)
-	builder.WriteString(nickBody)
-	builder.WriteString(tmpl.suffixJSON)
-	return builder.String()
 }
 
 func lookupDefaultPromptJSON(systemPrompt string) (string, bool) {
@@ -204,22 +200,6 @@ func mapSafetySkill(code uint8) string {
 	default:
 		return ""
 	}
-}
-
-func resolveActiveSkill(flow, priorSkill, userMessage string) string {
-	switch flow {
-	case FlowBreathing, FlowGrounding54321, FlowDraftMessage, FlowPracticeReply:
-		return flow
-	}
-	if strings.TrimSpace(userMessage) == "" {
-		return resolveActiveSkillFromAnalysis(flow, priorSkill, safety.ChatInputAnalysis{})
-	}
-	return resolveActiveSkillFromAnalysis(flow, priorSkill, safety.AnalyzeChatInput(userMessage))
-}
-
-func resolveActiveSkillFromAnalysis(flow, priorSkill string, analysis safety.ChatInputAnalysis) string {
-	skill, _ := resolveActiveSkillWithDecay(flow, priorSkill, 0, analysis)
-	return skill
 }
 
 func resolveActiveSkillWithDecay(flow, priorSkill string, priorIdleTurns int, analysis safety.ChatInputAnalysis) (string, int) {
@@ -265,16 +245,7 @@ func composeSystemPrompt(activeSkill, nickname string, suggestAdultSupport bool)
 	return builder.String()
 }
 
-func cleanReplyFormatting(raw string, stripTrailingPunctuation bool) string {
-	return formatModelReply(raw, stripTrailingPunctuation, false)
-}
-
-func formatModelReply(raw string, stripTrailingPunctuation bool, joinProseLines bool) string {
-	formatted, _ := formatModelReplyTracked(raw, stripTrailingPunctuation, joinProseLines)
-	return formatted
-}
-
-func hasMarkdownOrNewlineFast(raw string) bool {
+func hasMarkdownOrNewline(raw string) bool {
 	idx := 0
 	for idx+8 <= len(raw) {
 		sub := raw[idx : idx+8]
@@ -291,18 +262,22 @@ func hasMarkdownOrNewlineFast(raw string) bool {
 		crDiff := word ^ 0x0d0d0d0d0d0d0d0d
 		starDiff := word ^ 0x2a2a2a2a2a2a2a2a
 		underDiff := word ^ 0x5f5f5f5f5f5f5f5f
+		tickDiff := word ^ 0x6060606060606060
+		tildeDiff := word ^ 0x7e7e7e7e7e7e7e7e
 		hitMask := ((newlineDiff - 0x0101010101010101) &^ newlineDiff) |
 			((crDiff - 0x0101010101010101) &^ crDiff) |
 			((starDiff - 0x0101010101010101) &^ starDiff) |
-			((underDiff - 0x0101010101010101) &^ underDiff)
+			((underDiff - 0x0101010101010101) &^ underDiff) |
+			((tickDiff - 0x0101010101010101) &^ tickDiff) |
+			((tildeDiff - 0x0101010101010101) &^ tildeDiff)
 		if (hitMask & 0x8080808080808080) != 0 {
 			for lane := 0; lane < 8; lane++ {
 				pos := idx + lane
 				ch := raw[pos]
-				if ch == '\n' || ch == '\r' {
+				if ch == '\n' || ch == '\r' || ch == '*' || ch == '_' || ch == '`' {
 					return true
 				}
-				if (ch == '*' || ch == '_') && pos+1 < len(raw) && raw[pos+1] == ch {
+				if ch == '~' && pos+1 < len(raw) && raw[pos+1] == '~' {
 					return true
 				}
 			}
@@ -311,107 +286,308 @@ func hasMarkdownOrNewlineFast(raw string) bool {
 	}
 	for ; idx < len(raw); idx++ {
 		ch := raw[idx]
-		if ch == '\n' || ch == '\r' {
+		if ch == '\n' || ch == '\r' || ch == '*' || ch == '_' || ch == '`' {
 			return true
 		}
-		if (ch == '*' || ch == '_') && idx+1 < len(raw) && raw[idx+1] == ch {
+		if ch == '~' && idx+1 < len(raw) && raw[idx+1] == '~' {
 			return true
 		}
 	}
 	return false
 }
 
-func scanMarkdownMarkers(line string) (hasBold bool, hasUnderline bool) {
-	for idx := 0; idx+1 < len(line); idx++ {
+func isWordBoundaryAlphaNumBefore(s string, pos int) bool {
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:pos])
+		if unicode.Is(unicode.Mn, r) {
+			pos -= size
+			continue
+		}
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}
+	return false
+}
+
+func isWordBoundaryAlphaNumAt(s string, pos int) bool {
+	for pos < len(s) {
+		r, size := utf8.DecodeRuneInString(s[pos:])
+		if unicode.Is(unicode.Mn, r) {
+			pos += size
+			continue
+		}
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}
+	return false
+}
+
+func isWhitespaceBefore(s string, pos int) bool {
+	if pos <= 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	return unicode.IsSpace(r)
+}
+
+func isWhitespaceAt(s string, pos int) bool {
+	if pos >= len(s) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(s[pos:])
+	return unicode.IsSpace(r)
+}
+
+func stripDoubleMarkers(work string, hasBold, hasUnderline bool) string {
+	var lineBuilder strings.Builder
+	lineBuilder.Grow(len(work))
+	segStart := 0
+	for idx := 0; idx < len(work); {
+		if idx+1 < len(work) &&
+			((hasBold && work[idx] == '*' && work[idx+1] == '*') ||
+				(hasUnderline && work[idx] == '_' && work[idx+1] == '_')) {
+			if idx > segStart {
+				lineBuilder.WriteString(work[segStart:idx])
+			}
+			idx += 2
+			segStart = idx
+			continue
+		}
+		idx++
+	}
+	if segStart < len(work) {
+		lineBuilder.WriteString(work[segStart:])
+	}
+	return lineBuilder.String()
+}
+
+func unwrapPairedDoubleTilde(work string) string {
+	if !strings.Contains(work, "~~") {
+		return work
+	}
+	var builder strings.Builder
+	segStart := 0
+	changed := false
+	for idx := 0; idx+1 < len(work); {
+		if work[idx] == '~' && work[idx+1] == '~' {
+			closeRel := strings.Index(work[idx+2:], "~~")
+			if closeRel < 0 {
+				break
+			}
+			closePos := idx + 2 + closeRel
+			if !changed {
+				builder.Grow(len(work))
+			}
+			builder.WriteString(work[segStart:idx])
+			builder.WriteString(work[idx+2 : closePos])
+			idx = closePos + 2
+			segStart = idx
+			changed = true
+			continue
+		}
+		idx++
+	}
+	if !changed {
+		return work
+	}
+	if segStart < len(work) {
+		builder.WriteString(work[segStart:])
+	}
+	return builder.String()
+}
+
+func unwrapPairedBackticks(work string) string {
+	if strings.IndexByte(work, '`') < 0 {
+		return work
+	}
+	if strings.Trim(work, "`") == "" {
+		return ""
+	}
+	var builder strings.Builder
+	segStart := 0
+	changed := false
+	for idx := 0; idx < len(work); {
+		if work[idx] == '`' {
+			closeRel := strings.IndexByte(work[idx+1:], '`')
+			if closeRel < 0 {
+				break
+			}
+			closePos := idx + 1 + closeRel
+			if !changed {
+				builder.Grow(len(work))
+			}
+			builder.WriteString(work[segStart:idx])
+			builder.WriteString(work[idx+1 : closePos])
+			idx = closePos + 1
+			segStart = idx
+			changed = true
+			continue
+		}
+		idx++
+	}
+	if !changed {
+		return work
+	}
+	if segStart < len(work) {
+		builder.WriteString(work[segStart:])
+	}
+	return builder.String()
+}
+
+func unwrapPairedSingleEmphasis(work string, marker byte, requireWordBoundary bool) string {
+	if strings.IndexByte(work, marker) < 0 {
+		return work
+	}
+	var openBuf [16]int
+	openStack := openBuf[:0]
+	var removeMaskBuf [256]bool
+	var removeMask []bool
+	if len(work) <= len(removeMaskBuf) {
+		removeMask = removeMaskBuf[:len(work)]
+	} else {
+		removeMask = make([]bool, len(work))
+	}
+	removedCount := 0
+
+	for idx := 0; idx < len(work); idx++ {
+		if work[idx] != marker {
+			continue
+		}
+		if len(openStack) > 0 && !isWhitespaceBefore(work, idx) && (!requireWordBoundary || !isWordBoundaryAlphaNumAt(work, idx+1)) {
+			openPos := openStack[len(openStack)-1]
+			openStack = openStack[:len(openStack)-1]
+			removeMask[openPos] = true
+			removeMask[idx] = true
+			removedCount += 2
+			continue
+		}
+		if idx+1 >= len(work) || work[idx+1] == marker || isWhitespaceAt(work, idx+1) {
+			continue
+		}
+		if requireWordBoundary {
+			if isWordBoundaryAlphaNumBefore(work, idx) {
+				continue
+			}
+		} else if isWordBoundaryAlphaNumBefore(work, idx) && isWordBoundaryAlphaNumAt(work, idx+1) {
+			continue
+		}
+		openStack = append(openStack, idx)
+	}
+	if removedCount == 0 {
+		return work
+	}
+	var builder strings.Builder
+	builder.Grow(len(work) - removedCount)
+	segStart := 0
+	for pos := 0; pos < len(work); pos++ {
+		if !removeMask[pos] {
+			continue
+		}
+		if pos > segStart {
+			builder.WriteString(work[segStart:pos])
+		}
+		segStart = pos + 1
+	}
+	if segStart < len(work) {
+		builder.WriteString(work[segStart:])
+	}
+	return builder.String()
+}
+
+func scanMarkdownLineMarkers(line string) (hasBold, hasUnderline, hasSingleStar, hasSingleUnder, hasBacktick, hasDoubleTilde bool) {
+	for idx := 0; idx < len(line); idx++ {
 		ch := line[idx]
-		if ch == '*' && line[idx+1] == '*' {
-			hasBold = true
-			if hasUnderline {
-				return true, true
+		switch ch {
+		case '*':
+			if idx+1 < len(line) && line[idx+1] == '*' {
+				hasBold = true
+				idx++
+			} else {
+				hasSingleStar = true
 			}
-			idx++
-		} else if ch == '_' && line[idx+1] == '_' {
-			hasUnderline = true
-			if hasBold {
-				return true, true
+		case '_':
+			if idx+1 < len(line) && line[idx+1] == '_' {
+				hasUnderline = true
+				idx++
+			} else {
+				hasSingleUnder = true
 			}
-			idx++
+		case '`':
+			hasBacktick = true
+		case '~':
+			if idx+1 < len(line) && line[idx+1] == '~' {
+				hasDoubleTilde = true
+				idx++
+			}
 		}
 	}
-	return hasBold, hasUnderline
+	return hasBold, hasUnderline, hasSingleStar, hasSingleUnder, hasBacktick, hasDoubleTilde
+}
+
+func stripLeadingMarkdownHeadings(trimmed string) string {
+	for strings.HasPrefix(trimmed, "#") {
+		rest := strings.TrimLeft(trimmed, "#")
+		if strings.HasPrefix(rest, " ") {
+			trimmed = strings.TrimSpace(rest)
+		} else {
+			break
+		}
+	}
+	return trimmed
 }
 
 func cleanMarkdownLine(trimmed string) string {
-	hasBullet := len(trimmed) >= 2 && trimmed[0] == '*' && trimmed[1] == ' '
-	scanStart := 0
-	if hasBullet {
-		scanStart = 2
-	}
-	hasBold, hasUnderline := scanMarkdownMarkers(trimmed[scanStart:])
-	if !hasBullet && !hasBold && !hasUnderline {
-		return trimmed
-	}
-	work := trimmed
-	if hasBullet {
-		work = strings.TrimSpace(trimmed[2:])
-	}
-	if !hasBold && !hasUnderline {
-		if work == "" {
-			return ""
+	work := stripLeadingMarkdownHeadings(trimmed)
+	hasBullet := false
+	for {
+		prev := work
+		if !hasBullet && len(work) >= 2 && work[0] == '*' && work[1] == ' ' {
+			hasBullet = true
+			work = strings.TrimSpace(work[2:])
 		}
-		return "- " + work
-	}
-	var lineBuilder strings.Builder
-	extra := 0
-	if hasBullet {
-		extra = 2
-	}
-	lineBuilder.Grow(len(work) + extra)
-	if hasBullet {
-		lineBuilder.WriteString("- ")
-	}
-	if hasBold && hasUnderline {
-		segStart := 0
-		for idx := 0; idx < len(work); {
-			if idx+1 < len(work) && ((work[idx] == '*' && work[idx+1] == '*') || (work[idx] == '_' && work[idx+1] == '_')) {
-				if idx > segStart {
-					lineBuilder.WriteString(work[segStart:idx])
-				}
-				idx += 2
-				segStart = idx
-				continue
+		hasBold, hasUnderline, hasSingleStar, hasSingleUnder, hasBacktick, hasDoubleTilde := scanMarkdownLineMarkers(work)
+		if !hasBold && !hasUnderline && !hasSingleStar && !hasSingleUnder && !hasBacktick && !hasDoubleTilde {
+			work = stripLeadingMarkdownHeadings(work)
+			if work == prev {
+				break
 			}
-			idx++
+			continue
 		}
-		if segStart < len(work) {
-			lineBuilder.WriteString(work[segStart:])
+		if hasBold || hasUnderline {
+			work = stripDoubleMarkers(work, hasBold, hasUnderline)
 		}
-	} else {
-		marker := byte('*')
-		if hasUnderline {
-			marker = '_'
+		work = unwrapPairedDoubleTilde(work)
+		work = unwrapPairedBackticks(work)
+		work = unwrapPairedSingleEmphasis(work, '*', false)
+		work = unwrapPairedSingleEmphasis(work, '_', true)
+		work = strings.TrimSpace(work)
+		if !hasBullet {
+			work = stripLeadingMarkdownHeadings(work)
 		}
-		segStart := 0
-		for idx := 0; idx < len(work); {
-			if idx+1 < len(work) && work[idx] == marker && work[idx+1] == marker {
-				if idx > segStart {
-					lineBuilder.WriteString(work[segStart:idx])
-				}
-				idx += 2
-				segStart = idx
-				continue
-			}
-			idx++
-		}
-		if segStart < len(work) {
-			lineBuilder.WriteString(work[segStart:])
+		if work == prev {
+			break
 		}
 	}
-	cleaned := strings.TrimSpace(lineBuilder.String())
-	if hasBullet && cleaned == "-" {
+	cleaned := strings.TrimSpace(work)
+	if cleaned == "" {
 		return ""
 	}
+	if hasBullet {
+		return "- " + cleaned
+	}
 	return cleaned
+}
+
+func isPunctuationOnlyLine(s string) bool {
+	hasVisible := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		hasVisible = true
+		if !unicode.IsPunct(r) {
+			return false
+		}
+	}
+	return hasVisible
 }
 
 func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinProseLines bool) (string, bool) {
@@ -420,16 +596,16 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 		return "", false
 	}
 	if trimmedRaw[0] != '#' && !(len(trimmedRaw) >= 2 && trimmedRaw[0] == '*' && trimmedRaw[1] == ' ') {
-		if !hasMarkdownOrNewlineFast(trimmedRaw) {
+		if !hasMarkdownOrNewline(trimmedRaw) {
 			if stripTrailingPunctuation {
-				return stripTrailingTrimmedLinePunctuation(trimmedRaw), false
+				return stripTrailingPunctuationTrimmed(trimmedRaw), false
 			}
 			return trimmedRaw, false
 		}
 	}
 
-	var cleanedStack [16]string
-	cleaned := cleanedStack[:0]
+	var cleanedBuf [16]string
+	cleaned := cleanedBuf[:0]
 	blankRun := 0
 	hasStructuredList := false
 	mayAlterTokens := false
@@ -473,16 +649,6 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 			continue
 		}
 
-		for strings.HasPrefix(trimmed, "#") {
-			rest := strings.TrimLeft(trimmed, "#")
-			if strings.HasPrefix(rest, " ") {
-				trimmed = strings.TrimSpace(rest)
-				mayAlterTokens = true
-			} else {
-				break
-			}
-		}
-
 		afterMarkdown := cleanMarkdownLine(trimmed)
 		if afterMarkdown != trimmed {
 			mayAlterTokens = true
@@ -492,11 +658,21 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 			mayAlterTokens = true
 			continue
 		}
-		if isStructuredListLine(trimmed) {
+		if bodyOff := listLineBodyOffset(trimmed); bodyOff > 0 {
+			if stripTrailingPunctuation {
+				if bodyCleaned, _ := stripTrailingAndCleanLine(trimmed[bodyOff:]); bodyCleaned == "" {
+					mayAlterTokens = true
+					continue
+				}
+			}
 			hasStructuredList = true
 		}
 		if stripTrailingPunctuation && !joinProseLines {
-			trimmed = stripTrailingLinePunctuation(trimmed)
+			var altered bool
+			trimmed, altered = stripTrailingAndCleanLine(trimmed)
+			if altered {
+				mayAlterTokens = true
+			}
 			if trimmed == "" {
 				mayAlterTokens = true
 				continue
@@ -508,12 +684,20 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 	}
 
 	if joinProseLines && !hasStructuredList {
-		joined, joinedMultiple := joinConversationalLines(cleaned, totalBytes)
-		if joinedMultiple {
+		joined, alteredByJoin := joinConversationalLines(cleaned, totalBytes)
+		if alteredByJoin {
 			mayAlterTokens = true
 		}
+		if cleanedJoined := cleanMarkdownLine(joined); cleanedJoined != joined {
+			mayAlterTokens = true
+			joined = cleanedJoined
+		}
 		if stripTrailingPunctuation {
-			return stripTrailingLinePunctuation(joined), mayAlterTokens
+			var altered bool
+			joined, altered = stripTrailingAndCleanLine(joined)
+			if altered {
+				mayAlterTokens = true
+			}
 		}
 		return joined, mayAlterTokens
 	}
@@ -530,7 +714,11 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 			continue
 		}
 		if stripTrailingPunctuation && joinProseLines {
-			line = stripTrailingLinePunctuation(line)
+			var altered bool
+			line, altered = stripTrailingAndCleanLine(line)
+			if altered {
+				mayAlterTokens = true
+			}
 			if line == "" {
 				mayAlterTokens = true
 				continue
@@ -551,28 +739,39 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 	return strings.TrimSpace(out.String()), mayAlterTokens
 }
 
-func isStructuredListLine(line string) bool {
-	if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "• ") {
-		return true
+func listLineBodyOffset(line string) int {
+	if strings.HasPrefix(line, "- ") {
+		return 2
+	}
+	if strings.HasPrefix(line, "• ") {
+		return len("• ")
 	}
 	if len(line) >= 3 && line[0] >= '1' && line[0] <= '9' && (line[1] == '.' || line[1] == ')') && line[2] == ' ' {
-		return true
+		return 3
 	}
-	return false
+	return 0
+}
+
+func isStructuredListLine(line string) bool {
+	return listLineBodyOffset(line) > 0
 }
 
 func joinConversationalLines(lines []string, estimatedLen int) (string, bool) {
 	var builder strings.Builder
 	builder.Grow(estimatedLen + len(lines))
 	lastTrimmed := ""
-	joinedMultiple := false
+	altered := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
+		if isPunctuationOnlyLine(trimmed) {
+			altered = true
+			continue
+		}
 		if lastTrimmed != "" {
-			joinedMultiple = true
+			altered = true
 			if endsWithSentencePunctuation(lastTrimmed) {
 				builder.WriteByte(' ')
 			} else {
@@ -582,7 +781,7 @@ func joinConversationalLines(lines []string, estimatedLen int) (string, bool) {
 		builder.WriteString(trimmed)
 		lastTrimmed = trimmed
 	}
-	return strings.TrimSpace(builder.String()), joinedMultiple
+	return strings.TrimSpace(builder.String()), altered
 }
 
 func endsWithSentencePunctuation(s string) bool {
@@ -608,25 +807,60 @@ func endsWithSentencePunctuation(s string) bool {
 }
 
 func stripTrailingLinePunctuation(line string) string {
-	return stripTrailingTrimmedLinePunctuation(strings.TrimSpace(line))
+	return stripTrailingPunctuationTrimmed(strings.TrimSpace(line))
 }
 
-func stripTrailingTrimmedLinePunctuation(trimmed string) string {
-	if trimmed == "" {
-		return ""
+func stripTrailingAndCleanLine(line string) (string, bool) {
+	stripped := stripTrailingLinePunctuation(line)
+	if stripped == "" {
+		return "", true
 	}
-	last := trimmed[len(trimmed)-1]
-	if last != '.' && last != '!' {
-		return trimmed
-	}
-	if last == '.' {
-		if len(trimmed) >= 2 && trimmed[len(trimmed)-2] == '.' {
-			return trimmed
+	if stripped != line {
+		if recleaned := cleanMarkdownLine(stripped); recleaned != stripped {
+			return stripTrailingLinePunctuation(recleaned), true
 		}
-		return strings.TrimRight(trimmed[:len(trimmed)-1], " ")
 	}
-	if len(trimmed) >= 2 && trimmed[len(trimmed)-2] == '?' {
+	return stripped, false
+}
+
+func trimRightSpace(s string) string {
+	for len(s) > 0 {
+		if s[len(s)-1] < utf8.RuneSelf {
+			switch s[len(s)-1] {
+			case ' ', '\t', '\n', '\v', '\f', '\r':
+				s = s[:len(s)-1]
+				continue
+			default:
+				return s
+			}
+		}
+		r, size := utf8.DecodeLastRuneInString(s)
+		if !unicode.IsSpace(r) {
+			return s
+		}
+		s = s[:len(s)-size]
+	}
+	return s
+}
+
+func stripTrailingPunctuationTrimmed(trimmed string) string {
+	for trimmed != "" {
+		last := trimmed[len(trimmed)-1]
+		if last == '.' {
+			if len(trimmed) >= 2 && trimmed[len(trimmed)-2] == '.' {
+				return trimmed
+			}
+			trimmed = trimRightSpace(trimmed[:len(trimmed)-1])
+			continue
+		}
+		if last == '!' {
+			if len(trimmed) >= 2 && trimmed[len(trimmed)-2] == '?' {
+				return trimmed
+			}
+			trimmed = trimRightSpace(strings.TrimRight(trimmed, "!"))
+			continue
+		}
 		return trimmed
 	}
-	return strings.TrimRight(strings.TrimRight(trimmed, "!"), " ")
+	return ""
 }
