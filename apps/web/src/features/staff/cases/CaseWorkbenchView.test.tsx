@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ApiClient, type TokenStorage } from '../../../shared/api/client';
-import { compareCasesByPriority, formatDateTimeVI } from '../../../shared/types/api';
+import { formatDateTimeVI, sortCasesByPriority } from '../../../shared/types/api';
 import type {
     CaseDetail,
     CaseItem,
@@ -187,7 +187,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -203,7 +203,7 @@ describe('CaseWorkbenchView', () => {
 
         const queueList = screen.getByRole('list', { name: 'Danh sách vụ việc' });
         const buttons = within(queueList).getAllByRole('button');
-        expect(buttons.map((btn) => btn.textContent)).toSatisfy((texts: string[]) => {
+        expect(buttons.map((button) => button.textContent)).toSatisfy((texts: string[]) => {
             return (
                 texts[0].includes('KB-RED001') &&
                 texts[1].includes('KB-ORG002') &&
@@ -213,7 +213,8 @@ describe('CaseWorkbenchView', () => {
 
         expect(screen.getByText('Báo giúp bạn')).toBeInTheDocument();
         expect(screen.getByText('Đã chuyển về trường')).toBeInTheDocument();
-        expect(screen.getByText('Cần xác minh')).toBeInTheDocument();
+        const overflowPill = screen.getByTitle('Cần xác minh');
+        expect(overflowPill).toHaveTextContent('+1');
 
         const laneFilterGroup = screen.getByRole('group', { name: 'Tổng quan theo mức ưu tiên' });
         const orangeKpiButton = within(laneFilterGroup).getByRole('button', { name: /Làn Cam/ });
@@ -321,7 +322,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({ error: 'unexpected route' }, 500);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
         const onCaseUpdated = vi.fn();
 
@@ -415,7 +416,7 @@ describe('CaseWorkbenchView', () => {
             messages: [],
             attachments: [],
         };
-        const fetchMock2 = vi.fn<typeof fetch>(async (input, init) => {
+        const secondFetchMock = vi.fn<typeof fetch>(async (input, init) => {
             const url = typeof input === 'string' ? input : input.toString();
             const method = init?.method ?? 'GET';
             if (url === '/api/counselor/cases/cas_orange' && method === 'GET') {
@@ -440,8 +441,8 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client2 = new ApiClient({ fetchFn: fetchMock2, storage });
-        client2.setToken('cou_tok');
+        const secondClient = new ApiClient({ fetch: secondFetchMock, storage });
+        secondClient.setToken('cou_tok');
 
         rerender(
             <CaseWorkbenchView
@@ -449,7 +450,7 @@ describe('CaseWorkbenchView', () => {
                 cases={[sampleOrangeCase]}
                 schools={sampleSchools}
                 selectedCaseId="cas_orange"
-                client={client2}
+                client={secondClient}
             />,
         );
 
@@ -493,7 +494,7 @@ describe('CaseWorkbenchView', () => {
                 schools={sampleSchools}
                 selectedCaseId="cas_orange"
                 liveAlert={sseEvent}
-                client={client2}
+                client={secondClient}
             />,
         );
 
@@ -545,7 +546,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stf_tok');
 
         render(
@@ -646,7 +647,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -749,7 +750,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -782,7 +783,14 @@ describe('CaseWorkbenchView', () => {
             expect(fetchMock).toHaveBeenCalledTimes(4);
         });
 
-        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        const caseBDetailPanel = screen.getByRole('region', {
+            name: 'Chi tiết vụ việc KB-ORG002',
+        });
+        expect(within(caseBDetailPanel).queryByRole('alert')).not.toBeInTheDocument();
+        const workbenchAlert = screen.getByRole('alert');
+        expect(workbenchAlert).toHaveTextContent('KB-RED001');
+        fireEvent.click(within(workbenchAlert).getByRole('button', { name: 'Mở lại KB-RED001' }));
+        expect(await screen.findByRole('heading', { name: 'KB-RED001' })).toBeInTheDocument();
     });
 
     it('disables both assign and save triage buttons concurrently during either triage mutation', async () => {
@@ -808,7 +816,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -843,7 +851,7 @@ describe('CaseWorkbenchView', () => {
         patchCount = 0;
         const assignDeferred2 = deferred<Response>();
         const saveDeferred2 = deferred<Response>();
-        const fetchMock2 = vi.fn<typeof fetch>(async (input, init) => {
+        const secondFetchMock = vi.fn<typeof fetch>(async (input, init) => {
             const url = typeof input === 'string' ? input : input.toString();
             const method = init?.method ?? 'GET';
             if (url === '/api/counselor/cases/cas_red' && method === 'GET') {
@@ -860,8 +868,8 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client2 = new ApiClient({ fetchFn: fetchMock2, storage });
-        client2.setToken('cou_tok');
+        const secondClient = new ApiClient({ fetch: secondFetchMock, storage });
+        secondClient.setToken('cou_tok');
 
         render(
             <CaseWorkbenchView
@@ -869,7 +877,7 @@ describe('CaseWorkbenchView', () => {
                 cases={[sampleRedCase]}
                 schools={sampleSchools}
                 selectedCaseId="cas_red"
-                client={client2}
+                client={secondClient}
             />,
         );
 
@@ -914,7 +922,7 @@ describe('CaseWorkbenchView', () => {
         };
 
         const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse(detailNormal));
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         Object.defineProperty(navigator, 'clipboard', {
@@ -970,7 +978,7 @@ describe('CaseWorkbenchView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         vi.stubGlobal(
@@ -1061,7 +1069,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1129,7 +1137,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(
@@ -1187,7 +1195,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1302,7 +1310,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -1356,7 +1364,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1451,7 +1459,7 @@ describe('CaseWorkbenchView', () => {
         const scrollIntoViewMock = vi.fn();
         Element.prototype.scrollIntoView = scrollIntoViewMock;
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1476,7 +1484,7 @@ describe('CaseWorkbenchView', () => {
         expect(await screen.findByText('Thầy Minh')).toBeInTheDocument();
 
         const chatCol = document.querySelector('.case-detail-chat-col');
-        expect(chatCol).toHaveAttribute('data-lenis-prevent');
+        expect(chatCol).toHaveAttribute('data-scroll-contain');
 
         fireEvent.click(screen.getByRole('button', { name: /^Nhắn tin \(/ }));
         expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
@@ -1516,7 +1524,7 @@ describe('CaseWorkbenchView', () => {
         expect(chatInput.value).toBe('Tin nhắn cần thử lại');
     });
 
-    it('syncs untouched status on in-place server refresh without losing unsaved lane edits (PROBE-3A)', async () => {
+    it('syncs untouched status on in-place server refresh without losing unsaved lane edits', async () => {
         const storage = new MemoryTokenStorage();
         const patchesSent: Array<Record<string, unknown>> = [];
         let currentCase: CaseItem = {
@@ -1552,7 +1560,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -1612,7 +1620,7 @@ describe('CaseWorkbenchView', () => {
         expect(patchesSent[0].status).toBeUndefined();
     });
 
-    it('clears 409 conflict banner and syncs drafts to reloaded server status on "Tải lại hồ sơ" (PROBE-3B)', async () => {
+    it('clears 409 conflict banner and syncs drafts to reloaded server status on "Tải lại hồ sơ"', async () => {
         const storage = new MemoryTokenStorage();
         let detailFetchCount = 0;
         const serverCaseInitial: CaseItem = {
@@ -1645,7 +1653,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1718,7 +1726,7 @@ describe('CaseWorkbenchView', () => {
             } satisfies CaseDetail);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1779,7 +1787,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stf_tok');
 
         render(
@@ -1849,7 +1857,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -1903,9 +1911,12 @@ describe('CaseWorkbenchView', () => {
             sla_due_at: '2026-12-01T01:00:00Z',
             closed_at: '2026-12-01T02:00:00Z',
         };
-        const sorted = [closedRed, sampleClosedCase, sampleOrangeCase, sampleRedCase].sort(
-            compareCasesByPriority,
-        );
+        const sorted = sortCasesByPriority([
+            closedRed,
+            sampleClosedCase,
+            sampleOrangeCase,
+            sampleRedCase,
+        ]);
         expect(sorted.map((item) => item.id)).toEqual([
             'cas_red',
             'cas_orange',
@@ -2027,7 +2038,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2094,8 +2105,10 @@ describe('CaseWorkbenchView', () => {
             />,
         );
 
-        const adminCheckbox = await screen.findByLabelText(/Gặp bạn bị hại/);
-        expect(adminCheckbox).toBeDisabled();
+        expect(await screen.findByText('Chỉ tham khảo')).toBeInTheDocument();
+        expect(screen.getByText('Gặp bạn bị hại')).toBeInTheDocument();
+        expect(screen.queryByText('0/4 bước')).not.toBeInTheDocument();
+        expect(screen.queryByRole('checkbox', { name: /Gặp bạn bị hại/ })).not.toBeInTheDocument();
     });
 
     it('syncs drafts on remote closure, resets stale drafts on reload with ETag bypass, and ignores repeated Ctrl+Enter chat submits', async () => {
@@ -2146,7 +2159,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2227,7 +2240,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -2283,7 +2296,7 @@ describe('CaseWorkbenchView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
         const onCaseUpdated = vi.fn();
 
@@ -2388,7 +2401,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2496,7 +2509,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2517,8 +2530,8 @@ describe('CaseWorkbenchView', () => {
         expect(screen.queryByRole('button', { name: 'Tải thêm vụ việc' })).not.toBeInTheDocument();
 
         const batchedDeletes = [
-            { caseId: 'cas_p2_ghost_a', seq: 1 },
-            { caseId: 'cas_p2_ghost_b', seq: 2 },
+            { caseId: 'cas_p2_ghost_a', sequence: 1 },
+            { caseId: 'cas_p2_ghost_b', sequence: 2 },
         ];
         rerender(
             <CaseWorkbenchView
@@ -2633,7 +2646,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -2722,7 +2735,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse([], 200);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2795,7 +2808,7 @@ describe('CaseWorkbenchView', () => {
             return shrinkDeferred.promise;
         });
 
-        const shrinkClient = new ApiClient({ fetchFn: shrinkFetchMock, storage });
+        const shrinkClient = new ApiClient({ fetch: shrinkFetchMock, storage });
         shrinkClient.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2885,7 +2898,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse([], 200);
         });
 
-        const raceClient = new ApiClient({ fetchFn: raceFetchMock, storage });
+        const raceClient = new ApiClient({ fetch: raceFetchMock, storage });
         raceClient.setToken('cou_tok');
 
         const { rerender } = render(
@@ -2996,7 +3009,7 @@ describe('CaseWorkbenchView', () => {
             return jsonResponse([], 200);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         const { rerender } = render(
@@ -3075,4 +3088,515 @@ describe('CaseWorkbenchView', () => {
             '/api/counselor/cases?school_id=sch_1&limit=200&after_id=cas_mid_p1_197',
         ]);
     }, 15_000);
+
+    it('recovers from 400 dead keyset cursors, avoids premature exhaustion on full 200-item overlap, and shows 500-case cap for school_staff', async () => {
+        const storage = new MemoryTokenStorage();
+        const page1: CaseItem[] = Array.from({ length: 200 }, (_, index) => ({
+            ...sampleOrangeCase,
+            id: `cas_cur_p1_${index}`,
+            case_code: `KB-${String(index + 1).padStart(4, '0')}`,
+            sla_due_at: '2026-12-03T10:10:00Z',
+        }));
+        const page2Overlap: CaseItem[] = page1.map((item) => ({ ...item }));
+        const onRefresh = vi.fn();
+        let mode: 'recover' | 'double400' | 'overlap' = 'overlap';
+
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (mode === 'overlap' && url.includes('after_id=cas_cur_p1_199')) {
+                return jsonResponse(page2Overlap);
+            }
+            if (mode === 'recover' && url.includes('after_id=cas_cur_p1_198')) {
+                return jsonResponse({ error: 'invalid cursor' }, 400);
+            }
+            if (mode === 'recover' && url.includes('after_id=cas_cur_p1_197')) {
+                return jsonResponse([
+                    {
+                        ...sampleOrangeCase,
+                        id: 'cas_cur_recovered',
+                        case_code: 'KB-RECOV',
+                        sla_due_at: '2026-12-03T10:10:00Z',
+                    },
+                ]);
+            }
+            if (mode === 'double400') {
+                return jsonResponse({ error: 'invalid cursor' }, 400);
+            }
+            return jsonResponse([], 200);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('cou_tok');
+
+        const { rerender } = render(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={page1}
+                schools={sampleSchools}
+                selectedSchoolId="sch_1"
+                onRefresh={onRefresh}
+                client={client}
+            />,
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        expect(
+            await screen.findByText(/Thứ tự ưu tiên vừa thay đổi/),
+        ).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Tải thêm vụ việc' })).toBeInTheDocument();
+
+        mode = 'recover';
+        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        expect(await screen.findByText('KB-RECOV')).toBeInTheDocument();
+        expect(
+            screen.getByText(/đã tự động đồng bộ lại vị trí tải trang/),
+        ).toBeInTheDocument();
+
+        mode = 'double400';
+        rerender(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={page1}
+                schools={sampleSchools}
+                selectedSchoolId="sch_1"
+                queueResetNonce={1}
+                onRefresh={onRefresh}
+                client={client}
+            />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        expect(
+            await screen.findByText(/đã đặt lại về trang đầu/),
+        ).toBeInTheDocument();
+        expect(onRefresh).toHaveBeenCalledTimes(1);
+
+        const school500Cases: CaseItem[] = Array.from({ length: 500 }, (_, index) => ({
+            ...sampleOrangeCase,
+            id: `cas_sch500_${index}`,
+            case_code: `KB-S${index}`,
+        }));
+        rerender(
+            <CaseWorkbenchView
+                user={schoolStaffUser}
+                cases={school500Cases}
+                schools={sampleSchools}
+                client={client}
+            />,
+        );
+        expect(screen.getByText(/Hiển thị tối đa 500 vụ việc gần nhất/)).toBeInTheDocument();
+    }, 15_000);
+
+    it('prevents stale detail GET from reverting newer triage PATCH and preserves unsaved drafts during header refresh', async () => {
+        const storage = new MemoryTokenStorage();
+        const reloadDeferred = deferred<Response>();
+        let getCount = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/counselor/cases/cas_orange' && method === 'GET') {
+                getCount += 1;
+                if (getCount === 1) {
+                    return jsonResponse({
+                        case: { ...sampleOrangeCase },
+                        messages: [],
+                        attachments: [],
+                    } satisfies CaseDetail);
+                }
+                return reloadDeferred.promise;
+            }
+            if (url === '/api/counselor/cases/cas_orange' && method === 'PATCH') {
+                return jsonResponse({
+                    ...sampleOrangeCase,
+                    status: 'pending_verification',
+                    resolution_note: 'Đã xác minh',
+                } satisfies CaseItem);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('cou_tok');
+
+        const { rerender } = render(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={[sampleOrangeCase]}
+                schools={sampleSchools}
+                selectedCaseId="cas_orange"
+                sseResyncNonce={0}
+                client={client}
+            />,
+        );
+
+        const noteField = (await screen.findByLabelText(
+            /Kết quả xử lý/,
+        )) as HTMLTextAreaElement;
+        fireEvent.change(noteField, { target: { value: 'Bản nháp chưa lưu' } });
+
+        const saveButton = screen.getByRole('button', { name: 'Lưu cập nhật' });
+        noteField.focus();
+        fireEvent.click(screen.getByRole('button', { name: 'Làm mới hồ sơ' }));
+        expect(saveButton).toBeDisabled();
+        expect(noteField).not.toBeDisabled();
+
+        await act(async () => {
+            reloadDeferred.resolve(
+                jsonResponse({
+                    case: { ...sampleOrangeCase },
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail),
+            );
+            await Promise.resolve();
+        });
+
+        await waitFor(() => expect(saveButton).not.toBeDisabled());
+        expect(noteField.value).toBe('Bản nháp chưa lưu');
+
+        const staleGetDeferred = deferred<Response>();
+        fetchMock.mockImplementation(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/counselor/cases/cas_orange' && method === 'GET') {
+                return staleGetDeferred.promise;
+            }
+            if (url === '/api/counselor/cases/cas_orange' && method === 'PATCH') {
+                return jsonResponse({
+                    ...sampleOrangeCase,
+                    status: 'pending_verification',
+                    resolution_note: 'Bản nháp chưa lưu',
+                } satisfies CaseItem);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        fireEvent.change(screen.getByLabelText('Trạng thái'), {
+            target: { value: 'pending_verification' },
+        });
+        noteField.focus();
+        rerender(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={[sampleOrangeCase]}
+                schools={sampleSchools}
+                selectedCaseId="cas_orange"
+                sseResyncNonce={1}
+                client={client}
+            />,
+        );
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+        expect(noteField).not.toBeDisabled();
+        expect(noteField).toHaveFocus();
+        await act(async () => {
+            staleGetDeferred.resolve(
+                jsonResponse({
+                    case: { ...sampleOrangeCase, status: 'in_progress' },
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail),
+            );
+            await Promise.resolve();
+        });
+        await waitFor(() => expect(noteField).not.toBeDisabled());
+        expect(noteField).toHaveFocus();
+        expect(noteField.value).toBe('Bản nháp chưa lưu');
+
+        const patchDeferred = deferred<Response>();
+        const staleGetAfterSwitch = deferred<Response>();
+        let staleGetStarted = false;
+        fetchMock.mockImplementation(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/counselor/cases/cas_orange' && method === 'GET') {
+                staleGetStarted = true;
+                return staleGetAfterSwitch.promise;
+            }
+            if (url === '/api/counselor/cases/cas_red' && method === 'GET') {
+                return jsonResponse({
+                    case: { ...sampleRedCase },
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail);
+            }
+            if (url === '/api/counselor/cases/cas_orange' && method === 'PATCH') {
+                return patchDeferred.promise;
+            }
+            return jsonResponse({}, 404);
+        });
+
+        fireEvent.change(noteField, { target: { value: 'Đã lưu xong' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Lưu cập nhật' }));
+
+        rerender(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={[sampleRedCase, sampleOrangeCase]}
+                schools={sampleSchools}
+                selectedCaseId="cas_red"
+                sseResyncNonce={1}
+                client={client}
+            />,
+        );
+        expect(await screen.findByRole('heading', { name: 'KB-RED001' })).toBeInTheDocument();
+
+        rerender(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={[sampleRedCase, sampleOrangeCase]}
+                schools={sampleSchools}
+                selectedCaseId="cas_orange"
+                sseResyncNonce={1}
+                client={client}
+            />,
+        );
+        await waitFor(() => expect(staleGetStarted).toBe(true));
+
+        await act(async () => {
+            patchDeferred.resolve(
+                jsonResponse({
+                    ...sampleOrangeCase,
+                    status: 'pending_verification',
+                    resolution_note: 'Đã lưu xong',
+                } satisfies CaseItem),
+            );
+            await Promise.resolve();
+        });
+
+        await act(async () => {
+            staleGetAfterSwitch.resolve(
+                jsonResponse({
+                    case: { ...sampleOrangeCase, status: 'in_progress' },
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail),
+            );
+            await Promise.resolve();
+        });
+
+        const queueList = screen.getByRole('list', { name: 'Danh sách vụ việc' });
+        const orangeRow = within(queueList).getByText('KB-ORG002').closest('button') as HTMLElement;
+        expect(within(orangeRow).getByText('Chờ xác minh')).toBeInTheDocument();
+        expect(await screen.findByLabelText('Trạng thái')).toHaveValue('pending_verification');
+    });
+
+    it('honors HTTP 429 Retry-After cooldowns on chat and triage submits with countdown feedback', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const storage = new MemoryTokenStorage();
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/counselor/cases/cas_orange' && method === 'GET') {
+                return jsonResponse({
+                    case: { ...sampleOrangeCase },
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail);
+            }
+            if (
+                (url === '/api/counselor/cases/cas_orange/messages' && method === 'POST') ||
+                (url === '/api/counselor/cases/cas_orange' && method === 'PATCH')
+            ) {
+                return new Response(JSON.stringify({ error: 'rate limited' }), {
+                    status: 429,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Retry-After': '15',
+                    },
+                });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('cou_tok');
+
+        render(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={[sampleOrangeCase]}
+                schools={sampleSchools}
+                selectedCaseId="cas_orange"
+                client={client}
+            />,
+        );
+
+        const chatInput = await screen.findByLabelText('Nhắn tin cho học sinh');
+        fireEvent.change(chatInput, { target: { value: 'Kiểm tra giới hạn tốc độ' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Gửi' }));
+
+        const chatCooldownButton = await screen.findByRole('button', { name: /Chờ \d+s/ });
+        expect(chatCooldownButton).toBeDisabled();
+
+        fireEvent.change(screen.getByLabelText('Trạng thái'), {
+            target: { value: 'pending_verification' },
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Lưu cập nhật' }));
+
+        await waitFor(() => {
+            expect(screen.getAllByRole('button', { name: /Chờ \d+s/ })).toHaveLength(2);
+        });
+
+        await act(async () => {
+            vi.advanceTimersByTime(16_000);
+        });
+
+        await waitFor(() => {
+            expect(screen.getByRole('button', { name: 'Gửi' })).toBeEnabled();
+            expect(screen.getByRole('button', { name: 'Lưu cập nhật' })).toBeEnabled();
+        });
+    });
+
+    it('updates leaf SLA countdown badge on timer tick without re-rendering CaseDetailPanel inputs, restores focus on clear, and supports keyboard shortcuts', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const baseNow = Date.parse('2026-12-03T10:00:00Z');
+        vi.setSystemTime(baseNow);
+        const storage = new MemoryTokenStorage();
+        const timedCase: CaseItem = {
+            ...sampleOrangeCase,
+            id: 'cas_timed',
+            case_code: 'KB-TIME01',
+            sla_due_at: new Date(baseNow + 25 * 60_000).toISOString(),
+        };
+        const secondCase: CaseItem = {
+            ...sampleRedCase,
+            id: 'cas_next',
+            case_code: 'KB-NEXT02',
+            sla_due_at: new Date(baseNow + 12 * 60_000).toISOString(),
+        };
+
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url === '/api/counselor/cases/cas_next') {
+                return jsonResponse({
+                    case: secondCase,
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail);
+            }
+            if (url === '/api/counselor/cases/cas_timed') {
+                return jsonResponse({
+                    case: timedCase,
+                    messages: [],
+                    attachments: [],
+                } satisfies CaseDetail);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('cou_tok');
+
+        render(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={[secondCase, timedCase]}
+                schools={sampleSchools}
+                client={client}
+            />,
+        );
+
+        const searchInput = screen.getByLabelText('Tìm kiếm vụ việc');
+        fireEvent.keyDown(window, { key: '/' });
+        expect(searchInput).toHaveFocus();
+
+        fireEvent.change(searchInput, { target: { value: 'KB-TIME01' } });
+        fireEvent.keyDown(searchInput, { key: 'j' });
+        expect(screen.queryByRole('heading', { name: 'KB-TIME01' })).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Xóa từ khóa tìm kiếm' }));
+        expect(searchInput).toHaveFocus();
+        searchInput.blur();
+
+        fireEvent.keyDown(window, { key: 'j' });
+        expect(await screen.findByRole('heading', { name: 'KB-NEXT02' })).toBeInTheDocument();
+        expect(screen.getAllByText('Còn 12 phút').length).toBeGreaterThan(0);
+
+        fireEvent.keyDown(window, { key: 'j' });
+        expect(await screen.findByRole('heading', { name: 'KB-TIME01' })).toBeInTheDocument();
+        expect(screen.getAllByText('Còn 25 phút').length).toBeGreaterThan(0);
+
+        await act(async () => {
+            vi.advanceTimersByTime(60_000);
+        });
+
+        await waitFor(() => {
+            expect(screen.getAllByText('Còn 24 phút').length).toBeGreaterThan(0);
+        });
+    });
+
+    it('preserves 400 cursor reset notice across queueResetNonce refresh and preserves priority-shift retry notice', async () => {
+        const storage = new MemoryTokenStorage();
+        const firstPage: CaseItem[] = Array.from({ length: 200 }, (_, index) => ({
+            ...sampleOrangeCase,
+            id: `cas_reset_${index}`,
+            case_code: `KB-R${String(index + 1).padStart(3, '0')}`,
+            created_at: `2026-12-03T08:${String(index % 60).padStart(2, '0')}:00Z`,
+            updated_at: `2026-12-03T08:${String(index % 60).padStart(2, '0')}:00Z`,
+        }));
+        let mode: 'reset' | 'overlap' = 'reset';
+        let pageCall = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.startsWith('/api/counselor/cases?')) {
+                pageCall += 1;
+                if (mode === 'reset') {
+                    return jsonResponse({ error: 'invalid cursor' }, 400);
+                }
+                if (pageCall === 1) {
+                    return jsonResponse({ error: 'invalid cursor' }, 400);
+                }
+                return jsonResponse(firstPage);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('cou_tok');
+
+        let currentResetNonce = 0;
+        const view = render(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={firstPage}
+                schools={sampleSchools}
+                queueResetNonce={currentResetNonce}
+                onRefresh={() => {
+                    currentResetNonce += 1;
+                    view.rerender(
+                        <CaseWorkbenchView
+                            user={counselorUser}
+                            cases={firstPage}
+                            schools={sampleSchools}
+                            queueResetNonce={currentResetNonce}
+                            client={client}
+                        />,
+                    );
+                }}
+                client={client}
+            />,
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        expect(
+            await screen.findByText('Vị trí tải trang trước đã thay đổi, đã đặt lại về trang đầu.'),
+        ).toBeInTheDocument();
+
+        mode = 'overlap';
+        pageCall = 0;
+        view.rerender(
+            <CaseWorkbenchView
+                user={counselorUser}
+                cases={firstPage}
+                schools={sampleSchools}
+                queueResetNonce={currentResetNonce}
+                client={client}
+            />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        expect(
+            await screen.findByText('Thứ tự ưu tiên vừa thay đổi. Bấm tải thêm lần nữa để tiếp tục.'),
+        ).toBeInTheDocument();
+    });
 });

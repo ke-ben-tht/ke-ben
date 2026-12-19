@@ -15,7 +15,6 @@ import {
     AlertTriangle,
     ArrowDown,
     ArrowLeft,
-    ArrowRight,
     Check,
     CheckCircle2,
     ClipboardCheck,
@@ -35,7 +34,6 @@ import { ApiClient, ApiError } from '../../../shared/api/client';
 import { prefersReducedMotion } from '../../../shared/motion';
 import { useStickToBottom } from '../../../shared/useStickToBottom';
 import { isImeComposing, syncTextareaHeight } from '../../../shared/ux';
-import { KeBenBrandIcon } from '../../../shared/components/KeBenBrandIcon';
 import { playNotificationSound } from '../../../shared/notifications/sound';
 import {
     ALLOWED_CASE_TRANSITIONS,
@@ -44,7 +42,6 @@ import {
     CASE_STATUS_LABELS,
     formatDateTimeVI,
     formatShortDateVI,
-    formatSLARemaining,
     getCaseCategoryLabel,
     getUserRoleLabel,
     resolveSchoolName,
@@ -55,28 +52,24 @@ import {
     type CaseMessage,
     type CaseStatus,
     type CounselorCasePatch,
-    type SLARemainingInfo,
     type School,
     type UserProfile,
 } from '../../../shared/types/api';
 import { LaneBadge } from '../../../shared/components/LaneBadge';
-import { CopyButton } from '../../../shared/components/arc/CopyButton';
-import { Skeleton } from '../../../shared/components/arc/Skeleton';
+import { CopyButton } from '../../../shared/components/ui/CopyButton';
+import { Skeleton } from '../../../shared/components/ui/Skeleton';
+import { formatCooldownErrorMessage, useRetryCooldown } from '../useRetryCooldown';
+import { CaseSlaBadge, type SlaClockStore } from './slaClock';
+import { isNarrowWorkbenchViewport, type QueueSummary } from './caseWorkbenchShared';
 import './CaseDetailPanel.css';
 import './CaseChat.css';
+
+export { isNarrowWorkbenchViewport, type QueueSummary };
 
 interface RestorativeStep {
     id: string;
     title: string;
     guidance: string;
-}
-
-export interface QueueSummary {
-    total: number;
-    openRedCount: number;
-    unassignedCount: number;
-    urgentSLACount: number;
-    topCaseId: string | null;
 }
 
 const MAX_LANE_REASON_LENGTH = 1000;
@@ -128,36 +121,22 @@ export interface CaseDetailPanelProps {
     loading: boolean;
     error: string | null;
     schoolsById: Map<string, School>;
-    nowMs: number;
+    slaClock: SlaClockStore;
     queueSummary?: QueueSummary;
     onOpenTopCase?: (caseId: string) => void;
     initialChatDraft?: string;
     onChatDraftChange?: (caseId: string, value: string, expectedDraft?: string) => void;
     restorativeSteps: Record<string, boolean>;
+    isRestorativeSessionPersisted?: boolean;
     onToggleRestorativeStep: (caseId: string, stepId: string) => void;
     onRetry: () => void;
     onBack: () => void;
     onCaseUpdated: (updated: CaseItem) => void;
     onCaseMessageSent?: (caseId: string, message: CaseMessage) => void;
+    onCaseMutationStart?: (caseId: string) => void;
+    onMutationError?: (caseId: string, caseCode: string, message: string) => void;
     onDetailUpdated: (updater: (prev: CaseDetail | null) => CaseDetail | null) => void;
     client: ApiClient;
-}
-
-const NARROW_WORKBENCH_MEDIA_QUERY = '(max-width: 1120px)';
-let cachedMatchMediaFn: typeof window.matchMedia | undefined;
-let cachedNarrowViewportQuery: MediaQueryList | null = null;
-
-export function isNarrowWorkbenchViewport(): boolean {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-        cachedMatchMediaFn = undefined;
-        cachedNarrowViewportQuery = null;
-        return false;
-    }
-    if (cachedMatchMediaFn !== window.matchMedia) {
-        cachedMatchMediaFn = window.matchMedia;
-        cachedNarrowViewportQuery = window.matchMedia(NARROW_WORKBENCH_MEDIA_QUERY);
-    }
-    return Boolean(cachedNarrowViewportQuery?.matches);
 }
 
 function getMessageRoleLabel(role: string): string {
@@ -278,6 +257,7 @@ function CaseLifecycleStepper({ status }: { status: CaseStatus }) {
 
 interface CaseChatSectionProps {
     caseId: string;
+    caseCode: string;
     messages: CaseMessage[];
     currentUserRole: UserProfile['role'];
     isCounselor: boolean;
@@ -288,6 +268,8 @@ interface CaseChatSectionProps {
     client: ApiClient;
     onReloadCase: () => void;
     onCaseMessageSent?: (caseId: string, message: CaseMessage) => void;
+    onCaseMutationStart?: (caseId: string) => void;
+    onMutationError?: (caseId: string, caseCode: string, message: string) => void;
     onDetailUpdated: (updater: (prev: CaseDetail | null) => CaseDetail | null) => void;
 }
 
@@ -329,6 +311,7 @@ const CaseChatBubble = memo(function CaseChatBubble({
 
 interface CaseChatComposerProps {
     caseId: string;
+    caseCode: string;
     initialDraft: string;
     onDraftChange?: (caseId: string, value: string, expectedDraft?: string) => void;
     isCounselor: boolean;
@@ -336,11 +319,14 @@ interface CaseChatComposerProps {
     client: ApiClient;
     onReloadCase: () => void;
     onCaseMessageSent?: (caseId: string, message: CaseMessage) => void;
+    onCaseMutationStart?: (caseId: string) => void;
+    onMutationError?: (caseId: string, caseCode: string, message: string) => void;
     onDetailUpdated: (updater: (prev: CaseDetail | null) => CaseDetail | null) => void;
 }
 
 const CaseChatComposer = memo(function CaseChatComposer({
     caseId,
+    caseCode,
     initialDraft,
     onDraftChange,
     isCounselor,
@@ -348,12 +334,15 @@ const CaseChatComposer = memo(function CaseChatComposer({
     client,
     onReloadCase,
     onCaseMessageSent,
+    onCaseMutationStart,
+    onMutationError,
     onDetailUpdated,
 }: CaseChatComposerProps) {
     const [chatBody, setChatBody] = useState(initialDraft);
     const [sendingChat, setSendingChat] = useState(false);
     const [chatError, setChatError] = useState<string | null>(null);
     const [chatReloadRecommended, setChatReloadRecommended] = useState(false);
+    const cooldown = useRetryCooldown();
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const sendingChatRef = useRef(false);
     const isMountedRef = useRef(true);
@@ -378,7 +367,7 @@ const CaseChatComposer = memo(function CaseChatComposer({
     );
 
     const submitChatMessage = async () => {
-        if (isClosed || sendingChatRef.current || sendingChat) {
+        if (isClosed || sendingChatRef.current || sendingChat || cooldown.isCoolingDown) {
             return;
         }
 
@@ -396,6 +385,7 @@ const CaseChatComposer = memo(function CaseChatComposer({
 
         const submittedDraft = chatBody;
         sendingChatRef.current = true;
+        onCaseMutationStart?.(caseId);
         setSendingChat(true);
         setChatError(null);
         setChatReloadRecommended(false);
@@ -429,21 +419,22 @@ const CaseChatComposer = memo(function CaseChatComposer({
             playNotificationSound('send');
             textareaRef.current?.focus();
         } catch (err) {
-            if (!isMountedRef.current) {
-                return;
-            }
             const isTransitionError =
                 err instanceof ApiError &&
                 err.status === 400 &&
                 err.serverMessage.toLowerCase().includes('transition');
+            const message = isTransitionError
+                ? 'Vụ việc đã đóng, không thể gửi thêm tin nhắn.'
+                : err instanceof ApiError
+                    ? err.message
+                    : 'Không gửi được tin nhắn. Thử lại.';
+            if (!isMountedRef.current) {
+                onMutationError?.(caseId, caseCode, message);
+                return;
+            }
+            cooldown.startCooldownFromError(err);
             setChatReloadRecommended(isReloadRecommendedError(err));
-            setChatError(
-                isTransitionError
-                    ? 'Vụ việc đã đóng, không thể gửi thêm tin nhắn.'
-                    : err instanceof ApiError
-                        ? err.message
-                        : 'Không gửi được tin nhắn. Thử lại.',
-            );
+            setChatError(message);
         } finally {
             sendingChatRef.current = false;
             if (isMountedRef.current) {
@@ -463,7 +454,7 @@ const CaseChatComposer = memo(function CaseChatComposer({
         }
         if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
             event.preventDefault();
-            if (!event.repeat) {
+            if (!event.repeat && !cooldown.isCoolingDown) {
                 void submitChatMessage();
             }
         }
@@ -476,14 +467,19 @@ const CaseChatComposer = memo(function CaseChatComposer({
     };
 
     const charCount = chatBody.length >= 3200 ? [...chatBody].length : chatBody.length;
+    const displayedChatError = chatError
+        ? formatCooldownErrorMessage(chatError, cooldown.remainingSeconds)
+        : cooldown.isCoolingDown
+            ? `Thao tác quá nhanh. Thử lại sau ${cooldown.remainingSeconds} giây.`
+            : null;
 
     return (
         <>
-            {chatError ? (
+            {displayedChatError ? (
                 <div className="alert alert-danger alert-spacer-sm" role="alert">
                     <AlertCircle size={16} className="alert-icon" aria-hidden="true" />
                     <div className="alert-body">
-                        <div>{chatError}</div>
+                        <div>{displayedChatError}</div>
                         {chatReloadRecommended ? (
                             <button
                                 type="button"
@@ -496,10 +492,12 @@ const CaseChatComposer = memo(function CaseChatComposer({
                             <button
                                 type="button"
                                 className="btn btn-sm alert-action-btn"
-                                disabled={sendingChat}
+                                disabled={sendingChat || cooldown.isCoolingDown}
                                 onClick={() => void submitChatMessage()}
                             >
-                                Thử gửi lại
+                                {cooldown.isCoolingDown
+                                    ? `Thử gửi lại (${cooldown.remainingSeconds}s)`
+                                    : 'Thử gửi lại'}
                             </button>
                         ) : null}
                     </div>
@@ -520,7 +518,7 @@ const CaseChatComposer = memo(function CaseChatComposer({
                                         ? `${chatBody.trimEnd()}\n${template.text}`
                                         : template.text;
                                     updateDraft(nextValue);
-                                    if (chatError) {
+                                    if (chatError && !cooldown.isCoolingDown) {
                                         setChatError(null);
                                         setChatReloadRecommended(false);
                                     }
@@ -557,7 +555,7 @@ const CaseChatComposer = memo(function CaseChatComposer({
                                 return;
                             }
                             updateDraft(event.target.value);
-                            if (chatError) {
+                            if (chatError && !cooldown.isCoolingDown) {
                                 setChatError(null);
                                 setChatReloadRecommended(false);
                             }
@@ -579,10 +577,21 @@ const CaseChatComposer = memo(function CaseChatComposer({
                     <button
                         type="submit"
                         className="btn btn-primary btn-sm"
-                        disabled={isClosed || sendingChat || chatBody.trim() === ''}
+                        disabled={
+                            isClosed ||
+                            sendingChat ||
+                            cooldown.isCoolingDown ||
+                            chatBody.trim() === ''
+                        }
                     >
                         <Send size={13} aria-hidden="true" />
-                        <span>{sendingChat ? 'Đang gửi…' : 'Gửi'}</span>
+                        <span>
+                            {sendingChat
+                                ? 'Đang gửi…'
+                                : cooldown.isCoolingDown
+                                    ? `Chờ ${cooldown.remainingSeconds}s`
+                                    : 'Gửi'}
+                        </span>
                     </button>
                 </div>
             </form>
@@ -592,6 +601,7 @@ const CaseChatComposer = memo(function CaseChatComposer({
 
 const CaseChatSection = memo(function CaseChatSection({
     caseId,
+    caseCode,
     messages,
     currentUserRole,
     isCounselor,
@@ -602,6 +612,8 @@ const CaseChatSection = memo(function CaseChatSection({
     client,
     onReloadCase,
     onCaseMessageSent,
+    onCaseMutationStart,
+    onMutationError,
     onDetailUpdated,
 }: CaseChatSectionProps) {
     const {
@@ -663,10 +675,14 @@ const CaseChatSection = memo(function CaseChatSection({
     }, [caseId, currentUserRole, isTimelinePinnedRef, messages, scrollTimelineToBottom]);
 
     return (
-        <div className="case-detail-chat-col" data-lenis-prevent>
+        <div className="case-detail-chat-col" data-scroll-contain>
             <section className="detail-section chat-panel" aria-labelledby="section-chat-heading">
                 <div className="detail-section-head">
-                    <h3 id="section-chat-heading" className="detail-section-title detail-section-title--inline">
+                    <h3
+                        id="section-chat-heading"
+                        tabIndex={-1}
+                        className="detail-section-title detail-section-title--inline"
+                    >
                         <MessageSquare size={16} className="icon-accent" aria-hidden="true" />
                         <span>Nhắn tin ẩn danh</span>
                     </h3>
@@ -730,6 +746,7 @@ const CaseChatSection = memo(function CaseChatSection({
                     <CaseChatComposer
                         key={caseId}
                         caseId={caseId}
+                        caseCode={caseCode}
                         initialDraft={initialDraft}
                         onDraftChange={onDraftChange}
                         isCounselor={isCounselor}
@@ -737,6 +754,8 @@ const CaseChatSection = memo(function CaseChatSection({
                         client={client}
                         onReloadCase={onReloadCase}
                         onCaseMessageSent={onCaseMessageSent}
+                        onCaseMutationStart={onCaseMutationStart}
+                        onMutationError={onMutationError}
                         onDetailUpdated={onDetailUpdated}
                     />
                 )}
@@ -801,7 +820,7 @@ const CaseEvidenceSection = memo(function CaseEvidenceSection({
     return (
         <section className="detail-section" aria-labelledby="section-evidence-heading">
             <div className="detail-section-head">
-                <h3 id="section-evidence-heading" className="detail-section-title">
+                <h3 id="section-evidence-heading" tabIndex={-1} className="detail-section-title">
                     Bằng chứng
                 </h3>
                 <span className="font-tabular panel-header-count">
@@ -813,26 +832,26 @@ const CaseEvidenceSection = memo(function CaseEvidenceSection({
                 <p className="detail-muted-copy">Chưa có bằng chứng.</p>
             ) : (
                 <ul className="evidence-list">
-                    {attachments.map((att) => {
-                        const hasEmptyFilePath = !att.file_path || att.file_path.trim() === '';
-                        const normalizedNote = att.metadata_note?.trim().toLowerCase() ?? '';
+                    {attachments.map((attachment) => {
+                        const hasEmptyFilePath = !attachment.file_path || attachment.file_path.trim() === '';
+                        const normalizedNote = attachment.metadata_note?.trim().toLowerCase() ?? '';
                         const hasExplicitSensitiveMarker =
                             normalizedNote === 'under-18 sensitive media blocked from disk storage' ||
                             normalizedNote.includes('under-18 sensitive media') ||
                             normalizedNote.includes('tệp nhạy cảm dưới 18 tuổi');
                         const isSensitiveBlocked =
-                            att.sensitive_under_18 === true ||
-                            (att.sensitive_under_18 !== false &&
+                            attachment.sensitive_under_18 === true ||
+                            (attachment.sensitive_under_18 !== false &&
                                 hasEmptyFilePath &&
                                 (caseCategory === 'sensitive_media' || hasExplicitSensitiveMarker));
                         return (
-                            <li key={att.id} className="evidence-row">
+                            <li key={attachment.id} className="evidence-row">
                                 <div className="evidence-row-header">
                                     <span className="evidence-mime font-tabular">
-                                        {att.mime_type?.trim() || 'Tệp đính kèm'}
+                                        {attachment.mime_type?.trim() || 'Tệp đính kèm'}
                                     </span>
                                     <span className="font-tabular panel-header-count">
-                                        {formatDateTimeVI(att.created_at)}
+                                        {formatDateTimeVI(attachment.created_at)}
                                     </span>
                                 </div>
 
@@ -851,39 +870,39 @@ const CaseEvidenceSection = memo(function CaseEvidenceSection({
                                     <div className="evidence-filepath">
                                         Tệp đã lưu an toàn:{' '}
                                         <span className="font-tabular">
-                                            {extractFileDisplayName(att.file_path)}
+                                            {extractFileDisplayName(attachment.file_path)}
                                         </span>
                                     </div>
                                 )}
 
                                 <div className="evidence-hash-row">
                                     <code
-                                        id={`evidence-hash-${att.id}`}
+                                        id={`evidence-hash-${attachment.id}`}
                                         className="evidence-hash"
                                     >
-                                        {att.sha256_hash}
+                                        {attachment.sha256_hash}
                                     </code>
                                     <CopyButton
-                                        value={att.sha256_hash}
+                                        value={attachment.sha256_hash}
                                         label="Chép mã SHA-256"
                                         copiedLabel="Đã sao chép"
                                         size="sm"
                                         variant="outline"
-                                        ariaDescribedBy={`evidence-hash-${att.id}`}
-                                        onCopied={() => handleHashCopied(att.id)}
-                                        onCopyError={() => handleHashCopyError(att.id)}
+                                        ariaDescribedBy={`evidence-hash-${attachment.id}`}
+                                        onCopied={() => handleHashCopied(attachment.id)}
+                                        onCopyError={() => handleHashCopyError(attachment.id)}
                                     />
                                 </div>
 
-                                {copyErrorId === att.id ? (
+                                {copyErrorId === attachment.id ? (
                                     <p className="field-validation-error" role="status">
                                         Không tự sao chép được. Bôi đen để chép thủ công.
                                     </p>
                                 ) : null}
 
-                                {att.metadata_note?.trim() &&
+                                {attachment.metadata_note?.trim() &&
                                 normalizedNote !== 'under-18 sensitive media blocked from disk storage' ? (
-                                    <p className="evidence-note">{att.metadata_note}</p>
+                                    <p className="evidence-note">{attachment.metadata_note}</p>
                                 ) : null}
                             </li>
                         );
@@ -907,15 +926,17 @@ interface CaseTriageSectionProps {
     caseItem: CaseItem;
     school?: School;
     assigning: boolean;
-    reloadNonce: number;
+    triageResetNonce: number;
     detailLoading: boolean;
     loadError: string | null;
     triageBusyRef: { current: boolean };
     client: ApiClient;
     onSavingChange: (saving: boolean) => void;
     onClearAssignFeedback: () => void;
-    onReloadCase: () => void;
+    onReloadTriageConflict: () => void;
     onCaseUpdated: (updated: CaseItem) => void;
+    onCaseMutationStart?: (caseId: string) => void;
+    onMutationError?: (caseId: string, caseCode: string, message: string) => void;
     onDetailUpdated: (updater: (prev: CaseDetail | null) => CaseDetail | null) => void;
 }
 
@@ -923,15 +944,17 @@ const CaseTriageSection = memo(function CaseTriageSection({
     caseItem,
     school,
     assigning,
-    reloadNonce,
+    triageResetNonce,
     detailLoading,
     loadError,
     triageBusyRef,
     client,
     onSavingChange,
     onClearAssignFeedback,
-    onReloadCase,
+    onReloadTriageConflict,
     onCaseUpdated,
+    onCaseMutationStart,
+    onMutationError,
     onDetailUpdated,
 }: CaseTriageSectionProps) {
     const isClosed = caseItem.status === 'closed';
@@ -952,11 +975,12 @@ const CaseTriageSection = memo(function CaseTriageSection({
         reloadRecommended: false,
         success: null,
     });
+    const cooldown = useRetryCooldown();
     const successTimerRef = useRef<number | null>(null);
 
     const isMountedRef = useRef(true);
     const prevCaseRef = useRef(caseItem);
-    const prevReloadNonceRef = useRef(reloadNonce);
+    const prevResetNonceRef = useRef(triageResetNonce);
     const prevDetailLoadingRef = useRef(detailLoading);
     const pendingReloadSyncRef = useRef(false);
     const draftsRef = useRef({
@@ -1010,12 +1034,12 @@ const CaseTriageSection = memo(function CaseTriageSection({
     };
 
     useEffect(() => {
-        if (reloadNonce !== prevReloadNonceRef.current) {
-            prevReloadNonceRef.current = reloadNonce;
+        if (triageResetNonce !== prevResetNonceRef.current) {
+            prevResetNonceRef.current = triageResetNonce;
             pendingReloadSyncRef.current = true;
             setSaveFeedback({ error: null, reloadRecommended: false, success: null });
         }
-    }, [reloadNonce]);
+    }, [triageResetNonce]);
 
     useEffect(() => {
         const wasLoading = prevDetailLoadingRef.current;
@@ -1093,7 +1117,8 @@ const CaseTriageSection = memo(function CaseTriageSection({
         }
     }, [caseItem]);
 
-    const triageBusy = assigning || savingTriage;
+    const triageSubmitting = assigning || savingTriage;
+    const triageSubmitBlocked = triageSubmitting || detailLoading;
     const allowedNextStatuses = ALLOWED_CASE_TRANSITIONS[caseItem.status] ?? [];
     const statusChanged = draftStatus !== caseItem.status;
     const laneChanged = draftLane !== caseItem.lane;
@@ -1123,15 +1148,20 @@ const CaseTriageSection = memo(function CaseTriageSection({
             window.clearTimeout(successTimerRef.current);
             successTimerRef.current = null;
         }
-        if (saveFeedback.error || saveFeedback.reloadRecommended || saveFeedback.success) {
+        if (
+            !cooldown.isCoolingDown &&
+            (saveFeedback.error || saveFeedback.reloadRecommended || saveFeedback.success)
+        ) {
             setSaveFeedback({ error: null, reloadRecommended: false, success: null });
+        } else if (saveFeedback.success) {
+            setSaveFeedback((prev) => ({ ...prev, success: null }));
         }
         onClearAssignFeedback();
     };
 
     const handleSaveTriage = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
-        if (isClosed || triageBusyRef.current || triageBusy) {
+        if (isClosed || triageBusyRef.current || triageSubmitBlocked || cooldown.isCoolingDown) {
             return;
         }
         setSubmitAttempted(true);
@@ -1191,7 +1221,9 @@ const CaseTriageSection = memo(function CaseTriageSection({
         }
 
         const targetCaseId = caseItem.id;
+        const targetCaseCode = caseItem.case_code;
         triageBusyRef.current = true;
+        onCaseMutationStart?.(targetCaseId);
         setSavingTriage(true);
         onSavingChange(true);
         clearTriageFeedback();
@@ -1217,11 +1249,14 @@ const CaseTriageSection = memo(function CaseTriageSection({
                 }
             }, 4000);
         } catch (err) {
+            const message = err instanceof ApiError ? err.message : 'Không cập nhật được vụ việc.';
             if (!isMountedRef.current) {
+                onMutationError?.(targetCaseId, targetCaseCode, message);
                 return;
             }
+            cooldown.startCooldownFromError(err);
             setSaveFeedback({
-                error: err instanceof ApiError ? err.message : 'Không cập nhật được vụ việc.',
+                error: message,
                 reloadRecommended: isReloadRecommendedError(err),
                 success: null,
             });
@@ -1234,7 +1269,11 @@ const CaseTriageSection = memo(function CaseTriageSection({
         }
     };
 
-    const displayedError = saveFeedback.error;
+    const displayedError = saveFeedback.error
+        ? formatCooldownErrorMessage(saveFeedback.error, cooldown.remainingSeconds)
+        : cooldown.isCoolingDown
+            ? `Thao tác quá nhanh. Thử lại sau ${cooldown.remainingSeconds} giây.`
+            : null;
     const displayedReloadRecommended = saveFeedback.reloadRecommended;
     const displayedSuccess = saveFeedback.success;
     const showLaneReasonError = (laneReasonTouched || submitAttempted) && (needsLaneReason || laneReasonTooLong);
@@ -1261,7 +1300,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
     return (
         <section className="detail-section" aria-labelledby="section-counselor-actions">
             <div className="detail-section-head">
-                <h3 id="section-counselor-actions" className="detail-section-title">
+                <h3 id="section-counselor-actions" tabIndex={-1} className="detail-section-title">
                     Xử lý vụ việc
                 </h3>
             </div>
@@ -1275,7 +1314,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                             <button
                                 type="button"
                                 className="btn btn-sm alert-action-btn"
-                                onClick={onReloadCase}
+                                onClick={onReloadTriageConflict}
                             >
                                 Tải lại
                             </button>
@@ -1301,7 +1340,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                             id="case-status-select"
                             className="select"
                             value={draftStatus}
-                            disabled={isClosed || triageBusy}
+                            disabled={isClosed || triageSubmitting}
                             onChange={(event) => {
                                 setDraftStatus(event.target.value as CaseStatus);
                                 clearTriageFeedback();
@@ -1326,7 +1365,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                             id="case-lane-select"
                             className="select"
                             value={draftLane}
-                            disabled={isClosed || triageBusy}
+                            disabled={isClosed || triageSubmitting}
                             onChange={(event) => {
                                 const nextLane = event.target.value as CaseLane;
                                 setDraftLane(nextLane);
@@ -1365,7 +1404,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                             maxLength={MAX_LANE_REASON_LENGTH}
                             placeholder="Lý do đổi mức ưu tiên…"
                             value={draftLaneReason}
-                            disabled={triageBusy}
+                            disabled={triageSubmitting}
                             aria-invalid={showLaneReasonError || undefined}
                             aria-describedby={
                                 needsLaneReason || laneReasonTooLong
@@ -1412,7 +1451,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                         maxLength={MAX_RESOLUTION_NOTE_LENGTH}
                         placeholder="Tóm tắt cách hỗ trợ và kết quả…"
                         value={draftResolutionNote}
-                        disabled={isClosed || triageBusy}
+                        disabled={isClosed || triageSubmitting}
                         aria-invalid={showResolutionError || undefined}
                         aria-describedby={
                             needsResolutionNote || resolutionNoteTooLong
@@ -1449,7 +1488,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                         <input
                             type="checkbox"
                             checked={draftEscalated}
-                            disabled={isClosed || triageBusy}
+                            disabled={isClosed || triageSubmitting}
                             onChange={(event) => {
                                 setDraftEscalated(event.target.checked);
                                 clearTriageFeedback();
@@ -1462,7 +1501,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                         <input
                             type="checkbox"
                             checked={draftFlaggedUnreliable}
-                            disabled={isClosed || triageBusy}
+                            disabled={isClosed || triageSubmitting}
                             onChange={(event) => {
                                 setDraftFlaggedUnreliable(event.target.checked);
                                 clearTriageFeedback();
@@ -1488,7 +1527,7 @@ const CaseTriageSection = memo(function CaseTriageSection({
                         <button
                             type="button"
                             className="btn btn-ghost"
-                            disabled={triageBusy}
+                            disabled={triageSubmitting}
                             onClick={() => {
                                 syncDraftsFromCase(caseItem);
                                 clearTriageFeedback();
@@ -1503,7 +1542,8 @@ const CaseTriageSection = memo(function CaseTriageSection({
                         className="btn btn-primary"
                         disabled={
                             isClosed ||
-                            triageBusy ||
+                            triageSubmitBlocked ||
+                            cooldown.isCoolingDown ||
                             !hasPatchChanges ||
                             needsResolutionNote ||
                             needsLaneReason ||
@@ -1511,7 +1551,11 @@ const CaseTriageSection = memo(function CaseTriageSection({
                             resolutionNoteTooLong
                         }
                     >
-                        {savingTriage ? 'Đang lưu…' : 'Lưu cập nhật'}
+                        {savingTriage
+                            ? 'Đang lưu…'
+                            : cooldown.isCoolingDown
+                                ? `Chờ ${cooldown.remainingSeconds}s`
+                                : 'Lưu cập nhật'}
                     </button>
                 </div>
             </form>
@@ -1523,17 +1567,20 @@ interface CaseDetailContentProps {
     user: UserProfile;
     activeDetail: CaseDetail;
     caseItem: CaseItem;
-    sla: SLARemainingInfo;
+    slaClock: SlaClockStore;
     loading: boolean;
     error: string | null;
     schoolsById: Map<string, School>;
     initialChatDraft: string;
     onChatDraftChange?: (caseId: string, value: string, expectedDraft?: string) => void;
     restorativeSteps: Record<string, boolean>;
+    isRestorativeSessionPersisted: boolean;
     onToggleRestorativeStep: (caseId: string, stepId: string) => void;
     onRetry: () => void;
     onCaseUpdated: (updated: CaseItem) => void;
     onCaseMessageSent?: (caseId: string, message: CaseMessage) => void;
+    onCaseMutationStart?: (caseId: string) => void;
+    onMutationError?: (caseId: string, caseCode: string, message: string) => void;
     onDetailUpdated: (updater: (prev: CaseDetail | null) => CaseDetail | null) => void;
     client: ApiClient;
 }
@@ -1542,17 +1589,20 @@ const CaseDetailContent = memo(function CaseDetailContent({
     user,
     activeDetail,
     caseItem,
-    sla,
+    slaClock,
     loading,
     error,
     schoolsById,
     initialChatDraft,
     onChatDraftChange,
     restorativeSteps,
+    isRestorativeSessionPersisted,
     onToggleRestorativeStep,
     onRetry,
     onCaseUpdated,
     onCaseMessageSent,
+    onCaseMutationStart,
+    onMutationError,
     onDetailUpdated,
     client,
 }: CaseDetailContentProps) {
@@ -1563,19 +1613,21 @@ const CaseDetailContent = memo(function CaseDetailContent({
     const [assigning, setAssigning] = useState(false);
     const [confirmingTakeover, setConfirmingTakeover] = useState(false);
     const [savingTriage, setSavingTriage] = useState(false);
-    const [reloadNonce, setReloadNonce] = useState(0);
+    const [triageResetNonce, setTriageResetNonce] = useState(0);
     const [assignFeedback, setAssignFeedback] = useState<TriageFeedback>({
         error: null,
         reloadRecommended: false,
         success: null,
     });
+    const assignCooldown = useRetryCooldown();
 
     const isMountedRef = useRef(true);
     const triageBusyRef = useRef(false);
     const assignSuccessTimerRef = useRef<number | null>(null);
+    const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
     const assignButtonRef = useRef<HTMLButtonElement | null>(null);
-    const takeoverCancelBtnRef = useRef<HTMLButtonElement | null>(null);
-    const shouldRestoreTakeoverFocusRef = useRef(false);
+    const takeoverCancelButtonRef = useRef<HTMLButtonElement | null>(null);
+    const takeoverFocusTargetRef = useRef<'assignButton' | 'heading' | null>(null);
 
     useEffect(() => {
         isMountedRef.current = true;
@@ -1590,35 +1642,54 @@ const CaseDetailContent = memo(function CaseDetailContent({
 
     useEffect(() => {
         if (confirmingTakeover) {
-            takeoverCancelBtnRef.current?.focus();
+            takeoverCancelButtonRef.current?.focus();
             return;
         }
-        if (shouldRestoreTakeoverFocusRef.current) {
-            shouldRestoreTakeoverFocusRef.current = false;
-            assignButtonRef.current?.focus();
+        const focusTarget = takeoverFocusTargetRef.current;
+        takeoverFocusTargetRef.current = null;
+        if (focusTarget === 'assignButton') {
+            const assignButton = assignButtonRef.current;
+            if (assignButton && assignButton.isConnected && !assignButton.disabled) {
+                assignButton.focus();
+            } else {
+                detailHeadingRef.current?.focus({ preventScroll: true });
+            }
+        } else if (focusTarget === 'heading') {
+            detailHeadingRef.current?.focus({ preventScroll: true });
         }
     }, [confirmingTakeover]);
 
-    const triageBusy = assigning || savingTriage;
+    const triageBusy = assigning || savingTriage || loading;
 
     const clearAssignFeedback = useCallback(() => {
         if (assignSuccessTimerRef.current !== null) {
             window.clearTimeout(assignSuccessTimerRef.current);
             assignSuccessTimerRef.current = null;
         }
-        setAssignFeedback({ error: null, reloadRecommended: false, success: null });
-    }, []);
+        setAssignFeedback((prev) =>
+            assignCooldown.isCoolingDown
+                ? { ...prev, success: null }
+                : { error: null, reloadRecommended: false, success: null },
+        );
+    }, [assignCooldown.isCoolingDown]);
 
-    const handleReloadCase = useCallback(() => {
-        setReloadNonce((prev) => prev + 1);
-        shouldRestoreTakeoverFocusRef.current = false;
+    const handleSoftReloadCase = useCallback(() => {
+        takeoverFocusTargetRef.current = confirmingTakeover ? 'heading' : null;
         setConfirmingTakeover(false);
         clearAssignFeedback();
         onRetry();
-    }, [clearAssignFeedback, onRetry]);
+    }, [clearAssignFeedback, confirmingTakeover, onRetry]);
+
+    const handleTriageConflictReload = useCallback(() => {
+        setTriageResetNonce((prev) => prev + 1);
+        takeoverFocusTargetRef.current = confirmingTakeover ? 'heading' : null;
+        setConfirmingTakeover(false);
+        clearAssignFeedback();
+        onRetry();
+    }, [clearAssignFeedback, confirmingTakeover, onRetry]);
 
     const handleCancelTakeover = useCallback(() => {
-        shouldRestoreTakeoverFocusRef.current = true;
+        takeoverFocusTargetRef.current = 'assignButton';
         setConfirmingTakeover(false);
     }, []);
 
@@ -1628,15 +1699,18 @@ const CaseDetailContent = memo(function CaseDetailContent({
             isClosed ||
             triageBusyRef.current ||
             triageBusy ||
+            assignCooldown.isCoolingDown ||
             caseItem.assigned_to === user.id
         ) {
             return;
         }
 
         const targetCaseId = caseItem.id;
+        const targetCaseCode = caseItem.case_code;
         triageBusyRef.current = true;
+        onCaseMutationStart?.(targetCaseId);
         setAssigning(true);
-        shouldRestoreTakeoverFocusRef.current = false;
+        takeoverFocusTargetRef.current = confirmingTakeover ? 'heading' : null;
         setConfirmingTakeover(false);
         clearAssignFeedback();
 
@@ -1659,11 +1733,14 @@ const CaseDetailContent = memo(function CaseDetailContent({
                 }
             }, 4000);
         } catch (err) {
+            const message = err instanceof ApiError ? err.message : 'Không nhận xử lý được.';
             if (!isMountedRef.current) {
+                onMutationError?.(targetCaseId, targetCaseCode, message);
                 return;
             }
+            assignCooldown.startCooldownFromError(err);
             setAssignFeedback({
-                error: err instanceof ApiError ? err.message : 'Không nhận xử lý được.',
+                error: message,
                 reloadRecommended: isReloadRecommendedError(err),
                 success: null,
             });
@@ -1680,10 +1757,19 @@ const CaseDetailContent = memo(function CaseDetailContent({
     const schoolDisplay = schoolName
         ? `${schoolName} (${caseItem.school_id})`
         : caseItem.school_id;
+    const slaDueMs = useMemo(
+        () =>
+            caseItem.status !== 'closed' &&
+            caseItem.sla_due_at &&
+            caseItem.sla_due_at.trim() !== ''
+                ? Date.parse(caseItem.sla_due_at)
+                : Number.NaN,
+        [caseItem.sla_due_at, caseItem.status],
+    );
     const completedStepsCount = RESTORATIVE_WORKFLOW_STEPS.filter(
         (step) => Boolean(restorativeSteps[step.id]),
     ).length;
-    const restorativeProgressPct = Math.round(
+    const restorativeProgressPercent = Math.round(
         (completedStepsCount / RESTORATIVE_WORKFLOW_STEPS.length) * 100,
     );
     const assignedToOther = Boolean(caseItem.assigned_to && caseItem.assigned_to !== user.id);
@@ -1696,16 +1782,28 @@ const CaseDetailContent = memo(function CaseDetailContent({
             : caseItem.assigned_to_name?.trim() ||
                 `Tư vấn viên khác (${caseItem.assigned_to})`
         : 'Chưa ai nhận';
+    const displayedAssignError = assignFeedback.error
+        ? formatCooldownErrorMessage(assignFeedback.error, assignCooldown.remainingSeconds)
+        : assignCooldown.isCoolingDown
+            ? `Thao tác quá nhanh. Thử lại sau ${assignCooldown.remainingSeconds} giây.`
+            : null;
 
     const scrollToSection = (sectionId: string) => {
         const element = document.getElementById(sectionId);
-        if (element && typeof element.scrollIntoView === 'function') {
-            element.scrollIntoView({
-                behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-                block: 'start',
-            });
+        if (element) {
+            if (typeof element.scrollIntoView === 'function') {
+                element.scrollIntoView({
+                    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+                    block: 'start',
+                });
+            }
+            element.focus({ preventScroll: true });
         }
     };
+
+    const hasHeaderFlags = Boolean(
+        caseItem.escalated_to_school || caseItem.flagged_unreliable || caseItem.is_witness,
+    );
 
     return (
         <div className="case-detail-transition">
@@ -1719,30 +1817,24 @@ const CaseDetailContent = memo(function CaseDetailContent({
             <header className={`case-detail-header case-detail-header--lane-${caseItem.lane}`}>
                 <div className="case-detail-title-row">
                     <div className="case-detail-code-group">
-                        <h2 className="case-detail-code font-tabular">{caseItem.case_code}</h2>
+                        <h2
+                            ref={detailHeadingRef}
+                            tabIndex={-1}
+                            className="case-detail-code font-tabular"
+                        >
+                            {caseItem.case_code}
+                        </h2>
                         <LaneBadge lane={caseItem.lane} />
                     </div>
 
                     <div className="case-detail-header-actions">
-                        <span className="detail-audit-note">
-                            <Lock size={12} aria-hidden="true" />
-                            <span>Lượt xem được ghi lại</span>
-                        </span>
-                        <button
-                            type="button"
-                            className="btn btn-ghost btn-xs detail-refresh-btn"
-                            onClick={handleReloadCase}
-                            disabled={loading}
-                            aria-label="Làm mới hồ sơ"
-                        >
-                            <RefreshCw
-                                size={13}
-                                className={loading ? 'icon-spin' : undefined}
-                                aria-hidden="true"
-                            />
-                            <span>{loading ? 'Đang tải…' : 'Làm mới hồ sơ'}</span>
-                        </button>
-                        <span className={`sla-pill sla-pill--${sla.state}`}>{sla.label}</span>
+                        <CaseSlaBadge
+                            slaClock={slaClock}
+                            slaDueMs={slaDueMs}
+                            slaDueAt={caseItem.sla_due_at}
+                            status={caseItem.status}
+                            variant="pill"
+                        />
                         {isCounselor ? (
                             <button
                                 ref={assignButtonRef}
@@ -1755,7 +1847,12 @@ const CaseDetailContent = memo(function CaseDetailContent({
                                     }
                                     void handleAssignToSelf();
                                 }}
-                                disabled={isClosed || triageBusy || caseItem.assigned_to === user.id}
+                                disabled={
+                                    isClosed ||
+                                    triageBusy ||
+                                    assignCooldown.isCoolingDown ||
+                                    caseItem.assigned_to === user.id
+                                }
                             >
                                 <UserCheck size={14} aria-hidden="true" />
                                 <span>
@@ -1763,9 +1860,11 @@ const CaseDetailContent = memo(function CaseDetailContent({
                                         ? 'Đang phụ trách'
                                         : assigning
                                             ? 'Đang nhận…'
-                                            : assignedToOther
-                                                ? `Tiếp quản từ ${otherAssigneeLabel}`
-                                                : 'Nhận xử lý'}
+                                            : assignCooldown.isCoolingDown
+                                                ? `Chờ ${assignCooldown.remainingSeconds}s`
+                                                : assignedToOther
+                                                    ? `Tiếp quản từ ${otherAssigneeLabel}`
+                                                    : 'Nhận xử lý'}
                                 </span>
                             </button>
                         ) : null}
@@ -1789,7 +1888,7 @@ const CaseDetailContent = memo(function CaseDetailContent({
                         </span>
                         <div className="detail-takeover-actions">
                             <button
-                                ref={takeoverCancelBtnRef}
+                                ref={takeoverCancelButtonRef}
                                 type="button"
                                 className="btn btn-ghost btn-sm"
                                 disabled={triageBusy}
@@ -1800,25 +1899,27 @@ const CaseDetailContent = memo(function CaseDetailContent({
                             <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
-                                disabled={triageBusy}
+                                disabled={triageBusy || assignCooldown.isCoolingDown}
                                 onClick={() => void handleAssignToSelf()}
                             >
-                                Xác nhận tiếp quản
+                                {assignCooldown.isCoolingDown
+                                    ? `Chờ ${assignCooldown.remainingSeconds}s`
+                                    : 'Xác nhận tiếp quản'}
                             </button>
                         </div>
                     </div>
                 ) : null}
 
-                {assignFeedback.error ? (
+                {displayedAssignError ? (
                     <div className="alert alert-danger" role="alert">
                         <AlertCircle size={16} className="alert-icon" aria-hidden="true" />
                         <div className="alert-body">
-                            <div>{assignFeedback.error}</div>
+                            <div>{displayedAssignError}</div>
                             {assignFeedback.reloadRecommended ? (
                                 <button
                                     type="button"
                                     className="btn btn-sm alert-action-btn"
-                                    onClick={handleReloadCase}
+                                    onClick={handleSoftReloadCase}
                                 >
                                     Tải lại
                                 </button>
@@ -1835,18 +1936,44 @@ const CaseDetailContent = memo(function CaseDetailContent({
                 ) : null}
 
                 <div className="case-detail-status-row">
-                    <CaseLifecycleStepper status={caseItem.status} />
+                    <div className="case-detail-status-left">
+                        <CaseLifecycleStepper status={caseItem.status} />
 
-                    {caseItem.escalated_to_school || caseItem.flagged_unreliable ? (
-                        <div className="case-tags-row">
-                            {caseItem.escalated_to_school ? (
-                                <span className="case-tag case-tag--escalated">Đã chuyển về trường</span>
-                            ) : null}
-                            {caseItem.flagged_unreliable ? (
-                                <span className="case-tag case-tag--flagged">Cần xác minh</span>
-                            ) : null}
-                        </div>
-                    ) : null}
+                        {hasHeaderFlags ? (
+                            <div className="case-tags-row">
+                                {caseItem.escalated_to_school ? (
+                                    <span className="case-tag case-tag--escalated">Đã chuyển về trường</span>
+                                ) : null}
+                                {caseItem.flagged_unreliable ? (
+                                    <span className="case-tag case-tag--flagged">Cần xác minh</span>
+                                ) : null}
+                                {caseItem.is_witness ? (
+                                    <span className="case-tag case-tag--witness">Báo giúp bạn</span>
+                                ) : null}
+                            </div>
+                        ) : null}
+                    </div>
+
+                    <div className="case-detail-meta-actions">
+                        <span className="detail-audit-note">
+                            <Lock size={12} aria-hidden="true" />
+                            <span>Lượt xem được ghi lại</span>
+                        </span>
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-xs detail-refresh-btn"
+                            onClick={handleSoftReloadCase}
+                            disabled={loading}
+                            aria-label="Làm mới hồ sơ"
+                        >
+                            <RefreshCw
+                                size={13}
+                                className={loading ? 'icon-spin' : undefined}
+                                aria-hidden="true"
+                            />
+                            <span>{loading ? 'Đang tải…' : 'Làm mới hồ sơ'}</span>
+                        </button>
+                    </div>
                 </div>
 
                 <nav className="case-detail-jumpbar" aria-label="Đi nhanh tới mục trong hồ sơ">
@@ -1878,7 +2005,9 @@ const CaseDetailContent = memo(function CaseDetailContent({
                         className="filter-chip"
                         onClick={() => scrollToSection('section-restorative-heading')}
                     >
-                        Hỗ trợ ({completedStepsCount}/{RESTORATIVE_WORKFLOW_STEPS.length})
+                        {isReadOnlyAdmin
+                            ? 'Hỗ trợ (tham khảo)'
+                            : `Hỗ trợ (${completedStepsCount}/${RESTORATIVE_WORKFLOW_STEPS.length})`}
                     </button>
                 </nav>
             </header>
@@ -2012,81 +2141,105 @@ const CaseDetailContent = memo(function CaseDetailContent({
                             caseItem={caseItem}
                             school={schoolRecord}
                             assigning={assigning}
-                            reloadNonce={reloadNonce}
+                            triageResetNonce={triageResetNonce}
                             detailLoading={loading}
                             loadError={error}
                             triageBusyRef={triageBusyRef}
                             client={client}
                             onSavingChange={setSavingTriage}
                             onClearAssignFeedback={clearAssignFeedback}
-                            onReloadCase={handleReloadCase}
+                            onReloadTriageConflict={handleTriageConflictReload}
                             onCaseUpdated={onCaseUpdated}
+                            onCaseMutationStart={onCaseMutationStart}
+                            onMutationError={onMutationError}
                             onDetailUpdated={onDetailUpdated}
                         />
                     ) : null}
 
                     <section className="detail-section" aria-labelledby="section-restorative-heading">
                         <div className="detail-section-head">
-                            <h3 id="section-restorative-heading" className="detail-section-title detail-section-title--inline">
+                            <h3
+                                id="section-restorative-heading"
+                                tabIndex={-1}
+                                className="detail-section-title detail-section-title--inline"
+                            >
                                 <ClipboardCheck size={16} className="icon-accent" aria-hidden="true" />
                                 <span>4 bước hỗ trợ</span>
                             </h3>
                             <span className="font-tabular panel-header-count">
-                                {completedStepsCount}/{RESTORATIVE_WORKFLOW_STEPS.length} bước
+                                {isReadOnlyAdmin
+                                    ? 'Chỉ tham khảo'
+                                    : `${completedStepsCount}/${RESTORATIVE_WORKFLOW_STEPS.length} bước`}
                             </span>
                         </div>
 
-                        <div className="restorative-progress-track" aria-hidden="true">
-                            <div
-                                className="restorative-progress-fill"
-                                style={{ transform: `scaleX(${restorativeProgressPct / 100})` }}
-                            />
-                        </div>
+                        {!isReadOnlyAdmin ? (
+                            <div className="restorative-progress-track" aria-hidden="true">
+                                <div
+                                    className="restorative-progress-fill"
+                                    style={{ transform: `scaleX(${restorativeProgressPercent / 100})` }}
+                                />
+                            </div>
+                        ) : null}
 
                         <p className="policy-inline-note policy-spacer">
                             <AlertTriangle size={14} aria-hidden="true" />
                             <span>
                                 {isReadOnlyAdmin
-                                    ? 'Gợi ý hỗ trợ, không dùng để kỷ luật. Quản trị viên chỉ xem.'
-                                    : 'Gợi ý hỗ trợ, không dùng để kỷ luật. Dấu tích được lưu trên trình duyệt này đến khi đăng xuất.'}
+                                    ? 'Hướng dẫn hỗ trợ phục hồi, không dùng để kỷ luật. Dấu tích tiến độ chỉ lưu tạm trên tab của tư vấn viên/nhà trường nên không hiển thị cho quản trị viên.'
+                                    : isRestorativeSessionPersisted
+                                        ? 'Ghi chú tạm trên tab trình duyệt này (không đồng bộ giữa các tab, thiết bị hay tư vấn viên khác và sẽ xóa khi đăng xuất hoặc đóng tab). Với bước theo dõi sau 2 tuần, hãy ghi nhận thêm vào kết quả xử lý.'
+                                        : 'Ghi chú tạm trên phiên hiển thị hiện tại (không lưu trên máy chủ và sẽ mất khi tải lại trang). Với bước theo dõi sau 2 tuần, hãy ghi nhận thêm vào kết quả xử lý.'}
                             </span>
                         </p>
 
-                        <ul className="restorative-checklist">
-                            {RESTORATIVE_WORKFLOW_STEPS.map((step) => {
-                                const checked = Boolean(restorativeSteps[step.id]);
-                                return (
-                                    <li
-                                        key={step.id}
-                                        className={`restorative-step${checked ? ' restorative-step--done' : ''}`}
-                                    >
-                                        <label
-                                            className={`restorative-step-label${isReadOnlyAdmin ? ' restorative-step-label--readonly' : ''}`}
-                                        >
-                                            <input
-                                                type="checkbox"
-                                                checked={checked}
-                                                disabled={isReadOnlyAdmin}
-                                                onChange={() => {
-                                                    if (!isReadOnlyAdmin) {
-                                                        onToggleRestorativeStep(caseItem.id, step.id);
-                                                    }
-                                                }}
-                                            />
+                        {isReadOnlyAdmin ? (
+                            <ol className="restorative-checklist restorative-checklist--reference">
+                                {RESTORATIVE_WORKFLOW_STEPS.map((step, index) => (
+                                    <li key={step.id} className="restorative-step restorative-step--reference">
+                                        <div className="restorative-step-label restorative-step-label--readonly">
+                                            <span className="restorative-step-index font-tabular" aria-hidden="true">
+                                                {index + 1}
+                                            </span>
                                             <div>
                                                 <div className="restorative-step-title">{step.title}</div>
                                                 <div className="restorative-step-guidance">{step.guidance}</div>
                                             </div>
-                                        </label>
+                                        </div>
                                     </li>
-                                );
-                            })}
-                        </ul>
+                                ))}
+                            </ol>
+                        ) : (
+                            <ul className="restorative-checklist">
+                                {RESTORATIVE_WORKFLOW_STEPS.map((step) => {
+                                    const checked = Boolean(restorativeSteps[step.id]);
+                                    return (
+                                        <li
+                                            key={step.id}
+                                            className={`restorative-step${checked ? ' restorative-step--done' : ''}`}
+                                        >
+                                            <label className="restorative-step-label">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={checked}
+                                                    onChange={() => onToggleRestorativeStep(caseItem.id, step.id)}
+                                                />
+                                                <div>
+                                                    <div className="restorative-step-title">{step.title}</div>
+                                                    <div className="restorative-step-guidance">{step.guidance}</div>
+                                                </div>
+                                            </label>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
                     </section>
                 </div>
 
                 <CaseChatSection
                     caseId={caseItem.id}
+                    caseCode={caseItem.case_code}
                     messages={activeDetail.messages}
                     currentUserRole={user.role}
                     isCounselor={isCounselor}
@@ -2095,8 +2248,10 @@ const CaseDetailContent = memo(function CaseDetailContent({
                     initialDraft={initialChatDraft}
                     onDraftChange={onChatDraftChange}
                     client={client}
-                    onReloadCase={handleReloadCase}
+                    onReloadCase={handleSoftReloadCase}
                     onCaseMessageSent={onCaseMessageSent}
+                    onCaseMutationStart={onCaseMutationStart}
+                    onMutationError={onMutationError}
                     onDetailUpdated={onDetailUpdated}
                 />
             </div>
@@ -2111,35 +2266,23 @@ export const CaseDetailPanel = memo(function CaseDetailPanel({
     loading,
     error,
     schoolsById,
-    nowMs,
-    queueSummary,
-    onOpenTopCase,
+    slaClock,
     initialChatDraft = '',
     onChatDraftChange,
     restorativeSteps,
+    isRestorativeSessionPersisted = false,
     onToggleRestorativeStep,
     onRetry,
     onBack,
     onCaseUpdated,
     onCaseMessageSent,
+    onCaseMutationStart,
+    onMutationError,
     onDetailUpdated,
     client,
 }: CaseDetailPanelProps) {
     const activeDetail = detail && detail.case.id === selectedCaseId ? detail : null;
     const caseItem = activeDetail?.case ?? null;
-    const prevSlaRef = useRef<SLARemainingInfo | null>(null);
-    const rawSla = caseItem ? formatSLARemaining(caseItem.sla_due_at, caseItem.status, nowMs) : null;
-    let sla: SLARemainingInfo | null = rawSla;
-    if (
-        rawSla &&
-        prevSlaRef.current &&
-        prevSlaRef.current.label === rawSla.label &&
-        prevSlaRef.current.state === rawSla.state
-    ) {
-        sla = prevSlaRef.current;
-    } else {
-        prevSlaRef.current = rawSla;
-    }
     const backButtonRef = useRef<HTMLButtonElement | null>(null);
     const focusedForCaseIdRef = useRef<string | null>(null);
 
@@ -2150,59 +2293,12 @@ export const CaseDetailPanel = memo(function CaseDetailPanel({
         }
         if (
             focusedForCaseIdRef.current !== selectedCaseId &&
-            isNarrowWorkbenchViewport() &&
             backButtonRef.current
         ) {
             backButtonRef.current.focus();
             focusedForCaseIdRef.current = selectedCaseId;
         }
     }, [selectedCaseId, loading, error, activeDetail]);
-
-    if (!selectedCaseId) {
-        const canOpenTopCase = Boolean(queueSummary && queueSummary.total > 0 && queueSummary.topCaseId && onOpenTopCase);
-        return (
-            <section className="panel case-detail-empty" aria-label="Chi tiết vụ việc">
-                <div className="case-detail-empty-inner">
-                    <div className="case-detail-empty-emblem" aria-hidden="true">
-                        <KeBenBrandIcon size={32} className="icon-accent" />
-                    </div>
-                    <h2 className="case-detail-empty-title">Chọn vụ việc</h2>
-                    <p className="case-detail-empty-desc">
-                        Chọn vụ việc bên trái để xem chi tiết, bằng chứng và tin nhắn.
-                    </p>
-
-                    {queueSummary && queueSummary.total > 0 ? (
-                        <div className="case-detail-empty-summary">
-                            <span className="empty-stat-pill font-tabular">
-                                {queueSummary.total} vụ việc
-                            </span>
-                            {queueSummary.openRedCount > 0 ? (
-                                <span className="empty-stat-pill empty-stat-pill--red font-tabular">
-                                    {queueSummary.openRedCount} khẩn cấp
-                                </span>
-                            ) : null}
-                            {user.role === 'counselor' && queueSummary.unassignedCount > 0 ? (
-                                <span className="empty-stat-pill empty-stat-pill--warn font-tabular">
-                                    {queueSummary.unassignedCount} chưa nhận
-                                </span>
-                            ) : null}
-                        </div>
-                    ) : null}
-
-                    {canOpenTopCase ? (
-                        <button
-                            type="button"
-                            className="btn btn-primary btn-sm case-detail-empty-cta"
-                            onClick={() => onOpenTopCase?.(queueSummary!.topCaseId!)}
-                        >
-                            <span>Mở vụ việc ưu tiên nhất</span>
-                            <ArrowRight size={14} aria-hidden="true" />
-                        </button>
-                    ) : null}
-                </div>
-            </section>
-        );
-    }
 
     return (
         <section
@@ -2237,23 +2333,26 @@ export const CaseDetailPanel = memo(function CaseDetailPanel({
                         </div>
                     </div>
                 </div>
-            ) : activeDetail && caseItem && sla ? (
+            ) : activeDetail && caseItem ? (
                 <CaseDetailContent
                     key={caseItem.id}
                     user={user}
                     activeDetail={activeDetail}
                     caseItem={caseItem}
-                    sla={sla}
+                    slaClock={slaClock}
                     loading={loading}
                     error={error}
                     schoolsById={schoolsById}
                     initialChatDraft={initialChatDraft}
                     onChatDraftChange={onChatDraftChange}
                     restorativeSteps={restorativeSteps}
+                    isRestorativeSessionPersisted={isRestorativeSessionPersisted}
                     onToggleRestorativeStep={onToggleRestorativeStep}
                     onRetry={onRetry}
                     onCaseUpdated={onCaseUpdated}
                     onCaseMessageSent={onCaseMessageSent}
+                    onCaseMutationStart={onCaseMutationStart}
+                    onMutationError={onMutationError}
                     onDetailUpdated={onDetailUpdated}
                     client={client}
                 />
