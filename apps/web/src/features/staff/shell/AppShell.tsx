@@ -1,7 +1,6 @@
 import { ShieldPose } from '../../../shared/components/ShieldPose';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import { motionTokens } from '../../../shared/components/arc/motionTokens';
+import { useSlidingIndicator } from '../../../shared/components/ui/useSlidingIndicator';
 import {
     AlertCircle,
     BarChart3,
@@ -59,6 +58,8 @@ interface AppShellProps {
     extraRedAlertsCount?: number;
     deletedCaseNotice?: string | null;
     onDismissDeletedCaseNotice?: () => void;
+    idleLogoutWarning?: boolean;
+    onExtendSession?: () => void;
     schoolsError?: string | null;
     onRetrySchools?: () => void;
     onOpenLiveAlert?: (caseId: string) => void;
@@ -68,6 +69,7 @@ interface AppShellProps {
     isSoundMuted?: boolean;
     onToggleSoundMute?: () => void;
     pushPermission?: WebPushPermissionState;
+    pushSyncFailed?: boolean;
     onEnablePush?: () => void;
     themeToggle?: ReactNode;
     children: ReactNode;
@@ -116,6 +118,8 @@ export function AppShell({
     extraRedAlertsCount = 0,
     deletedCaseNotice = null,
     onDismissDeletedCaseNotice,
+    idleLogoutWarning = false,
+    onExtendSession,
     schoolsError = null,
     onRetrySchools,
     onOpenLiveAlert,
@@ -125,16 +129,18 @@ export function AppShell({
     isSoundMuted = false,
     onToggleSoundMute,
     pushPermission = 'unsupported',
+    pushSyncFailed = false,
     onEnablePush,
     themeToggle,
     children,
 }: AppShellProps) {
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-    const reduceMotion = useReducedMotion();
     const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
     const mobileCloseButtonRef = useRef<HTMLButtonElement | null>(null);
     const sidebarRef = useRef<HTMLElement | null>(null);
+    const sidebarNavRef = useRef<HTMLElement | null>(null);
     const mainWorkspaceRef = useRef<HTMLElement | null>(null);
+    const navIndicator = useSlidingIndicator(sidebarNavRef, activeTab, `${user.role}:${mobileMenuOpen}`);
     const pendingFocusTargetRef = useRef<'menuButton' | 'main' | null>(null);
     const tabHistoryRef = useRef<{
         current: WorkspaceTab;
@@ -234,7 +240,9 @@ export function AppShell({
     }, [mobileMenuOpen]);
 
     const isCounselor = user.role === 'counselor';
+    const isSchoolStaff = user.role === 'school_staff';
     const isAdmin = user.role === 'admin';
+    const hasLiveEvents = isCounselor || isSchoolStaff;
     const isSchoolContextTab = activeTab === 'cases' || activeTab === 'analytics';
     const isAnalyticsWithoutSchools = activeTab === 'analytics' && schools.length === 0;
     const isAnalyticsWithAutoSchool =
@@ -245,9 +253,9 @@ export function AppShell({
             ? schools[0].id
             : selectedSchoolId;
     const showAllSchoolsOption = activeTab !== 'analytics';
-    const showSSEForbiddenBanner = isCounselor && sseStatus === 'forbidden';
+    const showSSEForbiddenBanner = hasLiveEvents && sseStatus === 'forbidden';
     const showConnectionBanner =
-        isOffline || (isCounselor && (sseStatus === 'disconnected' || sseStatus === 'reconnecting'));
+        isOffline || (hasLiveEvents && (sseStatus === 'disconnected' || sseStatus === 'reconnecting'));
     const connectionBannerMessage = isOffline
         ? 'Mất mạng. Dữ liệu có thể cũ.'
         : sseStatus === 'disconnected'
@@ -272,6 +280,18 @@ export function AppShell({
     const liveAlertSchoolLabel = liveAlert?.school_id
         ? resolveSchoolName(liveAlert.school_id, schools, user) ?? liveAlert.school_id
         : null;
+    const liveAlertAnnouncement = liveAlert
+        ? [
+            formatSSEEventSummary(liveAlert),
+            liveAlert.case_code,
+            liveAlertSchoolLabel,
+            isRedLiveAlert && extraRedAlertsCount > 0
+                ? `và ${extraRedAlertsCount} vụ khẩn khác`
+                : '',
+        ]
+            .filter(Boolean)
+            .join(' — ')
+        : '';
 
     const closeMobileMenu = () => {
         pendingFocusTargetRef.current = 'menuButton';
@@ -288,24 +308,14 @@ export function AppShell({
 
     const handleBannerRefresh = onRefresh ?? onRefreshQueue;
 
-    const renderNavIndicator = (tab: WorkspaceTab) =>
-        activeTab === tab ? (
-            <motion.span
-                layoutId="staff-nav-indicator"
-                className="nav-item-indicator"
-                transition={reduceMotion ? { duration: 0 } : motionTokens.spring.morph}
-                aria-hidden="true"
-            />
-        ) : null;
-
     const renderCasesNavButton = () => (
         <button
             type="button"
+            data-indicator-key="cases"
             className={`nav-item${activeTab === 'cases' ? ' nav-item--active' : ''}`}
             aria-current={activeTab === 'cases' ? 'page' : undefined}
             onClick={() => handleTabSelect('cases')}
         >
-            {renderNavIndicator('cases')}
             <span className="nav-item-label">
                 <Inbox size={17} aria-hidden="true" />
                 <span>{casesTabLabel}</span>
@@ -324,11 +334,11 @@ export function AppShell({
     const renderAnalyticsNavButton = () => (
         <button
             type="button"
+            data-indicator-key="analytics"
             className={`nav-item${activeTab === 'analytics' ? ' nav-item--active' : ''}`}
             aria-current={activeTab === 'analytics' ? 'page' : undefined}
             onClick={() => handleTabSelect('analytics')}
         >
-            {renderNavIndicator('analytics')}
             <span className="nav-item-label">
                 <BarChart3 size={17} aria-hidden="true" />
                 <span>Thống kê</span>
@@ -367,14 +377,14 @@ export function AppShell({
                         </span>
                     </div>
 
-                    <span className="topbar-title-tag">
+                    <span className={`topbar-title-tag${isAdmin ? ' topbar-title-tag--admin' : ''}`}>
                         {isCounselor ? 'Tư vấn' : isAdmin ? 'Quản trị' : 'Nhà trường'}
                     </span>
                 </div>
 
-                {(showSchoolSelector || showScopedSchoolBadge || isCounselor || user.role === 'school_staff') ? (
+                {(showSchoolSelector || showScopedSchoolBadge || hasLiveEvents) ? (
                     <div className="topbar-right">
-                        {isCounselor ? (
+                        {hasLiveEvents ? (
                             <div
                                 className={`sse-pill sse-pill--${sseStatus}`}
                                 role="status"
@@ -402,27 +412,31 @@ export function AppShell({
                         {onEnablePush && pushPermission !== 'unsupported' ? (
                             <button
                                 type="button"
-                                className={`btn btn-ghost btn-sm topbar-notify-btn${pushPermission === 'granted' ? ' is-granted' : ''}`}
+                                className={`btn btn-ghost btn-sm topbar-notify-btn${pushPermission === 'granted' && !pushSyncFailed ? ' is-granted' : ''}`}
                                 disabled={pushPermission === 'denied'}
                                 aria-label={
                                     pushPermission === 'granted'
-                                        ? 'Thông báo trình duyệt đang bật'
+                                        ? pushSyncFailed
+                                            ? 'Chưa đăng ký được thông báo nền — nhấn để thử lại'
+                                            : 'Thông báo trình duyệt đang bật'
                                         : pushPermission === 'denied'
-                                          ? 'Trình duyệt đã chặn thông báo'
-                                          : 'Bật thông báo đẩy'
+                                            ? 'Trình duyệt đã chặn thông báo'
+                                            : 'Bật thông báo đẩy'
                                 }
                                 title={
                                     pushPermission === 'granted'
-                                        ? 'Thông báo đẩy đang bật'
+                                        ? pushSyncFailed
+                                            ? 'Đã cấp quyền nhưng chưa đăng ký được thông báo nền — nhấn để thử lại'
+                                            : 'Thông báo đẩy đang bật'
                                         : pushPermission === 'denied'
-                                          ? 'Đã chặn thông báo trong trình duyệt'
-                                          : 'Bật thông báo đẩy'
+                                            ? 'Đã chặn thông báo trong trình duyệt'
+                                            : 'Bật thông báo đẩy'
                                 }
                                 onClick={onEnablePush}
                             >
                                 {pushPermission === 'denied' ? (
                                     <BellOff size={16} aria-hidden="true" />
-                                ) : pushPermission === 'granted' ? (
+                                ) : pushPermission === 'granted' && !pushSyncFailed ? (
                                     <BellRing size={16} aria-hidden="true" />
                                 ) : (
                                     <Bell size={16} aria-hidden="true" />
@@ -449,7 +463,7 @@ export function AppShell({
                                     </option>
                                 ))}
                             </select>
-                        ) : (
+                        ) : showScopedSchoolBadge ? (
                             <span
                                 className="topbar-title-tag topbar-school-tag"
                                 title={`Trường phụ trách: ${assignedSchoolLabel}`}
@@ -459,7 +473,7 @@ export function AppShell({
                                     Trường: <span className="font-tabular">{assignedSchoolLabel}</span>
                                 </span>
                             </span>
-                        )}
+                        ) : null}
                     </div>
                 ) : null}
             </header>
@@ -480,7 +494,7 @@ export function AppShell({
                     role={mobileMenuOpen ? 'dialog' : undefined}
                     aria-modal={mobileMenuOpen ? true : undefined}
                     aria-label={mobileMenuOpen ? 'Điều hướng chính' : undefined}
-                    data-lenis-prevent
+                    data-scroll-contain
                 >
                     {mobileMenuOpen ? (
                         <div className="sidebar-mobile-header">
@@ -497,63 +511,69 @@ export function AppShell({
                         </div>
                     ) : null}
 
-                    <LayoutGroup id="staff-sidebar-nav">
-                        <nav
-                            aria-label={mobileMenuOpen ? 'Danh mục điều hướng' : 'Điều hướng chính'}
-                            className="sidebar-nav"
-                        >
-                            {isAdmin ? (
-                                <>
-                                    <div className="sidebar-section">
-                                        <p className="sidebar-section-label">Theo dõi</p>
-                                        <div className="nav-list">
-                                            {renderCasesNavButton()}
-                                            {renderAnalyticsNavButton()}
-                                        </div>
+                    <nav
+                        ref={sidebarNavRef}
+                        aria-label={mobileMenuOpen ? 'Danh mục điều hướng' : 'Điều hướng chính'}
+                        className="sidebar-nav"
+                    >
+                        <span
+                            className="sliding-indicator nav-item-indicator"
+                            style={navIndicator.style}
+                            data-ready={navIndicator.ready ? 'true' : undefined}
+                            data-animated={navIndicator.animated ? 'true' : undefined}
+                            aria-hidden="true"
+                        />
+                        {isAdmin ? (
+                            <>
+                                <div className="sidebar-section">
+                                    <p className="sidebar-section-label">Theo dõi</p>
+                                    <div className="nav-list">
+                                        {renderCasesNavButton()}
+                                        {renderAnalyticsNavButton()}
                                     </div>
-
-                                    <div className="sidebar-section">
-                                        <p className="sidebar-section-label">Quản lý</p>
-                                        <div className="nav-list">
-                                            <button
-                                                type="button"
-                                                className={`nav-item${activeTab === 'schools' ? ' nav-item--active' : ''}`}
-                                                aria-current={activeTab === 'schools' ? 'page' : undefined}
-                                                onClick={() => handleTabSelect('schools')}
-                                            >
-                                                {renderNavIndicator('schools')}
-                                                <span className="nav-item-label">
-                                                    <Building2 size={17} aria-hidden="true" />
-                                                    <span>Trường học</span>
-                                                </span>
-                                                {schools.length > 0 ? (
-                                                    <span className="nav-count">{schools.length}</span>
-                                                ) : null}
-                                            </button>
-
-                                            <button
-                                                type="button"
-                                                className={`nav-item${activeTab === 'users' ? ' nav-item--active' : ''}`}
-                                                aria-current={activeTab === 'users' ? 'page' : undefined}
-                                                onClick={() => handleTabSelect('users')}
-                                            >
-                                                {renderNavIndicator('users')}
-                                                <span className="nav-item-label">
-                                                    <Users size={17} aria-hidden="true" />
-                                                    <span>Tài khoản</span>
-                                                </span>
-                                            </button>
-                                        </div>
-                                    </div>
-                                </>
-                            ) : (
-                                <div className="nav-list">
-                                    {renderCasesNavButton()}
-                                    {renderAnalyticsNavButton()}
                                 </div>
-                            )}
-                        </nav>
-                    </LayoutGroup>
+
+                                <div className="sidebar-section">
+                                    <p className="sidebar-section-label">Quản lý</p>
+                                    <div className="nav-list">
+                                        <button
+                                            type="button"
+                                            data-indicator-key="schools"
+                                            className={`nav-item${activeTab === 'schools' ? ' nav-item--active' : ''}`}
+                                            aria-current={activeTab === 'schools' ? 'page' : undefined}
+                                            onClick={() => handleTabSelect('schools')}
+                                        >
+                                            <span className="nav-item-label">
+                                                <Building2 size={17} aria-hidden="true" />
+                                                <span>Trường học</span>
+                                            </span>
+                                            {schools.length > 0 ? (
+                                                <span className="nav-count">{schools.length}</span>
+                                            ) : null}
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            data-indicator-key="users"
+                                            className={`nav-item${activeTab === 'users' ? ' nav-item--active' : ''}`}
+                                            aria-current={activeTab === 'users' ? 'page' : undefined}
+                                            onClick={() => handleTabSelect('users')}
+                                        >
+                                            <span className="nav-item-label">
+                                                <Users size={17} aria-hidden="true" />
+                                                <span>Tài khoản</span>
+                                            </span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </>
+                        ) : (
+                            <div className="nav-list">
+                                {renderCasesNavButton()}
+                                {renderAnalyticsNavButton()}
+                            </div>
+                        )}
+                    </nav>
 
                     <div className="sidebar-footer">
                         <div className="sidebar-account">
@@ -642,6 +662,22 @@ export function AppShell({
                         </div>
                     ) : null}
 
+                    {idleLogoutWarning ? (
+                        <div className="alert alert-warn live-alert-banner" role="alert">
+                            <div className="live-alert-copy">
+                                <AlertCircle size={18} className="icon-shrink" aria-hidden="true" />
+                                <span>
+                                    Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút do không hoạt động.
+                                </span>
+                            </div>
+                            {onExtendSession ? (
+                                <button type="button" className="btn btn-sm" onClick={onExtendSession}>
+                                    Tiếp tục làm việc
+                                </button>
+                            ) : null}
+                        </div>
+                    ) : null}
+
                     {deletedCaseNotice ? (
                         <div className="alert alert-info live-alert-banner" role="status" aria-live="polite">
                             <div className="live-alert-copy">
@@ -660,11 +696,29 @@ export function AppShell({
                         </div>
                     ) : null}
 
+                    <div
+                        className="sr-only"
+                        aria-live="assertive"
+                        aria-atomic="true"
+                        data-testid="live-red-alert-region"
+                    >
+                        {isRedLiveAlert ? liveAlertAnnouncement : ''}
+                    </div>
+                    <div
+                        className="sr-only"
+                        aria-live="polite"
+                        aria-atomic="true"
+                        data-testid="live-routine-alert-region"
+                    >
+                        {liveAlert && !isRedLiveAlert ? liveAlertAnnouncement : ''}
+                    </div>
+
                     {liveAlert ? (
                         <div
                             className={isRedLiveAlert ? 'live-red-banner' : 'alert alert-info live-alert-banner'}
                             role={isRedLiveAlert ? 'alert' : 'status'}
-                            aria-live={isRedLiveAlert ? 'assertive' : 'polite'}
+                            aria-live="off"
+                            aria-atomic="true"
                         >
                             <div className="live-alert-copy">
                                 {isRedLiveAlert ? (
@@ -711,7 +765,6 @@ export function AppShell({
                     ) : null}
 
                     <div
-                        key={activeTab}
                         className={`workspace-page-stage workspace-page-stage--${tabDirection}${
                             activeTab === 'cases' ? ' workspace-page-stage--workbench' : ''
                         }`}
