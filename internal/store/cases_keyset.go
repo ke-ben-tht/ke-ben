@@ -63,15 +63,15 @@ type caseKeysetAnchor struct {
 }
 
 func loadCaseKeysetAnchor(ctx context.Context, stmt *sql.Stmt, afterID string) (caseKeysetAnchor, error) {
-	var a caseKeysetAnchor
-	err := stmt.QueryRowContext(ctx, afterID).Scan(&a.schoolID, &a.rowid, &a.closedRank, &a.laneRank, &a.noSLARank, &a.slaDueAt, &a.createdAt)
+	var anchor caseKeysetAnchor
+	err := stmt.QueryRowContext(ctx, afterID).Scan(&anchor.schoolID, &anchor.rowid, &anchor.closedRank, &anchor.laneRank, &anchor.noSLARank, &anchor.slaDueAt, &anchor.createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return caseKeysetAnchor{}, ErrValidation
 	}
 	if err != nil {
 		return caseKeysetAnchor{}, err
 	}
-	return a, nil
+	return anchor, nil
 }
 
 func resolveCaseKeysetSeekMode(laneFilter, statusFilter string, anchor caseKeysetAnchor) (caseKeysetSeekMode, caseKeysetAnchor) {
@@ -179,13 +179,4 @@ func appendCaseKeyQueryArgs(args []any, schoolID, laneFilter, statusFilter strin
 		}
 	}
 	return append(args, limit)
-}
-
-func containsString(values []string, target string) bool {
-	for _, v := range values {
-		if v == target {
-			return true
-		}
-	}
-	return false
 }

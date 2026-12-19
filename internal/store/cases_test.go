@@ -89,6 +89,7 @@ func seedCaseTestCounselorSchool(t *testing.T, st *Store, counselorID, schoolID 
 }
 
 func TestCaseClassifyLane(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		input CreateCaseInput
@@ -171,6 +172,7 @@ func TestCaseClassifyLane(t *testing.T) {
 }
 
 func TestCaseCreateRateLimitSLAAndAudit(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +279,7 @@ func TestCaseCreateRateLimitSLAAndAudit(t *testing.T) {
 }
 
 func TestWitnessCaseAndStudentAccess(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -319,6 +322,7 @@ func TestWitnessCaseAndStudentAccess(t *testing.T) {
 }
 
 func TestAttachmentUnder18SensitiveBlockAndStorage(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -340,7 +344,7 @@ func TestAttachmentUnder18SensitiveBlockAndStorage(t *testing.T) {
 	safeSum := sha256.Sum256(safeBytes)
 	safeHex := hex.EncodeToString(safeSum[:])
 	safeAtt, afterSafe, err := st.AddCaseAttachment(ctx, student, yellowCase.ID, AddAttachmentInput{
-		MimeType:     "image/png",
+		MIMEType:     "image/png",
 		MetadataNote: "chat screenshot",
 		SHA256Hash:   strings.ToUpper(safeHex),
 		Content:      safeBytes,
@@ -383,7 +387,7 @@ func TestAttachmentUnder18SensitiveBlockAndStorage(t *testing.T) {
 	sensSum := sha256.Sum256(sensitiveBytes)
 	sensHex := hex.EncodeToString(sensSum[:])
 	sensAtt, escalatedCase, err := st.AddCaseAttachment(ctx, student, yellowCase.ID, AddAttachmentInput{
-		MimeType:         "image/jpeg",
+		MIMEType:         "image/jpeg",
 		Content:          sensitiveBytes,
 		SensitiveUnder18: true,
 	})
@@ -409,7 +413,7 @@ func TestAttachmentUnder18SensitiveBlockAndStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	mediaAtt, _, err := st.AddCaseAttachment(ctx, student, mediaCase.ID, AddAttachmentInput{
-		MimeType:     "video/mp4",
+		MIMEType:     "video/mp4",
 		MetadataNote: "intimate video threat",
 		Content:      sensitiveBytes,
 	})
@@ -439,6 +443,7 @@ func TestAttachmentUnder18SensitiveBlockAndStorage(t *testing.T) {
 }
 
 func TestCounselorQueueStateMachineMessagesAndAudit(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -601,6 +606,7 @@ func TestCounselorQueueStateMachineMessagesAndAudit(t *testing.T) {
 }
 
 func TestSchoolCaseEscalationAndHeatmap(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -742,6 +748,7 @@ func TestSchoolCaseEscalationAndHeatmap(t *testing.T) {
 }
 
 func TestCheckStudentCaseAttachmentAccessAndEscalationFlag(t *testing.T) {
+	t.Parallel()
 	st, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -785,7 +792,7 @@ func TestCheckStudentCaseAttachmentAccessAndEscalationFlag(t *testing.T) {
 	normalSum := sha256.Sum256(normalBytes)
 	_, updated, escalated, err := st.AddCaseAttachmentWithEscalation(ctx, student1, openCase.ID, AddAttachmentInput{
 		SHA256Hash: hex.EncodeToString(normalSum[:]),
-		MimeType:   "image/png",
+		MIMEType:   "image/png",
 		Content:    normalBytes,
 	})
 	if err != nil {
@@ -798,7 +805,7 @@ func TestCheckStudentCaseAttachmentAccessAndEscalationFlag(t *testing.T) {
 	sensitiveHash := strings.Repeat("a", 64)
 	_, updated, escalated, err = st.AddCaseAttachmentWithEscalation(ctx, student1, openCase.ID, AddAttachmentInput{
 		SHA256Hash:       sensitiveHash,
-		MimeType:         "image/jpeg",
+		MIMEType:         "image/jpeg",
 		SensitiveUnder18: true,
 	})
 	if err != nil {
@@ -810,7 +817,7 @@ func TestCheckStudentCaseAttachmentAccessAndEscalationFlag(t *testing.T) {
 
 	_, updated, escalated, err = st.AddCaseAttachmentWithEscalation(ctx, student1, openCase.ID, AddAttachmentInput{
 		SHA256Hash:       strings.Repeat("b", 64),
-		MimeType:         "image/jpeg",
+		MIMEType:         "image/jpeg",
 		SensitiveUnder18: true,
 	})
 	if err != nil {
@@ -838,6 +845,7 @@ func TestCheckStudentCaseAttachmentAccessAndEscalationFlag(t *testing.T) {
 }
 
 func TestHeatmapDistinctReportersAndExcludesUnreliable(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -923,6 +931,7 @@ func TestHeatmapDistinctReportersAndExcludesUnreliable(t *testing.T) {
 }
 
 func TestClassifyTimeBucketLayouts(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"2026-12-03T01:15:00Z":          "06-12",
 		"2026-12-03T08:15:00Z":          "12-18",
@@ -947,6 +956,7 @@ func TestClassifyTimeBucketLayouts(t *testing.T) {
 }
 
 func TestAttachmentCapSensitiveFlagAndStagingRollback(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -964,7 +974,7 @@ func TestAttachmentCapSensitiveFlagAndStagingRollback(t *testing.T) {
 
 	payload := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52}
 	normalAtt, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Content:  payload,
 	})
 	if err != nil {
@@ -979,7 +989,7 @@ func TestAttachmentCapSensitiveFlagAndStagingRollback(t *testing.T) {
 	}
 
 	sensAtt, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType:         "image/jpeg",
+		MIMEType:         "image/jpeg",
 		SHA256Hash:       strings.Repeat("d", 64),
 		SensitiveUnder18: true,
 	})
@@ -999,7 +1009,7 @@ func TestAttachmentCapSensitiveFlagAndStagingRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType: "text/plain",
+		MIMEType: "text/plain",
 		Content:  []byte("should-rollback"),
 	}); err == nil {
 		t.Fatal("expected trigger error on attachment insert")
@@ -1046,7 +1056,7 @@ func TestAttachmentCapSensitiveFlagAndStagingRollback(t *testing.T) {
 	}
 	if err := os.Symlink(targetOutside, filepath.Join(symDir, "evidence", cSym.ID)); err == nil {
 		if _, _, err := stSym.AddCaseAttachment(ctx, stuSym, cSym.ID, AddAttachmentInput{
-			MimeType: "text/plain",
+			MIMEType: "text/plain",
 			Content:  []byte("blocked-via-symlink"),
 		}); !errors.Is(err, ErrValidation) {
 			t.Fatalf("symlink evidence dir err = %v, want ErrValidation", err)
@@ -1059,6 +1069,7 @@ func TestAttachmentCapSensitiveFlagAndStagingRollback(t *testing.T) {
 }
 
 func TestUpdateCounselorCaseWithResultIdempotentStatusAndRedSignal(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -1114,6 +1125,7 @@ func TestUpdateCounselorCaseWithResultIdempotentStatusAndRedSignal(t *testing.T)
 }
 
 func TestCaseClassifyLaneTextEscalation(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		input CreateCaseInput
@@ -1176,6 +1188,7 @@ func TestCaseClassifyLaneTextEscalation(t *testing.T) {
 }
 
 func TestHeatmapLocationCanonicalizationAndVietnameseTimeBuckets(t *testing.T) {
+	t.Parallel()
 	timeCases := map[string]string{
 		"7h30 sáng":        "06-12",
 		"buổi sáng":        "06-12",
@@ -1283,6 +1296,7 @@ func TestHeatmapLocationCanonicalizationAndVietnameseTimeBuckets(t *testing.T) {
 }
 
 func TestMultiSchoolKWayMergePaginationAndCrossFieldTriage(t *testing.T) {
+	t.Parallel()
 	if lane := ClassifyLane(CreateCaseInput{
 		Category:         CategoryOther,
 		Description:      "Nhóm bạn đang vây đánh",
@@ -1400,6 +1414,7 @@ func TestMultiSchoolKWayMergePaginationAndCrossFieldTriage(t *testing.T) {
 }
 
 func TestCaseMessageMultiTurnEscalationAndRedRateHeadroom(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -1450,6 +1465,7 @@ func TestCaseMessageMultiTurnEscalationAndRedRateHeadroom(t *testing.T) {
 }
 
 func TestListCounselorCasesLargeOffsetNoOverflow(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -1498,6 +1514,7 @@ func TestListCounselorCasesLargeOffsetNoOverflow(t *testing.T) {
 }
 
 func TestDeleteStudentClosedCaseRequiresCodeAndCleansEvidence(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := New(dir)
 	if err != nil {
@@ -1522,7 +1539,7 @@ func TestDeleteStudentClosedCaseRequiresCodeAndCleansEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	att, _, err := st.AddCaseAttachment(ctx, owner, created.ID, AddAttachmentInput{
-		MimeType:     "text/plain",
+		MIMEType:     "text/plain",
 		MetadataNote: "ghi chu tep",
 		Content:      []byte("bang chung luu tru cho ho so"),
 	})
@@ -1599,6 +1616,7 @@ func TestDeleteStudentClosedCaseRequiresCodeAndCleansEvidence(t *testing.T) {
 }
 
 func TestDeleteCaseDoesNotResetRateLimitMonotonicAndSimultaneousClose(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -1675,6 +1693,7 @@ func TestDeleteCaseDoesNotResetRateLimitMonotonicAndSimultaneousClose(t *testing
 }
 
 func TestAttachmentStrictMIMESniffingAndMetadataNoteSafety(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := New(dir)
@@ -1692,14 +1711,14 @@ func TestAttachmentStrictMIMESniffingAndMetadataNoteSafety(t *testing.T) {
 
 	rawBinary := []byte{0x00, 0x01, 0x02, 0x03, 0x7F, 0x45, 0x4C, 0x46, 0x00, 0x00}
 	if _, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType: "application/octet-stream",
+		MIMEType: "application/octet-stream",
 		Content:  rawBinary,
 	}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("raw binary octet-stream must be rejected, got %v", err)
 	}
 
 	if _, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Content:  []byte("plain text pretending to be png"),
 	}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("mismatched mime_type must be rejected, got %v", err)
@@ -1707,21 +1726,21 @@ func TestAttachmentStrictMIMESniffingAndMetadataNoteSafety(t *testing.T) {
 
 	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52}
 	canonicalAtt, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType: "application/octet-stream",
+		MIMEType: "application/octet-stream",
 		Content:  pngBytes,
 	})
 	if err != nil {
 		t.Fatalf("png with generic octet-stream hint err = %v", err)
 	}
-	if canonicalAtt.MimeType != "image/png" {
-		t.Fatalf("expected canonical server-detected image/png persisted, got %q", canonicalAtt.MimeType)
+	if canonicalAtt.MIMEType != "image/png" {
+		t.Fatalf("expected canonical server-detected image/png persisted, got %q", canonicalAtt.MIMEType)
 	}
 
 	metaAtt, _, err := st.AddCaseAttachment(ctx, stu, c.ID, AddAttachmentInput{
-		MimeType:   "application/octet-stream",
+		MIMEType:   "application/octet-stream",
 		SHA256Hash: strings.Repeat("1", 64),
 	})
-	if err != nil || metaAtt.MimeType != "application/octet-stream" || metaAtt.FilePath != "" {
+	if err != nil || metaAtt.MIMEType != "application/octet-stream" || metaAtt.FilePath != "" {
 		t.Fatalf("metadata-only octet-stream attachment failed: att=%+v err=%v", metaAtt, err)
 	}
 
@@ -1730,7 +1749,7 @@ func TestAttachmentStrictMIMESniffingAndMetadataNoteSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockedAtt, escCase, escalated, err := st.AddCaseAttachmentWithEscalation(ctx, stu, c2.ID, AddAttachmentInput{
-		MimeType:     "image/png",
+		MIMEType:     "image/png",
 		MetadataNote: "Đây là ảnh nhạy cảm bạn ấy dọa phát tán",
 		Content:      pngBytes,
 	})
@@ -1745,7 +1764,8 @@ func TestAttachmentStrictMIMESniffingAndMetadataNoteSafety(t *testing.T) {
 	}
 }
 
-func TestVietnameseTimeBucketsAndHeatmapUnknownHardening(t *testing.T) {
+func TestVietnameseTimeBucketsAndHeatmapUnknownHandling(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"12h tối":            "22-06",
 		"lớp 10H":            "unknown",
@@ -1791,6 +1811,7 @@ func TestVietnameseTimeBucketsAndHeatmapUnknownHardening(t *testing.T) {
 }
 
 func TestCloseStudentCaseClearsSLADueAt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -1830,6 +1851,7 @@ func TestCloseStudentCaseClearsSLADueAt(t *testing.T) {
 }
 
 func TestAddCaseAttachmentMonotonicSensitiveBlockedAndMIMEAliases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := New(dir)
@@ -1861,10 +1883,10 @@ func TestAddCaseAttachmentMonotonicSensitiveBlockedAndMIMEAliases(t *testing.T) 
 	}
 	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52}
 	aliasAtt, _, err := st.AddCaseAttachment(ctx, stu, cAlias.ID, AddAttachmentInput{
-		MimeType: "image/apng",
+		MIMEType: "image/apng",
 		Content:  pngBytes,
 	})
-	if err != nil || aliasAtt.MimeType != "image/png" {
+	if err != nil || aliasAtt.MIMEType != "image/png" {
 		t.Fatalf("image/apng upload = (%+v, %v), want image/png", aliasAtt, err)
 	}
 
@@ -1902,7 +1924,7 @@ func TestAddCaseAttachmentMonotonicSensitiveBlockedAndMIMEAliases(t *testing.T) 
 	st.writeSem <- struct{}{}
 	go func() {
 		att, upd, esc, addErr := st.AddCaseAttachmentWithEscalation(ctx, stu, cCross.ID, AddAttachmentInput{
-			MimeType:     "image/png",
+			MIMEType:     "image/png",
 			MetadataNote: "ngay bây giờ",
 			Streamed:     streamed,
 		})
@@ -1961,7 +1983,7 @@ func TestAddCaseAttachmentMonotonicSensitiveBlockedAndMIMEAliases(t *testing.T) 
 		TempPath:   mismatchTemp,
 	}
 	if _, _, err := st.AddCaseAttachment(ctx, stu, cAlias.ID, AddAttachmentInput{
-		MimeType: "image/png",
+		MIMEType: "image/png",
 		Streamed: mismatchStreamed,
 	}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("MIME mismatch err = %v, want ErrValidation", err)
@@ -1988,6 +2010,7 @@ func TestAddCaseAttachmentMonotonicSensitiveBlockedAndMIMEAliases(t *testing.T) 
 }
 
 func TestStudentReopenClosedCase(t *testing.T) {
+	t.Parallel()
 	st, err := New("")
 	if err != nil {
 		t.Fatal(err)
@@ -2165,6 +2188,7 @@ func TestStudentReopenClosedCase(t *testing.T) {
 }
 
 func TestCounselorCasesDeferredJoinAndMultiSchoolStreamingHeapEquivalence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -2441,7 +2465,8 @@ func TestCounselorCasesDeferredJoinAndMultiSchoolStreamingHeapEquivalence(t *tes
 	}
 }
 
-func TestHeatmapSingleflightAndStaffCaseDetailNonWipe(t *testing.T) {
+func TestHeatmapSingleflightAndStaffCaseDetailPreservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := New("")
 	if err != nil {
@@ -2475,7 +2500,7 @@ func TestHeatmapSingleflightAndStaffCaseDetailNonWipe(t *testing.T) {
 		}
 	}
 
-	snapExt, ok := st.syncExternalStamp(domHeatmap)
+	snapExt, ok := st.syncExternalStamp(cacheDomainHeatmap)
 	if !ok {
 		t.Fatal("expected cacheable heatmap state")
 	}
@@ -2587,7 +2612,7 @@ func TestHeatmapSingleflightAndStaffCaseDetailNonWipe(t *testing.T) {
 		}
 	}
 
-	detailExt, _ := st.syncExternalStamp(domCase | domAuth)
+	detailExt, _ := st.syncExternalStamp(cacheDomainCase | cacheDomainAuth)
 	caseEpoch := st.globalCaseEpoch.Load()
 	liveAuthGen := st.authGen.Load()
 	for i := 0; i < maxCaseDetailEntries; i++ {
@@ -2613,5 +2638,285 @@ func TestHeatmapSingleflightAndStaffCaseDetailNonWipe(t *testing.T) {
 	}
 	if _, ok := st.readCache.getStaffCaseDetailView(staffCaseDetailCacheKey{isCounselor: true, caseID: "case_cns_live_0"}, detailExt, caseEpoch, 0, liveAuthGen); !ok {
 		t.Fatal("GetSchoolEscalatedCaseDetail wiped live counselor case detail")
+	}
+}
+
+func TestCaseDetailReturnsNewest1000Messages(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	seedCaseTestSchool(t, st, "sch_msgcap", "THPT MsgCap", 240, 1440)
+	stu := seedCaseTestUser(t, st, "stu_msgcap", "stumsgcap", RoleStudent, "sch_msgcap", "KB-MC0001")
+	cns := seedCaseTestUser(t, st, "cns_msgcap", "cnsmsgcap", RoleCounselor, "", "")
+	staff := seedCaseTestUser(t, st, "stf_msgcap", "stfmsgcap", RoleSchoolStaff, "sch_msgcap", "")
+	if _, _, err := st.AssignCounselorSchools(ctx, cns.ID, []string{"sch_msgcap"}); err != nil {
+		t.Fatal(err)
+	}
+
+	smallCase, err := st.CreateCase(ctx, stu, CreateCaseInput{
+		Category:    CategoryOther,
+		Description: "small case",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallDetail, err := st.GetStudentCaseDetail(ctx, stu.ID, smallCase.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smallDetail.HasMoreMessages {
+		t.Fatal("expected HasMoreMessages=false for case with <= 1000 messages")
+	}
+
+	created, err := st.CreateCase(ctx, stu, CreateCaseInput{
+		Category:    CategoryOther,
+		Description: "many messages case",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	escalate := true
+	if _, err := st.UpdateCounselorCase(ctx, cns, created.ID, CounselorCasePatch{
+		EscalatedToSchool: &escalate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalMessages = 1005
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		stmt, prepErr := tx.PrepareContext(
+			ctx,
+			`INSERT INTO case_messages (id, case_id, sender_id, sender_role, body, created_at) VALUES (?, ?, ?, 'student', ?, ?)`,
+		)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer stmt.Close()
+		for i := range totalMessages {
+			id := fmt.Sprintf("msg_%04d", i)
+			ts := FormatTime(baseTime.Add(time.Duration(i) * time.Second))
+			if _, execErr := stmt.ExecContext(ctx, id, created.ID, stu.ID, fmt.Sprintf("message %d", i), ts); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNewest1000 := func(t *testing.T, detail CaseDetail) {
+		t.Helper()
+		if !detail.HasMoreMessages {
+			t.Fatal("expected HasMoreMessages=true when > 1000 messages exist")
+		}
+		if len(detail.Messages) != 1000 {
+			t.Fatalf("len(Messages) = %d, want 1000", len(detail.Messages))
+		}
+		if detail.Messages[0].ID != "msg_0005" {
+			t.Fatalf("first returned message = %q, want %q", detail.Messages[0].ID, "msg_0005")
+		}
+		if detail.Messages[999].ID != "msg_1004" {
+			t.Fatalf("last returned message = %q, want %q", detail.Messages[999].ID, "msg_1004")
+		}
+		for i := 1; i < len(detail.Messages); i++ {
+			if detail.Messages[i-1].CreatedAt >= detail.Messages[i].CreatedAt {
+				t.Fatalf("messages not strictly ascending at %d: %q >= %q", i, detail.Messages[i-1].CreatedAt, detail.Messages[i].CreatedAt)
+			}
+		}
+	}
+
+	stuDetail, err := st.GetStudentCaseDetail(ctx, stu.ID, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNewest1000(t, stuDetail)
+
+	cnsDetail, err := st.GetCounselorCaseDetail(ctx, cns, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNewest1000(t, cnsDetail)
+
+	staffDetail, err := st.GetSchoolEscalatedCaseDetail(ctx, staff, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNewest1000(t, staffDetail)
+}
+
+func TestEvidenceOrphanReconciliationAndDeleteCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedCaseTestSchool(t, st, "sch_evrec", "THPT EvRec", 240, 1440)
+	stu := seedCaseTestUser(t, st, "stu_evrec", "stuevrec", RoleStudent, "sch_evrec", "KB-ER0001")
+	created, err := st.CreateCase(ctx, stu, CreateCaseInput{
+		Category:    CategoryCyberbullying,
+		Description: "evidence orphan reconciliation test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	att, _, err := st.AddCaseAttachment(ctx, stu, created.ID, AddAttachmentInput{
+		MIMEType: "image/png",
+		Content:  []byte("\x89PNG\r\n\x1a\nvalid-evidence-payload"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	realEvidencePath := filepath.Join(dir, att.FilePath)
+	caseEvDir := filepath.Dir(realEvidencePath)
+
+	oldTime := time.Now().Add(-30 * time.Minute)
+	orphanInCase := filepath.Join(caseEvDir, "att_crash_orphan")
+	if err := os.WriteFile(orphanInCase, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(orphanInCase, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	ghostDir := filepath.Join(dir, "evidence", "cas_ghost")
+	if err := os.MkdirAll(ghostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ghostFile := filepath.Join(ghostDir, "att_ghost")
+	if err := os.WriteFile(ghostFile, []byte("ghost"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ghostFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ghostDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	freshStage := filepath.Join(dir, ".att-stage-fresh")
+	if err := os.WriteFile(freshStage, []byte("in-flight"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldStage := filepath.Join(dir, ".att-stage-old")
+	if err := os.WriteFile(oldStage, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldStage, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.ReconcileOrphanedEvidence(ctx, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(realEvidencePath); err != nil {
+		t.Fatalf("referenced attachment was removed: %v", err)
+	}
+	if _, err := os.Stat(freshStage); err != nil {
+		t.Fatalf("fresh staging file was removed: %v", err)
+	}
+	if _, err := os.Stat(orphanInCase); !os.IsNotExist(err) {
+		t.Fatalf("orphan file in case dir still exists: %v", err)
+	}
+	if _, err := os.Stat(ghostDir); !os.IsNotExist(err) {
+		t.Fatalf("ghost evidence dir still exists: %v", err)
+	}
+	if _, err := os.Stat(oldStage); !os.IsNotExist(err) {
+		t.Fatalf("stale stage file still exists: %v", err)
+	}
+	_ = os.Remove(freshStage)
+
+	extraOrphan := filepath.Join(caseEvDir, "att_extra_orphan")
+	if err := os.WriteFile(extraOrphan, []byte("extra"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CloseStudentCase(ctx, stu, created.ID, "closed before deletion"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteStudentCase(ctx, stu, created.ID, created.CaseCode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(caseEvDir); !os.IsNotExist(err) {
+		t.Fatalf("case evidence dir still exists after DeleteStudentCase: %v", err)
+	}
+
+	startupGhostDir := filepath.Join(dir, "evidence", "cas_startup_orphan")
+	if err := os.MkdirAll(startupGhostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(startupGhostDir, "blob"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if _, err := os.Stat(startupGhostDir); !os.IsNotExist(err) {
+		t.Fatalf("startup reconciliation did not remove orphaned evidence dir: %v", err)
+	}
+}
+
+func TestHeatmapDaysNormalizationAndVNMidnightCutoff(t *testing.T) {
+	t.Parallel()
+	dayCases := []struct {
+		in   int
+		want int
+	}{
+		{-5, HeatmapDefaultDays},
+		{0, HeatmapDefaultDays},
+		{1, 7},
+		{7, 7},
+		{8, 14},
+		{13, 14},
+		{14, 14},
+		{29, 30},
+		{30, 30},
+		{60, 90},
+		{90, 90},
+		{91, 365},
+		{500, 365},
+	}
+	for _, tc := range dayCases {
+		if got := NormalizeHeatmapDays(tc.in); got != tc.want {
+			t.Fatalf("NormalizeHeatmapDays(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	sampleNow := time.Date(2026, 6, 15, 14, 23, 45, 987654000, vnLocation)
+	gotCutoff := vnMidnightWindowCutoff(sampleNow, 7)
+	wantCutoff := FormatTime(time.Date(2026, 6, 9, 0, 0, 0, 0, vnLocation).UTC())
+	if gotCutoff != wantCutoff {
+		t.Fatalf("vnMidnightWindowCutoff = %q, want %q", gotCutoff, wantCutoff)
+	}
+
+	ctx := context.Background()
+	st, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	seedCaseTestSchool(t, st, "sch_hmnorm", "THPT HMNorm", 240, 1440)
+	staff := seedCaseTestUser(t, st, "stf_hmnorm", "stfhmnorm", RoleSchoolStaff, "sch_hmnorm", "")
+
+	hm, err := st.GetSchoolHeatmap(ctx, staff, 29)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hm.Days != 30 {
+		t.Fatalf("GetSchoolHeatmap(29).Days = %d, want 30", hm.Days)
 	}
 }

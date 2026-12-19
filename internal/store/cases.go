@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -56,7 +57,7 @@ const (
 	maxMessageRunes             = 4000
 	maxResolutionRunes          = 4000
 	maxMetadataNoteRunes        = 1000
-	maxMimeTypeRunes            = 128
+	maxMIMETypeRunes            = 128
 	defaultSensitiveNote        = "under-18 sensitive media blocked from disk storage"
 	defaultStudentCloseNote     = "Học sinh đã đóng hồ sơ."
 	defaultStudentReopenMessage = "Chuyện vẫn tiếp diễn."
@@ -124,9 +125,10 @@ type ReopenCaseResult struct {
 }
 
 type CaseDetail struct {
-	Case        Case             `json:"case"`
-	Messages    []CaseMessage    `json:"messages"`
-	Attachments []CaseAttachment `json:"attachments"`
+	Case            Case             `json:"case"`
+	Messages        []CaseMessage    `json:"messages"`
+	HasMoreMessages bool             `json:"has_more_messages,omitempty"`
+	Attachments     []CaseAttachment `json:"attachments"`
 }
 
 type StreamedAttachmentContent struct {
@@ -153,8 +155,9 @@ type StudentAttachmentPreflight struct {
 }
 
 type AddAttachmentInput struct {
-	MimeType         string                     `json:"mime_type"`
+	MIMEType         string                     `json:"mime_type"`
 	MetadataNote     string                     `json:"metadata_note"`
+	FileName         string                     `json:"file_name,omitempty"`
 	SHA256Hash       string                     `json:"sha256_hash"`
 	Content          []byte                     `json:"-"`
 	SensitiveUnder18 bool                       `json:"sensitive_under_18"`
@@ -210,18 +213,18 @@ type SchoolHeatmap struct {
 }
 
 func ClassifyLane(in CreateCaseInput) string {
-	ctxAssess := safety.AnalyzeCaseContextDetailed(in.Description, in.IncidentLocation, in.OccurredAt)
-	return classifyLaneWithAssessment(in, ctxAssess)
+	assessment := safety.AnalyzeCaseContextDetailed(in.Description, in.IncidentLocation, in.OccurredAt)
+	return classifyLaneWithAssessment(in, assessment)
 }
 
-func classifyLaneWithAssessment(in CreateCaseInput, ctxAssess safety.CaseContextAssessment) string {
+func classifyLaneWithAssessment(in CreateCaseInput, assessment safety.CaseContextAssessment) string {
 	category := strings.TrimSpace(in.Category)
-	effectiveRepeated := in.Repeated || ctxAssess.HasRepeated
-	effectiveFear := in.SleepOrSchoolFear || ctxAssess.HasFearImpact
-	if in.ImminentDanger || category == CategorySelfHarm || category == CategorySensitiveMedia || ctxAssess.Risk == safety.CaseRiskRed {
+	effectiveRepeated := in.Repeated || assessment.HasRepeated
+	effectiveFear := in.SleepOrSchoolFear || assessment.HasFearImpact
+	if in.ImminentDanger || category == CategorySelfHarm || category == CategorySensitiveMedia || assessment.Risk == safety.CaseRiskRed {
 		return LaneRed
 	}
-	if category == CategoryPhysicalAssault || (effectiveRepeated && effectiveFear) || ctxAssess.Risk == safety.CaseRiskOrange {
+	if category == CategoryPhysicalAssault || (effectiveRepeated && effectiveFear) || assessment.Risk == safety.CaseRiskOrange {
 		return LaneOrange
 	}
 	if in.SaveOnly {
@@ -229,7 +232,7 @@ func classifyLaneWithAssessment(in CreateCaseInput, ctxAssess safety.CaseContext
 	}
 	if effectiveRepeated || effectiveFear || in.IsWitness ||
 		category == CategoryCyberbullying || category == CategoryIsolation || category == CategoryWitness ||
-		ctxAssess.Risk == safety.CaseRiskYellow {
+		assessment.Risk == safety.CaseRiskYellow {
 		return LaneYellow
 	}
 	return LaneGreen
@@ -265,22 +268,22 @@ func (s *Store) CreateCase(ctx context.Context, student User, in CreateCaseInput
 	}
 
 	in.Category = category
-	ctxAssess := safety.AnalyzeCaseContextDetailed(description, incidentLocation, occurredAt)
-	lane := classifyLaneWithAssessment(in, ctxAssess)
-	hasSensitiveMedia := category == CategorySensitiveMedia || (ctxAssess.LatentFlags&safety.FlagIntimateMedia != 0)
+	assessment := safety.AnalyzeCaseContextDetailed(description, incidentLocation, occurredAt)
+	lane := classifyLaneWithAssessment(in, assessment)
+	hasSensitiveMedia := category == CategorySensitiveMedia || (assessment.LatentFlags&safety.FlagIntimateMedia != 0)
 	effectiveRateLimit := caseRateLimit
 	if lane == LaneRed {
 		effectiveRateLimit = redCaseRateLimit
 	}
-	inFlightDomains := domCase | domHeatmap
+	inFlightDomains := cacheDomainCase | cacheDomainHeatmap
 	needAuthEvict := strings.TrimSpace(student.AnonCode) == ""
 	if needAuthEvict {
-		inFlightDomains |= domAuth
+		inFlightDomains |= cacheDomainAuth
 	}
 	var created Case
-	err = s.withWriteConnDomains(ctx, inFlightDomains, domCase|domHeatmap, func(ctx context.Context, conn *sql.Conn) error {
+	err = s.withWriteConnDomains(ctx, inFlightDomains, cacheDomainCase|cacheDomainHeatmap, func(ctx context.Context, conn *sql.Conn) error {
 		wallNow := time.Now().UTC()
-		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindStudentCase, studentID, wallNow, func() (string, error) {
+		now, floorErr := s.clampWriteFloorMicro(floorKindStudentCase, studentID, wallNow, func() (string, error) {
 			var latestCreatedAt string
 			if err := s.stmts.latestStudentCaseCreatedAtTx.QueryRowContext(
 				ctx,
@@ -454,7 +457,7 @@ func (s *Store) listStudentCases(ctx context.Context, studentID string, readOnly
 		return nil, ErrValidation
 	}
 
-	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCase)
 	var snapCaseEpoch uint64
 	var snapStudentVer uint64
 	if cacheAllowed {
@@ -488,7 +491,7 @@ func (s *Store) listStudentCases(ctx context.Context, studentID string, readOnly
 	}
 	if cacheAllowed {
 		s.readCache.putStudentCases(studentID, extGen, snapCaseEpoch, snapStudentVer, cases, func() bool {
-			return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, studentID, &s.readCache.studentCaseVer, snapStudentVer)
+			return s.canCommitScopedWrite(cacheDomainCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, studentID, &s.readCache.studentCaseVer, snapStudentVer)
 		})
 	}
 	return cases, nil
@@ -509,7 +512,7 @@ func (s *Store) getStudentCaseDetail(ctx context.Context, studentID, caseID stri
 		return CaseDetail{}, ErrValidation
 	}
 
-	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCase)
 	var snapCaseEpoch uint64
 	var snapCaseVer uint64
 	cacheKey := studentCaseDetailCacheKey{studentID: studentID, caseID: caseID}
@@ -544,7 +547,7 @@ func (s *Store) getStudentCaseDetail(ctx context.Context, studentID, caseID stri
 		return CaseDetail{}, ErrForbidden
 	}
 
-	messages, err := s.loadCaseMessagesReadTx(ctx, readTx, caseID)
+	messages, hasMoreMessages, err := s.loadCaseMessagesReadTx(ctx, readTx, caseID)
 	if err != nil {
 		return CaseDetail{}, err
 	}
@@ -554,9 +557,10 @@ func (s *Store) getStudentCaseDetail(ctx context.Context, studentID, caseID stri
 	}
 
 	detail := CaseDetail{
-		Case:        foundCase,
-		Messages:    messages,
-		Attachments: attachments,
+		Case:            foundCase,
+		Messages:        messages,
+		HasMoreMessages: hasMoreMessages,
+		Attachments:     attachments,
 	}
 	if cacheAllowed {
 		s.readCache.putStudentCaseDetail(cacheKey, cachedStudentCaseDetailEntry{
@@ -565,7 +569,7 @@ func (s *Store) getStudentCaseDetail(ctx context.Context, studentID, caseID stri
 			caseVer:   snapCaseVer,
 			detail:    detail,
 		}, func() bool {
-			return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer)
+			return s.canCommitScopedWrite(cacheDomainCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer)
 		})
 	}
 	return detail, nil
@@ -587,7 +591,7 @@ func (s *Store) CloseStudentCase(ctx context.Context, student User, caseID, note
 
 	var updatedCase Case
 
-	err := s.withWriteConn(ctx, domCase, func(ctx context.Context, _ *sql.Conn) error {
+	err := s.withWriteConn(ctx, cacheDomainCase, func(ctx context.Context, _ *sql.Conn) error {
 		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
 		if err != nil {
 			return err
@@ -689,7 +693,7 @@ func (s *Store) ReopenStudentCase(ctx context.Context, student User, caseID stri
 
 	var createdMsg CaseMessage
 
-	err = s.withWriteConn(ctx, domCase, func(ctx context.Context, conn *sql.Conn) error {
+	err = s.withWriteConn(ctx, cacheDomainCase, func(ctx context.Context, _ *sql.Conn) error {
 		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
 		if err != nil {
 			return err
@@ -704,7 +708,7 @@ func (s *Store) ReopenStudentCase(ctx context.Context, student User, caseID stri
 		baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
 		baseWall = clampMonotonicTime(baseWall, foundCase.CreatedAt)
 		baseWall = clampMonotonicTime(baseWall, foundCase.ClosedAt)
-		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindCaseMsg, foundCase.ID, baseWall, func() (string, error) {
+		now, floorErr := s.clampWriteFloorMicro(floorKindCaseMsg, foundCase.ID, baseWall, func() (string, error) {
 			var latestMsgCreatedAt string
 			if err := s.stmts.latestCaseMessageCreatedAtTx.QueryRowContext(
 				ctx,
@@ -746,7 +750,7 @@ func (s *Store) ReopenStudentCase(ctx context.Context, student User, caseID stri
 		nextAssignedTo := strings.TrimSpace(foundCase.AssignedTo)
 		nextStatus := CaseStatusNew
 		if nextAssignedTo != "" {
-			_, validAssignee, assignErr := resolveSchoolCounselorTx(ctx, conn, nextAssignedTo, foundCase.SchoolID)
+			_, validAssignee, assignErr := s.resolveSchoolCounselorConn(ctx, nextAssignedTo, foundCase.SchoolID)
 			if assignErr != nil {
 				return assignErr
 			}
@@ -868,7 +872,7 @@ func (s *Store) DeleteStudentCase(ctx context.Context, student User, caseID, con
 	var deletedCase Case
 	var storedAttachmentIDs []string
 
-	err := s.withWriteConnPostCommit(ctx, domCase|domHeatmap, func(ctx context.Context, _ *sql.Conn) error {
+	err := s.withWriteConnPostCommit(ctx, cacheDomainCase|cacheDomainHeatmap, func(ctx context.Context, _ *sql.Conn) error {
 		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
 		if err != nil {
 			return err
@@ -913,11 +917,11 @@ func (s *Store) DeleteStudentCase(ctx context.Context, student User, caseID, con
 		if _, err := s.stmts.deleteCaseAttachmentsByCaseTx.ExecContext(ctx, foundCase.ID); err != nil {
 			return err
 		}
-		res, err := s.stmts.deleteCaseByIDTx.ExecContext(ctx, foundCase.ID)
+		execResult, err := s.stmts.deleteCaseByIDTx.ExecContext(ctx, foundCase.ID)
 		if err != nil {
 			return err
 		}
-		affected, err := res.RowsAffected()
+		affected, err := execResult.RowsAffected()
 		if err != nil {
 			return err
 		}
@@ -957,7 +961,7 @@ func (s *Store) DeleteStudentCase(ctx context.Context, student User, caseID, con
 		return Case{}, err
 	}
 
-	removeCaseEvidenceFiles(s.resolvedDataDir(), deletedCase.ID, storedAttachmentIDs)
+	s.removeCaseEvidenceFiles(s.resolvedDataDir(), deletedCase.ID, storedAttachmentIDs)
 	return deletedCase, nil
 }
 
@@ -976,6 +980,255 @@ func ValidateCaseMessageBody(body string) error {
 		return ErrValidation
 	}
 	return nil
+}
+
+type preCaseCrisisSnapshot struct {
+	id               string
+	description      string
+	incidentLocation string
+	occurredAt       string
+}
+
+type addCaseMessageOp struct {
+	actor                 User
+	caseID                string
+	trimmedBody           string
+	msgID                 string
+	msgAssess             safety.CaseContextAssessment
+	preCaseMeta           preCaseCrisisSnapshot
+	hasPreCaseMeta        bool
+	precomputedCaseLatent safety.LatentCrisisFlags
+	precomputedPrior      safety.LatentCrisisFlags
+	precomputedCaseCrisis bool
+	precomputedReady      bool
+	seenMsgCount          int
+	seenMaxRowID          int64
+	createdMsg            CaseMessage
+	updatedCase           Case
+	escalatedToRed        bool
+}
+
+func (s *Store) execAddCaseMessageConn(ctx context.Context, _ *sql.Conn, op *addCaseMessageOp) error {
+	op.escalatedToRed = false
+	escalatedToOrange := false
+	foundCase, err := s.loadCaseByIDWriteConn(ctx, op.caseID)
+	if err != nil {
+		return err
+	}
+	if err := s.authorizeCaseActorConn(ctx, op.actor, foundCase); err != nil {
+		return err
+	}
+	if foundCase.Status == CaseStatusClosed {
+		return ErrInvalidTransition
+	}
+
+	baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
+	now, ok := s.tryClampWriteFloorFast(floorKindCaseMsg, foundCase.ID, baseWall)
+	if !ok {
+		var latestMsgCreatedAt string
+		if scanErr := s.stmts.latestCaseMessageCreatedAtTx.QueryRowContext(
+			ctx,
+			foundCase.ID,
+		).Scan(&latestMsgCreatedAt); scanErr != nil {
+			return scanErr
+		}
+		now = s.recordWriteFloorRaw(floorKindCaseMsg, foundCase.ID, now, latestMsgCreatedAt)
+	}
+	nowStr := FormatTime(now)
+
+	if op.actor.Role == RoleStudent && foundCase.Lane != LaneRed {
+		if op.msgAssess.Risk == safety.CaseRiskRed {
+			op.escalatedToRed = true
+		} else if op.msgAssess.LatentFlags != 0 {
+			canReusePrecomputed := op.precomputedReady &&
+				op.hasPreCaseMeta &&
+				op.preCaseMeta.id == foundCase.ID &&
+				op.preCaseMeta.description == foundCase.Description &&
+				op.preCaseMeta.incidentLocation == foundCase.IncidentLocation &&
+				op.preCaseMeta.occurredAt == foundCase.OccurredAt
+			if canReusePrecomputed {
+				if op.precomputedCaseCrisis {
+					op.escalatedToRed = true
+				} else {
+					curCount, curMaxRowID, snapErr := s.loadStudentMessageSnapshotConn(ctx, foundCase.ID)
+					if snapErr != nil {
+						return snapErr
+					}
+					if curCount == op.seenMsgCount && curMaxRowID == op.seenMaxRowID {
+						op.escalatedToRed = safety.HasCrossTurnCrisis(op.precomputedPrior, op.msgAssess.LatentFlags)
+					} else {
+						priorLatent := op.precomputedCaseLatent
+						priorMsgs, err := s.loadRecentStudentMessageBodiesConn(ctx, foundCase.ID, caseMsgCrisisLookback)
+						if err != nil {
+							return err
+						}
+						for _, priorBody := range priorMsgs {
+							priorLatent |= safety.AnalyzeCaseMessageText(priorBody).LatentFlags
+							if safety.HasCrossTurnCrisis(priorLatent, op.msgAssess.LatentFlags) {
+								op.escalatedToRed = true
+								break
+							}
+						}
+					}
+				}
+			} else {
+				crossTurnCrisis, crossErr := s.hasCrossTurnCrisisConn(ctx, foundCase, op.msgAssess.LatentFlags)
+				if crossErr != nil {
+					return crossErr
+				}
+				op.escalatedToRed = crossTurnCrisis
+			}
+		}
+
+		if !op.escalatedToRed && (foundCase.Lane == LaneGreen || foundCase.Lane == LaneYellow) {
+			if op.msgAssess.Risk == safety.CaseRiskOrange ||
+				(foundCase.Repeated && op.msgAssess.HasFearImpact) ||
+				(foundCase.SleepOrSchoolFear && op.msgAssess.HasRepeated) {
+				escalatedToOrange = true
+			}
+		}
+	}
+
+	markSensitiveMedia := op.actor.Role == RoleStudent && (op.msgAssess.LatentFlags&safety.FlagIntimateMedia != 0)
+	if markSensitiveMedia {
+		foundCase.HasSensitiveMedia = true
+	}
+
+	op.createdMsg = CaseMessage{
+		ID:         op.msgID,
+		CaseID:     foundCase.ID,
+		SenderID:   op.actor.ID,
+		SenderRole: op.actor.Role,
+		Body:       op.trimmedBody,
+		CreatedAt:  nowStr,
+	}
+
+	var caseIDVal driver.Value = foundCase.ID
+	var actorIDVal driver.Value = op.actor.ID
+	var nowVal driver.Value = nowStr
+	roleVal := driverValueForRole(op.actor.Role)
+
+	if s.stmts.rawInsertCaseMessage != nil {
+		rawMsg := s.stmts.rawInsertCaseMessage
+		rawMsg.args[0].Value = op.msgID
+		rawMsg.args[1].Value = caseIDVal
+		rawMsg.args[2].Value = actorIDVal
+		rawMsg.args[3].Value = roleVal
+		rawMsg.args[4].Value = op.trimmedBody
+		rawMsg.args[5].Value = nowVal
+		if err := rawMsg.execArgs(ctx, 6); err != nil {
+			return err
+		}
+	} else if err := s.insertCaseMessageConn(ctx, op.createdMsg); err != nil {
+		return err
+	}
+
+	if op.escalatedToRed {
+		foundCase.Lane = LaneRed
+		foundCase.SLADueAt = FormatTime(now.Add(redSLAMinutes * time.Minute))
+		foundCase.UpdatedAt = nowStr
+		if s.stmts.rawEscalateCaseLaneTx != nil {
+			rawEsc := s.stmts.rawEscalateCaseLaneTx
+			rawEsc.args[0].Value = driverValueForLane(foundCase.Lane)
+			rawEsc.args[1].Value = foundCase.SLADueAt
+			rawEsc.args[2].Value = nowVal
+			rawEsc.args[3].Value = driverValueForBoolInt(foundCase.HasSensitiveMedia)
+			rawEsc.args[4].Value = caseIDVal
+			if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
+				return execErr
+			}
+		} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
+			ctx,
+			foundCase.Lane,
+			foundCase.SLADueAt,
+			foundCase.UpdatedAt,
+			boolToInt(foundCase.HasSensitiveMedia),
+			foundCase.ID,
+		); execErr != nil {
+			return execErr
+		}
+	} else if escalatedToOrange {
+		slaOrangeMins, slaYellowMins, err := s.loadSchoolSLAConn(ctx, foundCase.SchoolID)
+		if err != nil {
+			return err
+		}
+		foundCase.Lane = LaneOrange
+		foundCase.SLADueAt = computeSLADueAt(now, LaneOrange, slaOrangeMins, slaYellowMins)
+		foundCase.UpdatedAt = nowStr
+		if s.stmts.rawEscalateCaseLaneTx != nil {
+			rawEsc := s.stmts.rawEscalateCaseLaneTx
+			rawEsc.args[0].Value = driverValueForLane(foundCase.Lane)
+			rawEsc.args[1].Value = foundCase.SLADueAt
+			rawEsc.args[2].Value = nowVal
+			rawEsc.args[3].Value = driverValueForBoolInt(foundCase.HasSensitiveMedia)
+			rawEsc.args[4].Value = caseIDVal
+			if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
+				return execErr
+			}
+		} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
+			ctx,
+			foundCase.Lane,
+			foundCase.SLADueAt,
+			foundCase.UpdatedAt,
+			boolToInt(foundCase.HasSensitiveMedia),
+			foundCase.ID,
+		); execErr != nil {
+			return execErr
+		}
+	} else if markSensitiveMedia {
+		if _, err := s.stmts.touchCaseSensitiveMediaTx.ExecContext(
+			ctx,
+			nowStr,
+			foundCase.ID,
+		); err != nil {
+			return err
+		}
+		foundCase.UpdatedAt = nowStr
+	} else {
+		if s.stmts.rawTouchCaseUpdatedAt != nil {
+			rawTouch := s.stmts.rawTouchCaseUpdatedAt
+			rawTouch.args[0].Value = nowVal
+			rawTouch.args[1].Value = caseIDVal
+			if err := rawTouch.execArgs(ctx, 2); err != nil {
+				return err
+			}
+		} else if _, err := s.stmts.touchCaseUpdatedAt.ExecContext(
+			ctx,
+			nowStr,
+			foundCase.ID,
+		); err != nil {
+			return err
+		}
+		foundCase.UpdatedAt = nowStr
+	}
+
+	op.updatedCase = foundCase
+	s.recordTxCaseOverlay(foundCase)
+
+	var detailBuf [160]byte
+	detailRaw := detailBuf[:0]
+	detailRaw = append(detailRaw, '{')
+	if op.escalatedToRed {
+		detailRaw = append(detailRaw, `"escalated_to_red":true,`...)
+	} else if escalatedToOrange {
+		detailRaw = append(detailRaw, `"escalated_to_orange":true,`...)
+	}
+	detailRaw = append(detailRaw, `"message_id":`...)
+	detailRaw = appendJSONString(detailRaw, op.createdMsg.ID)
+	detailRaw = append(detailRaw, `,"sender_role":`...)
+	detailRaw = appendJSONString(detailRaw, op.actor.Role)
+	detailRaw = append(detailRaw, '}')
+
+	return s.insertAuditLogConnValuesAt(
+		ctx,
+		actorIDVal,
+		roleVal,
+		dvActionCaseMsgSent,
+		dvTargetCase,
+		caseIDVal,
+		string(detailRaw),
+		nowVal,
+	)
 }
 
 func (s *Store) AddCaseMessageWithAnalysis(ctx context.Context, actor User, caseID, body string, precomputed *safety.CaseContextAssessment) (CaseMessage, Case, bool, error) {
@@ -998,267 +1251,76 @@ func (s *Store) AddCaseMessageWithAnalysis(ctx context.Context, actor User, case
 		return CaseMessage{}, Case{}, false, err
 	}
 
-	var createdMsg CaseMessage
-	var updatedCase Case
-	escalatedToRed := false
-	escalatedToOrange := false
-	var msgAssess safety.CaseContextAssessment
-	var preCase Case
-	var precomputedCaseLatent safety.LatentCrisisFlags
-	var precomputedPriorLatent safety.LatentCrisisFlags
-	precomputedCaseCrisis := false
-	precomputedReady := false
-	seenMsgCount := 0
-	var seenMaxRowID int64
+	op := addCaseMessageOp{
+		actor:       actor,
+		caseID:      caseID,
+		trimmedBody: trimmedBody,
+		msgID:       msgID,
+	}
 
 	if actor.Role == RoleStudent {
 		if precomputed != nil {
-			msgAssess = *precomputed
+			op.msgAssess = *precomputed
 		} else {
-			msgAssess = safety.AnalyzeCaseMessageText(trimmedBody)
+			op.msgAssess = safety.AnalyzeCaseMessageText(trimmedBody)
 		}
-		if msgAssess.Risk != safety.CaseRiskRed && msgAssess.LatentFlags != 0 {
+		if op.msgAssess.Risk != safety.CaseRiskRed && op.msgAssess.LatentFlags != 0 {
 			if loadedCase, loadErr := s.loadCaseByIDRead(ctx, caseID); loadErr == nil &&
 				loadedCase.ReporterID == actorID &&
 				loadedCase.Status != CaseStatusClosed &&
 				loadedCase.Lane != LaneRed {
-				preCase = loadedCase
-				precomputedCaseLatent = safety.AnalyzeCaseContextDetailed(
+				op.hasPreCaseMeta = true
+				op.preCaseMeta = preCaseCrisisSnapshot{
+					id:               loadedCase.ID,
+					description:      loadedCase.Description,
+					incidentLocation: loadedCase.IncidentLocation,
+					occurredAt:       loadedCase.OccurredAt,
+				}
+				op.precomputedCaseLatent = safety.AnalyzeCaseContextDetailed(
 					loadedCase.Description,
 					loadedCase.IncidentLocation,
 					loadedCase.OccurredAt,
 				).LatentFlags
-				precomputedPriorLatent = precomputedCaseLatent
-				if safety.HasCrossTurnCrisis(precomputedCaseLatent, msgAssess.LatentFlags) {
-					precomputedCaseCrisis = true
-					precomputedReady = true
+				op.precomputedPrior = op.precomputedCaseLatent
+				if safety.HasCrossTurnCrisis(op.precomputedCaseLatent, op.msgAssess.LatentFlags) {
+					op.precomputedCaseCrisis = true
+					op.precomputedReady = true
 				} else if count, maxRowID, recentLatent, recentErr := s.analyzeRecentStudentMessagesRead(
 					ctx,
 					loadedCase.ID,
 					caseMsgCrisisLookback,
-					precomputedCaseLatent,
-					msgAssess.LatentFlags,
+					op.precomputedCaseLatent,
+					op.msgAssess.LatentFlags,
 				); recentErr == nil {
-					seenMsgCount = count
-					seenMaxRowID = maxRowID
-					precomputedPriorLatent = recentLatent
-					precomputedReady = true
+					op.seenMsgCount = count
+					op.seenMaxRowID = maxRowID
+					op.precomputedPrior = recentLatent
+					op.precomputedReady = true
 				}
 			}
 		}
 	}
 
-	err = s.withWriteConn(ctx, domCase, func(ctx context.Context, _ *sql.Conn) error {
-		escalatedToRed = false
-		escalatedToOrange = false
-		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
-		if err != nil {
-			return err
+	const domains = cacheDomainCase | cacheDomainAudit
+	var lb leaderWriteBatch
+	started, beginErr := s.tryBeginLeaderWrite(ctx, &lb, domains)
+	if beginErr != nil {
+		return CaseMessage{}, Case{}, false, beginErr
+	}
+	if started {
+		defer s.finishLeaderWrite(&lb)
+		opErr := s.execAddCaseMessageConn(ctx, s.writeConn, &op)
+		_, err = s.commitLeaderWrite(ctx, &lb, domains, opErr)
+		if err == nil {
+			s.finishLeaderWrite(&lb)
 		}
-		if err := s.authorizeCaseActorConn(ctx, actor, foundCase); err != nil {
-			return err
-		}
-		if foundCase.Status == CaseStatusClosed {
-			return ErrInvalidTransition
-		}
-
-		baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
-		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindCaseMsg, foundCase.ID, baseWall, func() (string, error) {
-			var latestMsgCreatedAt string
-			if err := s.stmts.latestCaseMessageCreatedAtTx.QueryRowContext(
-				ctx,
-				foundCase.ID,
-			).Scan(&latestMsgCreatedAt); err != nil {
-				return "", err
-			}
-			return latestMsgCreatedAt, nil
-		})
-		if floorErr != nil {
-			return floorErr
-		}
-		nowStr := FormatTime(now)
-
-		if actor.Role == RoleStudent && foundCase.Lane != LaneRed {
-			if msgAssess.Risk == safety.CaseRiskRed {
-				escalatedToRed = true
-			} else if msgAssess.LatentFlags != 0 {
-				canReusePrecomputed := precomputedReady &&
-					preCase.ID == foundCase.ID &&
-					preCase.Description == foundCase.Description &&
-					preCase.IncidentLocation == foundCase.IncidentLocation &&
-					preCase.OccurredAt == foundCase.OccurredAt
-				if canReusePrecomputed {
-					if precomputedCaseCrisis {
-						escalatedToRed = true
-					} else {
-						curCount, curMaxRowID, snapErr := s.loadStudentMessageSnapshotConn(ctx, foundCase.ID)
-						if snapErr != nil {
-							return snapErr
-						}
-						if curCount == seenMsgCount && curMaxRowID == seenMaxRowID {
-							escalatedToRed = safety.HasCrossTurnCrisis(precomputedPriorLatent, msgAssess.LatentFlags)
-						} else {
-							priorLatent := precomputedCaseLatent
-							priorMsgs, err := s.loadRecentStudentMessageBodiesConn(ctx, foundCase.ID, caseMsgCrisisLookback)
-							if err != nil {
-								return err
-							}
-							for _, priorBody := range priorMsgs {
-								priorLatent |= safety.AnalyzeCaseMessageText(priorBody).LatentFlags
-								if safety.HasCrossTurnCrisis(priorLatent, msgAssess.LatentFlags) {
-									escalatedToRed = true
-									break
-								}
-							}
-						}
-					}
-				} else {
-					crossTurnCrisis, crossErr := s.hasCrossTurnCrisisConn(ctx, foundCase, msgAssess.LatentFlags)
-					if crossErr != nil {
-						return crossErr
-					}
-					escalatedToRed = crossTurnCrisis
-				}
-			}
-
-			if !escalatedToRed && (foundCase.Lane == LaneGreen || foundCase.Lane == LaneYellow) {
-				if msgAssess.Risk == safety.CaseRiskOrange ||
-					(foundCase.Repeated && msgAssess.HasFearImpact) ||
-					(foundCase.SleepOrSchoolFear && msgAssess.HasRepeated) {
-					escalatedToOrange = true
-				}
-			}
-		}
-
-		markSensitiveMedia := actor.Role == RoleStudent && (msgAssess.LatentFlags&safety.FlagIntimateMedia != 0)
-		if markSensitiveMedia {
-			foundCase.HasSensitiveMedia = true
-		}
-
-		createdMsg = CaseMessage{
-			ID:         msgID,
-			CaseID:     foundCase.ID,
-			SenderID:   actor.ID,
-			SenderRole: actor.Role,
-			Body:       trimmedBody,
-			CreatedAt:  nowStr,
-		}
-
-		if err := s.insertCaseMessageConn(ctx, createdMsg); err != nil {
-			return err
-		}
-
-		if escalatedToRed {
-			foundCase.Lane = LaneRed
-			foundCase.SLADueAt = FormatTime(now.Add(redSLAMinutes * time.Minute))
-			foundCase.UpdatedAt = nowStr
-			if s.stmts.rawEscalateCaseLaneTx != nil {
-				rawEsc := s.stmts.rawEscalateCaseLaneTx
-				rawEsc.args[0].Value = foundCase.Lane
-				rawEsc.args[1].Value = foundCase.SLADueAt
-				rawEsc.args[2].Value = foundCase.UpdatedAt
-				rawEsc.args[3].Value = int64(boolToInt(foundCase.HasSensitiveMedia))
-				rawEsc.args[4].Value = foundCase.ID
-				if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
-					return execErr
-				}
-			} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
-				ctx,
-				foundCase.Lane,
-				foundCase.SLADueAt,
-				foundCase.UpdatedAt,
-				boolToInt(foundCase.HasSensitiveMedia),
-				foundCase.ID,
-			); execErr != nil {
-				return execErr
-			}
-		} else if escalatedToOrange {
-			slaOrangeMins, slaYellowMins, err := s.loadSchoolSLAConn(ctx, foundCase.SchoolID)
-			if err != nil {
-				return err
-			}
-			foundCase.Lane = LaneOrange
-			foundCase.SLADueAt = computeSLADueAt(now, LaneOrange, slaOrangeMins, slaYellowMins)
-			foundCase.UpdatedAt = nowStr
-			if s.stmts.rawEscalateCaseLaneTx != nil {
-				rawEsc := s.stmts.rawEscalateCaseLaneTx
-				rawEsc.args[0].Value = foundCase.Lane
-				rawEsc.args[1].Value = foundCase.SLADueAt
-				rawEsc.args[2].Value = foundCase.UpdatedAt
-				rawEsc.args[3].Value = int64(boolToInt(foundCase.HasSensitiveMedia))
-				rawEsc.args[4].Value = foundCase.ID
-				if execErr := rawEsc.execArgs(ctx, 5); execErr != nil {
-					return execErr
-				}
-			} else if _, execErr := s.stmts.escalateCaseLaneTx.ExecContext(
-				ctx,
-				foundCase.Lane,
-				foundCase.SLADueAt,
-				foundCase.UpdatedAt,
-				boolToInt(foundCase.HasSensitiveMedia),
-				foundCase.ID,
-			); execErr != nil {
-				return execErr
-			}
-		} else if markSensitiveMedia {
-			if _, err := s.stmts.touchCaseSensitiveMediaTx.ExecContext(
-				ctx,
-				nowStr,
-				foundCase.ID,
-			); err != nil {
-				return err
-			}
-			foundCase.UpdatedAt = nowStr
-		} else {
-			if s.stmts.rawTouchCaseUpdatedAt != nil {
-				rawTouch := s.stmts.rawTouchCaseUpdatedAt
-				rawTouch.args[0].Value = nowStr
-				rawTouch.args[1].Value = foundCase.ID
-				if err := rawTouch.execArgs(ctx, 2); err != nil {
-					return err
-				}
-			} else if _, err := s.stmts.touchCaseUpdatedAt.ExecContext(
-				ctx,
-				nowStr,
-				foundCase.ID,
-			); err != nil {
-				return err
-			}
-			foundCase.UpdatedAt = nowStr
-		}
-
-		updatedCase = foundCase
-		s.recordTxCaseOverlay(foundCase)
-
-		var detailBuf [160]byte
-		detailRaw := detailBuf[:0]
-		detailRaw = append(detailRaw, '{')
-		if escalatedToRed {
-			detailRaw = append(detailRaw, `"escalated_to_red":true,`...)
-		} else if escalatedToOrange {
-			detailRaw = append(detailRaw, `"escalated_to_orange":true,`...)
-		}
-		detailRaw = append(detailRaw, `"message_id":`...)
-		detailRaw = appendJSONString(detailRaw, createdMsg.ID)
-		detailRaw = append(detailRaw, `,"sender_role":`...)
-		detailRaw = appendJSONString(detailRaw, actor.Role)
-		detailRaw = append(detailRaw, '}')
-
-		return s.insertAuditLogConnRawAt(
-			ctx,
-			actor.ID,
-			actor.Role,
-			"case_message_sent",
-			"case",
-			foundCase.ID,
-			string(detailRaw),
-			nowStr,
-		)
-	})
+	} else {
+		err = enqueueWriteConnOp(s, ctx, domains, domains, &op, (*Store).execAddCaseMessageConn, nil)
+	}
 	if err != nil {
 		return CaseMessage{}, Case{}, false, err
 	}
-	return createdMsg, updatedCase, escalatedToRed, nil
+	return op.createdMsg, op.updatedCase, op.escalatedToRed, nil
 }
 
 func (s *Store) hasCrossTurnCrisisConn(ctx context.Context, foundCase Case, msgLatent safety.LatentCrisisFlags) (bool, error) {
@@ -1292,7 +1354,7 @@ func (s *Store) insertCaseMessageConn(ctx context.Context, msg CaseMessage) erro
 		rawMsg.args[0].Value = msg.ID
 		rawMsg.args[1].Value = msg.CaseID
 		rawMsg.args[2].Value = msg.SenderID
-		rawMsg.args[3].Value = msg.SenderRole
+		rawMsg.args[3].Value = driverValueForRole(msg.SenderRole)
 		rawMsg.args[4].Value = msg.Body
 		rawMsg.args[5].Value = msg.CreatedAt
 		return rawMsg.execArgs(ctx, 6)
@@ -1332,7 +1394,7 @@ func (s *Store) analyzeRecentStudentMessagesRead(
 		return 0, 0, 0, err
 	}
 
-	msgsStmt := readTx.StmtContext(ctx, s.stmts.recentStudentCaseMsgsRead)
+	msgsStmt := readTx.StmtContext(ctx, s.stmts.recentStudentCaseMessagesRead)
 	defer msgsStmt.Close()
 	rows, err := msgsStmt.QueryContext(ctx, caseID, limit)
 	if err != nil {
@@ -1367,7 +1429,7 @@ func (s *Store) loadStudentMessageSnapshotConn(ctx context.Context, caseID strin
 }
 
 func (s *Store) loadRecentStudentMessageBodiesConn(ctx context.Context, caseID string, limit int) ([]string, error) {
-	rows, err := s.stmts.recentStudentCaseMsgs.QueryContext(ctx, caseID, limit)
+	rows, err := s.stmts.recentStudentCaseMessages.QueryContext(ctx, caseID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1411,7 +1473,7 @@ func (s *Store) PreflightStudentCaseAttachment(ctx context.Context, student User
 		return StudentAttachmentPreflight{}, fmt.Errorf("%w: maximum attachments per case reached", ErrValidation)
 	}
 	var recentLatent safety.LatentCrisisFlags
-	msgRows, err := s.stmts.recentStudentCaseMsgsRead.QueryContext(ctx, foundCase.ID, caseMsgCrisisLookback)
+	msgRows, err := s.stmts.recentStudentCaseMessagesRead.QueryContext(ctx, foundCase.ID, caseMsgCrisisLookback)
 	if err != nil {
 		return StudentAttachmentPreflight{}, err
 	}
@@ -1469,6 +1531,11 @@ func (s *Store) AddCaseAttachmentWithPreflight(ctx context.Context, student User
 
 func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID string, in AddAttachmentInput, preflight *StudentAttachmentPreflight) (CaseAttachment, Case, bool, error) {
 	if in.Streamed != nil {
+		if in.Streamed.TempPath != "" {
+			incomingStageName := filepath.Base(in.Streamed.TempPath)
+			s.registerActiveStageFile(incomingStageName)
+			defer s.unregisterActiveStageFile(incomingStageName)
+		}
 		defer in.Streamed.Cleanup()
 	}
 	if student.Role != RoleStudent {
@@ -1489,12 +1556,16 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 		return CaseAttachment{}, Case{}, false, ErrValidation
 	}
 
-	mimeType, mimeErr := normalizeAndValidateAttachmentMIME(in.MimeType)
+	mimeType, mimeErr := normalizeAndValidateAttachmentMIME(in.MIMEType)
 	if mimeErr != nil {
 		return CaseAttachment{}, Case{}, false, mimeErr
 	}
 	metadataNote := strings.TrimSpace(in.MetadataNote)
 	if utf8.RuneCountInString(metadataNote) > maxMetadataNoteRunes {
+		return CaseAttachment{}, Case{}, false, ErrValidation
+	}
+	fileName := strings.TrimSpace(in.FileName)
+	if utf8.RuneCountInString(fileName) > maxMetadataNoteRunes {
 		return CaseAttachment{}, Case{}, false, ErrValidation
 	}
 
@@ -1526,6 +1597,11 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 	var preCase Case
 	if preflight != nil && preflight.Case.ID == caseID && preflight.Case.ReporterID == student.ID {
 		preCase = preflight.Case
+		if !preCase.HasSensitiveMedia {
+			if freshCase, freshErr := s.loadCaseByIDRead(ctx, caseID); freshErr == nil && freshCase.ID == caseID {
+				preCase = freshCase
+			}
+		}
 	} else {
 		var err error
 		preCase, err = s.loadCaseByIDRead(ctx, caseID)
@@ -1547,14 +1623,15 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 		}
 	}
 
-	attID, err := NewID("att")
+	attachmentID, err := NewID("att")
 	if err != nil {
 		return CaseAttachment{}, Case{}, false, err
 	}
 
 	var noteAssess safety.CaseContextAssessment
-	if metadataNote != "" {
-		noteAssess = safety.AnalyzeCaseMessageText(metadataNote)
+	scanFileName := normalizeAttachmentFileNameForScan(fileName)
+	if metadataNote != "" || scanFileName != "" {
+		noteAssess = safety.AnalyzeCaseContextDetailed(metadataNote, scanFileName, "")
 	}
 	noteDirectSensitiveOrRed := noteAssess.Risk == safety.CaseRiskRed || (noteAssess.LatentFlags&safety.FlagIntimateMedia != 0)
 	preNoteSensitiveOrRed := noteDirectSensitiveOrRed
@@ -1639,6 +1716,9 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 		inlinePayload = in.Content
 	}
 
+	realDataDir := s.resolvedDataDir()
+	hasPayloadToStore := (hasStreamed && in.Streamed.TempPath != "") || len(inlinePayload) > 0
+
 	var stagedFilePath string
 	var stagedRelPath string
 	var stagedCaseID string
@@ -1646,12 +1726,12 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 	var updatedCase Case
 	var escalatedToRed bool
 
-	err = s.withWriteConn(ctx, domCase, func(ctx context.Context, _ *sql.Conn) error {
+	err = s.withWriteConn(ctx, cacheDomainCase|cacheDomainAudit, func(ctx context.Context, _ *sql.Conn) error {
 		escalatedToRed = false
 		stagedFilePath = ""
 		stagedRelPath = ""
 		stagedCaseID = ""
-		foundCase, err := s.loadCaseByIDWriteConn(ctx, caseID)
+		foundCase, err := s.loadCaseByIDConn(ctx, caseID)
 		if err != nil {
 			return err
 		}
@@ -1670,7 +1750,7 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 		}
 
 		baseWall := clampMonotonicTime(time.Now().UTC(), foundCase.UpdatedAt)
-		now, floorErr := s.clampWriteFloorMicro(ctx, floorKindCaseAtt, foundCase.ID, baseWall, func() (string, error) {
+		now, floorErr := s.clampWriteFloorMicro(floorKindCaseAtt, foundCase.ID, baseWall, func() (string, error) {
 			var latestAttCreatedAt string
 			if err := s.stmts.latestCaseAttachmentCreatedAtTx.QueryRowContext(
 				ctx,
@@ -1815,7 +1895,7 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 				"case",
 				foundCase.ID,
 				map[string]any{
-					"attachment_id":    attID,
+					"attachment_id":    attachmentID,
 					"sha256_hash":      sha256Hash,
 					"escalated_to_red": escalatedToRed,
 				},
@@ -1838,23 +1918,13 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 				effectiveMIME = detectedMIME
 			}
 
-			if s.dataDir != "" {
-				if hasStreamed && in.Streamed.TempPath != "" {
-					var stageErr error
-					stagedFilePath, stagedRelPath, stageErr = stageEvidenceFileFromPath(s.resolvedDataDir(), foundCase.ID, attID, in.Streamed.TempPath)
-					in.Streamed.Cleanup()
-					if stageErr != nil {
-						return stageErr
-					}
-					stagedCaseID = foundCase.ID
-				} else if len(inlinePayload) > 0 {
-					var stageErr error
-					stagedFilePath, stagedRelPath, stageErr = stageEvidenceFile(s.resolvedDataDir(), foundCase.ID, attID, inlinePayload)
-					if stageErr != nil {
-						return stageErr
-					}
-					stagedCaseID = foundCase.ID
+			if realDataDir != "" && hasPayloadToStore {
+				var stageErr error
+				stagedFilePath, stagedRelPath, stageErr = s.stageAndPromoteEvidenceFile(realDataDir, foundCase.ID, attachmentID, in.Streamed, inlinePayload)
+				if stageErr != nil {
+					return stageErr
 				}
+				stagedCaseID = foundCase.ID
 			}
 
 			if stagedRelPath != "" {
@@ -1886,7 +1956,7 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 				"case",
 				foundCase.ID,
 				map[string]any{
-					"attachment_id": attID,
+					"attachment_id": attachmentID,
 					"sha256_hash":   sha256Hash,
 					"has_file":      filePath != "",
 				},
@@ -1897,7 +1967,7 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 
 		if _, execErr := s.stmts.insertCaseAttachmentTx.ExecContext(
 			ctx,
-			attID,
+			attachmentID,
 			foundCase.ID,
 			sha256Hash,
 			nullablePath,
@@ -1910,11 +1980,11 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 		}
 
 		createdAtt = CaseAttachment{
-			ID:               attID,
+			ID:               attachmentID,
 			CaseID:           foundCase.ID,
 			SHA256Hash:       sha256Hash,
 			FilePath:         filePath,
-			MimeType:         effectiveMIME,
+			MIMEType:         effectiveMIME,
 			MetadataNote:     storedMetadataNote,
 			SensitiveUnder18: sensitiveBlocked,
 			CreatedAt:        nowStr,
@@ -1924,7 +1994,7 @@ func (s *Store) addCaseAttachment(ctx context.Context, student User, caseID stri
 		return nil
 	})
 	if stagedFilePath != "" && err != nil {
-		removeStagedEvidenceFile(s.resolvedDataDir(), stagedCaseID, attID)
+		s.removeStagedEvidenceFile(s.resolvedDataDir(), stagedCaseID, attachmentID)
 	}
 	if err != nil {
 		return CaseAttachment{}, Case{}, false, err
@@ -1946,7 +2016,7 @@ func (s *Store) counselorSchoolIDs(ctx context.Context, counselorID string, read
 		return nil, ErrValidation
 	}
 
-	extGen, cacheAllowed := s.syncExternalStamp(domCounselorAssign)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCounselorAssign)
 	var snapAssignEpoch uint64
 	var snapAssignScoped uint64
 	var snapAssignVer uint64
@@ -1988,11 +2058,12 @@ func (s *Store) counselorSchoolIDs(ctx context.Context, counselorID string, read
 	}
 	if cacheAllowed {
 		s.readCache.putCounselorSchools(counselorID, cachedCounselorSchoolsEntry{
-			extGen:    extGen,
-			assignVer: snapAssignVer,
-			schoolIDs: schools,
+			extGen:      extGen,
+			assignEpoch: snapAssignEpoch,
+			assignVer:   snapAssignVer,
+			schoolIDs:   schools,
 		}, func() bool {
-			return s.canCommitScopedWrite(domCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
+			return s.canCommitScopedWrite(cacheDomainCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
 		})
 	}
 	return schools, nil
@@ -2012,7 +2083,7 @@ func (s *Store) listCounselorSchools(ctx context.Context, counselorID string, re
 		return nil, ErrValidation
 	}
 
-	extGen, cacheAllowed := s.syncExternalStamp(domSchool | domCounselorAssign)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainSchool | cacheDomainCounselorAssign)
 	var snapSchoolGen uint64
 	var snapAssignEpoch uint64
 	var snapAssignScoped uint64
@@ -2062,7 +2133,7 @@ func (s *Store) listCounselorSchools(ctx context.Context, counselorID string, re
 		return nil, err
 	}
 	if cacheAllowed {
-		s.readCache.putCounselorSchoolRows(counselorID, extGen, snapSchoolGen, snapAssignVer, schools, func() bool {
+		s.readCache.putCounselorSchoolRows(counselorID, extGen, snapSchoolGen, snapAssignEpoch, snapAssignVer, schools, func() bool {
 			return s.canCommitSchoolAssignedWrite(extGen, snapSchoolGen, snapAssignEpoch, counselorID, snapAssignScoped)
 		})
 	}
@@ -2105,7 +2176,7 @@ func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter C
 		offset = maxCaseListOffset
 	}
 
-	extGen, cacheAllowed := s.syncExternalStamp(domAuth | domCounselorAssign | domCase)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainAuth | cacheDomainCounselorAssign | cacheDomainCase)
 	var snapAuthGen uint64
 	var snapAssignVer uint64
 	var snapCaseEpoch uint64
@@ -2135,10 +2206,10 @@ func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter C
 	}
 
 	var targetSchools []string
-	var schoolVers []schoolVerSnap
+	var schoolVers []schoolVersionSnapshot
 	if schoolFilter != "" {
 		if cacheAllowed {
-			schoolVers = []schoolVerSnap{{
+			schoolVers = []schoolVersionSnapshot{{
 				schoolID: schoolFilter,
 				ver:      s.readCache.schoolCaseVer.get(schoolFilter),
 			}}
@@ -2173,9 +2244,9 @@ func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter C
 		}
 		targetSchools = assignedSchools
 		if cacheAllowed {
-			schoolVers = make([]schoolVerSnap, len(targetSchools))
+			schoolVers = make([]schoolVersionSnapshot, len(targetSchools))
 			for i, sid := range targetSchools {
-				schoolVers[i] = schoolVerSnap{
+				schoolVers[i] = schoolVersionSnapshot{
 					schoolID: sid,
 					ver:      s.readCache.schoolCaseVer.get(sid),
 				}
@@ -2188,37 +2259,31 @@ func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter C
 	if len(targetSchools) == 1 {
 		schoolID := targetSchools[0]
 		if afterID == "" {
-			var rows *sql.Rows
 			if offset == 0 {
+				var rows *sql.Rows
 				switch {
 				case laneFilter == "" && statusFilter == "":
-					rows, err = s.stmts.counselorCasesSingle.QueryContext(ctx, schoolID, limit, 0)
+					rows, err = s.stmts.counselorCasesSingle.QueryContext(ctx, schoolID, limit)
 				case laneFilter == "" && statusFilter != "":
-					rows, err = s.stmts.counselorCasesSingleStatus.QueryContext(ctx, schoolID, statusFilter, limit, 0)
+					rows, err = s.stmts.counselorCasesSingleStatus.QueryContext(ctx, schoolID, statusFilter, limit)
 				case laneFilter != "" && statusFilter == "":
-					rows, err = s.stmts.counselorCasesSingleLane.QueryContext(ctx, schoolID, lanePriorityRank(laneFilter), limit, 0)
+					rows, err = s.stmts.counselorCasesSingleLane.QueryContext(ctx, schoolID, lanePriorityRank(laneFilter), limit)
 				default:
-					rows, err = s.stmts.counselorCasesSingleLaneStatus.QueryContext(ctx, schoolID, statusFilter, lanePriorityRank(laneFilter), limit, 0)
+					rows, err = s.stmts.counselorCasesSingleLaneStatus.QueryContext(ctx, schoolID, statusFilter, lanePriorityRank(laneFilter), limit)
+				}
+				if err != nil {
+					return nil, err
+				}
+				defer rows.Close()
+				result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
+				if err != nil {
+					return nil, err
 				}
 			} else {
-				switch {
-				case laneFilter == "" && statusFilter == "":
-					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleOffsetQuery, schoolID, limit, offset)
-				case laneFilter == "" && statusFilter != "":
-					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleStatusOffsetQuery, schoolID, statusFilter, limit, offset)
-				case laneFilter != "" && statusFilter == "":
-					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleLaneOffsetQuery, schoolID, lanePriorityRank(laneFilter), limit, offset)
-				default:
-					rows, err = s.readerDB().QueryContext(ctx, counselorCasesSingleLaneStatusOffsetQuery, schoolID, statusFilter, lanePriorityRank(laneFilter), limit, offset)
+				result, err = s.listCounselorCasesSingleSchoolOffset(ctx, schoolID, laneFilter, statusFilter, limit, offset)
+				if err != nil {
+					return nil, err
 				}
-			}
-			if err != nil {
-				return nil, err
-			}
-			defer rows.Close()
-			result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
-			if err != nil {
-				return nil, err
 			}
 		} else {
 			anchor, anchorErr := loadCaseKeysetAnchor(ctx, s.stmts.counselorCaseKeysetAnchor, afterID)
@@ -2236,13 +2301,13 @@ func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter C
 				var rows *sql.Rows
 				switch {
 				case laneFilter == "" && statusFilter == "":
-					rows, err = s.stmts.counselorCasesSingle.QueryContext(ctx, schoolID, limit, 0)
+					rows, err = s.stmts.counselorCasesSingle.QueryContext(ctx, schoolID, limit)
 				case laneFilter == "" && statusFilter != "":
-					rows, err = s.stmts.counselorCasesSingleStatus.QueryContext(ctx, schoolID, statusFilter, limit, 0)
+					rows, err = s.stmts.counselorCasesSingleStatus.QueryContext(ctx, schoolID, statusFilter, limit)
 				case laneFilter != "" && statusFilter == "":
-					rows, err = s.stmts.counselorCasesSingleLane.QueryContext(ctx, schoolID, lanePriorityRank(laneFilter), limit, 0)
+					rows, err = s.stmts.counselorCasesSingleLane.QueryContext(ctx, schoolID, lanePriorityRank(laneFilter), limit)
 				default:
-					rows, err = s.stmts.counselorCasesSingleLaneStatus.QueryContext(ctx, schoolID, statusFilter, lanePriorityRank(laneFilter), limit, 0)
+					rows, err = s.stmts.counselorCasesSingleLaneStatus.QueryContext(ctx, schoolID, statusFilter, lanePriorityRank(laneFilter), limit)
 				}
 				if err != nil {
 					return nil, err
@@ -2270,54 +2335,13 @@ func (s *Store) listCounselorCases(ctx context.Context, counselor User, filter C
 				}
 			}
 		}
-	} else if afterID != "" || (len(targetSchools) <= 32 && offset <= 1000-limit) {
+	} else if len(targetSchools) <= 32 && (afterID != "" || offset <= 1000-limit) {
 		result, err = s.listCounselorCasesMultiSchoolMerge(ctx, targetSchools, laneFilter, statusFilter, afterID, limit, offset)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		args := make([]any, 0, len(targetSchools)+4)
-		placeholders := make([]string, len(targetSchools))
-		for i, schoolID := range targetSchools {
-			placeholders[i] = "?"
-			args = append(args, schoolID)
-		}
-		innerWhere := `school_id IN (` + strings.Join(placeholders, ",") + `)`
-		innerOrder := caseTriageOrder
-		outerOrder := counselorCaseTriageOrder
-		switch {
-		case laneFilter != "" && statusFilter != "":
-			innerOrder = caseLaneStatusFilteredTriageOrder
-			outerOrder = counselorCaseLaneStatusFilteredTriageOrder
-		case laneFilter != "":
-			innerOrder = caseLaneFilteredTriageOrder
-			outerOrder = counselorCaseLaneFilteredTriageOrder
-		case statusFilter != "":
-			innerOrder = caseStatusFilteredTriageOrder
-			outerOrder = counselorCaseStatusFilteredTriageOrder
-		}
-		if laneFilter != "" {
-			innerWhere += ` AND lane_rank = ?`
-			args = append(args, lanePriorityRank(laneFilter))
-		}
-		if statusFilter != "" {
-			innerWhere += ` AND status = ?`
-			args = append(args, statusFilter)
-		}
-		args = append(args, limit, offset)
-		query := `WITH top_ids AS (
-			SELECT rowid AS rid
-			FROM cases
-			WHERE ` + innerWhere + innerOrder + ` LIMIT ? OFFSET ?
-		) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + outerOrder
-		var rows *sql.Rows
-		rows, err = s.readerDB().QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-
-		result, err = scanCounselorCasesWithCap(rows, min(limit, 64))
+		result, err = s.listCounselorCasesMultiSchoolStreaming(ctx, targetSchools, laneFilter, statusFilter, afterID, limit, offset)
 		if err != nil {
 			return nil, err
 		}
@@ -2466,7 +2490,7 @@ func (s *Store) listCounselorCasesMultiSchoolMerge(
 		if err != nil {
 			return nil, err
 		}
-		if !containsString(schoolIDs, anchor.schoolID) {
+		if !slices.Contains(schoolIDs, anchor.schoolID) {
 			return nil, ErrValidation
 		}
 		seekMode, effAnchor := resolveCaseKeysetSeekMode(laneFilter, statusFilter, anchor)
@@ -2545,6 +2569,319 @@ func (s *Store) listCounselorCasesMultiSchoolMerge(
 		return []Case{}, nil
 	}
 
+	return s.hydrateCounselorCasesByRowIDsTx(ctx, readTx, selectedRowIDs)
+}
+
+func (s *Store) counselorCaseRowIDsSingleOffsetStmt(laneFilter, statusFilter string) *sql.Stmt {
+	switch {
+	case laneFilter == "" && statusFilter == "":
+		return s.stmts.counselorCaseRowIDsSingleOffset
+	case laneFilter == "" && statusFilter != "":
+		return s.stmts.counselorCaseRowIDsSingleStatusOffset
+	case laneFilter != "" && statusFilter == "":
+		return s.stmts.counselorCaseRowIDsSingleLaneOffset
+	default:
+		return s.stmts.counselorCaseRowIDsSingleLaneStatusOff
+	}
+}
+
+func scanCaseRowIDs(rows *sql.Rows, capHint int) ([]int64, error) {
+	selectedRowIDs := make([]int64, 0, capHint)
+	for rows.Next() {
+		var rowID int64
+		if scanErr := rows.Scan(&rowID); scanErr != nil {
+			return nil, scanErr
+		}
+		selectedRowIDs = append(selectedRowIDs, rowID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return selectedRowIDs, nil
+}
+
+func (s *Store) listCounselorCasesSingleSchoolOffset(
+	ctx context.Context,
+	schoolID, laneFilter, statusFilter string,
+	limit, offset int,
+) ([]Case, error) {
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	laneRank := 0
+	if laneFilter != "" {
+		laneRank = lanePriorityRank(laneFilter)
+	}
+	var argsBuf [6]any
+	args := appendCaseKeyQueryArgs(argsBuf[:0], schoolID, laneFilter, statusFilter, laneRank, false, caseKeysetAnchor{}, limit)
+	args = append(args, offset)
+
+	rowIDStmt := readTx.StmtContext(ctx, s.counselorCaseRowIDsSingleOffsetStmt(laneFilter, statusFilter))
+	rows, err := rowIDStmt.QueryContext(ctx, args...)
+	if err != nil {
+		_ = rowIDStmt.Close()
+		return nil, err
+	}
+	selectedRowIDs, scanErr := scanCaseRowIDs(rows, min(limit, 64))
+	_ = rows.Close()
+	_ = rowIDStmt.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if len(selectedRowIDs) == 0 {
+		return []Case{}, nil
+	}
+	return s.hydrateCounselorCasesByRowIDsTx(ctx, readTx, selectedRowIDs)
+}
+
+func (s *Store) counselorCaseKeysSingleStmt(laneFilter, statusFilter string) *sql.Stmt {
+	switch {
+	case laneFilter == "" && statusFilter == "":
+		return s.stmts.counselorCaseKeysSingle
+	case laneFilter == "" && statusFilter != "":
+		return s.stmts.counselorCaseKeysSingleStatus
+	case laneFilter != "" && statusFilter == "":
+		return s.stmts.counselorCaseKeysSingleLane
+	default:
+		return s.stmts.counselorCaseKeysSingleLaneStatus
+	}
+}
+
+type schoolKeyStream struct {
+	schoolID  string
+	keys      []caseTriageKey
+	pos       int
+	exhausted bool
+}
+
+type schoolStreamHeapItem struct {
+	streamIdx int
+	key       caseTriageKey
+}
+
+func siftUpSchoolStreamMinHeap(heap []schoolStreamHeapItem, idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if !caseTriageKeyPrecedes(heap[idx].key, heap[parent].key) {
+			return
+		}
+		heap[parent], heap[idx] = heap[idx], heap[parent]
+		idx = parent
+	}
+}
+
+func siftDownSchoolStreamMinHeap(heap []schoolStreamHeapItem, idx int) {
+	n := len(heap)
+	for {
+		left := idx*2 + 1
+		if left >= n {
+			return
+		}
+		best := left
+		right := left + 1
+		if right < n && caseTriageKeyPrecedes(heap[right].key, heap[left].key) {
+			best = right
+		}
+		if !caseTriageKeyPrecedes(heap[best].key, heap[idx].key) {
+			return
+		}
+		heap[idx], heap[best] = heap[best], heap[idx]
+		idx = best
+	}
+}
+
+func (s *Store) listCounselorCasesMultiSchoolStreaming(
+	ctx context.Context,
+	schoolIDs []string,
+	laneFilter, statusFilter, afterID string,
+	limit, offset int,
+) ([]Case, error) {
+	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = readTx.Rollback()
+	}()
+
+	limit = ClampCaseListLimit(limit)
+	if offset < 0 {
+		offset = 0
+	} else if offset > maxCaseListOffset {
+		offset = maxCaseListOffset
+	}
+
+	keyset := afterID != ""
+	var anchor caseKeysetAnchor
+	if keyset {
+		offset = 0
+		anchorStmt := readTx.StmtContext(ctx, s.stmts.counselorCaseKeysetAnchor)
+		anchor, err = loadCaseKeysetAnchor(ctx, anchorStmt, afterID)
+		_ = anchorStmt.Close()
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(schoolIDs, anchor.schoolID) {
+			return nil, ErrValidation
+		}
+		seekMode, effAnchor := resolveCaseKeysetSeekMode(laneFilter, statusFilter, anchor)
+		switch seekMode {
+		case caseKeysetSeekEmpty:
+			return []Case{}, nil
+		case caseKeysetSeekFromStart:
+			keyset = false
+			anchor = caseKeysetAnchor{}
+		default:
+			anchor = effAnchor
+		}
+	}
+
+	laneRank := 0
+	if laneFilter != "" {
+		laneRank = lanePriorityRank(laneFilter)
+	}
+
+	var initialBaseStmt *sql.Stmt
+	if keyset {
+		initialBaseStmt = s.counselorCaseKeysetStmt(laneFilter, statusFilter)
+	} else {
+		initialBaseStmt = s.counselorCaseKeysSingleStmt(laneFilter, statusFilter)
+	}
+	initialStmt := readTx.StmtContext(ctx, initialBaseStmt)
+	defer initialStmt.Close()
+
+	var refillStmt *sql.Stmt
+	defer func() {
+		if refillStmt != nil && refillStmt != initialStmt {
+			_ = refillStmt.Close()
+		}
+	}()
+
+	totalNeeded := offset + limit
+	chunkSize := min(totalNeeded, 32)
+	if offset > 0 {
+		chunkSize = min(totalNeeded, 64)
+	}
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+
+	queryArgs := make([]any, 0, 10)
+	fetchChunk := func(stmt *sql.Stmt, schoolID string, useKeyset bool, curAnchor caseKeysetAnchor, chunkLimit int) ([]caseTriageKey, error) {
+		queryArgs = appendCaseKeyQueryArgs(queryArgs[:0], schoolID, laneFilter, statusFilter, laneRank, useKeyset, curAnchor, chunkLimit)
+		rows, qErr := stmt.QueryContext(ctx, queryArgs...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		keys := make([]caseTriageKey, 0, min(chunkLimit, 32))
+		for rows.Next() {
+			var k caseTriageKey
+			if scanErr := rows.Scan(&k.rowid, &k.closedRank, &k.laneRank, &k.slaDueAt, &k.createdAt); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			keys = append(keys, k)
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		return keys, nil
+	}
+
+	streams := make([]schoolKeyStream, len(schoolIDs))
+	minHeap := make([]schoolStreamHeapItem, 0, len(schoolIDs))
+	for idx, schoolID := range schoolIDs {
+		chunk, chunkErr := fetchChunk(initialStmt, schoolID, keyset, anchor, chunkSize)
+		if chunkErr != nil {
+			return nil, chunkErr
+		}
+		if len(chunk) == 0 {
+			streams[idx] = schoolKeyStream{schoolID: schoolID, exhausted: true}
+			continue
+		}
+		streams[idx] = schoolKeyStream{
+			schoolID:  schoolID,
+			keys:      chunk,
+			pos:       0,
+			exhausted: len(chunk) < chunkSize,
+		}
+		minHeap = append(minHeap, schoolStreamHeapItem{streamIdx: idx, key: chunk[0]})
+		siftUpSchoolStreamMinHeap(minHeap, len(minHeap)-1)
+	}
+
+	selectedRowIDs := make([]int64, 0, min(limit, 64))
+	skipped := 0
+	for len(minHeap) > 0 && len(selectedRowIDs) < limit {
+		top := minHeap[0]
+		if skipped < offset {
+			skipped++
+		} else {
+			selectedRowIDs = append(selectedRowIDs, top.key.rowid)
+		}
+		stream := &streams[top.streamIdx]
+		stream.pos++
+		if stream.pos >= len(stream.keys) && !stream.exhausted && len(selectedRowIDs) < limit {
+			lastKey := stream.keys[len(stream.keys)-1]
+			noSLARank := 0
+			if lastKey.slaDueAt == "" {
+				noSLARank = 1
+			}
+			nextAnchor := caseKeysetAnchor{
+				schoolID:   stream.schoolID,
+				rowid:      lastKey.rowid,
+				closedRank: lastKey.closedRank,
+				laneRank:   lastKey.laneRank,
+				noSLARank:  noSLARank,
+				slaDueAt:   lastKey.slaDueAt,
+				createdAt:  lastKey.createdAt,
+			}
+			if refillStmt == nil {
+				if keyset {
+					refillStmt = initialStmt
+				} else {
+					refillStmt = readTx.StmtContext(ctx, s.counselorCaseKeysetStmt(laneFilter, statusFilter))
+				}
+			}
+			remainingNeeded := totalNeeded - skipped - len(selectedRowIDs)
+			refillLimit := min(max(limit, chunkSize), remainingNeeded)
+			if refillLimit < 1 {
+				refillLimit = 1
+			}
+			nextChunk, refillErr := fetchChunk(refillStmt, stream.schoolID, true, nextAnchor, refillLimit)
+			if refillErr != nil {
+				return nil, refillErr
+			}
+			stream.keys = nextChunk
+			stream.pos = 0
+			stream.exhausted = len(nextChunk) < refillLimit
+		}
+		if stream.pos < len(stream.keys) {
+			minHeap[0] = schoolStreamHeapItem{streamIdx: top.streamIdx, key: stream.keys[stream.pos]}
+			siftDownSchoolStreamMinHeap(minHeap, 0)
+		} else {
+			lastIdx := len(minHeap) - 1
+			minHeap[0] = minHeap[lastIdx]
+			minHeap = minHeap[:lastIdx]
+			if len(minHeap) > 0 {
+				siftDownSchoolStreamMinHeap(minHeap, 0)
+			}
+		}
+	}
+
+	if len(selectedRowIDs) == 0 {
+		return []Case{}, nil
+	}
+	return s.hydrateCounselorCasesByRowIDsTx(ctx, readTx, selectedRowIDs)
+}
+
+func (s *Store) hydrateCounselorCasesByRowIDsTx(ctx context.Context, readTx *sql.Tx, selectedRowIDs []int64) ([]Case, error) {
 	hydrateStmt := readTx.StmtContext(ctx, s.stmts.counselorCasesByRowIDJSON)
 	defer hydrateStmt.Close()
 
@@ -2644,6 +2981,54 @@ func (s *Store) listCounselorCasesMultiSchoolMerge(
 	return result, nil
 }
 
+type viewCaseAuditOp struct {
+	actorIDVal driver.Value
+	roleVal    driver.Value
+	caseIDVal  driver.Value
+	detailVal  driver.Value
+}
+
+func (s *Store) execViewCaseAuditConn(ctx context.Context, _ *sql.Conn, op *viewCaseAuditOp) error {
+	return s.insertAuditLogConnValuesAt(
+		ctx,
+		op.actorIDVal,
+		op.roleVal,
+		dvActionViewCase,
+		dvTargetCase,
+		op.caseIDVal,
+		op.detailVal,
+		FormatTime(time.Now()),
+	)
+}
+
+func (s *Store) recordViewCaseAudit(ctx context.Context, actorID, actorRole string, caseIDVal, detailVal driver.Value) error {
+	var actorIDVal driver.Value
+	if actorID != "" {
+		actorIDVal = actorID
+	}
+	op := viewCaseAuditOp{
+		actorIDVal: actorIDVal,
+		roleVal:    driverValueForRole(actorRole),
+		caseIDVal:  caseIDVal,
+		detailVal:  detailVal,
+	}
+	var lb leaderWriteBatch
+	started, beginErr := s.tryBeginLeaderWrite(ctx, &lb, cacheDomainAudit)
+	if beginErr != nil {
+		return beginErr
+	}
+	if started {
+		defer s.finishLeaderWrite(&lb)
+		opErr := s.execViewCaseAuditConn(ctx, s.writeConn, &op)
+		_, err := s.commitLeaderWrite(ctx, &lb, cacheDomainAudit, opErr)
+		if err == nil {
+			s.finishLeaderWrite(&lb)
+		}
+		return err
+	}
+	return enqueueWriteConnOp(s, ctx, cacheDomainAudit, cacheDomainAudit, &op, (*Store).execViewCaseAuditConn, nil)
+}
+
 func (s *Store) GetCounselorCaseDetailView(ctx context.Context, counselor User, caseID string) (CaseDetail, error) {
 	return s.getCounselorCaseDetail(ctx, counselor, caseID, true)
 }
@@ -2662,32 +3047,20 @@ func (s *Store) getCounselorCaseDetail(ctx context.Context, counselor User, case
 		return CaseDetail{}, ErrValidation
 	}
 
-	detail, err := s.loadCounselorCaseDetailSnapshot(ctx, counselorID, caseID, readOnlyView)
+	detail, caseIDVal, detailVal, err := s.loadCounselorCaseDetailSnapshot(ctx, counselorID, caseID, readOnlyView)
 	if err != nil {
 		return CaseDetail{}, err
 	}
 
-	var detailBuf [160]byte
-	detailRaw := string(appendAuditCaseSchoolJSON(detailBuf[:0], detail.Case.CaseCode, detail.Case.SchoolID))
-	if err := s.withWriteConn(ctx, 0, func(ctx context.Context, _ *sql.Conn) error {
-		return s.insertAuditLogConnRaw(
-			ctx,
-			counselorID,
-			RoleCounselor,
-			"view_case",
-			"case",
-			detail.Case.ID,
-			detailRaw,
-		)
-	}); err != nil {
+	if err := s.recordViewCaseAudit(ctx, counselorID, RoleCounselor, caseIDVal, detailVal); err != nil {
 		return CaseDetail{}, err
 	}
 
 	return detail, nil
 }
 
-func (s *Store) loadCounselorCaseDetailSnapshot(ctx context.Context, counselorID, caseID string, readOnlyView bool) (CaseDetail, error) {
-	extGen, cacheAllowed := s.syncExternalStamp(domCase | domAuth)
+func (s *Store) loadCounselorCaseDetailSnapshot(ctx context.Context, counselorID, caseID string, readOnlyView bool) (CaseDetail, driver.Value, driver.Value, error) {
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCase | cacheDomainAuth)
 	var snapCaseEpoch uint64
 	var snapCaseVer uint64
 	var snapAuthGen uint64
@@ -2696,24 +3069,24 @@ func (s *Store) loadCounselorCaseDetailSnapshot(ctx context.Context, counselorID
 		snapCaseEpoch = s.globalCaseEpoch.Load()
 		snapCaseVer = s.readCache.caseDetailVer.get(caseID)
 		snapAuthGen = s.authGen.Load()
-		if cached, ok := s.readCache.getStaffCaseDetailView(cacheKey, extGen, snapCaseEpoch, snapCaseVer, snapAuthGen); ok {
-			assigned, err := s.isCounselorAssignedRead(ctx, counselorID, cached.Case.SchoolID)
+		if entry, ok := s.readCache.getStaffCaseDetailEntry(cacheKey, extGen, snapCaseEpoch, snapCaseVer, snapAuthGen); ok {
+			assigned, err := s.isCounselorAssignedRead(ctx, counselorID, entry.detail.Case.SchoolID)
 			if err != nil {
-				return CaseDetail{}, err
+				return CaseDetail{}, nil, nil, err
 			}
 			if !assigned {
-				return CaseDetail{}, ErrForbidden
+				return CaseDetail{}, nil, nil, ErrForbidden
 			}
 			if readOnlyView {
-				return cached, nil
+				return entry.detail, entry.caseIDVal, entry.viewAuditDetailVal, nil
 			}
-			return cloneCaseDetail(cached), nil
+			return cloneCaseDetail(entry.detail), entry.caseIDVal, entry.viewAuditDetailVal, nil
 		}
 	}
 
 	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	defer func() {
 		_ = readTx.Rollback()
@@ -2721,47 +3094,53 @@ func (s *Store) loadCounselorCaseDetailSnapshot(ctx context.Context, counselorID
 
 	foundCase, err := s.loadCounselorCaseByIDReadTx(ctx, readTx, caseID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	assigned, err := s.isCounselorAssignedReadTx(ctx, readTx, counselorID, foundCase.SchoolID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	if !assigned {
-		return CaseDetail{}, ErrForbidden
+		return CaseDetail{}, nil, nil, ErrForbidden
 	}
 
-	messages, err := s.loadCaseMessagesReadTx(ctx, readTx, foundCase.ID)
+	messages, hasMoreMessages, err := s.loadCaseMessagesReadTx(ctx, readTx, foundCase.ID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	attachments, err := s.loadCaseAttachmentsReadTx(ctx, readTx, foundCase.ID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	detail := CaseDetail{
-		Case:        foundCase,
-		Messages:    messages,
-		Attachments: attachments,
+		Case:            foundCase,
+		Messages:        messages,
+		HasMoreMessages: hasMoreMessages,
+		Attachments:     attachments,
 	}
+	var detailBuf [160]byte
+	var caseIDVal driver.Value = foundCase.ID
+	var viewAuditDetailVal driver.Value = string(appendAuditCaseSchoolJSON(detailBuf[:0], foundCase.CaseCode, foundCase.SchoolID))
 	if cacheAllowed && s.readCache != nil {
 		s.readCache.putStaffCaseDetail(cacheKey, cachedStaffCaseDetailEntry{
-			extGen:    extGen,
-			caseEpoch: snapCaseEpoch,
-			caseVer:   snapCaseVer,
-			authGen:   snapAuthGen,
-			detail:    detail,
+			extGen:             extGen,
+			caseEpoch:          snapCaseEpoch,
+			caseVer:            snapCaseVer,
+			authGen:            snapAuthGen,
+			detail:             detail,
+			caseIDVal:          caseIDVal,
+			viewAuditDetailVal: viewAuditDetailVal,
 		}, snapAuthGen, func() bool {
-			return s.canCommitScopedWrite(domCase|domAuth, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer) &&
+			return s.canCommitScopedWrite(cacheDomainCase|cacheDomainAuth, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer) &&
 				s.authGen.Load() == snapAuthGen
 		})
 	}
-	return detail, nil
+	return detail, caseIDVal, viewAuditDetailVal, nil
 }
 
 func (s *Store) UpdateCounselorCase(ctx context.Context, counselor User, caseID string, patch CounselorCasePatch) (Case, error) {
-	res, err := s.UpdateCounselorCaseWithResult(ctx, counselor, caseID, patch)
-	return res.Case, err
+	updateResult, err := s.UpdateCounselorCaseWithResult(ctx, counselor, caseID, patch)
+	return updateResult.Case, err
 }
 
 func (s *Store) UpdateCounselorCaseWithResult(ctx context.Context, counselor User, caseID string, patch CounselorCasePatch) (CounselorCaseUpdateResult, error) {
@@ -2781,14 +3160,14 @@ func (s *Store) UpdateCounselorCaseWithResult(ctx context.Context, counselor Use
 		return CounselorCaseUpdateResult{}, ErrValidation
 	}
 
-	inFlightDomains := domCase
+	inFlightDomains := cacheDomainCase
 	if patch.FlaggedUnreliable != nil {
-		inFlightDomains |= domHeatmap
+		inFlightDomains |= cacheDomainHeatmap
 	}
 	var result CounselorCaseUpdateResult
 	flaggedChanged := false
 
-	err := s.withWriteConnDomains(ctx, inFlightDomains, domCase, func(ctx context.Context, conn *sql.Conn) error {
+	err := s.withWriteConnDomains(ctx, inFlightDomains, cacheDomainCase, func(ctx context.Context, _ *sql.Conn) error {
 		flaggedChanged = false
 		foundCase, err := s.loadCounselorCaseByIDConn(ctx, caseID)
 		if err != nil {
@@ -2869,7 +3248,7 @@ func (s *Store) UpdateCounselorCaseWithResult(ctx context.Context, counselor Use
 		if patch.AssignedTo != nil {
 			assigneeID := strings.TrimSpace(*patch.AssignedTo)
 			if assigneeID != "" {
-				assigneeName, validAssignee, err := resolveSchoolCounselorTx(ctx, conn, assigneeID, foundCase.SchoolID)
+				assigneeName, validAssignee, err := s.resolveSchoolCounselorConn(ctx, assigneeID, foundCase.SchoolID)
 				if err != nil {
 					return err
 				}
@@ -2987,14 +3366,6 @@ func (s *Store) ListSchoolEscalatedCases(ctx context.Context, staff User) ([]Cas
 	return s.listSchoolEscalatedCasesForActor(ctx, staff, "", false)
 }
 
-func (s *Store) ListSchoolEscalatedCasesView(ctx context.Context, staff User) ([]Case, error) {
-	return s.listSchoolEscalatedCasesForActor(ctx, staff, "", true)
-}
-
-func (s *Store) ListSchoolEscalatedCasesForActor(ctx context.Context, actor User, filterSchoolID string) ([]Case, error) {
-	return s.listSchoolEscalatedCasesForActor(ctx, actor, filterSchoolID, false)
-}
-
 func (s *Store) ListSchoolEscalatedCasesForActorView(ctx context.Context, actor User, filterSchoolID string) ([]Case, error) {
 	return s.listSchoolEscalatedCasesForActor(ctx, actor, filterSchoolID, true)
 }
@@ -3033,7 +3404,7 @@ func (s *Store) listSchoolEscalatedCasesForActor(ctx context.Context, actor User
 		return nil, ErrForbidden
 	}
 
-	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCase)
 	var snapCaseEpoch uint64
 	var snapScopedVer uint64
 	var snapCaseGen uint64
@@ -3082,9 +3453,9 @@ func (s *Store) listSchoolEscalatedCasesForActor(ctx context.Context, actor User
 	if cacheAllowed {
 		s.readCache.putSchoolEscalatedCases(targetSchool, extGen, snapCaseEpoch, snapScopedVer, snapCaseGen, cases, func() bool {
 			if targetSchool != "" {
-				return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, targetSchool, &s.readCache.schoolCaseVer, snapScopedVer)
+				return s.canCommitScopedWrite(cacheDomainCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, targetSchool, &s.readCache.schoolCaseVer, snapScopedVer)
 			}
-			return s.canCommitCacheWrite(domCase, extGen, snapCaseGen, &s.caseGen) && s.globalCaseEpoch.Load() == snapCaseEpoch
+			return s.canCommitCacheWrite(cacheDomainCase, extGen, snapCaseGen, &s.caseGen) && s.globalCaseEpoch.Load() == snapCaseEpoch
 		})
 	}
 	return cases, nil
@@ -3115,57 +3486,45 @@ func (s *Store) getSchoolEscalatedCaseDetail(ctx context.Context, actor User, ca
 		return CaseDetail{}, ErrValidation
 	}
 
-	detail, err := s.loadSchoolEscalatedCaseDetailSnapshot(ctx, actor.Role, actorSchool, caseID, readOnlyView)
+	detail, caseIDVal, detailVal, err := s.loadSchoolEscalatedCaseDetailSnapshot(ctx, actor.Role, actorSchool, caseID, readOnlyView)
 	if err != nil {
 		return CaseDetail{}, err
 	}
 
-	var detailBuf [160]byte
-	detailRaw := string(appendAuditCaseSchoolJSON(detailBuf[:0], detail.Case.CaseCode, detail.Case.SchoolID))
-	if err := s.withWriteConn(ctx, 0, func(ctx context.Context, _ *sql.Conn) error {
-		return s.insertAuditLogConnRaw(
-			ctx,
-			actorID,
-			actor.Role,
-			"view_case",
-			"case",
-			detail.Case.ID,
-			detailRaw,
-		)
-	}); err != nil {
+	if err := s.recordViewCaseAudit(ctx, actorID, actor.Role, caseIDVal, detailVal); err != nil {
 		return CaseDetail{}, err
 	}
 
 	return detail, nil
 }
 
-func (s *Store) loadSchoolEscalatedCaseDetailSnapshot(ctx context.Context, actorRole, actorSchool, caseID string, readOnlyView bool) (CaseDetail, error) {
-	extGen, cacheAllowed := s.syncExternalStamp(domCase)
+func (s *Store) loadSchoolEscalatedCaseDetailSnapshot(ctx context.Context, actorRole, actorSchool, caseID string, readOnlyView bool) (CaseDetail, driver.Value, driver.Value, error) {
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCase)
 	var snapCaseEpoch uint64
 	var snapCaseVer uint64
 	cacheKey := staffCaseDetailCacheKey{isCounselor: false, caseID: caseID}
 	if cacheAllowed && s.readCache != nil {
 		snapCaseEpoch = s.globalCaseEpoch.Load()
 		snapCaseVer = s.readCache.caseDetailVer.get(caseID)
-		if cached, ok := s.readCache.getStaffCaseDetailView(cacheKey, extGen, snapCaseEpoch, snapCaseVer, 0); ok {
-			if !cached.Case.EscalatedToSchool {
-				return CaseDetail{}, ErrForbidden
+		if entry, ok := s.readCache.getStaffCaseDetailEntry(cacheKey, extGen, snapCaseEpoch, snapCaseVer, 0); ok {
+			if !entry.detail.Case.EscalatedToSchool {
+				return CaseDetail{}, nil, nil, ErrForbidden
 			}
 			if actorRole == RoleSchoolStaff || actorSchool != "" {
-				if cached.Case.SchoolID != actorSchool {
-					return CaseDetail{}, ErrForbidden
+				if entry.detail.Case.SchoolID != actorSchool {
+					return CaseDetail{}, nil, nil, ErrForbidden
 				}
 			}
 			if readOnlyView {
-				return cached, nil
+				return entry.detail, entry.caseIDVal, entry.viewAuditDetailVal, nil
 			}
-			return cloneCaseDetail(cached), nil
+			return cloneCaseDetail(entry.detail), entry.caseIDVal, entry.viewAuditDetailVal, nil
 		}
 	}
 
 	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	defer func() {
 		_ = readTx.Rollback()
@@ -3173,49 +3532,51 @@ func (s *Store) loadSchoolEscalatedCaseDetailSnapshot(ctx context.Context, actor
 
 	foundCase, err := s.loadCaseByIDReadTx(ctx, readTx, caseID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	if !foundCase.EscalatedToSchool {
-		return CaseDetail{}, ErrForbidden
+		return CaseDetail{}, nil, nil, ErrForbidden
 	}
 	if actorRole == RoleSchoolStaff || actorSchool != "" {
 		if foundCase.SchoolID != actorSchool {
-			return CaseDetail{}, ErrForbidden
+			return CaseDetail{}, nil, nil, ErrForbidden
 		}
 	}
 
-	messages, err := s.loadCaseMessagesReadTx(ctx, readTx, foundCase.ID)
+	messages, hasMoreMessages, err := s.loadCaseMessagesReadTx(ctx, readTx, foundCase.ID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	attachments, err := s.loadCaseAttachmentsReadTx(ctx, readTx, foundCase.ID)
 	if err != nil {
-		return CaseDetail{}, err
+		return CaseDetail{}, nil, nil, err
 	}
 	detail := CaseDetail{
-		Case:        foundCase,
-		Messages:    messages,
-		Attachments: attachments,
+		Case:            foundCase,
+		Messages:        messages,
+		HasMoreMessages: hasMoreMessages,
+		Attachments:     attachments,
 	}
+	var detailBuf [160]byte
+	var caseIDVal driver.Value = foundCase.ID
+	var viewAuditDetailVal driver.Value = string(appendAuditCaseSchoolJSON(detailBuf[:0], foundCase.CaseCode, foundCase.SchoolID))
 	if cacheAllowed && s.readCache != nil {
 		s.readCache.putStaffCaseDetail(cacheKey, cachedStaffCaseDetailEntry{
-			extGen:    extGen,
-			caseEpoch: snapCaseEpoch,
-			caseVer:   snapCaseVer,
-			detail:    detail,
+			extGen:             extGen,
+			caseEpoch:          snapCaseEpoch,
+			caseVer:            snapCaseVer,
+			detail:             detail,
+			caseIDVal:          caseIDVal,
+			viewAuditDetailVal: viewAuditDetailVal,
 		}, s.authGen.Load(), func() bool {
-			return s.canCommitScopedWrite(domCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer)
+			return s.canCommitScopedWrite(cacheDomainCase, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer)
 		})
 	}
-	return detail, nil
+	return detail, caseIDVal, viewAuditDetailVal, nil
 }
 
 func (s *Store) GetSchoolHeatmap(ctx context.Context, staff User, days int) (SchoolHeatmap, error) {
 	return s.getSchoolHeatmapForSchool(ctx, staff, "", days, false)
-}
-
-func (s *Store) GetSchoolHeatmapView(ctx context.Context, staff User, days int) (SchoolHeatmap, error) {
-	return s.getSchoolHeatmapForSchool(ctx, staff, "", days, true)
 }
 
 func (s *Store) GetSchoolHeatmapForSchool(ctx context.Context, actor User, requestedSchoolID string, days int) (SchoolHeatmap, error) {
@@ -3226,21 +3587,40 @@ func (s *Store) GetSchoolHeatmapForSchoolView(ctx context.Context, actor User, r
 	return s.getSchoolHeatmapForSchool(ctx, actor, requestedSchoolID, days, true)
 }
 
+func NormalizeHeatmapDays(days int) int {
+	if days <= 0 {
+		return HeatmapDefaultDays
+	}
+	switch {
+	case days <= 7:
+		return 7
+	case days <= 14:
+		return 14
+	case days <= 30:
+		return 30
+	case days <= 90:
+		return 90
+	default:
+		return 365
+	}
+}
+
+func vnMidnightWindowCutoff(now time.Time, days int) string {
+	vnNow := now.In(vnLocation)
+	startOfDay := time.Date(vnNow.Year(), vnNow.Month(), vnNow.Day(), 0, 0, 0, 0, vnLocation)
+	return FormatTime(startOfDay.AddDate(0, 0, -(days - 1)).UTC())
+}
+
 func (s *Store) getSchoolHeatmapForSchool(ctx context.Context, actor User, requestedSchoolID string, days int, readOnlyView bool) (SchoolHeatmap, error) {
 	targetSchoolID, err := s.resolveSchoolOrAdminTargetSchoolIDRead(ctx, actor, requestedSchoolID)
 	if err != nil {
 		return SchoolHeatmap{}, err
 	}
-	if days <= 0 {
-		days = HeatmapDefaultDays
-	}
-	if days > 365 {
-		days = 365
-	}
+	days = NormalizeHeatmapDays(days)
 
-	cutoff := FormatTime(time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour))
+	cutoff := vnMidnightWindowCutoff(time.Now(), days)
 
-	extGen, cacheAllowed := s.syncExternalStamp(domHeatmap)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainHeatmap)
 	var snapHeatmapEpoch uint64
 	var snapSchoolHeatmapVer uint64
 	cacheKey := schoolDaysCacheKey{schoolID: targetSchoolID, days: days}
@@ -3264,7 +3644,7 @@ func (s *Store) getSchoolHeatmapForSchool(ctx context.Context, actor User, reque
 			epoch:     snapHeatmapEpoch,
 			scopedVer: snapSchoolHeatmapVer,
 		}
-		res, reused, flightErr := s.readCache.heatmapFlight.do(ctx, flightKey, cutoff, func(flightCtx context.Context) (SchoolHeatmap, string, error) {
+		heatmap, reused, flightErr := s.readCache.heatmapFlight.do(ctx, flightKey, cutoff, func(flightCtx context.Context) (SchoolHeatmap, string, error) {
 			computed, earliestCreatedAt, queryErr := s.querySchoolHeatmap(flightCtx, targetSchoolID, cutoff, days)
 			if queryErr != nil {
 				return SchoolHeatmap{}, "", queryErr
@@ -3277,7 +3657,7 @@ func (s *Store) getSchoolHeatmapForSchool(ctx context.Context, actor User, reque
 				earliestCreatedAt: earliestCreatedAt,
 				heatmap:           computed,
 			}, func() bool {
-				return s.canCommitScopedWrite(domHeatmap, extGen, snapHeatmapEpoch, &s.globalHeatmapEpoch, targetSchoolID, &s.readCache.schoolHeatmapVer, snapSchoolHeatmapVer)
+				return s.canCommitScopedWrite(cacheDomainHeatmap, extGen, snapHeatmapEpoch, &s.globalHeatmapEpoch, targetSchoolID, &s.readCache.schoolHeatmapVer, snapSchoolHeatmapVer)
 			})
 			return computed, earliestCreatedAt, nil
 		})
@@ -3286,9 +3666,9 @@ func (s *Store) getSchoolHeatmapForSchool(ctx context.Context, actor User, reque
 		}
 		if reused {
 			if readOnlyView {
-				return res, nil
+				return heatmap, nil
 			}
-			return cloneHeatmap(res), nil
+			return cloneHeatmap(heatmap), nil
 		}
 		computed, earliestCreatedAt, queryErr := s.querySchoolHeatmap(ctx, targetSchoolID, cutoff, days)
 		if queryErr != nil {
@@ -3302,7 +3682,7 @@ func (s *Store) getSchoolHeatmapForSchool(ctx context.Context, actor User, reque
 			earliestCreatedAt: earliestCreatedAt,
 			heatmap:           computed,
 		}, func() bool {
-			return s.canCommitScopedWrite(domHeatmap, extGen, snapHeatmapEpoch, &s.globalHeatmapEpoch, targetSchoolID, &s.readCache.schoolHeatmapVer, snapSchoolHeatmapVer)
+			return s.canCommitScopedWrite(cacheDomainHeatmap, extGen, snapHeatmapEpoch, &s.globalHeatmapEpoch, targetSchoolID, &s.readCache.schoolHeatmapVer, snapSchoolHeatmapVer)
 		})
 		return computed, nil
 	}
@@ -3506,34 +3886,10 @@ const counselorCaseLaneStatusFilteredTriageOrder = ` ORDER BY
 	c.rowid ASC`
 
 const (
-	counselorCasesSingleDeferredFrom = `
-		 FROM top_ids t
-		 CROSS JOIN cases c ON c.rowid = t.rid
-		 LEFT JOIN users u ON u.id = c.assigned_to`
-
-	counselorCasesSingleOffsetQuery = `WITH top_ids AS (
-		SELECT rowid AS rid
-		FROM cases
-		WHERE school_id = ?` + caseTriageOrder + ` LIMIT ? OFFSET ?
-	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseTriageOrder
-
-	counselorCasesSingleStatusOffsetQuery = `WITH top_ids AS (
-		SELECT rowid AS rid
-		FROM cases
-		WHERE school_id = ? AND status = ?` + caseStatusFilteredTriageOrder + ` LIMIT ? OFFSET ?
-	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseStatusFilteredTriageOrder
-
-	counselorCasesSingleLaneOffsetQuery = `WITH top_ids AS (
-		SELECT rowid AS rid
-		FROM cases
-		WHERE school_id = ? AND lane_rank = ?` + caseLaneFilteredTriageOrder + ` LIMIT ? OFFSET ?
-	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseLaneFilteredTriageOrder
-
-	counselorCasesSingleLaneStatusOffsetQuery = `WITH top_ids AS (
-		SELECT rowid AS rid
-		FROM cases
-		WHERE school_id = ? AND status = ? AND lane_rank = ?` + caseLaneStatusFilteredTriageOrder + ` LIMIT ? OFFSET ?
-	) ` + counselorCaseSelectColumns + counselorCasesSingleDeferredFrom + counselorCaseLaneStatusFilteredTriageOrder
+	counselorCaseRowIDsSingleOffsetQuery           = `SELECT rowid FROM cases WHERE school_id = ?` + caseTriageOrder + ` LIMIT ? OFFSET ?`
+	counselorCaseRowIDsSingleStatusOffsetQuery     = `SELECT rowid FROM cases WHERE school_id = ? AND status = ?` + caseStatusFilteredTriageOrder + ` LIMIT ? OFFSET ?`
+	counselorCaseRowIDsSingleLaneOffsetQuery       = `SELECT rowid FROM cases WHERE school_id = ? AND lane_rank = ?` + caseLaneFilteredTriageOrder + ` LIMIT ? OFFSET ?`
+	counselorCaseRowIDsSingleLaneStatusOffsetQuery = `SELECT rowid FROM cases WHERE school_id = ? AND status = ? AND lane_rank = ?` + caseLaneStatusFilteredTriageOrder + ` LIMIT ? OFFSET ?`
 )
 
 func lanePriorityRank(lane string) int {
@@ -3550,7 +3906,7 @@ func lanePriorityRank(lane string) int {
 }
 
 func (s *Store) loadCaseByIDRead(ctx context.Context, caseID string) (Case, error) {
-	extGen, cacheAllowed := s.syncExternalStamp(domCase | domAuth)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCase | cacheDomainAuth)
 	var snapCaseEpoch uint64
 	var snapCaseVer uint64
 	var snapAuthGen uint64
@@ -3571,7 +3927,7 @@ func (s *Store) loadCaseByIDRead(ctx context.Context, caseID string) (Case, erro
 	}
 	if cacheAllowed {
 		s.readCache.putCaseByID(caseID, extGen, snapCaseEpoch, snapCaseVer, snapAuthGen, found, func() bool {
-			return s.canCommitScopedWrite(domCase|domAuth, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer) &&
+			return s.canCommitScopedWrite(cacheDomainCase|cacheDomainAuth, extGen, snapCaseEpoch, &s.globalCaseEpoch, caseID, &s.readCache.caseDetailVer, snapCaseVer) &&
 				s.authGen.Load() == snapAuthGen
 		})
 	}
@@ -3594,7 +3950,7 @@ func (s *Store) loadCaseByIDWriteConn(ctx context.Context, caseID string) (Case,
 	} else if ok {
 		return item, nil
 	}
-	if s.dbPath != "" && s.writePreNoExt.Load() && s.readCache != nil {
+	if s.dbPath != "" && s.writeSawNoExternalChange.Load() && s.readCache != nil {
 		extGen := s.externalGen.Load()
 		caseEpoch := s.globalCaseEpoch.Load()
 		caseVer := s.readCache.caseDetailVer.get(caseID)
@@ -3642,14 +3998,14 @@ func (s *Store) loadCounselorCaseByIDConn(ctx context.Context, caseID string) (C
 }
 
 func scanCases(rows *sql.Rows) ([]Case, error) {
-	return scanCasesImpl(rows, false, 16)
+	return scanCaseRows(rows, false, 16)
 }
 
 func scanCounselorCasesWithCap(rows *sql.Rows, initialCap int) ([]Case, error) {
-	return scanCasesImpl(rows, true, initialCap)
+	return scanCaseRows(rows, true, initialCap)
 }
 
-func scanCasesImpl(rows *sql.Rows, withAssignedName bool, initialCap int) ([]Case, error) {
+func scanCaseRows(rows *sql.Rows, withAssignedName bool, initialCap int) ([]Case, error) {
 	if initialCap < 0 {
 		initialCap = 0
 	}
@@ -3764,14 +4120,14 @@ type rowScanner interface {
 }
 
 func scanCaseRow(scanner rowScanner) (Case, error) {
-	return scanCaseRowImpl(scanner, false)
+	return scanCaseWithAssignee(scanner, false)
 }
 
 func scanCounselorCaseRow(scanner rowScanner) (Case, error) {
-	return scanCaseRowImpl(scanner, true)
+	return scanCaseWithAssignee(scanner, true)
 }
 
-func scanCaseRowImpl(scanner rowScanner, withAssignedName bool) (Case, error) {
+func scanCaseWithAssignee(scanner rowScanner, withAssignedName bool) (Case, error) {
 	var found Case
 	var isWitness int
 	var imminentDanger int
@@ -3864,20 +4220,21 @@ func scanCaseRowImpl(scanner rowScanner, withAssignedName bool) (Case, error) {
 	return found, nil
 }
 
-func (s *Store) loadCaseMessagesReadTx(ctx context.Context, tx *sql.Tx, caseID string) ([]CaseMessage, error) {
+func (s *Store) loadCaseMessagesReadTx(ctx context.Context, tx *sql.Tx, caseID string) ([]CaseMessage, bool, error) {
 	stmt := tx.StmtContext(ctx, s.stmts.caseMessages)
 	defer stmt.Close()
 	rows, err := stmt.QueryContext(
 		ctx,
 		caseID,
-		maxCaseMessagesLimit,
+		maxCaseMessagesLimit+1,
 	)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
-	messages := make([]CaseMessage, 0, 8)
+	messages := make([]CaseMessage, 0, 32)
+	hasMore := false
 	for rows.Next() {
 		var msg CaseMessage
 		if err := rows.Scan(
@@ -3888,14 +4245,19 @@ func (s *Store) loadCaseMessagesReadTx(ctx context.Context, tx *sql.Tx, caseID s
 			&msg.Body,
 			&msg.CreatedAt,
 		); err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if len(messages) == maxCaseMessagesLimit {
+			hasMore = true
+			continue
 		}
 		messages = append(messages, msg)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return messages, nil
+	slices.Reverse(messages)
+	return messages, hasMore, nil
 }
 
 func (s *Store) loadCaseAttachmentsReadTx(ctx context.Context, tx *sql.Tx, caseID string) ([]CaseAttachment, error) {
@@ -3921,7 +4283,7 @@ func (s *Store) loadCaseAttachmentsReadTx(ctx context.Context, tx *sql.Tx, caseI
 			&att.CaseID,
 			&att.SHA256Hash,
 			&filePath,
-			&att.MimeType,
+			&att.MIMEType,
 			&att.MetadataNote,
 			&sensitiveInt,
 			&att.CreatedAt,
@@ -3967,7 +4329,7 @@ func (s *Store) authorizeCaseActorConn(ctx context.Context, actor User, foundCas
 }
 
 func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, schoolID string) (bool, error) {
-	extGen, cacheAllowed := s.syncExternalStamp(domCounselorAssign)
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCounselorAssign)
 	var snapAssignEpoch uint64
 	var snapAssignScoped uint64
 	var snapAssignVer uint64
@@ -3994,7 +4356,7 @@ func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, school
 				domGen: snapAssignVer,
 				value:  false,
 			}, func() bool {
-				return s.canCommitScopedWrite(domCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
+				return s.canCommitScopedWrite(cacheDomainCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
 			})
 		}
 		return false, nil
@@ -4008,7 +4370,7 @@ func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, school
 			domGen: snapAssignVer,
 			value:  true,
 		}, func() bool {
-			return s.canCommitScopedWrite(domCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
+			return s.canCommitScopedWrite(cacheDomainCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
 		})
 	}
 	return true, nil
@@ -4033,7 +4395,7 @@ func (s *Store) isCounselorAssignedReadTx(ctx context.Context, tx *sql.Tx, couns
 }
 
 func (s *Store) isCounselorAssignedConn(ctx context.Context, counselorID, schoolID string) (bool, error) {
-	canCache := s.dbPath != "" && s.writePreNoExt.Load() && (s.localWritingMask.Load()&uint32(domCounselorAssign)) == 0
+	canCache := s.dbPath != "" && s.writeSawNoExternalChange.Load() && (s.localWritingMask.Load()&uint32(cacheDomainCounselorAssign)) == 0
 	var extGen, assignVer uint64
 	var key counselorSchoolKey
 	if canCache && s.readCache != nil {
@@ -4065,14 +4427,10 @@ func (s *Store) isCounselorAssignedConn(ctx context.Context, counselorID, school
 	return true, nil
 }
 
-func resolveSchoolCounselorTx(ctx context.Context, runner queryRunner, counselorID, schoolID string) (string, bool, error) {
+func (s *Store) resolveSchoolCounselorConn(ctx context.Context, counselorID, schoolID string) (string, bool, error) {
 	var displayName string
-	err := runner.QueryRowContext(
+	err := s.stmts.resolveSchoolCounselorTx.QueryRowContext(
 		ctx,
-		`SELECT COALESCE(NULLIF(trim(u.name), ''), u.username, '')
-		 FROM users u
-		 JOIN counselor_schools cs ON cs.user_id = u.id
-		 WHERE u.id = ? AND u.role = ? AND u.status = ? AND cs.school_id = ?`,
 		counselorID,
 		RoleCounselor,
 		UserStatusActive,
@@ -4088,7 +4446,7 @@ func resolveSchoolCounselorTx(ctx context.Context, runner queryRunner, counselor
 }
 
 func (s *Store) loadSchoolSLAConn(ctx context.Context, schoolID string) (int, int, error) {
-	canCache := s.dbPath != "" && s.writePreNoExt.Load() && (s.localWritingMask.Load()&uint32(domSchool)) == 0
+	canCache := s.dbPath != "" && s.writeSawNoExternalChange.Load() && (s.localWritingMask.Load()&uint32(cacheDomainSchool)) == 0
 	var extGen, schoolGen uint64
 	if canCache && s.readCache != nil {
 		extGen = s.externalGen.Load()
@@ -4552,8 +4910,8 @@ func extractExplicitVietnameseHour(raw string, stripped []string) (int, bool) {
 		}
 		sep := raw[end]
 		if sep == ':' {
-			minVal, ok := parseTwoDigits(raw, end+1)
-			if ok && minVal <= 59 {
+			minute, ok := parseTwoDigits(raw, end+1)
+			if ok && minute <= 59 {
 				after := end + 3
 				if after >= len(raw) || raw[after] < '0' || raw[after] > '9' {
 					return hour, true
@@ -4573,11 +4931,11 @@ func extractExplicitVietnameseHour(raw string, stripped []string) (int, bool) {
 						minEnd++
 					}
 					if minEnd-after <= 2 {
-						minVal := 0
+						minute := 0
 						for pos := after; pos < minEnd; pos++ {
-							minVal = minVal*10 + int(raw[pos]-'0')
+							minute = minute*10 + int(raw[pos]-'0')
 						}
-						if minVal <= 59 {
+						if minute <= 59 {
 							return hour, true
 						}
 					}
@@ -5060,11 +5418,111 @@ var evidenceCopyBufPool = sync.Pool{
 	},
 }
 
-func stageEvidenceFileFromPath(realDataDir, caseID, attID, srcPath string) (string, string, error) {
-	if realDataDir == "" || caseID == "" || attID == "" ||
-		strings.Contains(caseID, "..") || strings.ContainsAny(caseID, `/\`) ||
-		strings.Contains(attID, "..") || strings.ContainsAny(attID, `/\`) {
+func normalizeAttachmentFileNameForScan(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	hasCamelBoundary := false
+	prevLower := false
+	for _, r := range trimmed {
+		if prevLower && unicode.IsUpper(r) {
+			hasCamelBoundary = true
+			break
+		}
+		prevLower = unicode.IsLower(r)
+	}
+	if !hasCamelBoundary {
+		return trimmed
+	}
+	var builder strings.Builder
+	builder.Grow(len(trimmed) + 8)
+	prevLower = false
+	for _, r := range trimmed {
+		if prevLower && unicode.IsUpper(r) {
+			builder.WriteByte(' ')
+		}
+		builder.WriteRune(r)
+		prevLower = unicode.IsLower(r)
+	}
+	return builder.String()
+}
+
+func validateEvidencePathSegment(segment string, allowDotStage bool) bool {
+	if segment == "" || segment == "." || segment == ".." {
+		return false
+	}
+	if !allowDotStage && segment == ".stage" {
+		return false
+	}
+	if strings.Contains(segment, "..") || strings.ContainsAny(segment, `/\`) || strings.IndexByte(segment, 0) >= 0 {
+		return false
+	}
+	return true
+}
+
+func (s *Store) registerActiveStageFile(name string) {
+	if s == nil || name == "" || !strings.HasPrefix(name, ".att-stage-") {
+		return
+	}
+	s.evidenceDirMu.Lock()
+	if s.activeStageFiles == nil {
+		s.activeStageFiles = make(map[string]int, 8)
+	}
+	s.activeStageFiles[name]++
+	s.evidenceDirMu.Unlock()
+}
+
+func (s *Store) unregisterActiveStageFile(name string) {
+	if s == nil || name == "" || !strings.HasPrefix(name, ".att-stage-") {
+		return
+	}
+	s.evidenceDirMu.Lock()
+	if s.activeStageFiles != nil {
+		if count := s.activeStageFiles[name]; count <= 1 {
+			delete(s.activeStageFiles, name)
+		} else {
+			s.activeStageFiles[name] = count - 1
+		}
+	}
+	s.evidenceDirMu.Unlock()
+}
+
+func (s *Store) isStageFileActiveLocked(name string) bool {
+	if s == nil || s.activeStageFiles == nil {
+		return false
+	}
+	return s.activeStageFiles[name] > 0
+}
+
+func (s *Store) stageAndPromoteEvidenceFile(realDataDir, caseID, attachmentID string, streamed *StreamedAttachmentContent, inlinePayload []byte) (string, string, error) {
+	stageName, ownedStagePath, err := s.prepareEvidenceStageFile(realDataDir, streamed, inlinePayload)
+	if err != nil {
+		return "", "", err
+	}
+	if stageName == "" {
+		return "", "", nil
+	}
+	defer s.unregisterActiveStageFile(stageName)
+
+	stagedFilePath, stagedRelPath, err := s.promoteStagedEvidenceFile(realDataDir, caseID, attachmentID, stageName)
+	if err != nil {
+		if ownedStagePath != "" {
+			_ = os.Remove(ownedStagePath)
+		}
+		return "", "", err
+	}
+	ownedStagePath = ""
+	return stagedFilePath, stagedRelPath, nil
+}
+
+func (s *Store) prepareEvidenceStageFile(realDataDir string, streamed *StreamedAttachmentContent, inlinePayload []byte) (string, string, error) {
+	if realDataDir == "" {
 		return "", "", ErrValidation
+	}
+	hasTempPath := streamed != nil && streamed.TempPath != ""
+	if !hasTempPath && len(inlinePayload) == 0 {
+		return "", "", nil
 	}
 
 	dataRoot, err := os.OpenRoot(realDataDir)
@@ -5079,61 +5537,137 @@ func stageEvidenceFileFromPath(realDataDir, caseID, attID, srcPath string) (stri
 	}
 	defer evidenceRoot.Close()
 
-	caseRoot, err := ensureRootDirNoSymlink(evidenceRoot, caseID)
+	stageRoot, err := ensureRootDirNoSymlink(evidenceRoot, ".stage")
 	if err != nil {
 		return "", "", err
 	}
-	defer caseRoot.Close()
+	defer stageRoot.Close()
 
-	dstRel := filepath.Join("evidence", caseID, attID)
-	linked := false
-	if srcRel, relErr := filepath.Rel(realDataDir, srcPath); relErr == nil &&
-		srcRel != "" && srcRel != "." &&
-		!strings.HasPrefix(srcRel, "..") &&
-		!strings.ContainsAny(srcRel, `/\`) {
-		if fi, statErr := dataRoot.Lstat(srcRel); statErr == nil && fi.Mode().IsRegular() {
-			if linkErr := dataRoot.Link(srcRel, dstRel); linkErr == nil {
-				_ = dataRoot.Remove(srcRel)
-				linked = true
+	stageToken, tokErr := randomHex(12)
+	if tokErr != nil {
+		return "", "", tokErr
+	}
+	stageName := ".att-stage-" + stageToken
+	stageDir := filepath.Join(realDataDir, "evidence", ".stage")
+	ownedPath := filepath.Join(stageDir, stageName)
+
+	s.registerActiveStageFile(stageName)
+	stageSucceeded := false
+	defer func() {
+		if !stageSucceeded {
+			s.unregisterActiveStageFile(stageName)
+		}
+	}()
+
+	if hasTempPath {
+		if srcRel, relErr := filepath.Rel(realDataDir, streamed.TempPath); relErr == nil &&
+			validateEvidencePathSegment(srcRel, false) {
+			if fi, statErr := dataRoot.Lstat(srcRel); statErr == nil && fi.Mode().IsRegular() {
+				dstStageRel := filepath.Join("evidence", ".stage", stageName)
+				if renameErr := dataRoot.Rename(srcRel, dstStageRel); renameErr == nil {
+					now := time.Now()
+					_ = stageRoot.Chtimes(stageName, now, now)
+					streamed.TempPath = ""
+					syncFile, openErr := stageRoot.OpenFile(stageName, os.O_RDWR, 0)
+					if openErr != nil {
+						_ = stageRoot.Remove(stageName)
+						return "", "", openErr
+					}
+					chmodErr := syncFile.Chmod(0o600)
+					syncErr := syncFile.Sync()
+					closeErr := syncFile.Close()
+					if chmodErr != nil {
+						_ = stageRoot.Remove(stageName)
+						return "", "", chmodErr
+					}
+					if syncErr != nil {
+						_ = stageRoot.Remove(stageName)
+						return "", "", syncErr
+					}
+					if closeErr != nil {
+						_ = stageRoot.Remove(stageName)
+						return "", "", closeErr
+					}
+					stageSucceeded = true
+					return stageName, ownedPath, nil
+				}
 			}
 		}
-	}
 
-	if !linked {
-		srcFile, openErr := os.Open(srcPath)
+		srcFile, openErr := os.Open(streamed.TempPath)
 		if openErr != nil {
 			return "", "", openErr
 		}
 		defer srcFile.Close()
 
-		evidenceFile, createErr := caseRoot.OpenFile(attID, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		stagedFile, createErr := stageRoot.OpenFile(stageName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if createErr != nil {
 			return "", "", createErr
 		}
+		if chmodErr := stagedFile.Chmod(0o600); chmodErr != nil {
+			_ = stagedFile.Close()
+			_ = stageRoot.Remove(stageName)
+			return "", "", chmodErr
+		}
 		bufPtr := evidenceCopyBufPool.Get().(*[]byte)
-		_, copyErr := io.CopyBuffer(evidenceFile, srcFile, *bufPtr)
+		_, copyErr := io.CopyBuffer(stagedFile, srcFile, *bufPtr)
 		evidenceCopyBufPool.Put(bufPtr)
 		if copyErr != nil {
-			_ = evidenceFile.Close()
-			_ = caseRoot.Remove(attID)
+			_ = stagedFile.Close()
+			_ = stageRoot.Remove(stageName)
 			return "", "", copyErr
 		}
-		if closeErr := evidenceFile.Close(); closeErr != nil {
-			_ = caseRoot.Remove(attID)
+		if syncErr := stagedFile.Sync(); syncErr != nil {
+			_ = stagedFile.Close()
+			_ = stageRoot.Remove(stageName)
+			return "", "", syncErr
+		}
+		if closeErr := stagedFile.Close(); closeErr != nil {
+			_ = stageRoot.Remove(stageName)
 			return "", "", closeErr
 		}
+		streamed.Cleanup()
+		stageSucceeded = true
+		return stageName, ownedPath, nil
 	}
-	targetPath := filepath.Join(realDataDir, "evidence", caseID, attID)
-	relPath := filepath.ToSlash(filepath.Join("evidence", caseID, attID))
-	return targetPath, relPath, nil
+
+	stagedFile, createErr := stageRoot.OpenFile(stageName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if createErr != nil {
+		return "", "", createErr
+	}
+	if chmodErr := stagedFile.Chmod(0o600); chmodErr != nil {
+		_ = stagedFile.Close()
+		_ = stageRoot.Remove(stageName)
+		return "", "", chmodErr
+	}
+	if _, writeErr := stagedFile.Write(inlinePayload); writeErr != nil {
+		_ = stagedFile.Close()
+		_ = stageRoot.Remove(stageName)
+		return "", "", writeErr
+	}
+	if syncErr := stagedFile.Sync(); syncErr != nil {
+		_ = stagedFile.Close()
+		_ = stageRoot.Remove(stageName)
+		return "", "", syncErr
+	}
+	if closeErr := stagedFile.Close(); closeErr != nil {
+		_ = stageRoot.Remove(stageName)
+		return "", "", closeErr
+	}
+	stageSucceeded = true
+	return stageName, ownedPath, nil
 }
 
-func stageEvidenceFile(realDataDir, caseID, attID string, content []byte) (string, string, error) {
-	if realDataDir == "" || caseID == "" || attID == "" ||
-		strings.Contains(caseID, "..") || strings.ContainsAny(caseID, `/\`) ||
-		strings.Contains(attID, "..") || strings.ContainsAny(attID, `/\`) {
+func (s *Store) promoteStagedEvidenceFile(realDataDir, caseID, attachmentID, stageName string) (string, string, error) {
+	if realDataDir == "" ||
+		!validateEvidencePathSegment(caseID, false) ||
+		!validateEvidencePathSegment(attachmentID, false) ||
+		!validateEvidencePathSegment(stageName, false) {
 		return "", "", ErrValidation
 	}
+
+	s.evidenceDirMu.Lock()
+	defer s.evidenceDirMu.Unlock()
 
 	dataRoot, err := os.OpenRoot(realDataDir)
 	if err != nil {
@@ -5153,28 +5687,34 @@ func stageEvidenceFile(realDataDir, caseID, attID string, content []byte) (strin
 	}
 	defer caseRoot.Close()
 
-	evidenceFile, err := caseRoot.OpenFile(attID, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", "", err
+	srcRel := filepath.Join(".stage", stageName)
+	fi, statErr := evidenceRoot.Lstat(srcRel)
+	if statErr != nil {
+		return "", "", statErr
 	}
-	if _, err := evidenceFile.Write(content); err != nil {
-		_ = evidenceFile.Close()
-		_ = caseRoot.Remove(attID)
-		return "", "", err
+	if !fi.Mode().IsRegular() {
+		return "", "", ErrValidation
 	}
-	if err := evidenceFile.Close(); err != nil {
-		_ = caseRoot.Remove(attID)
-		return "", "", err
+
+	dstRel := filepath.Join(caseID, attachmentID)
+	if renameErr := evidenceRoot.Rename(srcRel, dstRel); renameErr != nil {
+		return "", "", renameErr
 	}
-	targetPath := filepath.Join(realDataDir, "evidence", caseID, attID)
-	relPath := filepath.ToSlash(filepath.Join("evidence", caseID, attID))
+	now := time.Now()
+	_ = caseRoot.Chtimes(attachmentID, now, now)
+
+	targetPath := filepath.Join(realDataDir, "evidence", caseID, attachmentID)
+	relPath := filepath.ToSlash(filepath.Join("evidence", caseID, attachmentID))
 	return targetPath, relPath, nil
 }
 
-func removeStagedEvidenceFile(realDataDir, caseID, attID string) {
-	if realDataDir == "" || caseID == "" || attID == "" {
+func (s *Store) removeStagedEvidenceFile(realDataDir, caseID, attachmentID string) {
+	if realDataDir == "" || caseID == "" || attachmentID == "" {
 		return
 	}
+	s.evidenceDirMu.Lock()
+	defer s.evidenceDirMu.Unlock()
+
 	dataRoot, err := os.OpenRoot(realDataDir)
 	if err != nil {
 		return
@@ -5193,14 +5733,17 @@ func removeStagedEvidenceFile(realDataDir, caseID, attID string) {
 	}
 	defer caseRoot.Close()
 
-	_ = caseRoot.Remove(attID)
+	_ = caseRoot.Remove(attachmentID)
 }
 
-func removeCaseEvidenceFiles(realDataDir, caseID string, attachmentIDs []string) {
-	if realDataDir == "" || caseID == "" ||
+func (s *Store) removeCaseEvidenceFiles(realDataDir, caseID string, attachmentIDs []string) {
+	if realDataDir == "" || caseID == "" || caseID == ".stage" ||
 		strings.Contains(caseID, "..") || strings.ContainsAny(caseID, `/\`) {
 		return
 	}
+	s.evidenceDirMu.Lock()
+	defer s.evidenceDirMu.Unlock()
+
 	dataRoot, err := os.OpenRoot(realDataDir)
 	if err != nil {
 		return
@@ -5217,14 +5760,325 @@ func removeCaseEvidenceFiles(realDataDir, caseID string, attachmentIDs []string)
 	if err != nil {
 		return
 	}
-	for _, attID := range attachmentIDs {
-		if attID == "" || strings.Contains(attID, "..") || strings.ContainsAny(attID, `/\`) {
+	if dirFile, openErr := caseRoot.Open("."); openErr == nil {
+		entries, _ := dirFile.ReadDir(-1)
+		_ = dirFile.Close()
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+				continue
+			}
+			_ = caseRoot.Remove(name)
+		}
+	}
+	for _, attachmentID := range attachmentIDs {
+		if attachmentID == "" || strings.Contains(attachmentID, "..") || strings.ContainsAny(attachmentID, `/\`) {
 			continue
 		}
-		_ = caseRoot.Remove(attID)
+		_ = caseRoot.Remove(attachmentID)
 	}
 	_ = caseRoot.Close()
 	_ = evidenceRoot.Remove(caseID)
+}
+
+func (s *Store) cleanStaleStageFilesInRoot(root *os.Root, cutoff time.Time) {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".att-stage-") {
+			continue
+		}
+		info, statErr := root.Lstat(name)
+		if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if !info.ModTime().Before(cutoff) {
+			continue
+		}
+		s.evidenceDirMu.Lock()
+		if !s.isStageFileActiveLocked(name) {
+			if recheck, recheckErr := root.Lstat(name); recheckErr == nil &&
+				!recheck.IsDir() &&
+				recheck.Mode()&os.ModeSymlink == 0 &&
+				recheck.ModTime().Before(cutoff) {
+				_ = root.Remove(name)
+			}
+		}
+		s.evidenceDirMu.Unlock()
+	}
+}
+
+func (s *Store) ReconcileOrphanedEvidence(ctx context.Context, minAge time.Duration) error {
+	if s == nil {
+		return nil
+	}
+	realDataDir := s.resolvedDataDir()
+	if realDataDir == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	dataRoot, err := os.OpenRoot(realDataDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer dataRoot.Close()
+
+	cutoff := time.Now().Add(-minAge)
+	if minAge > 0 {
+		s.cleanStaleStageFilesInRoot(dataRoot, cutoff)
+	}
+
+	evidenceRoot, err := dataRoot.OpenRoot("evidence")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer evidenceRoot.Close()
+
+	if minAge > 0 {
+		if stageRoot, stageErr := evidenceRoot.OpenRoot(".stage"); stageErr == nil {
+			s.cleanStaleStageFilesInRoot(stageRoot, cutoff)
+			_ = stageRoot.Close()
+		}
+	}
+
+	evDirFile, err := evidenceRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	caseDirs, readErr := evDirFile.ReadDir(-1)
+	_ = evDirFile.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if len(caseDirs) == 0 {
+		return nil
+	}
+
+	type evidenceRefKey struct {
+		caseID       string
+		attachmentID string
+	}
+	var candidateFiles []evidenceRefKey
+	var candidateEmptyDirs []string
+
+	for _, caseEntry := range caseDirs {
+		caseID := caseEntry.Name()
+		if !validateEvidencePathSegment(caseID, false) {
+			continue
+		}
+		dirInfo, dirStatErr := evidenceRoot.Lstat(caseID)
+		if dirStatErr != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		caseRoot, openCaseErr := evidenceRoot.OpenRoot(caseID)
+		if openCaseErr != nil {
+			continue
+		}
+		caseDirFile, openDotErr := caseRoot.Open(".")
+		if openDotErr != nil {
+			_ = caseRoot.Close()
+			continue
+		}
+		attEntries, attReadErr := caseDirFile.ReadDir(-1)
+		_ = caseDirFile.Close()
+		if attReadErr != nil {
+			_ = caseRoot.Close()
+			continue
+		}
+		hasFreshEntry := false
+		for _, attEntry := range attEntries {
+			attID := attEntry.Name()
+			if !validateEvidencePathSegment(attID, false) {
+				continue
+			}
+			fileInfo, fileStatErr := caseRoot.Lstat(attID)
+			if fileStatErr != nil || fileInfo.IsDir() || fileInfo.Mode()&os.ModeSymlink != 0 {
+				hasFreshEntry = true
+				continue
+			}
+			if minAge > 0 && !fileInfo.ModTime().Before(cutoff) {
+				hasFreshEntry = true
+				continue
+			}
+			candidateFiles = append(candidateFiles, evidenceRefKey{caseID: caseID, attachmentID: attID})
+		}
+		_ = caseRoot.Close()
+		if !hasFreshEntry && (minAge <= 0 || dirInfo.ModTime().Before(cutoff)) {
+			candidateEmptyDirs = append(candidateEmptyDirs, caseID)
+		}
+	}
+
+	if len(candidateFiles) == 0 && len(candidateEmptyDirs) == 0 {
+		return nil
+	}
+
+	referenced := make(map[evidenceRefKey]struct{}, len(candidateFiles))
+	referencedCases := make(map[string]struct{}, len(candidateEmptyDirs))
+	var readRows *sql.Rows
+	var readQueryErr error
+	if s.stmts != nil && s.stmts.listStoredAttachmentsRead != nil {
+		readRows, readQueryErr = s.stmts.listStoredAttachmentsRead.QueryContext(ctx)
+	} else {
+		readRows, readQueryErr = s.readerDB().QueryContext(
+			ctx,
+			`SELECT case_id, id FROM case_attachments WHERE file_path IS NOT NULL AND file_path != ''`,
+		)
+	}
+	if readQueryErr != nil {
+		return readQueryErr
+	}
+	for readRows.Next() {
+		var key evidenceRefKey
+		if scanErr := readRows.Scan(&key.caseID, &key.attachmentID); scanErr != nil {
+			_ = readRows.Close()
+			return scanErr
+		}
+		referenced[key] = struct{}{}
+		referencedCases[key.caseID] = struct{}{}
+	}
+	if rowsErr := readRows.Err(); rowsErr != nil {
+		_ = readRows.Close()
+		return rowsErr
+	}
+	_ = readRows.Close()
+
+	unreferencedFiles := candidateFiles[:0]
+	for _, cand := range candidateFiles {
+		if _, ok := referenced[cand]; !ok {
+			unreferencedFiles = append(unreferencedFiles, cand)
+		}
+	}
+	unreferencedDirs := candidateEmptyDirs[:0]
+	for _, caseID := range candidateEmptyDirs {
+		if _, ok := referencedCases[caseID]; !ok {
+			unreferencedDirs = append(unreferencedDirs, caseID)
+		}
+	}
+	if len(unreferencedFiles) == 0 && len(unreferencedDirs) == 0 {
+		return nil
+	}
+
+	confirmedOrphanFiles := make([]evidenceRefKey, 0, len(unreferencedFiles))
+	confirmedOrphanDirs := make([]string, 0, len(unreferencedDirs))
+	verifyErr := s.withWriteConn(ctx, 0, func(writeCtx context.Context, conn *sql.Conn) error {
+		confirmedOrphanFiles = confirmedOrphanFiles[:0]
+		confirmedOrphanDirs = confirmedOrphanDirs[:0]
+		for _, cand := range unreferencedFiles {
+			var found int
+			var queryErr error
+			if s.stmts != nil && s.stmts.storedAttachmentExistsTx != nil {
+				queryErr = s.stmts.storedAttachmentExistsTx.QueryRowContext(writeCtx, cand.caseID, cand.attachmentID).Scan(&found)
+			} else {
+				queryErr = conn.QueryRowContext(
+					writeCtx,
+					`SELECT 1 FROM case_attachments WHERE case_id = ? AND id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`,
+					cand.caseID,
+					cand.attachmentID,
+				).Scan(&found)
+			}
+			if errors.Is(queryErr, sql.ErrNoRows) {
+				confirmedOrphanFiles = append(confirmedOrphanFiles, cand)
+				continue
+			}
+			if queryErr != nil {
+				return queryErr
+			}
+		}
+		for _, caseID := range unreferencedDirs {
+			var found int
+			var queryErr error
+			if s.stmts != nil && s.stmts.caseHasStoredAttachmentsTx != nil {
+				queryErr = s.stmts.caseHasStoredAttachmentsTx.QueryRowContext(writeCtx, caseID).Scan(&found)
+			} else {
+				queryErr = conn.QueryRowContext(
+					writeCtx,
+					`SELECT 1 FROM case_attachments WHERE case_id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`,
+					caseID,
+				).Scan(&found)
+			}
+			if errors.Is(queryErr, sql.ErrNoRows) {
+				confirmedOrphanDirs = append(confirmedOrphanDirs, caseID)
+				continue
+			}
+			if queryErr != nil {
+				return queryErr
+			}
+		}
+		return errNoOpTx
+	})
+	if verifyErr != nil {
+		return verifyErr
+	}
+	if len(confirmedOrphanFiles) == 0 && len(confirmedOrphanDirs) == 0 {
+		return nil
+	}
+
+	s.evidenceDirMu.Lock()
+	defer s.evidenceDirMu.Unlock()
+
+	var currentCaseID string
+	var currentCaseRoot *os.Root
+	closeCurrentCaseRoot := func() {
+		if currentCaseRoot != nil {
+			_ = currentCaseRoot.Close()
+			currentCaseRoot = nil
+			currentCaseID = ""
+		}
+	}
+	defer closeCurrentCaseRoot()
+
+	removedInDir := make(map[string]bool, len(confirmedOrphanDirs))
+	for _, cand := range confirmedOrphanFiles {
+		if currentCaseID != cand.caseID {
+			closeCurrentCaseRoot()
+			opened, openErr := evidenceRoot.OpenRoot(cand.caseID)
+			if openErr != nil {
+				continue
+			}
+			currentCaseID = cand.caseID
+			currentCaseRoot = opened
+		}
+		fileInfo, fileStatErr := currentCaseRoot.Lstat(cand.attachmentID)
+		if fileStatErr != nil || fileInfo.IsDir() || fileInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if minAge > 0 && !fileInfo.ModTime().Before(cutoff) {
+			continue
+		}
+		if removeErr := currentCaseRoot.Remove(cand.attachmentID); removeErr == nil {
+			removedInDir[cand.caseID] = true
+		}
+	}
+	closeCurrentCaseRoot()
+
+	for _, caseID := range confirmedOrphanDirs {
+		dirInfo, dirStatErr := evidenceRoot.Lstat(caseID)
+		if dirStatErr != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if !removedInDir[caseID] && minAge > 0 && !dirInfo.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = evidenceRoot.Remove(caseID)
+	}
+	return nil
 }
 
 func ensureRootDirNoSymlink(parent *os.Root, name string) (*os.Root, error) {
@@ -5341,7 +6195,7 @@ func normalizeAndValidateAttachmentMIME(raw string) (string, error) {
 	if trimmed == "" {
 		return "", nil
 	}
-	if utf8.RuneCountInString(trimmed) > maxMimeTypeRunes {
+	if utf8.RuneCountInString(trimmed) > maxMIMETypeRunes {
 		return "", ErrValidation
 	}
 	for _, r := range trimmed {

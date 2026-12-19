@@ -68,6 +68,7 @@ func caseIDs(cs []Case) []string {
 }
 
 func TestListCounselorCasesKeysetMatchesFullList(t *testing.T) {
+	t.Parallel()
 	st, counselor, _ := seedKeysetCases(t)
 	ctx := context.Background()
 
@@ -120,6 +121,7 @@ func TestListCounselorCasesKeysetMatchesFullList(t *testing.T) {
 }
 
 func TestListCounselorCasesKeysetRejectsBadCursor(t *testing.T) {
+	t.Parallel()
 	st, counselor, foreignCaseID := seedKeysetCases(t)
 	ctx := context.Background()
 
@@ -156,6 +158,7 @@ func otherAssignedSchool(c Case) string {
 }
 
 func TestCaseKeysetQueryPlans(t *testing.T) {
+	t.Parallel()
 	st, _, _ := seedKeysetCases(t)
 	fullAnchor := []any{0, 1, 0, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", int64(1)}
 	statusAnchor := []any{1, 0, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", int64(1)}
@@ -217,9 +220,85 @@ func TestCaseKeysetQueryPlans(t *testing.T) {
 			t.Fatalf("%s: expected zero table cursor 0 Column reads (index-only execution)", q.name)
 		}
 	}
+
+	assertIndexOnlyRowID := func(t *testing.T, name, query string, args []any, wantIndex string, forbidTempBTree bool) {
+		t.Helper()
+		plan := explainPlan(t, st.readerDB(), query, args...)
+		t.Logf("%s: %s", name, plan)
+		if forbidTempBTree && strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s: query must not use TEMP B-TREE, got: %s", name, plan)
+		}
+		if !strings.Contains(plan, "INDEX "+wantIndex) {
+			t.Fatalf("%s: expected INDEX %s, got: %s", name, wantIndex, plan)
+		}
+		rows, err := st.readerDB().QueryContext(context.Background(), "EXPLAIN "+query, args...)
+		if err != nil {
+			t.Fatalf("%s EXPLAIN: %v", name, err)
+		}
+		readsTableCursor0 := false
+		for rows.Next() {
+			var addr, p1, p2, p3 int
+			var opcode string
+			var p4, p5, comment sql.NullString
+			if scanErr := rows.Scan(&addr, &opcode, &p1, &p2, &p3, &p4, &p5, &comment); scanErr != nil {
+				_ = rows.Close()
+				t.Fatal(scanErr)
+			}
+			if opcode == "Column" && p1 == 0 {
+				readsTableCursor0 = true
+			}
+		}
+		_ = rows.Close()
+		if readsTableCursor0 {
+			t.Fatalf("%s: expected zero table cursor 0 Column reads (index-only execution)", name)
+		}
+	}
+
+	singleOffsetQueries := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{"single_offset", counselorCaseRowIDsSingleOffsetQuery, []any{"sch_ks1", 10, 5}, "idx_cases_school_active_triage"},
+		{"single_status_offset", counselorCaseRowIDsSingleStatusOffsetQuery, []any{"sch_ks1", "new", 10, 5}, "idx_cases_school_status_triage"},
+		{"single_lane_offset", counselorCaseRowIDsSingleLaneOffsetQuery, []any{"sch_ks1", 1, 10, 5}, "idx_cases_school_lane_active_triage"},
+		{"single_lane_status_offset", counselorCaseRowIDsSingleLaneStatusOffsetQuery, []any{"sch_ks1", "new", 1, 10, 5}, "idx_cases_school_status_triage"},
+	}
+	for _, q := range singleOffsetQueries {
+		assertIndexOnlyRowID(t, q.name, q.query, q.args, q.wantIndex, true)
+	}
+
+	streamingKeyQueries := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{"stream_initial", caseKeysSelectColumns + ` WHERE school_id = ?` + caseTriageOrder + ` LIMIT ?`, []any{"sch_ks1", 32}, "idx_cases_school_active_triage"},
+		{"stream_status_initial", caseKeysStatusSelectColumns + ` WHERE school_id = ? AND status = ?` + caseStatusFilteredTriageOrder + ` LIMIT ?`, []any{"sch_ks1", "new", 32}, "idx_cases_school_status_triage"},
+		{"stream_lane_initial", caseKeysSelectColumns + ` WHERE school_id = ? AND lane_rank = ?` + caseLaneFilteredTriageOrder + ` LIMIT ?`, []any{"sch_ks1", 1, 32}, "idx_cases_school_lane_active_triage"},
+		{"stream_lane_status_initial", caseKeysStatusSelectColumns + ` WHERE school_id = ? AND status = ? AND lane_rank = ?` + caseLaneStatusFilteredTriageOrder + ` LIMIT ?`, []any{"sch_ks1", "new", 1, 32}, "idx_cases_school_status_triage"},
+		{"stream_keyset", caseKeysetSingleQuery, append(append([]any{"sch_ks1"}, fullAnchor...), 32), "idx_cases_school_active_triage"},
+		{"stream_status_keyset", caseKeysetSingleStatusQuery, append(append([]any{"sch_ks1", "new"}, statusAnchor...), 32), "idx_cases_school_status_triage"},
+		{"stream_lane_keyset", caseKeysetSingleLaneQuery, append(append([]any{"sch_ks1", 1}, laneAnchor...), 32), "idx_cases_school_lane_active_triage"},
+		{"stream_lane_status_keyset", caseKeysetSingleLaneStatusQuery, append(append([]any{"sch_ks1", "new", 1}, laneStatusAnchor...), 32), "idx_cases_school_status_triage"},
+	}
+	for _, q := range streamingKeyQueries {
+		assertIndexOnlyRowID(t, q.name, q.query, q.args, q.wantIndex, true)
+	}
+
+	hydratePlan := explainPlan(t, st.readerDB(), `SELECT j.key, `+counselorCaseSelectColumns[len("SELECT"):]+`
+		 FROM json_each(?) j
+		 CROSS JOIN cases c ON c.rowid = j.value
+		 LEFT JOIN users u ON u.id = c.assigned_to`, `[1,2]`)
+	if strings.Contains(hydratePlan, "TEMP B-TREE") {
+		t.Fatalf("counselorCasesByRowIDJSON must not sort with TEMP B-TREE, got: %s", hydratePlan)
+	}
 }
 
 func TestResolveCaseKeysetSeekModeLaneFilterShortCircuits(t *testing.T) {
+	t.Parallel()
 	openRedAnchor := caseKeysetAnchor{
 		schoolID:   "sch_ks1",
 		rowid:      10,
@@ -314,6 +393,114 @@ func TestResolveCaseKeysetSeekModeLaneFilterShortCircuits(t *testing.T) {
 						schoolFilter, laneFilter, anchorCase.ID, anchorCase.Lane, anchorCase.Status, gotIDs, wantIDs)
 				}
 			}
+		}
+	}
+}
+
+func TestListCounselorCasesLargeMultiSchoolParity(t *testing.T) {
+	t.Parallel()
+	st, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	const schoolCount = 40
+	schoolIDs := make([]string, schoolCount)
+	for i := range schoolCount {
+		sid := fmt.Sprintf("sch_lg_%02d", i)
+		schoolIDs[i] = sid
+		seedCaseTestSchool(t, st, sid, fmt.Sprintf("THPT LG%02d", i), 180, 1440)
+	}
+	counselor := seedCaseTestUser(t, st, "cns_lg", "cnslg", RoleCounselor, "", "")
+	if _, _, err := st.AssignCounselorSchools(ctx, counselor.ID, schoolIDs); err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := []CreateCaseInput{
+		{Category: CategorySelfHarm},
+		{Category: CategoryCyberbullying, Repeated: true},
+		{Category: CategoryOther},
+	}
+	for i, sid := range schoolIDs {
+		stu := seedCaseTestUser(t, st, fmt.Sprintf("stu_lg_%02d", i), fmt.Sprintf("stulg%02d", i), RoleStudent, sid, fmt.Sprintf("KB-LG%04d", i))
+		for k := range 2 {
+			in := inputs[(i+k)%len(inputs)]
+			in.Description = fmt.Sprintf("case %d %d", i, k)
+			created, cErr := st.CreateCase(ctx, stu, in)
+			if cErr != nil {
+				t.Fatalf("create case %d/%d: %v", i, k, cErr)
+			}
+			if (i+k)%5 == 0 {
+				closedStatus := CaseStatusClosed
+				note := "closed for large multi-school parity"
+				if _, uErr := st.UpdateCounselorCase(ctx, counselor, created.ID, CounselorCasePatch{
+					Status:         &closedStatus,
+					ResolutionNote: &note,
+				}); uErr != nil {
+					t.Fatalf("close case %s: %v", created.ID, uErr)
+				}
+			}
+		}
+	}
+
+	filters := []CounselorCaseFilter{
+		{},
+		{Lane: LaneRed},
+		{Status: CaseStatusNew},
+		{Lane: LaneOrange, Status: CaseStatusClosed},
+	}
+	for _, base := range filters {
+		fullFilter := base
+		fullFilter.Limit = 100
+		wantAll, err := st.ListCounselorCases(ctx, counselor, fullFilter)
+		if err != nil {
+			t.Fatalf("full filter %+v: %v", base, err)
+		}
+		wantIDs := caseIDs(wantAll)
+
+		for _, off := range []int{0, 5, 19} {
+			offFilter := base
+			offFilter.Limit = 7
+			offFilter.Offset = off
+			gotPage, err := st.ListCounselorCases(ctx, counselor, offFilter)
+			if err != nil {
+				t.Fatalf("offset=%d filter %+v: %v", off, base, err)
+			}
+			var wantSlice []string
+			if off < len(wantIDs) {
+				end := min(off+7, len(wantIDs))
+				wantSlice = wantIDs[off:end]
+			}
+			if fmt.Sprint(caseIDs(gotPage)) != fmt.Sprint(wantSlice) {
+				t.Fatalf("offset=%d filter %+v: got=%v want=%v", off, base, caseIDs(gotPage), wantSlice)
+			}
+		}
+
+		var keysetIDs []string
+		afterID := ""
+		for {
+			pageFilter := base
+			pageFilter.Limit = 7
+			pageFilter.AfterID = afterID
+			page, err := st.ListCounselorCases(ctx, counselor, pageFilter)
+			if err != nil {
+				t.Fatalf("keyset after=%q filter %+v: %v", afterID, base, err)
+			}
+			if len(page) == 0 {
+				break
+			}
+			for _, item := range page {
+				keysetIDs = append(keysetIDs, item.ID)
+			}
+			afterID = page[len(page)-1].ID
+			if len(keysetIDs) > len(wantIDs) {
+				t.Fatalf("keyset pagination looped for filter %+v", base)
+			}
+		}
+		if fmt.Sprint(keysetIDs) != fmt.Sprint(wantIDs) {
+			t.Fatalf("keyset filter %+v: got=%v want=%v", base, keysetIDs, wantIDs)
 		}
 	}
 }
