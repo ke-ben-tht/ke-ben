@@ -30,6 +30,7 @@ class ETagCache(
     private class StoredEntry(
         var entry: CachedEtagEntry,
         val encodedPath: String?,
+        val weightBytes: Long,
     )
 
     private val lock = Any()
@@ -67,6 +68,7 @@ class ETagCache(
             etag = etag,
             storedBytes = storedBytes,
             decoded = decoded,
+            weightBytes = storedBytes.size.toLong(),
         )
     }
 
@@ -77,6 +79,7 @@ class ETagCache(
         etag: String,
         rawBytes: ByteArray,
         decoded: Any,
+        estimatedBytes: Long = rawBytes.size.toLong(),
     ) {
         val resolvedPath = encodedPath ?: extractHttpUrlPath(key)
         putInternal(
@@ -86,6 +89,7 @@ class ETagCache(
             etag = etag,
             storedBytes = rawBytes,
             decoded = decoded,
+            weightBytes = maxOf(rawBytes.size.toLong(), estimatedBytes),
         )
     }
 
@@ -132,7 +136,7 @@ class ETagCache(
                         for (matchingKey in pathEntry.value) {
                             val removed = entries.remove(matchingKey)
                             if (removed != null) {
-                                totalBytes = maxOf(0L, totalBytes - removed.entry.rawBytes.size.toLong())
+                                totalBytes = maxOf(0L, totalBytes - removed.weightBytes)
                             }
                         }
                     }
@@ -143,7 +147,7 @@ class ETagCache(
                         val entry = entryIterator.next()
                         if (entry.value.encodedPath == null && entry.key.startsWith(prefix)) {
                             entryIterator.remove()
-                            totalBytes = maxOf(0L, totalBytes - entry.value.entry.rawBytes.size.toLong())
+                            totalBytes = maxOf(0L, totalBytes - entry.value.weightBytes)
                             unindexedEntryCount = maxOf(0, unindexedEntryCount - 1)
                         }
                     }
@@ -158,7 +162,7 @@ class ETagCache(
                 val matchesPath = stored.encodedPath != null && stored.encodedPath.startsWith(prefix)
                 if (matchesKey || matchesPath) {
                     entryIterator.remove()
-                    totalBytes = maxOf(0L, totalBytes - stored.entry.rawBytes.size.toLong())
+                    totalBytes = maxOf(0L, totalBytes - stored.weightBytes)
                     untrackRemovedEntryLocked(entry.key, stored.encodedPath)
                 }
             }
@@ -180,13 +184,14 @@ class ETagCache(
         etag: String,
         storedBytes: ByteArray,
         decoded: Any,
+        weightBytes: Long,
     ) {
         synchronized(lock) {
             if (activeToken != token) {
                 resetStorageLocked(token)
             }
             removeKeyLocked(key)
-            val entryByteCount = storedBytes.size.toLong()
+            val entryByteCount = weightBytes.coerceAtLeast(0L)
             if (maxEntries <= 0 || entryByteCount > maxTotalBytes.toLong()) {
                 return
             }
@@ -197,7 +202,7 @@ class ETagCache(
             ) {
                 val oldestEntry = iterator.next()
                 iterator.remove()
-                totalBytes = maxOf(0L, totalBytes - oldestEntry.value.entry.rawBytes.size.toLong())
+                totalBytes = maxOf(0L, totalBytes - oldestEntry.value.weightBytes)
                 untrackRemovedEntryLocked(oldestEntry.key, oldestEntry.value.encodedPath)
             }
             entries[key] = StoredEntry(
@@ -207,6 +212,7 @@ class ETagCache(
                     decoded = decoded,
                 ),
                 encodedPath = encodedPath,
+                weightBytes = entryByteCount,
             )
             if (encodedPath != null) {
                 keysByPath.getOrPut(encodedPath) { HashSet() }.add(key)
@@ -227,7 +233,7 @@ class ETagCache(
 
     private fun removeKeyLocked(key: String) {
         val removed = entries.remove(key) ?: return
-        totalBytes = maxOf(0L, totalBytes - removed.entry.rawBytes.size.toLong())
+        totalBytes = maxOf(0L, totalBytes - removed.weightBytes)
         untrackRemovedEntryLocked(key, removed.encodedPath)
     }
 
@@ -251,7 +257,7 @@ class ETagCache(
         for (matchingKey in matchingKeys) {
             val removed = entries.remove(matchingKey)
             if (removed != null) {
-                totalBytes = maxOf(0L, totalBytes - removed.entry.rawBytes.size.toLong())
+                totalBytes = maxOf(0L, totalBytes - removed.weightBytes)
             }
         }
     }

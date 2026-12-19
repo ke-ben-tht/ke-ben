@@ -128,6 +128,18 @@ class InFlightGetCoordinator(
         }
     }
 
+    fun clearForAuthKey(authKey: String) {
+        val prefix = "$authKey|"
+        synchronized(lock) {
+            val iterator = entries.entries.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().key.startsWith(prefix)) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
     fun clear() {
         synchronized(lock) {
             entries.clear()

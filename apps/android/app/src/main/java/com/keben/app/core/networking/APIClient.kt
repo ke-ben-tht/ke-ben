@@ -1,10 +1,11 @@
 package com.keben.app.core.networking
 
+import androidx.compose.runtime.Stable
 import com.keben.app.BuildConfig
 import com.keben.app.core.models.AdminManagedUser
 import com.keben.app.core.models.AiTurnRequest
 import com.keben.app.core.models.AiTurnResponse
-import com.keben.app.core.models.AuthRes
+import com.keben.app.core.models.AuthResponse
 import com.keben.app.core.models.AuthSession
 import com.keben.app.core.models.CaseAttachment
 import com.keben.app.core.models.CaseDetail
@@ -43,12 +44,14 @@ import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.models.UserProfile
 import com.keben.app.core.models.VerifyPasscodeRequest
 import com.keben.app.core.models.VerifyPasscodeResponse
+import com.keben.app.core.models.Who5AnalysisResult
 import com.keben.app.core.models.Who5Assessment
 import com.keben.app.core.models.Who5ListResponse
 import com.keben.app.core.models.Who5Request
 import com.keben.app.core.models.Who5Result
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
@@ -95,6 +98,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
@@ -191,6 +195,7 @@ private sealed class SseAttemptOutcome {
     data object RetryWithBackoff : SseAttemptOutcome()
 }
 
+@Stable
 class APIClient(
     private val baseClient: OkHttpClient? = null,
     private val allowDebugEmulatorHost: Boolean = BuildConfig.DEBUG,
@@ -257,25 +262,48 @@ class APIClient(
 
     private val etagCache = ETagCache()
     private val inFlightGetCoordinator = InFlightGetCoordinator()
+    private val cacheControlLock = Any()
     private val globalClearEpoch = AtomicLong(0L)
+    private val tokenClearEpochs = LinkedHashMap<String, Long>(16, 0.75f, true)
     private val bucketMutationEpochs = ConcurrentHashMap<String, AtomicLong>()
     private val validatedHostCacheLock = Any()
     private val validatedHostCache = LinkedHashMap<String, HttpUrl>(16, 0.75f, true)
 
     suspend fun clearETagCache(matchingToken: String? = null) {
-        if (matchingToken == null) {
-            bucketMutationEpochs.clear()
+        synchronized(cacheControlLock) {
+            if (matchingToken == null) {
+                globalClearEpoch.incrementAndGet()
+                tokenClearEpochs.clear()
+                bucketMutationEpochs.clear()
+                etagCache.clear(matchingToken = null)
+                inFlightGetCoordinator.clear()
+                return
+            }
+            val nextTokenEpoch = (tokenClearEpochs[matchingToken] ?: 0L) + 1L
+            tokenClearEpochs[matchingToken] = nextTokenEpoch
+            while (tokenClearEpochs.size > maxTrackedTokenClearEpochs) {
+                val eldest = tokenClearEpochs.entries.iterator()
+                if (!eldest.hasNext()) {
+                    break
+                }
+                eldest.next()
+                eldest.remove()
+            }
+            inFlightGetCoordinator.clearForAuthKey("Bearer $matchingToken")
+            val cleared = etagCache.clear(matchingToken = matchingToken)
+            if (cleared) {
+                bucketMutationEpochs.clear()
+            }
+        }
+    }
+
+    fun trimMemoryCaches() {
+        synchronized(cacheControlLock) {
             globalClearEpoch.incrementAndGet()
             etagCache.clear(matchingToken = null)
-            inFlightGetCoordinator.clear()
-            return
         }
-        val cleared = etagCache.clear(matchingToken = matchingToken)
-        if (cleared) {
-            bucketMutationEpochs.clear()
-            globalClearEpoch.incrementAndGet()
-            etagCache.clear(matchingToken = matchingToken)
-            inFlightGetCoordinator.clear()
+        synchronized(validatedHostCacheLock) {
+            validatedHostCache.clear()
         }
     }
 
@@ -339,7 +367,7 @@ class APIClient(
                 return cachedUrl
             }
         }
-        val trimmedHost = host.trim { character -> character.isWhitespace() }
+        val trimmedHost = host.trim()
         if (trimmedHost.isEmpty() || containsControlCharacter(trimmedHost)) {
             throw ApiError.BadUrl
         }
@@ -388,7 +416,7 @@ class APIClient(
         username: String,
         password: String,
         host: String = defaultHost,
-    ): AuthRes {
+    ): AuthResponse {
         val request = buildJsonRequest(
             host = host,
             pathSegments = listOf("api", "auth", "login"),
@@ -397,13 +425,13 @@ class APIClient(
             serializer = LoginRequest.serializer(),
         )
         return try {
-            executeJson(ClientKind.DEFAULT, request, AuthRes.serializer())
+            executeJson(ClientKind.DEFAULT, request, AuthResponse.serializer())
         } catch (error: ApiError.Server) {
             if (error.statusCode != 503) {
                 throw error
             }
             delay(Random.nextLong(loginRetryMinMillis, loginRetryMaxMillis + 1L))
-            executeJson(ClientKind.DEFAULT, request, AuthRes.serializer())
+            executeJson(ClientKind.DEFAULT, request, AuthResponse.serializer())
         }
     }
 
@@ -413,7 +441,7 @@ class APIClient(
         password: String,
         name: String = "",
         host: String = defaultHost,
-    ): AuthRes {
+    ): AuthResponse {
         val payload = RegisterStudentRequest(
             inviteCode = inviteCode,
             username = username,
@@ -427,7 +455,7 @@ class APIClient(
             body = payload,
             serializer = RegisterStudentRequest.serializer(),
         )
-        return executeJson(ClientKind.DEFAULT, request, AuthRes.serializer())
+        return executeJson(ClientKind.DEFAULT, request, AuthResponse.serializer())
     }
 
     suspend fun logout(auth: AuthSession) {
@@ -607,7 +635,7 @@ class APIClient(
         auth: AuthSession,
     ) {
         val safeId = validatedPathId(id)
-        val trimmedCode = confirmCaseCode.trim { character -> character.isWhitespace() }
+        val trimmedCode = confirmCaseCode.trim()
         val request = buildJsonRequest(
             host = auth.serverHost,
             pathSegments = listOf("api", "cases", safeId),
@@ -693,6 +721,42 @@ class APIClient(
         currentCoroutineContext().ensureActive()
         val multipartBody = buildMultipartAttachmentBody(
             fileData = fileData,
+            filename = filename,
+            mimeType = mimeType,
+            metadataNote = metadataNote,
+            sha256Hash = sha256Hash,
+            sensitiveUnder18 = sensitiveUnder18,
+        )
+        val request = buildRequest(
+            host = auth.serverHost,
+            pathSegments = listOf("api", "cases", safeId, "attachments"),
+            method = "POST",
+            body = multipartBody,
+            auth = auth,
+        )
+        val uploaded = executeJson(ClientKind.MULTIPART, request, CaseAttachment.serializer())
+        val caseDetailPath = request.url.encodedPath.removeSuffix("/attachments")
+        invalidateCaseCaches(
+            casesListPath = caseDetailPath.substringBeforeLast('/'),
+            caseDetailPath = caseDetailPath,
+        )
+        return uploaded
+    }
+
+    suspend fun uploadCaseAttachmentMultipart(
+        caseId: String,
+        file: File,
+        filename: String,
+        mimeType: String,
+        metadataNote: String,
+        sha256Hash: String,
+        sensitiveUnder18: Boolean,
+        auth: AuthSession,
+    ): CaseAttachment {
+        val safeId = validatedPathId(caseId)
+        currentCoroutineContext().ensureActive()
+        val multipartBody = buildMultipartAttachmentFileBody(
+            file = file,
             filename = filename,
             mimeType = mimeType,
             metadataNote = metadataNote,
@@ -1224,7 +1288,6 @@ class APIClient(
         flushParser = { parser -> parser.flush() },
         readFrameId = { frame -> frame.eventId },
         makeEvent = { frame -> CaseStreamUpdate.Event(frame) },
-        readParserLastEventId = { parser -> parser.lastEventId },
     )
 
     suspend fun createMoodCheckin(
@@ -1265,6 +1328,21 @@ class APIClient(
             auth = auth,
         )
         return executeJson(ClientKind.DEFAULT, request, Who5Result.serializer())
+    }
+
+    suspend fun analyzeWho5(
+        assessmentId: String,
+        auth: AuthSession,
+    ): Who5AnalysisResult {
+        val safeId = validatedPathId(assessmentId)
+        val request = buildRequest(
+            host = auth.serverHost,
+            pathSegments = listOf("api", "assessments", "who5", safeId, "analyze"),
+            method = "POST",
+            body = emptyPostBody,
+            auth = auth,
+        )
+        return executeJson(ClientKind.AI, request, Who5AnalysisResult.serializer())
     }
 
     suspend fun listWho5(auth: AuthSession): List<Who5Assessment> {
@@ -1392,11 +1470,11 @@ class APIClient(
         val clampedLimit = limit.coerceIn(1, 200)
         val queryItems = ArrayList<Pair<String, String>>(3)
         queryItems.add("limit" to clampedLimit.toString())
-        val trimmedAfterId = afterId?.trim { character -> character.isWhitespace() }.orEmpty()
+        val trimmedAfterId = afterId?.trim().orEmpty()
         if (trimmedAfterId.isNotEmpty()) {
             queryItems.add("after_id" to trimmedAfterId)
         }
-        val trimmedBeforeId = beforeId?.trim { character -> character.isWhitespace() }.orEmpty()
+        val trimmedBeforeId = beforeId?.trim().orEmpty()
         if (trimmedBeforeId.isNotEmpty()) {
             queryItems.add("before_id" to trimmedBeforeId)
         }
@@ -1423,7 +1501,7 @@ class APIClient(
     ): FriendMessage {
         val safeId = validatedPathId(friendshipId)
         val cleanedReplyToId = replyToMessageId
-            ?.trim { character -> character.isWhitespace() }
+            ?.trim()
             ?.ifEmpty { null }
         val request = buildJsonRequest(
             host = auth.serverHost,
@@ -1535,7 +1613,6 @@ class APIClient(
         flushParser = { parser -> parser.flush() },
         readFrameId = { frame -> frame.eventId },
         makeEvent = { frame -> FriendStreamUpdate.Event(frame) },
-        readParserLastEventId = { parser -> parser.lastEventId },
     )
 
     private fun <Update, Parser, Frame> runSseStream(
@@ -1550,7 +1627,6 @@ class APIClient(
         flushParser: (Parser) -> Frame?,
         readFrameId: (Frame) -> String?,
         makeEvent: (Frame) -> Update,
-        readParserLastEventId: (Parser) -> String?,
     ): Flow<Update> = flow {
         var lastEventId = initialLastEventId
         var attempt = 0
@@ -1585,8 +1661,12 @@ class APIClient(
                                 responseBody = errorBody,
                                 retryAfterHeader = response.header("Retry-After"),
                             )
-                            emit(makeUnauthorized(apiError))
-                            SseAttemptOutcome.Terminated
+                            if (apiError.isCounselorAssignmentsChanged) {
+                                SseAttemptOutcome.RetryWithBackoff
+                            } else {
+                                emit(makeUnauthorized(apiError))
+                                SseAttemptOutcome.Terminated
+                            }
                         }
 
                         statusCode == 429 || statusCode == 503 -> {
@@ -1625,11 +1705,11 @@ class APIClient(
                                     for (frame in frames) {
                                         receivedAnyEvent = true
                                         attempt = 0
+                                        emit(makeEvent(frame))
                                         val frameId = readFrameId(frame)
                                         if (!frameId.isNullOrEmpty()) {
                                             lastEventId = frameId
                                         }
-                                        emit(makeEvent(frame))
                                     }
                                 }
                                 if (currentCoroutineContext().isActive) {
@@ -1637,11 +1717,11 @@ class APIClient(
                                     if (trailingFrame != null) {
                                         receivedAnyEvent = true
                                         attempt = 0
+                                        emit(makeEvent(trailingFrame))
                                         val trailingId = readFrameId(trailingFrame)
                                         if (!trailingId.isNullOrEmpty()) {
                                             lastEventId = trailingId
                                         }
-                                        emit(makeEvent(trailingFrame))
                                     }
                                 }
                             } catch (cancellation: CancellationException) {
@@ -1651,10 +1731,6 @@ class APIClient(
                                     return@flow
                                 }
                             } finally {
-                                val parserLastId = readParserLastEventId(parser)
-                                if (!parserLastId.isNullOrEmpty()) {
-                                    lastEventId = parserLastId
-                                }
                                 val connectedElapsedNanos = System.nanoTime() - connectedAtNanos
                                 if (receivedAnyEvent || connectedElapsedNanos >= sseStableConnectionNanos) {
                                     attempt = 0
@@ -1792,6 +1868,46 @@ class APIClient(
         sha256Hash: String,
         sensitiveUnder18: Boolean,
     ): MultipartBody {
+        val sanitizedMime = sanitizeHeaderValue(mimeType).ifEmpty { "application/octet-stream" }
+        val fileMediaType = sanitizedMime.toMediaTypeOrNull() ?: octetStreamMediaType
+        return buildMultipartAttachmentBodyWithPart(
+            fileRequestBody = fileData.toRequestBody(fileMediaType),
+            filename = filename,
+            mimeType = mimeType,
+            metadataNote = metadataNote,
+            sha256Hash = sha256Hash,
+            sensitiveUnder18 = sensitiveUnder18,
+        )
+    }
+
+    private fun buildMultipartAttachmentFileBody(
+        file: File,
+        filename: String,
+        mimeType: String,
+        metadataNote: String,
+        sha256Hash: String,
+        sensitiveUnder18: Boolean,
+    ): MultipartBody {
+        val sanitizedMime = sanitizeHeaderValue(mimeType).ifEmpty { "application/octet-stream" }
+        val fileMediaType = sanitizedMime.toMediaTypeOrNull() ?: octetStreamMediaType
+        return buildMultipartAttachmentBodyWithPart(
+            fileRequestBody = file.asRequestBody(fileMediaType),
+            filename = filename,
+            mimeType = mimeType,
+            metadataNote = metadataNote,
+            sha256Hash = sha256Hash,
+            sensitiveUnder18 = sensitiveUnder18,
+        )
+    }
+
+    private fun buildMultipartAttachmentBodyWithPart(
+        fileRequestBody: RequestBody,
+        filename: String,
+        mimeType: String,
+        metadataNote: String,
+        sha256Hash: String,
+        sensitiveUnder18: Boolean,
+    ): MultipartBody {
         val builder = MultipartBody.Builder().setType(MultipartBody.FORM)
         if (mimeType.isNotEmpty()) {
             builder.addFormDataPart("mime_type", mimeType)
@@ -1807,9 +1923,6 @@ class APIClient(
             if (sensitiveUnder18) "true" else "false",
         )
         val sanitizedFilename = sanitizeHeaderValue(filename).ifEmpty { "evidence" }
-        val sanitizedMime = sanitizeHeaderValue(mimeType).ifEmpty { "application/octet-stream" }
-        val fileMediaType = sanitizedMime.toMediaTypeOrNull() ?: octetStreamMediaType
-        val fileRequestBody = fileData.toRequestBody(fileMediaType)
         val partHeaders = Headers.Builder()
             .addUnsafeNonAscii(
                 "Content-Disposition",
@@ -1844,9 +1957,8 @@ class APIClient(
         val runRequest: suspend () -> T = {
             val cacheKey = request.url.toString()
             val requestEncodedPath = request.url.encodedPath
-            val globalEpochAtStart = globalClearEpoch.get()
-            val bucketCounter = bucketEpochCounter(cacheBucket)
-            val bucketEpochAtStart = bucketCounter.get()
+            val (globalEpochAtStart, tokenEpochAtStart, bucketCounter, bucketEpochAtStart) =
+                captureCacheEpochSnapshot(auth.token, cacheBucket)
             val existingEntry = if (skipCache) null else etagCache.get(auth.token, cacheKey)
             val activeRequest = if (existingEntry != null) {
                 request.newBuilder()
@@ -1861,50 +1973,78 @@ class APIClient(
 
             if (rawResponse.statusCode == 304) {
                 val cachedEntry = etagCache.get(auth.token, cacheKey)
-                if (cachedEntry != null) {
+                val verifiedDecoded = cachedEntry?.let { entry -> cachedVerifier(entry.decoded) }
+                if (cachedEntry != null && verifiedDecoded != null) {
                     val refreshedEtag = rawResponse.etag?.trim().orEmpty()
-                    if (
-                        refreshedEtag.isNotEmpty() &&
-                        isCacheEpochUnchanged(globalEpochAtStart, bucketCounter, bucketEpochAtStart)
-                    ) {
-                        etagCache.updateEtag(auth.token, cacheKey, refreshedEtag)
+                    if (refreshedEtag.isNotEmpty()) {
+                        synchronized(cacheControlLock) {
+                            if (
+                                isCacheEpochUnchangedLocked(
+                                    token = auth.token,
+                                    globalEpochAtStart = globalEpochAtStart,
+                                    tokenEpochAtStart = tokenEpochAtStart,
+                                    bucketCounter = bucketCounter,
+                                    bucketEpochAtStart = bucketEpochAtStart,
+                                )
+                            ) {
+                                etagCache.updateEtag(auth.token, cacheKey, refreshedEtag)
+                            }
+                        }
                     }
-                    val verifiedDecoded = cachedVerifier(cachedEntry.decoded)
-                    if (verifiedDecoded != null) {
-                        verifiedDecoded
-                    } else {
-                        val reparsed = decodeJson(cachedEntry.rawBytes, deserializer)
-                        if (isCacheEpochUnchanged(globalEpochAtStart, bucketCounter, bucketEpochAtStart)) {
+                    verifiedDecoded
+                } else if (cachedEntry != null && cachedEntry.rawBytes.isNotEmpty()) {
+                    val refreshedEtag = rawResponse.etag?.trim().orEmpty()
+                    val reparsed = decodeJson(cachedEntry.rawBytes, deserializer)
+                    synchronized(cacheControlLock) {
+                        if (
+                            isCacheEpochUnchangedLocked(
+                                token = auth.token,
+                                globalEpochAtStart = globalEpochAtStart,
+                                tokenEpochAtStart = tokenEpochAtStart,
+                                bucketCounter = bucketCounter,
+                                bucketEpochAtStart = bucketEpochAtStart,
+                            )
+                        ) {
                             etagCache.putOwned(
                                 token = auth.token,
                                 key = cacheKey,
                                 encodedPath = requestEncodedPath,
                                 etag = refreshedEtag.ifEmpty { cachedEntry.etag },
-                                rawBytes = cachedEntry.rawBytes,
+                                rawBytes = emptyByteArray,
                                 decoded = reparsed,
+                                estimatedBytes = estimateDecodedCacheBytes(cachedEntry.rawBytes.size),
                             )
                         }
-                        reparsed
                     }
+                    reparsed
                 } else {
-                    val freshGlobalEpoch = globalClearEpoch.get()
-                    val freshBucketCounter = bucketEpochCounter(cacheBucket)
-                    val freshBucketEpoch = freshBucketCounter.get()
+                    val (freshGlobalEpoch, freshTokenEpoch, freshBucketCounter, freshBucketEpoch) =
+                        captureCacheEpochSnapshot(auth.token, cacheBucket)
                     val freshResponse = sendCheckedRaw(activeClient, request)
                     val freshDecoded = decodeJson(freshResponse.bodyBytes, deserializer)
                     val freshEtag = freshResponse.etag?.trim().orEmpty()
-                    if (
-                        freshEtag.isNotEmpty() &&
-                        isCacheEpochUnchanged(freshGlobalEpoch, freshBucketCounter, freshBucketEpoch)
-                    ) {
-                        etagCache.putOwned(
-                            token = auth.token,
-                            key = cacheKey,
-                            encodedPath = requestEncodedPath,
-                            etag = freshEtag,
-                            rawBytes = freshResponse.bodyBytes,
-                            decoded = freshDecoded,
-                        )
+                    if (freshEtag.isNotEmpty()) {
+                        synchronized(cacheControlLock) {
+                            if (
+                                isCacheEpochUnchangedLocked(
+                                    token = auth.token,
+                                    globalEpochAtStart = freshGlobalEpoch,
+                                    tokenEpochAtStart = freshTokenEpoch,
+                                    bucketCounter = freshBucketCounter,
+                                    bucketEpochAtStart = freshBucketEpoch,
+                                )
+                            ) {
+                                etagCache.putOwned(
+                                    token = auth.token,
+                                    key = cacheKey,
+                                    encodedPath = requestEncodedPath,
+                                    etag = freshEtag,
+                                    rawBytes = emptyByteArray,
+                                    decoded = freshDecoded,
+                                    estimatedBytes = estimateDecodedCacheBytes(freshResponse.bodyBytes.size),
+                                )
+                            }
+                        }
                     }
                     freshDecoded
                 }
@@ -1918,19 +2058,30 @@ class APIClient(
                 }
 
                 val decoded = decodeJson(rawResponse.bodyBytes, deserializer)
-                if (isCacheEpochUnchanged(globalEpochAtStart, bucketCounter, bucketEpochAtStart)) {
-                    val responseEtag = rawResponse.etag?.trim().orEmpty()
-                    if (responseEtag.isNotEmpty()) {
-                        etagCache.putOwned(
+                val responseEtag = rawResponse.etag?.trim().orEmpty()
+                synchronized(cacheControlLock) {
+                    if (
+                        isCacheEpochUnchangedLocked(
                             token = auth.token,
-                            key = cacheKey,
-                            encodedPath = requestEncodedPath,
-                            etag = responseEtag,
-                            rawBytes = rawResponse.bodyBytes,
-                            decoded = decoded,
+                            globalEpochAtStart = globalEpochAtStart,
+                            tokenEpochAtStart = tokenEpochAtStart,
+                            bucketCounter = bucketCounter,
+                            bucketEpochAtStart = bucketEpochAtStart,
                         )
-                    } else {
-                        etagCache.invalidate(cacheKey)
+                    ) {
+                        if (responseEtag.isNotEmpty()) {
+                            etagCache.putOwned(
+                                token = auth.token,
+                                key = cacheKey,
+                                encodedPath = requestEncodedPath,
+                                etag = responseEtag,
+                                rawBytes = emptyByteArray,
+                                decoded = decoded,
+                                estimatedBytes = estimateDecodedCacheBytes(rawResponse.bodyBytes.size),
+                            )
+                        } else {
+                            etagCache.invalidate(cacheKey)
+                        }
                     }
                 }
                 decoded
@@ -2006,12 +2157,12 @@ class APIClient(
             object : Callback {
                 override fun onFailure(
                     call: Call,
-                    ioException: IOException,
+                    e: IOException,
                 ) {
                     if (cancelledByCoroutine.get() || !continuation.isActive) {
                         return
                     }
-                    continuation.resumeWithException(ioException)
+                    continuation.resumeWithException(e)
                 }
 
                 override fun onResponse(
@@ -2073,12 +2224,12 @@ class APIClient(
             object : Callback {
                 override fun onFailure(
                     call: Call,
-                    ioException: IOException,
+                    e: IOException,
                 ) {
                     if (cancelledByCoroutine.get() || !continuation.isActive) {
                         return
                     }
-                    continuation.resumeWithException(ioException)
+                    continuation.resumeWithException(e)
                 }
 
                 override fun onResponse(
@@ -2118,24 +2269,52 @@ class APIClient(
         )
     }
 
+    private data class CacheEpochSnapshot(
+        val globalEpoch: Long,
+        val tokenEpoch: Long,
+        val bucketCounter: AtomicLong,
+        val bucketEpoch: Long,
+    )
+
+    private fun captureCacheEpochSnapshot(
+        token: String,
+        cacheBucket: String,
+    ): CacheEpochSnapshot = synchronized(cacheControlLock) {
+        val bucketCounter = bucketEpochCounter(cacheBucket)
+        CacheEpochSnapshot(
+            globalEpoch = globalClearEpoch.get(),
+            tokenEpoch = tokenClearEpochs[token] ?: 0L,
+            bucketCounter = bucketCounter,
+            bucketEpoch = bucketCounter.get(),
+        )
+    }
+
     private fun bucketEpochCounter(bucket: String): AtomicLong =
         bucketMutationEpochs.computeIfAbsent(bucket) { AtomicLong(0L) }
 
-    private fun isCacheEpochUnchanged(
+    private fun isCacheEpochUnchangedLocked(
+        token: String,
         globalEpochAtStart: Long,
+        tokenEpochAtStart: Long,
         bucketCounter: AtomicLong,
         bucketEpochAtStart: Long,
     ): Boolean =
         globalClearEpoch.get() == globalEpochAtStart &&
+            (tokenClearEpochs[token] ?: 0L) == tokenEpochAtStart &&
             bucketCounter.get() == bucketEpochAtStart
+
+    private fun estimateDecodedCacheBytes(responseByteCount: Int): Long =
+        maxOf(responseByteCount.toLong() * 2L, minEstimatedCacheEntryBytes)
 
     private fun invalidateCaseCaches(
         casesListPath: String,
         caseDetailPath: String,
     ) {
-        bucketEpochCounter(casesCacheBucket).incrementAndGet()
-        etagCache.invalidatePath(casesListPath)
-        etagCache.invalidatePath(caseDetailPath)
+        synchronized(cacheControlLock) {
+            bucketEpochCounter(casesCacheBucket).incrementAndGet()
+            etagCache.invalidatePath(casesListPath)
+            etagCache.invalidatePath(caseDetailPath)
+        }
         inFlightGetCoordinator.invalidatePath(casesListPath)
         inFlightGetCoordinator.invalidatePath(caseDetailPath)
     }
@@ -2147,25 +2326,31 @@ class APIClient(
     ) {
         val counselorCasesPath = apiPathFrom(encodedPath, "/api/counselor/cases")
         val counselorCaseDetailPath = apiPathFrom(encodedPath, "/api/counselor/cases/$safeCaseId")
-        bucketEpochCounter(counselorCasesCacheBucket).incrementAndGet()
-        etagCache.invalidatePath(counselorCasesPath)
-        etagCache.invalidatePath(counselorCaseDetailPath)
-        inFlightGetCoordinator.invalidatePath(counselorCasesPath)
-        inFlightGetCoordinator.invalidatePath(counselorCaseDetailPath)
-
         val schoolCasesPath = apiPathFrom(encodedPath, "/api/school/cases")
         val schoolCaseDetailPath = apiPathFrom(encodedPath, "/api/school/cases/$safeCaseId")
-        bucketEpochCounter(schoolCasesCacheBucket).incrementAndGet()
-        etagCache.invalidatePath(schoolCasesPath)
-        etagCache.invalidatePath(schoolCaseDetailPath)
+        val heatmapPath = if (includeHeatmap) {
+            apiPathFrom(encodedPath, "/api/school/heatmap")
+        } else {
+            null
+        }
+        synchronized(cacheControlLock) {
+            bucketEpochCounter(counselorCasesCacheBucket).incrementAndGet()
+            etagCache.invalidatePath(counselorCasesPath)
+            etagCache.invalidatePath(counselorCaseDetailPath)
+            bucketEpochCounter(schoolCasesCacheBucket).incrementAndGet()
+            etagCache.invalidatePath(schoolCasesPath)
+            etagCache.invalidatePath(schoolCaseDetailPath)
+            if (heatmapPath != null) {
+                bucketEpochCounter(schoolAnalyticsCacheBucket).incrementAndGet()
+                etagCache.invalidatePath(heatmapPath)
+            }
+        }
+        inFlightGetCoordinator.invalidatePath(counselorCasesPath)
+        inFlightGetCoordinator.invalidatePath(counselorCaseDetailPath)
         inFlightGetCoordinator.invalidatePath(schoolCasesPath)
         inFlightGetCoordinator.invalidatePath(schoolCaseDetailPath)
-
-        if (includeHeatmap) {
-            invalidateCachedPath(
-                path = apiPathFrom(encodedPath, "/api/school/heatmap"),
-                cacheBucket = schoolAnalyticsCacheBucket,
-            )
+        if (heatmapPath != null) {
+            inFlightGetCoordinator.invalidatePath(heatmapPath)
         }
     }
 
@@ -2185,8 +2370,10 @@ class APIClient(
         path: String,
         cacheBucket: String,
     ) {
-        bucketEpochCounter(cacheBucket).incrementAndGet()
-        etagCache.invalidatePath(path)
+        synchronized(cacheControlLock) {
+            bucketEpochCounter(cacheBucket).incrementAndGet()
+            etagCache.invalidatePath(path)
+        }
         inFlightGetCoordinator.invalidatePath(path)
     }
 
@@ -2194,8 +2381,10 @@ class APIClient(
         prefix: String,
         cacheBucket: String,
     ) {
-        bucketEpochCounter(cacheBucket).incrementAndGet()
-        etagCache.invalidatePrefix(prefix)
+        synchronized(cacheControlLock) {
+            bucketEpochCounter(cacheBucket).incrementAndGet()
+            etagCache.invalidatePrefix(prefix)
+        }
         inFlightGetCoordinator.invalidatePrefix(prefix)
     }
 
@@ -2464,7 +2653,7 @@ class APIClient(
         fun isAccountDisabledError(error: ApiError): Boolean = error.isAccountDisabled
 
         fun validatedPathId(id: String): String {
-            val trimmed = id.trim { character -> character.isWhitespace() }
+            val trimmed = id.trim()
             if (
                 trimmed.isEmpty() ||
                 trimmed == "." ||
@@ -2503,12 +2692,16 @@ class APIClient(
             return jittered.coerceIn(sseMinBackoffSeconds, sseMaxBackoffSeconds)
         }
 
+        private val emptyByteArray: ByteArray = ByteArray(0)
+        private const val maxTrackedTokenClearEpochs: Int = 64
+        private const val minEstimatedCacheEntryBytes: Long = 256L
+
         internal fun normalizeConfiguredHost(
             rawHost: String,
             isDebug: Boolean,
             fallbackDebugHost: String?,
         ): String {
-            val trimmed = rawHost.trim { character -> character.isWhitespace() }.trimEnd('/')
+            val trimmed = rawHost.trim().trimEnd('/')
             if (trimmed.isEmpty()) {
                 return if (isDebug && fallbackDebugHost != null) fallbackDebugHost else ""
             }

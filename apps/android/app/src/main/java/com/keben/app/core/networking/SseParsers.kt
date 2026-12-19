@@ -254,7 +254,7 @@ private class SseLineDecoder<Frame>(
     private var pendingChunkBytes: ByteArray? = null
     private var pendingChunkStart: Int = 0
     private var pendingChunkLength: Int = 0
-    private var pendingCR: Boolean = false
+    private var pendingCarriageReturn: Boolean = false
     private var hasConsumedAnyByte: Boolean = false
     private var pendingBomBytes: Int = 0
     var lastEventId: String? = initialLastEventId
@@ -296,8 +296,8 @@ private class SseLineDecoder<Frame>(
             }
         }
 
-        if (pendingCR && cursor < end) {
-            pendingCR = false
+        if (pendingCarriageReturn && cursor < end) {
+            pendingCarriageReturn = false
             if (chunk[cursor] == lineFeedByte) {
                 cursor += 1
             }
@@ -370,7 +370,7 @@ private class SseLineDecoder<Frame>(
                     if (cursor < end && chunk[cursor] == lineFeedByte) {
                         cursor += 1
                     } else if (cursor == end) {
-                        pendingCR = true
+                        pendingCarriageReturn = true
                     }
                 }
             }
@@ -382,7 +382,7 @@ private class SseLineDecoder<Frame>(
     }
 
     fun flush(): Frame? {
-        pendingCR = false
+        pendingCarriageReturn = false
         if (pendingBomBytes > 0) {
             lineBuffer.append(utf8BomBytes, 0, pendingBomBytes)
             pendingBomBytes = 0
@@ -455,7 +455,6 @@ private class SseLineDecoder<Frame>(
                 if (findByte(bytes, valueStart, end, nulByte) < 0) {
                     val decodedId = String(bytes, valueStart, end - valueStart, Charsets.UTF_8)
                     currentEventId = decodedId
-                    lastEventId = decodedId
                 }
             }
 
@@ -509,10 +508,11 @@ private class SseLineDecoder<Frame>(
             if (eventDataTooLarge || !hasDataLine) {
                 null
             } else {
+                val resolvedEventId = currentEventId ?: lastEventId
                 val directChunk = pendingChunkBytes
-                if (directChunk != null) {
+                val frame = if (directChunk != null) {
                     dispatch(
-                        currentEventId ?: lastEventId,
+                        resolvedEventId,
                         currentEventType,
                         directChunk,
                         pendingChunkStart,
@@ -520,13 +520,17 @@ private class SseLineDecoder<Frame>(
                     )
                 } else {
                     dispatch(
-                        currentEventId ?: lastEventId,
+                        resolvedEventId,
                         currentEventType,
                         dataBuffer.buffer,
                         0,
                         dataBuffer.size,
                     )
                 }
+                if (frame != null && currentEventId != null) {
+                    lastEventId = currentEventId
+                }
+                frame
             }
         } finally {
             resetPendingEvent()
