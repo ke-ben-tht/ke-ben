@@ -158,8 +158,8 @@
 }
 
 .hold-button.st-urgent-hold {
-    --hb-shadow: inset 0 0 0 1px var(--lane-red-border);
-    --hb-glow: inset 0 0 0 1px var(--st-prominent-red);
+    --hold-btn-shadow: inset 0 0 0 1px var(--lane-red-border);
+    --hold-btn-glow: inset 0 0 0 1px var(--st-prominent-red);
     width: 100%;
     height: auto;
     min-height: 82px;
@@ -170,8 +170,8 @@
 }
 
 :root[data-theme='dark'] .hold-button.st-urgent-hold {
-    --hb-shadow: inset 0 0 0 1px var(--lane-red-border);
-    --hb-glow: inset 0 0 0 1px var(--lane-red);
+    --hold-btn-shadow: inset 0 0 0 1px var(--lane-red-border);
+    --hold-btn-glow: inset 0 0 0 1px var(--lane-red);
 }
 
 @media (min-width: 680px) {
@@ -182,7 +182,7 @@
 
 @media (hover: hover) and (pointer: fine) {
     .hold-button.st-urgent-hold:not(:disabled):hover {
-        background: color-mix(in srgb, var(--hb-bg) 92%, var(--hb-fill));
+        background: color-mix(in srgb, var(--hold-btn-bg) 92%, var(--hold-btn-fill));
     }
 
     .hold-button.st-urgent-hold:not(:disabled):not([data-phase='holding']):not([data-phase='done']):hover {
@@ -251,7 +251,7 @@
     color: var(--status-warn-ink);
     font-size: var(--text-sm);
     font-weight: 500;
-    animation: gentle-fade-up 180ms var(--ease-out-gentle, ease-out) both;
+    animation: fade-up 180ms var(--ease-out-standard, ease-out) both;
 }
 
 .st-quick-early-action {

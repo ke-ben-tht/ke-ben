@@ -1,5 +1,5 @@
 import { ShieldPose } from '../../../shared/components/ShieldPose';
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
     AlertTriangle,
     BellOff,
@@ -16,7 +16,7 @@ import {
     Users,
 } from 'lucide-react';
 import { HoldButton } from '../../../shared/components/HoldButton';
-import { Skeleton } from '../../../shared/components/arc/Skeleton';
+import { Skeleton } from '../../../shared/components/ui/Skeleton';
 import type { CaseItem, UserProfile } from '../../../shared/types/api';
 import {
     categoryMeta,
@@ -28,57 +28,13 @@ import {
     type ReportLaunch,
 } from '../shared/meta';
 import { CaseProgressStrip, Notice, Pill, Sheet } from '../shared/ui';
+import { useRelativeTimeTick } from '../shared/relativeTimeClock';
 import './StudentHome.css';
 
 const HOLD_DURATION_MS = 2500;
 
-let relativeTimeTick = 0;
-let relativeTimeIntervalId: number | null = null;
-const relativeTimeListeners = new Set<() => void>();
-
-function notifyRelativeTimeListeners(): void {
-    relativeTimeTick += 1;
-    for (const listener of relativeTimeListeners) {
-        listener();
-    }
-}
-
-function handleRelativeTimeVisibility(): void {
-    if (document.visibilityState === 'visible') {
-        notifyRelativeTimeListeners();
-    }
-}
-
-function subscribeRelativeTime(listener: () => void): () => void {
-    if (relativeTimeListeners.size === 0 && typeof window !== 'undefined' && typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', handleRelativeTimeVisibility);
-        relativeTimeIntervalId = window.setInterval(() => {
-            if (document.visibilityState === 'visible') {
-                notifyRelativeTimeListeners();
-            }
-        }, 60_000);
-    }
-    relativeTimeListeners.add(listener);
-    return () => {
-        relativeTimeListeners.delete(listener);
-        if (relativeTimeListeners.size === 0) {
-            if (relativeTimeIntervalId !== null) {
-                window.clearInterval(relativeTimeIntervalId);
-                relativeTimeIntervalId = null;
-            }
-            if (typeof document !== 'undefined') {
-                document.removeEventListener('visibilitychange', handleRelativeTimeVisibility);
-            }
-        }
-    };
-}
-
-function getRelativeTimeSnapshot(): number {
-    return relativeTimeTick;
-}
-
 const RelativeTime = memo(function RelativeTime({ timestamp }: { timestamp: string }) {
-    useSyncExternalStore(subscribeRelativeTime, getRelativeTimeSnapshot, getRelativeTimeSnapshot);
+    useRelativeTimeTick();
     return <span className="st-case-row-time st-muted">{formatRelative(timestamp)}</span>;
 });
 
@@ -200,7 +156,7 @@ export const StudentHome = memo(function StudentHome({
                                     aria-label="Làm mới danh sách hồ sơ"
                                     title="Làm mới"
                                 >
-                                    <RefreshCw size={15} className={loading ? 'st-spin' : ''} aria-hidden="true" />
+                                    <RefreshCw size={15} className={loading ? 'icon-spin' : ''} aria-hidden="true" />
                                 </button>
                                 <button
                                     type="button"
