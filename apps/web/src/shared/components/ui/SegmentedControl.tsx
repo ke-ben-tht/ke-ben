@@ -1,6 +1,6 @@
-import { useEffect, useId, useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
-import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import { motionTokens } from './motionTokens';
+import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { usePrefersReducedMotion } from '../../motion';
+import { useSlidingIndicator } from './useSlidingIndicator';
 import './SegmentedControl.css';
 
 export interface SegmentOption<T extends string = string> {
@@ -31,14 +31,27 @@ export function SegmentedControl<T extends string = string>({
     size = 'sm',
     className = '',
 }: SegmentedControlProps<T>) {
-    const groupId = useId();
-    const reduceMotion = useReducedMotion();
+    const reduceMotion = usePrefersReducedMotion();
     const trackRef = useRef<HTMLDivElement>(null);
+    const contentRef = useRef<HTMLDivElement>(null);
     const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
     const hasMountedRef = useRef(false);
+    const optionsSignature = options
+        .map((option) => {
+            const accessoryKey =
+                typeof option.accessory === 'string' || typeof option.accessory === 'number'
+                    ? String(option.accessory)
+                    : option.accessory
+                      ? 'node'
+                      : '';
+            return `${option.value}\u0000${option.label}\u0000${option.disabled ? '1' : '0'}\u0000${accessoryKey}`;
+        })
+        .join('\u0001');
+    const indicator = useSlidingIndicator(contentRef, value, optionsSignature);
 
     useLayoutEffect(() => {
         const trackNode = trackRef.current;
+        const contentNode = contentRef.current;
         if (!trackNode) return;
         const updateEdgeFades = () => {
             const remaining = trackNode.scrollWidth - trackNode.clientWidth - trackNode.scrollLeft;
@@ -49,11 +62,14 @@ export function SegmentedControl<T extends string = string>({
         trackNode.addEventListener('scroll', updateEdgeFades, { passive: true });
         const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateEdgeFades);
         observer?.observe(trackNode);
+        if (contentNode) {
+            observer?.observe(contentNode);
+        }
         return () => {
             trackNode.removeEventListener('scroll', updateEdgeFades);
             observer?.disconnect();
         };
-    }, [options.length]);
+    }, [optionsSignature]);
 
     useEffect(() => {
         const trackNode = trackRef.current;
@@ -111,13 +127,20 @@ export function SegmentedControl<T extends string = string>({
     const isTabs = mode === 'tabs';
 
     return (
-        <LayoutGroup id={groupId}>
-            <div
-                className={`arc-segmented arc-segmented--${size}${fullWidth ? ' arc-segmented--full' : ''}${className ? ` ${className}` : ''}`}
-                role={isTabs ? 'tablist' : 'group'}
-                aria-label={label}
-            >
-                <div ref={trackRef} className="arc-segmented-track" role={isTabs ? 'presentation' : undefined}>
+        <div
+            className={`segmented-control segmented-control--${size}${fullWidth ? ' segmented-control--full' : ''}${className ? ` ${className}` : ''}`}
+            role={isTabs ? 'tablist' : 'group'}
+            aria-label={label}
+        >
+            <div ref={trackRef} className="segmented-control-track" role={isTabs ? 'presentation' : undefined}>
+                <div ref={contentRef} className="segmented-control-content" role={isTabs ? 'presentation' : undefined}>
+                    <span
+                        className="sliding-indicator segmented-control-indicator"
+                        style={indicator.style}
+                        data-ready={indicator.ready ? 'true' : undefined}
+                        data-animated={indicator.animated ? 'true' : undefined}
+                        aria-hidden="true"
+                    />
                     {options.map((option, index) => {
                         const isSelected = option.value === value;
                         return (
@@ -132,22 +155,15 @@ export function SegmentedControl<T extends string = string>({
                                 aria-pressed={isTabs ? undefined : isSelected}
                                 tabIndex={isTabs ? (isSelected ? 0 : -1) : 0}
                                 disabled={option.disabled}
-                                className={`arc-segmented-btn${isSelected ? ' is-selected' : ''}`}
+                                data-indicator-key={option.value}
+                                className={`segmented-control-btn${isSelected ? ' is-selected' : ''}`}
                                 onClick={() => onValueChange(option.value)}
                                 onKeyDown={(event) => handleKeyDown(event, index)}
                             >
-                                {isSelected ? (
-                                    <motion.span
-                                        layoutId={`arc-seg-indicator-${groupId}`}
-                                        className="arc-segmented-indicator"
-                                        transition={reduceMotion ? { duration: 0 } : motionTokens.spring.morph}
-                                        aria-hidden="true"
-                                    />
-                                ) : null}
-                                <span className="arc-segmented-label">
+                                <span className="segmented-control-label">
                                     <span>{option.label}</span>
                                     {option.accessory ? (
-                                        <span className="arc-segmented-accessory">{option.accessory}</span>
+                                        <span className="segmented-control-accessory">{option.accessory}</span>
                                     ) : null}
                                 </span>
                             </button>
@@ -155,6 +171,6 @@ export function SegmentedControl<T extends string = string>({
                     })}
                 </div>
             </div>
-        </LayoutGroup>
+        </div>
     );
 }

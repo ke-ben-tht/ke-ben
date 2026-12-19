@@ -1,0 +1,94 @@
+.toggle-switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    width: 48px;
+    height: 28px;
+    padding: 3px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+        background-color var(--duration-fast) var(--ease-out-standard),
+        border-color var(--duration-fast) var(--ease-out-standard);
+}
+
+.toggle-switch::after {
+    content: '';
+    position: absolute;
+    inset: -8px 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .toggle-switch:hover:not(:disabled):not(.is-checked) {
+        border-color: var(--ink-muted);
+    }
+}
+
+.toggle-switch.is-checked {
+    border-color: transparent;
+}
+
+.toggle-switch--green.is-checked {
+    background: var(--lane-green);
+}
+
+:root[data-theme='dark'] .toggle-switch--green.is-checked {
+    background: #1a8f52;
+}
+
+.toggle-switch--accent.is-checked {
+    background: var(--accent);
+}
+
+.toggle-switch--red.is-checked {
+    background: var(--status-danger-solid);
+}
+
+.toggle-switch:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+}
+
+.toggle-switch-thumb {
+    display: block;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(10, 14, 24, 0.22), 0 0 0 0.5px rgba(10, 14, 24, 0.08);
+    transform: translate3d(0, 0, 0) scaleX(1);
+    transform-origin: left center;
+    transition: transform 240ms var(--ease-out-standard);
+}
+
+.toggle-switch[data-pressed='true'] .toggle-switch-thumb {
+    transform: translate3d(0, 0, 0) scaleX(1.18);
+}
+
+.toggle-switch.is-checked .toggle-switch-thumb {
+    transform: translate3d(20px, 0, 0) scaleX(1);
+    transform-origin: right center;
+}
+
+.toggle-switch.is-checked[data-pressed='true'] .toggle-switch-thumb {
+    transform: translate3d(20px, 0, 0) scaleX(1.18);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .toggle-switch-thumb {
+        transition: none;
+    }
+
+    .toggle-switch[data-pressed='true'] .toggle-switch-thumb {
+        transform: translate3d(0, 0, 0) scaleX(1);
+    }
+
+    .toggle-switch.is-checked[data-pressed='true'] .toggle-switch-thumb {
+        transform: translate3d(20px, 0, 0) scaleX(1);
+    }
+}

@@ -1,4 +1,4 @@
-.arc-copy-btn {
+.copy-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -16,113 +16,143 @@
     user-select: none;
     -webkit-tap-highlight-color: transparent;
     transition:
-        background-color var(--duration-fast) var(--ease-out-gentle),
-        border-color var(--duration-fast) var(--ease-out-gentle),
-        color var(--duration-fast) var(--ease-out-gentle),
+        background-color var(--duration-fast) var(--ease-out-standard),
+        border-color var(--duration-fast) var(--ease-out-standard),
+        color var(--duration-fast) var(--ease-out-standard),
         transform 100ms ease-out;
 }
 
-.arc-copy-btn--xs {
+.copy-btn--xs {
     min-height: 30px;
     padding: 0 10px;
     font-size: var(--text-xs);
 }
 
-.arc-copy-btn--sm {
+.copy-btn--sm {
     min-height: 36px;
     padding: 0 12px;
     font-size: var(--text-xs);
 }
 
-.arc-copy-btn--md {
+.copy-btn--md {
     min-height: 44px;
     padding: 0 16px;
     border-radius: var(--radius-pill);
     font-size: var(--text-sm);
 }
 
-.arc-copy-btn--block {
+.copy-btn--block {
     width: 100%;
 }
 
-.arc-copy-btn--plain {
+.copy-btn--plain {
     border-color: transparent;
     background: transparent;
     color: var(--ink-secondary);
 }
 
-.arc-copy-btn--tinted {
+.copy-btn--tinted {
     border-color: transparent;
     background: var(--accent-soft);
     color: var(--accent-ink);
 }
 
-.arc-copy-btn.is-copied {
+.copy-btn.is-copied {
     border-color: var(--status-ok-border);
     background: var(--status-ok-bg);
     color: var(--status-ok-ink);
 }
 
-.arc-copy-btn.is-error {
+.copy-btn.is-error {
     border-color: var(--status-danger-border);
     background: var(--status-danger-bg);
     color: var(--status-danger-ink);
 }
 
 @media (hover: hover) and (pointer: fine) {
-    .arc-copy-btn--outline:hover:not(:disabled):not(.is-copied):not(.is-error) {
+    .copy-btn--outline:hover:not(:disabled):not(.is-copied):not(.is-error) {
         background: var(--bg-elevated);
         border-color: var(--ink-muted);
     }
 
-    .arc-copy-btn--plain:hover:not(:disabled):not(.is-copied):not(.is-error) {
+    .copy-btn--plain:hover:not(:disabled):not(.is-copied):not(.is-error) {
         background: var(--surface-hover);
         color: var(--ink-primary);
     }
 
-    .arc-copy-btn--tinted:hover:not(:disabled):not(.is-copied):not(.is-error) {
-        background: var(--accent-border);
+    .copy-btn--tinted:hover:not(:disabled):not(.is-copied):not(.is-error) {
+        background: var(--accent-soft-hover);
     }
 }
 
-.arc-copy-btn:active:not(:disabled) {
+.copy-btn:active:not(:disabled) {
     transform: scale(0.975);
 }
 
-.arc-copy-btn:disabled {
+.copy-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
 }
 
-.arc-copy-glyph {
+.copy-icon {
     position: relative;
     display: grid;
     flex: none;
     place-items: center;
     color: inherit;
-    transition: color var(--duration-fast) var(--ease-out-gentle);
+    transition: color var(--duration-fast) var(--ease-out-standard);
 }
 
-.arc-copy-glyph[data-state='copied'] {
+.copy-icon[data-state='copied'] {
     color: var(--lane-green);
 }
 
-.arc-copy-glyph[data-state='error'] {
+.copy-icon[data-state='error'] {
     color: var(--lane-red);
 }
 
-.arc-copy-glyph-layer {
+.copy-icon-layer {
     display: grid;
     grid-area: 1 / 1;
     place-items: center;
 }
 
-.arc-copy-glyph-layer svg {
+.copy-icon-layer--enter {
+    animation: copy-icon-pop 180ms var(--ease-out-standard) both;
+}
+
+.copy-icon-layer svg {
     display: block;
     overflow: visible;
 }
 
-.arc-copy-label {
+.copy-check-path {
+    stroke-dasharray: 24;
+    stroke-dashoffset: 0;
+    animation: copy-check-draw 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes copy-icon-pop {
+    from {
+        opacity: 0;
+        transform: scale(0.76);
+    }
+    to {
+        opacity: 1;
+        transform: scale(1);
+    }
+}
+
+@keyframes copy-check-draw {
+    from {
+        stroke-dashoffset: 24;
+    }
+    to {
+        stroke-dashoffset: 0;
+    }
+}
+
+.copy-label {
     display: inline-grid;
     min-width: 0;
     align-items: center;
@@ -130,8 +160,8 @@
     white-space: nowrap;
 }
 
-.arc-copy-label::before,
-.arc-copy-label::after {
+.copy-label::before,
+.copy-label::after {
     grid-area: 1 / 1;
     visibility: hidden;
     pointer-events: none;
@@ -141,35 +171,35 @@
     white-space: nowrap;
 }
 
-.arc-copy-label::before {
+.copy-label::before {
     content: attr(data-label-idle);
 }
 
-.arc-copy-label::after {
+.copy-label::after {
     content: attr(data-label-copied);
 }
 
-.arc-copy-word {
+.copy-word {
     grid-area: 1 / 1;
     display: block;
     white-space: nowrap;
 }
 
-@media (max-width: 960px) {
-    .arc-copy-btn--xs,
-    .arc-copy-btn--sm,
-    .arc-copy-btn--md {
+@media (max-width: 960px), (pointer: coarse) {
+    .copy-btn--xs,
+    .copy-btn--sm,
+    .copy-btn--md {
         min-height: 44px;
     }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .arc-copy-btn,
-    .arc-copy-glyph {
-        transition: none;
+    .copy-icon-layer--enter,
+    .copy-check-path {
+        animation: none;
     }
 
-    .arc-copy-btn:active:not(:disabled) {
+    .copy-btn:active:not(:disabled) {
         transform: none;
     }
 }

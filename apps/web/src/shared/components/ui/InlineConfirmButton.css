@@ -1,15 +1,15 @@
-.arc-confirm-morph {
+.inline-confirm {
     display: inline-flex;
     min-width: 0;
     max-width: 100%;
 }
 
-.arc-confirm-morph--full {
+.inline-confirm--full {
     display: flex;
     width: 100%;
 }
 
-.arc-confirm-morph-surface {
+.inline-confirm-surface {
     position: relative;
     display: flex;
     width: 100%;
@@ -20,16 +20,16 @@
     border-radius: var(--radius-pill);
     background: var(--bg-elevated);
     transition:
-        background-color var(--duration-fast) var(--ease-out-gentle),
-        border-color var(--duration-fast) var(--ease-out-gentle);
+        background-color var(--duration-fast) var(--ease-out-standard),
+        border-color var(--duration-fast) var(--ease-out-standard);
 }
 
-.arc-confirm-morph.is-confirming .arc-confirm-morph-surface {
+.inline-confirm.is-confirming .inline-confirm-surface {
     border-color: var(--status-danger-border);
     background: var(--status-danger-bg);
 }
 
-.arc-confirm-morph-trigger {
+.inline-confirm-trigger {
     display: inline-flex;
     width: 100%;
     min-height: 42px;
@@ -46,25 +46,31 @@
     font-weight: 500;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color var(--duration-fast) var(--ease-out-gentle), transform 100ms ease-out;
+    animation: fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    transition: background-color var(--duration-fast) var(--ease-out-standard), transform 100ms ease-out;
+}
+
+.inline-confirm-trigger:focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: -2px;
 }
 
 @media (hover: hover) {
-    .arc-confirm-morph-trigger:hover:not(:disabled) {
+    .inline-confirm-trigger:hover:not(:disabled) {
         background: var(--status-danger-bg);
     }
 }
 
-.arc-confirm-morph-trigger:active:not(:disabled) {
+.inline-confirm-trigger:active:not(:disabled) {
     transform: scale(0.985);
 }
 
-.arc-confirm-morph-trigger:disabled {
+.inline-confirm-trigger:disabled {
     opacity: 0.5;
     cursor: not-allowed;
 }
 
-.arc-confirm-morph-bar {
+.inline-confirm-bar {
     display: flex;
     flex-wrap: wrap;
     width: 100%;
@@ -72,24 +78,36 @@
     justify-content: space-between;
     gap: var(--space-2) var(--space-3);
     padding: 5px 5px 5px var(--space-4);
+    animation: inline-confirm-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.arc-confirm-morph-prompt {
+@keyframes inline-confirm-enter {
+    from {
+        opacity: 0;
+        transform: translate3d(0, 2px, 0);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+.inline-confirm-prompt {
     color: var(--status-danger-ink);
     font-size: var(--text-sm);
     font-weight: 500;
     line-height: 1.35;
 }
 
-.arc-confirm-morph-actions {
+.inline-confirm-actions {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     margin-left: auto;
 }
 
-.arc-confirm-morph-cancel,
-.arc-confirm-morph-danger {
+.inline-confirm-cancel,
+.inline-confirm-danger {
     display: inline-flex;
     min-height: 34px;
     align-items: center;
@@ -104,58 +122,57 @@
     cursor: pointer;
     white-space: nowrap;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color var(--duration-fast) var(--ease-out-gentle), transform 100ms ease-out;
+    transition: background-color var(--duration-fast) var(--ease-out-standard), transform 100ms ease-out;
 }
 
-.arc-confirm-morph-cancel {
+.inline-confirm-cancel:focus-visible,
+.inline-confirm-danger:focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: 1px;
+}
+
+.inline-confirm-cancel {
     background: var(--bg-surface);
     color: var(--ink-primary);
 }
 
-.arc-confirm-morph-danger {
+.inline-confirm-danger {
     background: var(--status-danger-solid);
     color: var(--ink-on-accent);
 }
 
 @media (hover: hover) {
-    .arc-confirm-morph-cancel:hover:not(:disabled) {
+    .inline-confirm-cancel:hover:not(:disabled) {
         background: var(--bg-elevated);
     }
 
-    .arc-confirm-morph-danger:hover:not(:disabled) {
+    .inline-confirm-danger:hover:not(:disabled) {
         filter: brightness(0.92);
     }
 }
 
-.arc-confirm-morph-cancel:active:not(:disabled),
-.arc-confirm-morph-danger:active:not(:disabled) {
+.inline-confirm-cancel:active:not(:disabled),
+.inline-confirm-danger:active:not(:disabled) {
     transform: scale(0.97);
 }
 
-.arc-confirm-morph-cancel:disabled,
-.arc-confirm-morph-danger:disabled {
+.inline-confirm-cancel:disabled,
+.inline-confirm-danger:disabled {
     opacity: 0.55;
     cursor: not-allowed;
 }
 
-@media (max-width: 960px) {
-    .arc-confirm-morph-cancel,
-    .arc-confirm-morph-danger {
-        min-height: 40px;
+@media (max-width: 960px), (pointer: coarse) {
+    .inline-confirm-cancel,
+    .inline-confirm-danger {
+        min-height: 44px;
     }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .arc-confirm-morph-surface,
-    .arc-confirm-morph-trigger,
-    .arc-confirm-morph-cancel,
-    .arc-confirm-morph-danger {
-        transition: none;
-    }
-
-    .arc-confirm-morph-trigger:active:not(:disabled),
-    .arc-confirm-morph-cancel:active:not(:disabled),
-    .arc-confirm-morph-danger:active:not(:disabled) {
+    .inline-confirm-trigger:active:not(:disabled),
+    .inline-confirm-cancel:active:not(:disabled),
+    .inline-confirm-danger:active:not(:disabled) {
         transform: none;
     }
 }

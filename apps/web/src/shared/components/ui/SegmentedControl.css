@@ -1,4 +1,4 @@
-.arc-segmented {
+.segmented-control {
     display: inline-flex;
     min-width: 0;
     max-width: 100%;
@@ -8,19 +8,18 @@
     background: var(--bg-subtle);
 }
 
-.arc-segmented--full {
+.segmented-control--full {
     display: flex;
     width: 100%;
 }
 
-.arc-segmented-track {
-    --arc-fade-start: 0px;
-    --arc-fade-end: 0px;
+.segmented-control-track {
+    --segmented-fade-start: 0px;
+    --segmented-fade-end: 0px;
     isolation: isolate;
     display: flex;
     flex: 1;
     min-width: 0;
-    gap: 2px;
     overflow-x: auto;
     overscroll-behavior-x: contain;
     padding: 3px;
@@ -29,33 +28,43 @@
     -webkit-mask-image: linear-gradient(
         to right,
         transparent,
-        black var(--arc-fade-start),
-        black calc(100% - var(--arc-fade-end)),
+        black var(--segmented-fade-start),
+        black calc(100% - var(--segmented-fade-end)),
         transparent
     );
     mask-image: linear-gradient(
         to right,
         transparent,
-        black var(--arc-fade-start),
-        black calc(100% - var(--arc-fade-end)),
+        black var(--segmented-fade-start),
+        black calc(100% - var(--segmented-fade-end)),
         transparent
     );
 }
 
-.arc-segmented-track::-webkit-scrollbar {
+.segmented-control-content {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    flex: 1 0 auto;
+    gap: 2px;
+    min-width: 100%;
+}
+
+.segmented-control-track::-webkit-scrollbar {
     display: none;
 }
 
-.arc-segmented-track[data-fade-start] {
-    --arc-fade-start: 18px;
+.segmented-control-track[data-fade-start] {
+    --segmented-fade-start: 18px;
 }
 
-.arc-segmented-track[data-fade-end] {
-    --arc-fade-end: 18px;
+.segmented-control-track[data-fade-end] {
+    --segmented-fade-end: 18px;
 }
 
-.arc-segmented-btn {
+.segmented-control-btn {
     position: relative;
+    z-index: 1;
     flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
@@ -73,51 +82,59 @@
     white-space: nowrap;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: color var(--duration-fast) var(--ease-out-gentle);
+    transition:
+        color var(--duration-fast) var(--ease-out-standard),
+        transform 100ms ease-out;
 }
 
-.arc-segmented--md .arc-segmented-btn {
+.segmented-control-btn:focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: -2px;
+}
+
+.segmented-control--md .segmented-control-btn {
     min-height: 36px;
     padding: 0 14px;
     font-size: var(--text-sm);
 }
 
-.arc-segmented--full .arc-segmented-btn {
+.segmented-control--full .segmented-control-btn {
     flex: 1 0 auto;
 }
 
 @media (hover: hover) and (pointer: fine) {
-    .arc-segmented-btn:hover:not(:disabled) {
+    .segmented-control-btn:hover:not(:disabled) {
         color: var(--ink-primary);
     }
 }
 
-.arc-segmented-btn.is-selected {
+.segmented-control-btn:active:not(:disabled) {
+    transform: scale(0.975);
+}
+
+.segmented-control-btn.is-selected {
     color: var(--ink-primary);
 }
 
-.arc-segmented-btn:disabled {
+.segmented-control-btn:disabled {
     opacity: 0.48;
     cursor: not-allowed;
 }
 
-.arc-segmented-indicator {
-    position: absolute;
-    inset: 0;
-    z-index: -1;
+.segmented-control-indicator {
     border: 1px solid var(--border-hairline);
-    border-radius: inherit;
+    border-radius: 9px;
     background: var(--bg-surface);
     box-shadow: var(--shadow-resting);
 }
 
-:root[data-theme='dark'] .arc-segmented {
+:root[data-theme='dark'] .segmented-control {
     border-color: transparent;
     background: var(--bg-canvas);
     box-shadow: inset 0 0 0 1px var(--border-hairline);
 }
 
-:root[data-theme='dark'] .arc-segmented-indicator {
+:root[data-theme='dark'] .segmented-control-indicator {
     border-color: transparent;
     background: var(--bg-subtle);
     box-shadow:
@@ -125,7 +142,7 @@
         inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
-.arc-segmented-label {
+.segmented-control-label {
     position: relative;
     z-index: 1;
     display: inline-flex;
@@ -134,26 +151,26 @@
     font-variant-numeric: tabular-nums;
 }
 
-.arc-segmented-accessory {
+.segmented-control-accessory {
     color: var(--ink-muted);
     font-size: var(--text-2xs);
     font-weight: 600;
     font-variant-numeric: tabular-nums;
 }
 
-.arc-segmented-btn.is-selected .arc-segmented-accessory {
+.segmented-control-btn.is-selected .segmented-control-accessory {
     color: var(--accent-ink);
 }
 
-@media (max-width: 960px) {
-    .arc-segmented-btn,
-    .arc-segmented--md .arc-segmented-btn {
+@media (max-width: 960px), (pointer: coarse) {
+    .segmented-control-btn,
+    .segmented-control--md .segmented-control-btn {
         min-height: 44px;
     }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .arc-segmented-btn {
-        transition: none;
+    .segmented-control-btn:active:not(:disabled) {
+        transform: none;
     }
 }

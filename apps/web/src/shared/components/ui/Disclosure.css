@@ -1,0 +1,44 @@
+.ui-disclosure {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+    transition:
+        grid-template-rows 240ms var(--ease-out-standard),
+        opacity 180ms ease,
+        transform 240ms var(--ease-out-standard);
+}
+
+.ui-disclosure[data-state='open'] {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+}
+
+.ui-disclosure[data-state='closing'] {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+    pointer-events: none;
+}
+
+.ui-disclosure-inner {
+    min-height: 0;
+    overflow: hidden;
+}
+
+.ui-disclosure[data-settled='true'] > .ui-disclosure-inner {
+    overflow: visible;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .ui-disclosure {
+        transform: none;
+        transition: opacity 120ms ease;
+    }
+
+    .ui-disclosure[data-state='open'],
+    .ui-disclosure[data-state='closing'] {
+        transform: none;
+    }
+}

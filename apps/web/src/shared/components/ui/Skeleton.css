@@ -1,112 +1,112 @@
-.arc-skeleton {
+.skeleton {
     width: 100%;
     padding: var(--space-2) 0;
 }
 
-.arc-skeleton-bar {
+.skeleton-bar {
     display: block;
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--border-strong) 42%, var(--bg-subtle));
-    animation: arc-skeleton-pulse 1.8s ease-in-out calc(var(--arc-skel-index, 0) * 90ms) 11 both;
+    animation: skeleton-pulse 1.8s ease-in-out calc(var(--skeleton-index, 0) * 90ms) 11 both;
 }
 
-.arc-skeleton-list {
+.skeleton-list {
     display: flex;
     flex-direction: column;
 }
 
-.arc-skeleton-row {
+.skeleton-row {
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding: var(--space-4) 0;
 }
 
-.arc-skeleton-row + .arc-skeleton-row {
+.skeleton-row + .skeleton-row {
     border-top: 1px solid var(--border-hairline);
 }
 
-.arc-skeleton-row-head {
+.skeleton-row-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
 }
 
-.arc-skeleton-bar--heading {
+.skeleton-bar--heading {
     width: 36%;
     height: 22px;
 }
 
-.arc-skeleton-bar--title {
+.skeleton-bar--title {
     width: 44%;
     height: 15px;
 }
 
-.arc-skeleton-bar--pill {
+.skeleton-bar--pill {
     width: 72px;
     height: 20px;
     border-radius: var(--radius-pill);
 }
 
-.arc-skeleton-bar--wide {
+.skeleton-bar--wide {
     width: 82%;
     height: 12px;
 }
 
-.arc-skeleton-bar--short {
+.skeleton-bar--short {
     width: 56%;
     height: 12px;
 }
 
-.arc-skeleton-bar--block {
+.skeleton-bar--block {
     width: 100%;
     height: 76px;
     border-radius: var(--radius-md);
 }
 
-.arc-skeleton-detail {
+.skeleton-detail {
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
 }
 
-.arc-skeleton-meta-grid {
+.skeleton-meta-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
 }
 
-.arc-skeleton-chart {
+.skeleton-chart {
     display: flex;
     flex-direction: column;
     gap: var(--space-5);
 }
 
-.arc-skeleton-kpi-row {
+.skeleton-kpi-row {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--space-4);
 }
 
-.arc-skeleton-bar--kpi {
+.skeleton-bar--kpi {
     width: 100%;
     height: 44px;
 }
 
-.arc-skeleton-bar--canvas {
+.skeleton-bar--canvas {
     width: 100%;
     height: 180px;
     border-radius: var(--radius-md);
 }
 
-.arc-skeleton-lines {
+.skeleton-lines {
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
 }
 
-@keyframes arc-skeleton-pulse {
+@keyframes skeleton-pulse {
     0%,
     100% {
         opacity: 1;
@@ -117,7 +117,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .arc-skeleton-bar {
+    .skeleton-bar {
         animation: none;
     }
 }

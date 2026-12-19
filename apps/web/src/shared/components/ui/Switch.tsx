@@ -1,6 +1,4 @@
 import { useState } from 'react';
-import { motion, useReducedMotion } from 'motion/react';
-import { motionTokens } from './motionTokens';
 import './Switch.css';
 
 export interface SwitchProps {
@@ -15,8 +13,6 @@ export interface SwitchProps {
     className?: string;
 }
 
-const THUMB_TRAVEL_PX = 20;
-
 export function Switch({
     checked,
     onCheckedChange,
@@ -28,7 +24,6 @@ export function Switch({
     ariaDescribedBy,
     className = '',
 }: SwitchProps) {
-    const reduceMotion = Boolean(useReducedMotion());
     const [pressed, setPressed] = useState(false);
 
     return (
@@ -41,7 +36,8 @@ export function Switch({
             aria-labelledby={ariaLabelledBy}
             aria-describedby={ariaDescribedBy}
             disabled={disabled}
-            className={`arc-switch arc-switch--${tone}${checked ? ' is-checked' : ''}${className ? ` ${className}` : ''}`}
+            data-pressed={pressed ? 'true' : undefined}
+            className={`toggle-switch toggle-switch--${tone}${checked ? ' is-checked' : ''}${className ? ` ${className}` : ''}`}
             onPointerDown={() => {
                 if (!disabled) setPressed(true);
             }}
@@ -55,19 +51,7 @@ export function Switch({
                 }
             }}
         >
-            <motion.span
-                className="arc-switch-thumb"
-                aria-hidden="true"
-                initial={false}
-                animate={{
-                    x: checked ? THUMB_TRAVEL_PX : 0,
-                    scaleX: pressed && !reduceMotion ? 1.18 : 1,
-                }}
-                transition={reduceMotion ? { duration: 0 } : motionTokens.spring.smooth}
-                style={{
-                    transformOrigin: checked ? 'right center' : 'left center',
-                }}
-            />
+            <span className="toggle-switch-thumb" aria-hidden="true" />
         </button>
     );
 }
