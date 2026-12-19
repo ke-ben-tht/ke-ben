@@ -14,8 +14,8 @@ import {
 } from 'lucide-react';
 import { ApiClient, ApiError, apiClient } from '../../../shared/api/client';
 import { KeBenBrandIcon } from '../../../shared/components/KeBenBrandIcon';
-import { SegmentedControl } from '../../../shared/components/arc/SegmentedControl';
-import { Skeleton } from '../../../shared/components/arc/Skeleton';
+import { SegmentedControl } from '../../../shared/components/ui/SegmentedControl';
+import { Skeleton } from '../../../shared/components/ui/Skeleton';
 import {
     HEATMAP_TIME_BUCKET_LABELS,
     formatSchoolDisplay,
@@ -37,16 +37,27 @@ const ANALYTICS_PERIOD_OPTIONS = ANALYTICS_PERIOD_DAYS.map((period) => ({
 }));
 const COLLAPSED_DAILY_LIMIT = 14;
 const ONE_DAY_MS = 86_400_000;
+const MIN_HEATMAP_BUCKET_COUNT = 3;
 type AnalyticsPeriodDays = (typeof ANALYTICS_PERIOD_DAYS)[number];
 
 const MOOD_LEGEND_ITEMS = [
-    { label: '≥ 3,8 Tích cực', color: 'var(--lane-green)' },
+    { label: '≥ 3,8 Tích cực', color: 'var(--analytics-bar-positive)' },
     { label: '2,8–3,7 Ổn định', color: 'var(--accent-ink)' },
-    { label: '2,0–2,7 Cần chú ý', color: 'var(--lane-yellow)' },
-    { label: '< 2,0 Thấp', color: 'var(--lane-orange)' },
+    { label: '2,0–2,7 Cần chú ý', color: 'var(--analytics-bar-watch)' },
+    { label: '< 2,0 Thấp', color: 'var(--analytics-bar-low)' },
 ] as const;
 
 type MoodToneTier = 'positive' | 'stable' | 'watch' | 'low';
+
+interface ScopedAnalyticsValue<T> {
+    scopeKey: string;
+    data: T;
+}
+
+interface ScopedAnalyticsError {
+    scopeKey: string;
+    message: string;
+}
 
 function formatTodayVI(): string {
     const now = new Date();
@@ -55,15 +66,22 @@ function formatTodayVI(): string {
     return `${day}/${month}/${now.getFullYear()}`;
 }
 
-const CSV_FORMULA_PREFIX_PATTERN = /^[\t\r\n ]*[=+\-@\t\r]/;
+const CSV_FORMULA_PREFIX_PATTERN = /^[\s\u0000-\u001f\u200b-\u200f\u2028\u2029\u2060\ufeff]*[=+\-@|\t\r]/;
 
-function escapeCsvCell(value: string | number): string {
+export function escapeCsvCell(value: string | number): string {
     const raw = String(value);
     const safe = typeof value === 'string' && CSV_FORMULA_PREFIX_PATTERN.test(raw) ? `'${raw}` : raw;
-    if (/[",\n\r]/.test(safe)) {
+    if (/[",;\t\n\r]/.test(safe)) {
         return `"${safe.replace(/"/g, '""')}"`;
     }
     return safe;
+}
+
+function filterSafeHeatmapBuckets(buckets: readonly HeatmapBucket[] | undefined): HeatmapBucket[] {
+    if (!buckets || buckets.length === 0) {
+        return [];
+    }
+    return buckets.filter((bucket) => bucket.count >= MIN_HEATMAP_BUCKET_COUNT);
 }
 
 function buildAnalyticsCsv(params: {
@@ -84,7 +102,7 @@ function buildAnalyticsCsv(params: {
     pushRow(['Ngày xuất', formatTodayVI()]);
     lines.push('');
 
-    if (params.moodSummary?.sufficient_sample) {
+    if (params.moodSummary?.sufficient_sample && params.moodSummary.daily.length > 0) {
         pushRow(['CẢM XÚC HỌC SINH THEO NGÀY']);
         pushRow(['Học sinh tham gia', params.moodSummary.unique_students ?? 0]);
         pushRow(['Ngày', 'Điểm trung bình (/5)', 'Lượt ghi nhận']);
@@ -106,7 +124,7 @@ function buildAnalyticsCsv(params: {
             buckets: HeatmapBucket[],
             formatLabel: (key: string) => string,
         ) => {
-            for (const bucket of buckets) {
+            for (const bucket of filterSafeHeatmapBuckets(buckets)) {
                 const share = total > 0 ? Math.round((bucket.count / total) * 100) : 0;
                 pushRow([dimensionLabel, formatLabel(bucket.key), bucket.count, share]);
             }
@@ -126,6 +144,7 @@ export interface AnalyticsViewProps {
     selectedSchoolId?: string;
     onSelectSchool?: (schoolId: string) => void;
     refreshNonce?: number;
+    active?: boolean;
     client?: ApiClient;
 }
 
@@ -145,13 +164,13 @@ function getMoodToneTier(avgMood: number): MoodToneTier {
 function getMoodPointColor(tier: MoodToneTier): string {
     switch (tier) {
         case 'positive':
-            return 'var(--lane-green)';
+            return 'var(--analytics-bar-positive)';
         case 'stable':
             return 'var(--accent-ink)';
         case 'watch':
-            return 'var(--lane-yellow)';
+            return 'var(--analytics-bar-watch)';
         case 'low':
-            return 'var(--lane-orange)';
+            return 'var(--analytics-bar-low)';
     }
 }
 
@@ -225,7 +244,7 @@ interface ComputedMoodPoint extends DailyMoodStat {
     formattedDate: string;
     tier: MoodToneTier;
     tone: string;
-    widthPct: number;
+    widthPercent: number;
 }
 
 interface GapBridge {
@@ -313,7 +332,7 @@ const MoodChartPoint = memo(function MoodChartPoint({
             <circle
                 cx={point.x}
                 cy={point.y}
-                r={Math.max(10, dotRadius + 6)}
+                r={Math.max(14, dotRadius + 10)}
                 fill="transparent"
             />
             <circle
@@ -371,45 +390,60 @@ const MoodDailyRowItem = memo(function MoodDailyRowItem({
     onTogglePin: (date: string) => void;
     onClear: () => void;
 }) {
+    const rowLabel = `${day.formattedDate}: ${day.avg_mood.toFixed(1)} trên 5, ${day.checkin_count} lượt ghi nhận`;
     return (
-        <li>
-            <button
-                type="button"
-                aria-pressed={isPinned}
-                className={`mood-daily-row${isHighlighted ? ' mood-daily-row--active' : ''}${isPinned ? ' mood-daily-row--pinned' : ''}`}
-                onMouseEnter={() => onHover(day.date)}
-                onMouseLeave={onHoverEnd}
-                onFocus={() => onFocusDate(day.date)}
-                onBlur={() => onBlurDate(day.date)}
-                onClick={() => onTogglePin(day.date)}
-                onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
+        <tr
+            className={`mood-daily-tr${isHighlighted ? ' mood-daily-tr--active' : ''}${isPinned ? ' mood-daily-tr--pinned' : ''}`}
+            onMouseEnter={() => onHover(day.date)}
+            onMouseLeave={onHoverEnd}
+            onClick={() => onTogglePin(day.date)}
+        >
+            <th scope="row" className="mood-daily-cell mood-daily-cell--date">
+                <button
+                    type="button"
+                    aria-pressed={isPinned}
+                    aria-label={rowLabel}
+                    className={`mood-daily-row-trigger${isPinned ? ' mood-daily-row-trigger--pinned' : ''}`}
+                    onMouseEnter={() => onHover(day.date)}
+                    onFocus={() => onFocusDate(day.date)}
+                    onBlur={() => onBlurDate(day.date)}
+                    onClick={(event) => {
+                        event.stopPropagation();
                         onTogglePin(day.date);
-                    } else if (event.key === 'Escape') {
-                        onClear();
-                    }
-                }}
-            >
-                <span className="font-tabular mood-daily-date">{day.formattedDate}</span>
+                    }}
+                    onKeyDown={(event) => {
+                        if (event.key === 'Escape') {
+                            onClear();
+                        }
+                    }}
+                >
+                    <span className="font-tabular mood-daily-date">{day.formattedDate}</span>
+                </button>
+            </th>
+            <td className="mood-daily-cell mood-daily-cell--bar">
                 <span className="mood-daily-bar-track" aria-hidden="true">
                     <span
                         className={`mood-daily-bar-fill mood-daily-bar-fill--${day.tier}`}
-                        style={{ width: `${day.widthPct}%` }}
+                        style={{ width: `${day.widthPercent}%` }}
                     />
                 </span>
-                <span className="font-tabular mood-daily-score">{day.avg_mood.toFixed(1)} / 5</span>
-                <span className="font-tabular mood-daily-count">{day.checkin_count} lượt</span>
-            </button>
-        </li>
+            </td>
+            <td className="font-tabular mood-daily-cell mood-daily-score">
+                {day.avg_mood.toFixed(1)} / 5
+            </td>
+            <td className="font-tabular mood-daily-cell mood-daily-count">
+                {day.checkin_count} lượt
+            </td>
+        </tr>
     );
 });
 
 interface MoodTrendChartProps {
     daily: DailyMoodStat[];
+    active?: boolean;
 }
 
-function MoodTrendChart({ daily }: MoodTrendChartProps) {
+function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
     const [hoveredDate, setHoveredDate] = useState<string | null>(null);
     const [focusedDate, setFocusedDate] = useState<string | null>(null);
     const [pinnedDate, setPinnedDate] = useState<string | null>(null);
@@ -429,6 +463,9 @@ function MoodTrendChart({ daily }: MoodTrendChartProps) {
     }, [daily]);
 
     useEffect(() => {
+        if (!active) {
+            return;
+        }
         const handleBeforePrint = () => {
             flushSync(() => {
                 setShowAllDays((current) => {
@@ -449,7 +486,7 @@ function MoodTrendChart({ daily }: MoodTrendChartProps) {
             window.removeEventListener('beforeprint', handleBeforePrint);
             window.removeEventListener('afterprint', handleAfterPrint);
         };
-    }, []);
+    }, [active]);
 
     const registerPointRef = useCallback((index: number, node: SVGGElement | null) => {
         pointRefs.current[index] = node;
@@ -537,7 +574,7 @@ function MoodTrendChart({ daily }: MoodTrendChartProps) {
                 formattedDate: formatShortDateVI(item.date),
                 tier,
                 tone: getMoodPointColor(tier),
-                widthPct: Math.round((clamped / 5) * 100),
+                widthPercent: Math.round((clamped / 5) * 100),
             };
         });
 
@@ -593,11 +630,11 @@ function MoodTrendChart({ daily }: MoodTrendChartProps) {
                 : null;
 
         const map = new Map<string, ComputedMoodPoint>();
-        const idxMap = new Map<string, number>();
+        const indexByDateMap = new Map<string, number>();
         for (let index = 0; index < computedPoints.length; index += 1) {
             const item = computedPoints[index];
             map.set(item.date, item);
-            idxMap.set(item.date, index);
+            indexByDateMap.set(item.date, index);
         }
 
         return {
@@ -606,7 +643,7 @@ function MoodTrendChart({ daily }: MoodTrendChartProps) {
             gapBridges: computedBridges,
             midPoint: computedMid,
             dayByDate: map,
-            indexByDate: idxMap,
+            indexByDate: indexByDateMap,
         };
     }, [daily, baseY, padLeft, plotHeight, plotWidth]);
 
@@ -802,22 +839,34 @@ function MoodTrendChart({ daily }: MoodTrendChartProps) {
                 </p>
             ) : null}
 
-            <ul className="mood-daily-list" aria-label="Chi tiết mức cảm xúc theo ngày">
-                {visibleDays.map((day) => (
-                    <MoodDailyRowItem
-                        key={day.date}
-                        day={day}
-                        isHighlighted={activeDate === day.date}
-                        isPinned={pinnedDate === day.date}
-                        onHover={handleHoverDate}
-                        onHoverEnd={handleHoverEnd}
-                        onFocusDate={handleFocusDate}
-                        onBlurDate={handleBlurDate}
-                        onTogglePin={handleTogglePin}
-                        onClear={handleClearDate}
-                    />
-                ))}
-            </ul>
+            <div className="mood-daily-table-wrap">
+                <table className="mood-daily-table" aria-label="Chi tiết mức cảm xúc theo ngày">
+                    <thead>
+                        <tr>
+                            <th scope="col" className="mood-daily-th mood-daily-th--date">Ngày</th>
+                            <th scope="col" className="mood-daily-th mood-daily-th--bar">Mức cảm xúc</th>
+                            <th scope="col" className="mood-daily-th mood-daily-th--score">Điểm TB</th>
+                            <th scope="col" className="mood-daily-th mood-daily-th--count">Lượt</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {visibleDays.map((day) => (
+                            <MoodDailyRowItem
+                                key={day.date}
+                                day={day}
+                                isHighlighted={activeDate === day.date}
+                                isPinned={pinnedDate === day.date}
+                                onHover={handleHoverDate}
+                                onHoverEnd={handleHoverEnd}
+                                onFocusDate={handleFocusDate}
+                                onBlurDate={handleBlurDate}
+                                onTogglePin={handleTogglePin}
+                                onClear={handleClearDate}
+                            />
+                        ))}
+                    </tbody>
+                </table>
+            </div>
 
             {isCollapsible ? (
                 <div className="mood-daily-toggle">
@@ -851,7 +900,8 @@ function HeatmapDimension({
     formatLabel,
     emptyText,
 }: HeatmapDimensionProps) {
-    const maxCount = buckets.reduce((max, item) => Math.max(max, item.count), 0);
+    const safeBuckets = useMemo(() => filterSafeHeatmapBuckets(buckets), [buckets]);
+    const maxCount = safeBuckets.reduce((max, item) => Math.max(max, item.count), 0);
 
     return (
         <article className="heatmap-dimension">
@@ -861,15 +911,15 @@ function HeatmapDimension({
                     <strong>{title}</strong>
                 </div>
                 <span className="font-tabular panel-header-count">
-                    {buckets.length} nhóm ≥ 3
+                    {safeBuckets.length} nhóm ≥ 3 người gửi
                 </span>
             </div>
             <div>
-                {buckets.length === 0 ? (
+                {safeBuckets.length === 0 ? (
                     <p className="detail-muted-copy">{emptyText}</p>
                 ) : (
                     <ul className="heatmap-bar-list">
-                        {buckets.map((bucket, index) => {
+                        {safeBuckets.map((bucket, index) => {
                             const barWidthPct =
                                 maxCount > 0 ? Math.round(6 + (bucket.count / maxCount) * 94) : 0;
                             const sharePct = totalCases > 0 ? Math.round((bucket.count / totalCases) * 100) : 0;
@@ -907,6 +957,7 @@ export function AnalyticsView({
     selectedSchoolId = '',
     onSelectSchool,
     refreshNonce = 0,
+    active = true,
     client = apiClient,
 }: AnalyticsViewProps) {
     const isCounselor = user.role === 'counselor';
@@ -918,39 +969,58 @@ export function AnalyticsView({
     const effectiveSchoolId = usesSchoolPicker
         ? selectedSchoolId || schools[0]?.id || ''
         : user.school_id ?? '';
+    const hasActiveScope = !usesSchoolPicker || Boolean(effectiveSchoolId);
+    const currentScopeKey = `${user.id}:${effectiveSchoolId}:${days}`;
 
-    const selectedSchoolObj = useMemo(
+    const selectedSchool = useMemo(
         () => schools.find((item) => item.id === effectiveSchoolId) ?? null,
         [schools, effectiveSchoolId],
     );
 
-    const [moodSummary, setMoodSummary] = useState<SchoolMoodSummary | null>(null);
+    const [moodState, setMoodState] = useState<ScopedAnalyticsValue<SchoolMoodSummary> | null>(null);
     const [moodLoading, setMoodLoading] = useState(false);
-    const [moodError, setMoodError] = useState<string | null>(null);
+    const [moodErrorState, setMoodErrorState] = useState<ScopedAnalyticsError | null>(null);
 
-    const [heatmap, setHeatmap] = useState<SchoolHeatmap | null>(null);
+    const [heatmapState, setHeatmapState] = useState<ScopedAnalyticsValue<SchoolHeatmap> | null>(null);
     const [heatmapLoading, setHeatmapLoading] = useState(false);
-    const [heatmapError, setHeatmapError] = useState<string | null>(null);
+    const [heatmapErrorState, setHeatmapErrorState] = useState<ScopedAnalyticsError | null>(null);
+    const lastLoadedKeyRef = useRef<string | null>(null);
+    const lastLoadedAtRef = useRef(0);
 
     const fetchAnalytics = useCallback(() => {
         setReloadNonce((prev) => prev + 1);
     }, []);
 
     useEffect(() => {
+        if (!active) {
+            return;
+        }
         if (usesSchoolPicker && !effectiveSchoolId) {
-            setMoodSummary(null);
-            setMoodError(null);
+            lastLoadedKeyRef.current = null;
+            lastLoadedAtRef.current = 0;
+            setMoodState(null);
+            setMoodErrorState(null);
             setMoodLoading(false);
-            setHeatmap(null);
-            setHeatmapError(null);
+            setHeatmapState(null);
+            setHeatmapErrorState(null);
             setHeatmapLoading(false);
             return;
         }
 
+        const fullRequestKey = `${currentScopeKey}:${reloadNonce}:${refreshNonce}`;
+        const isFreshCache =
+            lastLoadedKeyRef.current === fullRequestKey &&
+            Date.now() - lastLoadedAtRef.current < 60_000;
+        if (isFreshCache) {
+            return;
+        }
+        lastLoadedKeyRef.current = null;
+
         let cancelled = false;
         const controller = new AbortController();
+        const requestScopeKey = currentScopeKey;
         setMoodLoading(true);
-        setMoodError(null);
+        setMoodErrorState(null);
 
         const isAbortFailure = (err: unknown): boolean =>
             cancelled ||
@@ -959,7 +1029,7 @@ export function AnalyticsView({
 
         if (!isCounselor) {
             setHeatmapLoading(true);
-            setHeatmapError(null);
+            setHeatmapErrorState(null);
 
             const moodPromise = isAdmin
                 ? client.getSchoolMoodSummary({ school_id: effectiveSchoolId, days }, controller.signal)
@@ -974,24 +1044,39 @@ export function AnalyticsView({
                     if (cancelled || controller.signal.aborted) {
                         return;
                     }
+                    if (
+                        moodResult.status === 'fulfilled' &&
+                        heatmapResult.status === 'fulfilled'
+                    ) {
+                        lastLoadedKeyRef.current = fullRequestKey;
+                        lastLoadedAtRef.current = Date.now();
+                    }
                     if (moodResult.status === 'fulfilled') {
-                        setMoodSummary(moodResult.value);
+                        setMoodState({ scopeKey: requestScopeKey, data: moodResult.value });
                     } else if (!isAbortFailure(moodResult.reason)) {
-                        setMoodSummary(null);
+                        setMoodState(null);
                         const err = moodResult.reason;
-                        setMoodError(
-                            err instanceof ApiError ? err.message : 'Không tải được thống kê cảm xúc.',
-                        );
+                        setMoodErrorState({
+                            scopeKey: requestScopeKey,
+                            message:
+                                err instanceof ApiError
+                                    ? err.message
+                                    : 'Không tải được thống kê cảm xúc.',
+                        });
                     }
 
                     if (heatmapResult.status === 'fulfilled') {
-                        setHeatmap(heatmapResult.value);
+                        setHeatmapState({ scopeKey: requestScopeKey, data: heatmapResult.value });
                     } else if (!isAbortFailure(heatmapResult.reason)) {
-                        setHeatmap(null);
+                        setHeatmapState(null);
                         const err = heatmapResult.reason;
-                        setHeatmapError(
-                            err instanceof ApiError ? err.message : 'Không tải được thống kê sự việc.',
-                        );
+                        setHeatmapErrorState({
+                            scopeKey: requestScopeKey,
+                            message:
+                                err instanceof ApiError
+                                    ? err.message
+                                    : 'Không tải được thống kê sự việc.',
+                        });
                     }
 
                     setMoodLoading(false);
@@ -1005,23 +1090,29 @@ export function AnalyticsView({
             };
         }
 
-        setHeatmap(null);
-        setHeatmapError(null);
+        setHeatmapState(null);
+        setHeatmapErrorState(null);
         setHeatmapLoading(false);
 
         void client
             .getSchoolMoodSummary({ school_id: effectiveSchoolId, days }, controller.signal)
             .then((summary) => {
                 if (!cancelled && !controller.signal.aborted) {
-                    setMoodSummary(summary);
+                    lastLoadedKeyRef.current = fullRequestKey;
+                    lastLoadedAtRef.current = Date.now();
+                    setMoodState({ scopeKey: requestScopeKey, data: summary });
                 }
             })
             .catch((err) => {
                 if (!isAbortFailure(err)) {
-                    setMoodSummary(null);
-                    setMoodError(
-                        err instanceof ApiError ? err.message : 'Không tải được thống kê cảm xúc.',
-                    );
+                    setMoodState(null);
+                    setMoodErrorState({
+                        scopeKey: requestScopeKey,
+                        message:
+                            err instanceof ApiError
+                                ? err.message
+                                : 'Không tải được thống kê cảm xúc.',
+                    });
                 }
             })
             .finally(() => {
@@ -1035,41 +1126,75 @@ export function AnalyticsView({
             controller.abort();
         };
     }, [
+        active,
         isCounselor,
         isAdmin,
+        user.id,
         user.school_id,
         usesSchoolPicker,
         effectiveSchoolId,
+        currentScopeKey,
         days,
         client,
         reloadNonce,
         refreshNonce,
     ]);
 
+    const moodSummary =
+        moodState && moodState.scopeKey === currentScopeKey ? moodState.data : null;
+    const moodError =
+        moodErrorState && moodErrorState.scopeKey === currentScopeKey
+            ? moodErrorState.message
+            : null;
+    const heatmap =
+        heatmapState && heatmapState.scopeKey === currentScopeKey ? heatmapState.data : null;
+    const heatmapError =
+        heatmapErrorState && heatmapErrorState.scopeKey === currentScopeKey
+            ? heatmapErrorState.message
+            : null;
+
+    const isMoodLoadingView =
+        hasActiveScope && (moodLoading || (!moodSummary && !moodError));
+    const isHeatmapLoadingView =
+        !isCounselor &&
+        hasActiveScope &&
+        (heatmapLoading || (!heatmap && !heatmapError));
+
     const dailyMood = moodSummary?.daily ?? [];
 
     const moodTotals = useMemo(() => {
         if (!moodSummary || !moodSummary.sufficient_sample) {
-            return { weightedAvg: null as number | null, totalCheckins: 0 };
+            return { dailyAvg: null as number | null, totalCheckins: 0 };
         }
-        let weightedSum = 0;
+        let dailySum = 0;
         let totalCheckins = 0;
         for (const day of dailyMood) {
-            weightedSum += day.avg_mood * day.checkin_count;
+            dailySum += day.avg_mood;
             totalCheckins += day.checkin_count;
         }
         return {
-            weightedAvg: totalCheckins > 0 ? weightedSum / totalCheckins : null,
+            dailyAvg: dailyMood.length > 0 ? dailySum / dailyMood.length : null,
             totalCheckins,
         };
     }, [moodSummary, dailyMood]);
 
-    const anyLoading = moodLoading || heatmapLoading;
+    const hasSafeHeatmapExport = useMemo(() => {
+        if (isCounselor || !heatmap?.sufficient_sample) {
+            return false;
+        }
+        const hasAnySafeBucket =
+            filterSafeHeatmapBuckets(heatmap.by_location).length > 0 ||
+            filterSafeHeatmapBuckets(heatmap.by_time_bucket).length > 0 ||
+            filterSafeHeatmapBuckets(heatmap.by_category).length > 0;
+        return hasAnySafeBucket || heatmap.total_cases > 0;
+    }, [heatmap, isCounselor]);
+
+    const anyLoading = isMoodLoadingView || isHeatmapLoadingView;
     const hasExportableData = Boolean(
-        moodSummary?.sufficient_sample || (!isCounselor && heatmap?.sufficient_sample),
+        (moodSummary?.sufficient_sample && dailyMood.length > 0) || hasSafeHeatmapExport,
     );
-    const reportSchoolLabel = selectedSchoolObj
-        ? formatSchoolDisplay(selectedSchoolObj)
+    const reportSchoolLabel = selectedSchool
+        ? formatSchoolDisplay(selectedSchool)
         : effectiveSchoolId || 'Trường hiện tại';
 
     const handleExportCsv = useCallback(() => {
@@ -1253,7 +1378,7 @@ export function AnalyticsView({
                     </div>
 
                     <div className="panel-body">
-                        {moodLoading ? (
+                        {isMoodLoadingView ? (
                             <Skeleton variant="chart" label="Đang tải dữ liệu cảm xúc…" />
                         ) : moodError ? (
                             <div className="alert alert-danger" role="alert">
@@ -1291,8 +1416,8 @@ export function AnalyticsView({
                                     <div className="analytics-stat">
                                         <span className="eyebrow">Điểm trung bình</span>
                                         <p className="kpi-value">
-                                            {moodTotals.weightedAvg !== null
-                                                ? `${moodTotals.weightedAvg.toFixed(1)} / 5`
+                                            {moodTotals.dailyAvg !== null
+                                                ? `${moodTotals.dailyAvg.toFixed(1)} / 5`
                                                 : '—'}
                                         </p>
                                     </div>
@@ -1307,7 +1432,7 @@ export function AnalyticsView({
                                         Đã đủ {moodSummary.min_students || 10} học sinh, nhưng chưa có ngày nào từ 3 học sinh trở lên.
                                     </p>
                                 ) : (
-                                    <MoodTrendChart daily={dailyMood} />
+                                    <MoodTrendChart daily={dailyMood} active={active} />
                                 )}
                             </>
                         ) : null}
@@ -1333,7 +1458,7 @@ export function AnalyticsView({
                         </div>
 
                         <div className="panel-body">
-                            {heatmapLoading ? (
+                            {isHeatmapLoadingView ? (
                                 <Skeleton variant="chart" label="Đang tải thống kê sự việc…" />
                             ) : heatmapError ? (
                                 <div className="alert alert-danger" role="alert">
@@ -1373,7 +1498,7 @@ export function AnalyticsView({
                                     <p className="policy-inline-note policy-spacer-lg">
                                         <Lock size={14} aria-hidden="true" />
                                         <span>
-                                            Ẩn các nhóm dưới 3 vụ việc để giữ ẩn danh.
+                                            Ẩn các nhóm dưới 3 người gửi báo cáo để giữ ẩn danh.
                                         </span>
                                     </p>
 

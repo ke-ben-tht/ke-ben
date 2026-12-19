@@ -1,11 +1,30 @@
 .analytics-page {
     --analytics-bar-accent: var(--accent);
-    max-width: 1120px;
+    --analytics-bar-positive: var(--lane-green-ink);
+    --analytics-bar-watch: var(--lane-yellow-ink);
+    --analytics-bar-low: var(--lane-orange-ink);
+    --analytics-bar-top: var(--lane-orange-ink);
+    max-width: 1040px;
     width: 100%;
+    margin-inline: auto;
 }
 
 :root[data-theme='dark'] .analytics-page {
     --analytics-bar-accent: var(--accent-ink);
+    --analytics-bar-positive: var(--lane-green);
+    --analytics-bar-watch: var(--lane-yellow);
+    --analytics-bar-low: var(--lane-orange);
+    --analytics-bar-top: var(--lane-orange);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme='light']) .analytics-page {
+        --analytics-bar-accent: var(--accent-ink);
+        --analytics-bar-positive: var(--lane-green);
+        --analytics-bar-watch: var(--lane-yellow);
+        --analytics-bar-low: var(--lane-orange);
+        --analytics-bar-top: var(--lane-orange);
+    }
 }
 
 .print-only-header {
@@ -294,7 +313,7 @@
     background-color: var(--accent-soft);
     font-size: var(--text-xs);
     color: var(--accent-ink);
-    animation: gentle-fade-in 140ms var(--ease-out-gentle, ease-out) both;
+    animation: fade-in 140ms var(--ease-out-standard, ease-out) both;
 }
 
 .mood-trend-svg {
@@ -342,7 +361,7 @@
 .mood-point-focus-ring {
     opacity: 0;
     pointer-events: none;
-    transition: opacity 120ms var(--ease-out-gentle, ease-out);
+    transition: opacity 120ms var(--ease-out-standard, ease-out);
 }
 
 .mood-point-group:focus-visible .mood-point-focus-ring {
@@ -350,7 +369,7 @@
 }
 
 .mood-point-group circle {
-    transition: r 150ms var(--ease-out-gentle, ease-out), fill-opacity 150ms var(--ease-out-gentle, ease-out);
+    transition: r 150ms var(--ease-out-standard, ease-out), fill-opacity 150ms var(--ease-out-standard, ease-out);
 }
 
 .mood-chart-legend {
@@ -381,63 +400,110 @@
     color: var(--ink-muted);
 }
 
-.mood-daily-list {
-    list-style: none;
-    margin: 0;
-    padding: var(--space-4) 0 0;
+.mood-daily-table-wrap {
+    padding-top: var(--space-3);
     border-top: 1px solid var(--border-hairline);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
 }
 
-.mood-daily-list > li {
-    contain: layout style;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 34px;
+.mood-daily-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0 4px;
+    font-size: var(--text-xs);
+}
+
+.mood-daily-th {
+    padding: 0 10px 6px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--ink-muted);
+    text-align: left;
+    border-bottom: 1px solid var(--border-hairline);
+}
+
+.mood-daily-th--date {
+    width: 112px;
+}
+
+.mood-daily-th--score,
+.mood-daily-th--count {
+    width: 84px;
+    text-align: right;
+}
+
+.mood-daily-tr {
+    cursor: pointer;
+    transition: background-color 120ms ease;
+}
+
+.mood-daily-tr > .mood-daily-cell {
+    padding: 6px 10px;
+    vertical-align: middle;
+    background-color: transparent;
+    transition: background-color 120ms ease;
+}
+
+.mood-daily-tr > .mood-daily-cell:first-child {
+    border-start-start-radius: var(--radius-sm);
+    border-end-start-radius: var(--radius-sm);
+}
+
+.mood-daily-tr > .mood-daily-cell:last-child {
+    border-start-end-radius: var(--radius-sm);
+    border-end-end-radius: var(--radius-sm);
+}
+
+.mood-daily-tr--active:not(.mood-daily-tr--pinned) > .mood-daily-cell {
+    background-color: var(--bg-elevated);
+}
+
+@media (hover: hover) {
+    .mood-daily-tr:not(.mood-daily-tr--pinned):hover > .mood-daily-cell {
+        background-color: var(--bg-elevated);
+    }
+}
+
+.mood-daily-tr--pinned > .mood-daily-cell {
+    background-color: var(--accent-soft);
+}
+
+.mood-daily-tr--pinned > .mood-daily-cell:first-child {
+    box-shadow: inset 3px 0 0 var(--accent-ink);
+}
+
+.mood-daily-cell--date {
+    font-weight: 500;
+    text-align: left;
+    white-space: nowrap;
+}
+
+.mood-daily-row-trigger {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 4px;
+    margin: -2px -4px;
+    border: 0;
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.mood-daily-row-trigger:focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: 2px;
+}
+
+.mood-daily-cell--bar {
+    width: 100%;
+    min-width: 80px;
 }
 
 .mood-daily-toggle {
     display: flex;
     justify-content: flex-start;
-}
-
-.mood-daily-row {
-    display: grid;
-    grid-template-columns: 96px minmax(80px, 1fr) 68px 72px;
-    align-items: center;
-    gap: var(--space-3);
-    width: 100%;
-    padding: 6px 10px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    font-size: var(--text-xs);
-    text-align: left;
-    cursor: pointer;
-    transition: background-color 120ms ease;
-}
-
-.mood-daily-row:focus-visible {
-    outline: 2px solid var(--focus-outline);
-    outline-offset: 1px;
-}
-
-.mood-daily-row--active:not(.mood-daily-row--pinned) {
-    background-color: var(--bg-elevated);
-}
-
-@media (hover: hover) {
-    .mood-daily-row:not(.mood-daily-row--pinned):hover {
-        background-color: var(--bg-elevated);
-    }
-}
-
-.mood-daily-row--pinned {
-    background-color: var(--accent-soft);
-    box-shadow: inset 3px 0 0 var(--accent-ink);
 }
 
 .mood-daily-date {
@@ -461,15 +527,15 @@
 }
 
 .mood-daily-bar-fill--positive {
-    background-color: var(--lane-green);
+    background-color: var(--analytics-bar-positive);
 }
 
 .mood-daily-bar-fill--watch {
-    background-color: var(--lane-yellow);
+    background-color: var(--analytics-bar-watch);
 }
 
 .mood-daily-bar-fill--low {
-    background-color: var(--lane-orange);
+    background-color: var(--analytics-bar-low);
 }
 
 .heatmap-bar-fill {
@@ -482,7 +548,7 @@
 }
 
 .heatmap-bar-fill--top {
-    background-color: var(--lane-orange);
+    background-color: var(--analytics-bar-top);
 }
 
 .mood-daily-score {
@@ -607,15 +673,25 @@
         line-height: 42px;
     }
 
-    .mood-daily-row {
-        min-height: 44px;
+    .mood-daily-tr > .mood-daily-cell {
+        padding-block: 10px;
     }
 }
 
 @media (max-width: 760px) {
-    .mood-daily-row {
-        grid-template-columns: auto minmax(24px, 1fr) auto auto;
-        gap: var(--space-2);
+    .mood-daily-th--date,
+    .mood-daily-th--score,
+    .mood-daily-th--count {
+        width: auto;
+    }
+
+    .mood-daily-cell--bar {
+        min-width: 40px;
+    }
+
+    .mood-daily-tr > .mood-daily-cell,
+    .mood-daily-th {
+        padding-inline: 6px;
     }
 }
 

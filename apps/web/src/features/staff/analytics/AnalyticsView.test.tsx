@@ -10,7 +10,7 @@ import {
     type SchoolMoodSummary,
     type UserProfile,
 } from '../../../shared/types/api';
-import { AnalyticsView } from './AnalyticsView';
+import { AnalyticsView, escapeCsvCell } from './AnalyticsView';
 
 class MemoryTokenStorage implements TokenStorage {
     private values = new Map<string, string>();
@@ -99,7 +99,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
         const heatmapSpy = vi.spyOn(client, 'getSchoolHeatmap');
         const moodSpy = vi.spyOn(client, 'getSchoolMoodSummary');
@@ -162,7 +162,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
         const heatmapSpy = vi.spyOn(client, 'getSchoolHeatmap');
         const moodSpy = vi.spyOn(client, 'getSchoolMoodSummary');
@@ -187,12 +187,12 @@ describe('AnalyticsView', () => {
         expect(screen.getByText('3.5 / 5')).toBeInTheDocument();
         expect(screen.getByText('20')).toBeInTheDocument();
 
-        const dailyList = screen.getByRole('list', { name: 'Chi tiết mức cảm xúc theo ngày' });
-        expect(within(dailyList).getByText(formatShortDateVI('2026-12-01'))).toBeInTheDocument();
-        expect(within(dailyList).getByText('4.0 / 5')).toBeInTheDocument();
-        expect(within(dailyList).getByText(formatShortDateVI('2026-12-02'))).toBeInTheDocument();
-        expect(within(dailyList).getByText('3.0 / 5')).toBeInTheDocument();
-        expect(within(dailyList).getAllByText('10 lượt')).toHaveLength(2);
+        const dailyTable = screen.getByRole('table', { name: 'Chi tiết mức cảm xúc theo ngày' });
+        expect(within(dailyTable).getByText(formatShortDateVI('2026-12-01'))).toBeInTheDocument();
+        expect(within(dailyTable).getByText('4.0 / 5')).toBeInTheDocument();
+        expect(within(dailyTable).getByText(formatShortDateVI('2026-12-02'))).toBeInTheDocument();
+        expect(within(dailyTable).getByText('3.0 / 5')).toBeInTheDocument();
+        expect(within(dailyTable).getAllByText('10 lượt')).toHaveLength(2);
 
         fireEvent.click(screen.getByRole('button', { name: '7 ngày' }));
         await waitFor(() => {
@@ -244,7 +244,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stf_tok');
         const heatmapSpy = vi.spyOn(client, 'getSchoolHeatmap');
         const moodSpy = vi.spyOn(client, 'getSchoolMoodSummary');
@@ -328,7 +328,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stf_tok');
         const heatmapSpy = vi.spyOn(client, 'getSchoolHeatmap');
         const moodSpy = vi.spyOn(client, 'getSchoolMoodSummary');
@@ -346,7 +346,7 @@ describe('AnalyticsView', () => {
         expect(await screen.findByText('12')).toBeInTheDocument();
         expect(screen.getByText('15')).toBeInTheDocument();
         expect(
-            screen.getByText(/Ẩn các nhóm dưới 3 vụ việc để giữ ẩn danh\./),
+            screen.getByText(/Ẩn các nhóm dưới 3 người gửi báo cáo để giữ ẩn danh\./),
         ).toBeInTheDocument();
 
         const locationCard = screen.getByText('Theo địa điểm').closest('article')!;
@@ -416,7 +416,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(
@@ -461,7 +461,7 @@ describe('AnalyticsView', () => {
             } satisfies SchoolMoodSummary);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -526,7 +526,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stf_tok');
 
         render(<AnalyticsView user={schoolStaffUser} client={client} />);
@@ -553,7 +553,7 @@ describe('AnalyticsView', () => {
 
     it('shows contact-admin warning with disabled refresh when counselor has no schools and auto-select hint for unscoped admin', () => {
         const client = new ApiClient({
-            fetchFn: vi.fn<typeof fetch>(async () => jsonResponse({})),
+            fetch: vi.fn<typeof fetch>(async () => jsonResponse({})),
             storage: new MemoryTokenStorage(),
         });
 
@@ -600,7 +600,7 @@ describe('AnalyticsView', () => {
             } satisfies SchoolMoodSummary),
         );
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -612,14 +612,17 @@ describe('AnalyticsView', () => {
             />,
         );
 
-        const dailyList = await screen.findByRole('list', { name: 'Chi tiết mức cảm xúc theo ngày' });
-        expect(within(dailyList).getAllByRole('listitem')).toHaveLength(14);
+        const dailyTable = await screen.findByRole('table', {
+            name: 'Chi tiết mức cảm xúc theo ngày',
+        });
+        const dailyBody = dailyTable.querySelector('tbody')!;
+        expect(within(dailyBody).getAllByRole('row')).toHaveLength(14);
         expect(screen.getByText('Lượt ghi nhận (ngày đạt ngưỡng)')).toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: 'Xem tất cả (18 ngày)' }));
-        expect(within(dailyList).getAllByRole('listitem')).toHaveLength(18);
+        expect(within(dailyBody).getAllByRole('row')).toHaveLength(18);
 
-        const barFills = dailyList.querySelectorAll<HTMLElement>('.mood-daily-bar-fill');
+        const barFills = dailyTable.querySelectorAll<HTMLElement>('.mood-daily-bar-fill');
         expect(barFills[0].style.width).toBe('20%');
         expect(barFills[1].style.width).toBe('28%');
 
@@ -638,15 +641,17 @@ describe('AnalyticsView', () => {
         expect(firstPoint).toHaveAttribute('aria-pressed', 'false');
         expect(screen.getByRole('status')).toHaveTextContent('');
 
-        const firstRowButton = within(dailyList).getAllByRole('button')[0];
-        fireEvent.keyDown(firstRowButton, { key: 'Enter' });
+        const firstRowButton = within(dailyBody).getAllByRole('button')[0];
+        fireEvent.keyDown(firstRowButton, { key: ' ', repeat: true });
+        expect(firstRowButton).toHaveAttribute('aria-pressed', 'false');
+        fireEvent.click(firstRowButton);
         expect(firstRowButton).toHaveAttribute('aria-pressed', 'true');
         expect(screen.getByRole('status')).toHaveTextContent('01/11/2026');
         fireEvent.keyDown(firstRowButton, { key: 'Escape' });
         expect(firstRowButton).toHaveAttribute('aria-pressed', 'false');
 
         fireEvent.click(screen.getByRole('button', { name: 'Thu gọn' }));
-        expect(within(dailyList).getAllByRole('listitem')).toHaveLength(14);
+        expect(within(dailyBody).getAllByRole('row')).toHaveLength(14);
     });
 
     it('escapes formula-triggering CSV strings while keeping numbers unprefixed and defers blob URL revocation', async () => {
@@ -684,7 +689,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stf_tok');
 
         let capturedBlob: Blob | null = null;
@@ -747,7 +752,7 @@ describe('AnalyticsView', () => {
                 reader.onerror = () => reject(reader.error);
                 reader.readAsText(capturedBlob!);
             });
-            expect(csvText).toContain("Trường,'\t=TRƯỜNG (THPT)");
+            expect(csvText).toContain('Trường,"\'\t=TRƯỜNG (THPT)"');
             expect(csvText).toContain('Địa điểm,"\'=HYPERLINK(""https://evil.test"",""click"")",5,33');
             expect(csvText).toContain("Địa điểm,'  +1+1,4,27");
             expect(csvText).toContain("Địa điểm,'-cmd,3,20");
@@ -791,7 +796,7 @@ describe('AnalyticsView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
 
         render(
@@ -838,7 +843,7 @@ describe('AnalyticsView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('cou_tok');
         const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -854,10 +859,10 @@ describe('AnalyticsView', () => {
                 </StrictMode>,
             );
 
-            const dailyList = await screen.findByRole('list', {
+            const dailyTable = await screen.findByRole('table', {
                 name: 'Chi tiết mức cảm xúc theo ngày',
             });
-            const dayButtons = within(dailyList).getAllByRole('button');
+            const dayButtons = within(dailyTable).getAllByRole('button');
             const firstDayButton = dayButtons[0];
             const secondDayButton = dayButtons[1];
             const readout = screen.getByRole('status');
@@ -883,5 +888,128 @@ describe('AnalyticsView', () => {
         } finally {
             consoleErrorSpy.mockRestore();
         }
+    });
+
+    it('escapes all CSV formula-injection vectors including zero-width prefixes, pipes, tabs, and semicolons', () => {
+        expect(escapeCsvCell('=1+1')).toBe("'=1+1");
+        expect(escapeCsvCell('+CMD')).toBe("'+CMD");
+        expect(escapeCsvCell('-2+3')).toBe("'-2+3");
+        expect(escapeCsvCell('@SUM(A1)')).toBe("'@SUM(A1)");
+        expect(escapeCsvCell('|=1+1')).toBe("'|=1+1");
+        expect(escapeCsvCell('\u200b=1+1')).toBe("'\u200b=1+1");
+        expect(escapeCsvCell('\ufeff=1+1')).toBe("'\ufeff=1+1");
+        expect(escapeCsvCell('\u0000=1+1')).toBe("'\u0000=1+1");
+        expect(escapeCsvCell('ok\t=1+1')).toBe('"ok\t=1+1"');
+        expect(escapeCsvCell('ok;=CMD')).toBe('"ok;=CMD"');
+        expect(escapeCsvCell(42)).toBe('42');
+    });
+
+    it('isolates data by school/period scope during switches, resists check-in flooding in mood mean, filters <3 heatmap buckets, and disables export when daily is empty', async () => {
+        const storage = new MemoryTokenStorage();
+        let resolveSchool2: ((value: Response) => void) | null = null;
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.includes('school_id=sch_1') && url.includes('mood-summary')) {
+                return jsonResponse({
+                    school_id: 'sch_1',
+                    days: 30,
+                    min_students: 10,
+                    sufficient_sample: true,
+                    unique_students: 22,
+                    daily: [
+                        { date: '2026-12-01', avg_mood: 4.0, checkin_count: 10 },
+                        { date: '2026-12-02', avg_mood: 2.0, checkin_count: 90 },
+                    ],
+                } satisfies SchoolMoodSummary);
+            }
+            if (url.includes('school_id=sch_1') && url.includes('heatmap')) {
+                return jsonResponse({
+                    school_id: 'sch_1',
+                    days: 30,
+                    min_reporters: 10,
+                    sufficient_sample: true,
+                    distinct_reporters: 11,
+                    total_cases: 12,
+                    by_location: [
+                        { key: 'Sân trường', count: 5 },
+                        { key: 'Lớp 10A2', count: 2 },
+                    ],
+                    by_time_bucket: [{ key: 'morning', count: 6 }],
+                    by_category: [{ key: 'verbal', count: 6 }],
+                } satisfies SchoolHeatmap);
+            }
+            if (url.includes('school_id=sch_2') && url.includes('mood-summary')) {
+                return new Promise<Response>((resolve) => {
+                    resolveSchool2 = resolve;
+                });
+            }
+            if (url.includes('school_id=sch_2') && url.includes('heatmap')) {
+                return jsonResponse({
+                    school_id: 'sch_2',
+                    days: 30,
+                    min_reporters: 10,
+                    sufficient_sample: false,
+                    distinct_reporters: 0,
+                    total_cases: 0,
+                    by_location: [],
+                    by_time_bucket: [],
+                    by_category: [],
+                } satisfies SchoolHeatmap);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+        const globalAdmin: UserProfile = {
+            id: 'adm_global',
+            username: 'admin',
+            name: 'Quản trị',
+            role: 'admin',
+            prefs: {},
+            status: 'active',
+        };
+
+        const { rerender } = render(
+            <AnalyticsView
+                user={globalAdmin}
+                schools={sampleSchools}
+                selectedSchoolId="sch_1"
+                client={client}
+            />,
+        );
+
+        expect(await screen.findByText('3.0 / 5')).toBeInTheDocument();
+        expect(screen.getByText('Sân trường')).toBeInTheDocument();
+        expect(screen.queryByText('Lớp 10A2')).not.toBeInTheDocument();
+
+        rerender(
+            <AnalyticsView
+                user={globalAdmin}
+                schools={sampleSchools}
+                selectedSchoolId="sch_2"
+                client={client}
+            />,
+        );
+
+        expect(screen.queryByText('Sân trường')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Xuất CSV' })).toBeDisabled();
+
+        await waitFor(() => expect(resolveSchool2).not.toBeNull());
+        resolveSchool2!(
+            jsonResponse({
+                school_id: 'sch_2',
+                days: 30,
+                min_students: 10,
+                sufficient_sample: true,
+                unique_students: 12,
+                daily: [],
+            } satisfies SchoolMoodSummary),
+        );
+
+        expect(
+            await screen.findByText(/Đã đủ 10 học sinh, nhưng chưa có ngày nào/),
+        ).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Xuất CSV' })).toBeDisabled();
     });
 });
