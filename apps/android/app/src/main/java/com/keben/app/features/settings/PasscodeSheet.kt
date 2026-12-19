@@ -112,6 +112,7 @@ import com.keben.app.core.design.horizontalShake
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.features.vault.EvidenceVaultStore
 import com.keben.app.features.vault.VaultError
@@ -119,6 +120,7 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -130,11 +132,58 @@ enum class PasscodeSheetMode {
     CHANGE,
 }
 
-private enum class PasscodeStep {
+internal enum class PasscodeStep {
     UNLOCK,
     CURRENT,
     CREATE,
     CONFIRM,
+}
+
+internal enum class PasscodeBackgroundResumeAction {
+    NONE,
+    FINISH_SUCCESS,
+    FINISH_COMPLETED_WITHOUT_UNLOCK,
+    RESET_FLOW,
+}
+
+internal fun isPasscodeStepStrandedWithoutInput(
+    mode: PasscodeSheetMode,
+    step: PasscodeStep,
+    currentPasscode: String,
+    draftPasscode: String,
+): Boolean {
+    return when (step) {
+        PasscodeStep.CONFIRM -> draftPasscode.isEmpty() ||
+            (mode == PasscodeSheetMode.CHANGE && currentPasscode.isEmpty())
+        PasscodeStep.CREATE -> mode == PasscodeSheetMode.CHANGE && currentPasscode.isEmpty()
+        PasscodeStep.UNLOCK,
+        PasscodeStep.CURRENT -> false
+    }
+}
+
+internal fun resolvePasscodeResumeAction(
+    pendingAction: PasscodeBackgroundResumeAction,
+    isSubmitting: Boolean,
+    mode: PasscodeSheetMode,
+    step: PasscodeStep,
+    currentPasscode: String,
+    draftPasscode: String,
+): PasscodeBackgroundResumeAction {
+    if (pendingAction != PasscodeBackgroundResumeAction.NONE) {
+        return pendingAction
+    }
+    if (
+        !isSubmitting &&
+        isPasscodeStepStrandedWithoutInput(
+            mode = mode,
+            step = step,
+            currentPasscode = currentPasscode,
+            draftPasscode = draftPasscode,
+        )
+    ) {
+        return PasscodeBackgroundResumeAction.RESET_FLOW
+    }
+    return PasscodeBackgroundResumeAction.NONE
 }
 
 private data class PasscodeVerificationOutcome(
@@ -174,9 +223,9 @@ fun PasscodeSheet(
     vault: EvidenceVaultStore,
     biometrics: BiometricAuthenticator,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
     onUnlocked: () -> Unit = {},
     onCompleted: () -> Unit = {},
-    modifier: Modifier = Modifier,
     reason: String = DEFAULT_PASSCODE_REASON,
     biometricReason: String = DEFAULT_BIOMETRIC_REASON,
 ) {
@@ -195,7 +244,8 @@ fun PasscodeSheet(
     val canUseBiometrics by vault.canUseBiometrics.collectAsStateWithLifecycle()
     val biometricLabel = remember(biometrics) { biometrics.label() }
 
-    var step by remember(mode) { mutableStateOf(initialStepForMode(mode)) }
+    val latchedMode = remember { mode }
+    var step by remember(latchedMode) { mutableStateOf(initialStepForMode(latchedMode)) }
     var digits by remember { mutableStateOf("") }
     var currentPasscode by remember { mutableStateOf("") }
     var draftPasscode by remember { mutableStateOf("") }
@@ -214,8 +264,10 @@ fun PasscodeSheet(
     var serverLockoutTotalSeconds by remember { mutableIntStateOf(0) }
     var serverLockoutRemainingSeconds by remember { mutableIntStateOf(0) }
     var hasFinishedSuccessfully by remember { mutableStateOf(false) }
+    var pendingResumeAction by remember { mutableStateOf(PasscodeBackgroundResumeAction.NONE) }
 
     val isBusy = isSubmitting || isAuthenticatingBiometrics
+    val isBusyState = rememberUpdatedState(isBusy)
     val serverHasPasscode = session?.hasPasscode == true
     val shouldEnforceLocalLockout = localLockoutSeconds > 0 &&
         (!serverHasPasscode || lastVerifyUsedOfflineFallback)
@@ -238,7 +290,7 @@ fun PasscodeSheet(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !isBusy
+            targetValue != SheetValue.Hidden || !isBusyState.value
         },
     )
 
@@ -260,7 +312,14 @@ fun PasscodeSheet(
         currentPasscode = ""
         draftPasscode = ""
         errorMessage = null
-        step = initialStepForMode(mode)
+        pendingResumeAction = PasscodeBackgroundResumeAction.NONE
+        step = initialStepForMode(latchedMode)
+    }
+
+    fun clearUnsubmittedSensitiveInput() {
+        digits = ""
+        currentPasscode = ""
+        draftPasscode = ""
     }
 
     fun triggerError(message: String) {
@@ -300,15 +359,27 @@ fun PasscodeSheet(
         currentOnDismiss()
     }
 
+    fun finishCompletedWithoutUnlock() {
+        if (hasFinishedSuccessfully) {
+            return
+        }
+        hasFinishedSuccessfully = true
+        clearAllLockoutIndicators()
+        currentOnCompleted()
+        currentOnDismiss()
+    }
+
     fun startCodeVerification(code: String, activeStep: PasscodeStep) {
         activeAuthJob?.cancel()
         authGeneration += 1
         val generation = authGeneration
         val expectedUserId = appState.currentSession?.userId
+        val lockEpochAtStart = appState.passcodeLockEpoch.value
         if (expectedUserId == null) {
             isSubmitting = false
             return
         }
+        pendingResumeAction = PasscodeBackgroundResumeAction.NONE
         activeAuthJob = coroutineScope.launch {
             try {
                 when (activeStep) {
@@ -321,9 +392,12 @@ fun PasscodeSheet(
                         if (
                             authGeneration != generation ||
                             !isViewActive ||
-                            isHostStopped ||
                             appState.currentSession?.userId != expectedUserId
                         ) {
+                            return@launch
+                        }
+                        if (isHostStopped) {
+                            pendingResumeAction = PasscodeBackgroundResumeAction.RESET_FLOW
                             return@launch
                         }
                         if (result.matched) {
@@ -361,51 +435,73 @@ fun PasscodeSheet(
                     PasscodeStep.CONFIRM -> {
                         if (code != draftPasscode) {
                             draftPasscode = ""
-                            step = PasscodeStep.CREATE
+                            step = if (latchedMode == PasscodeSheetMode.CHANGE && currentPasscode.isEmpty()) {
+                                PasscodeStep.CURRENT
+                            } else {
+                                PasscodeStep.CREATE
+                            }
                             triggerError("Hai lần nhập không khớp. Tạo lại mã 4 chữ số.")
                             return@launch
                         }
+                        val submittedCurrent = currentPasscode.ifEmpty { null }
                         try {
-                            val submittedCurrent = currentPasscode.ifEmpty { null }
-                            appState.setPasscode(
-                                currentPasscode = submittedCurrent,
-                                newPasscode = code,
-                            )
-                            try {
-                                vault.syncSharedPasscode(code)
-                            } catch (cancellation: CancellationException) {
-                                throw cancellation
-                            } catch (_: Exception) {
+                            withContext(NonCancellable) {
+                                appState.setPasscode(
+                                    currentPasscode = submittedCurrent,
+                                    newPasscode = code,
+                                )
+                                try {
+                                    vault.syncSharedPasscode(code)
+                                } catch (cancellation: CancellationException) {
+                                    throw cancellation
+                                } catch (_: Exception) {
+                                }
+                                withContext(Dispatchers.IO) {
+                                    biometrics.resetEnrollmentInvalidation(BiometricGateDomain.PASSCODE)
+                                }
                             }
                             if (
                                 authGeneration != generation ||
                                 !isViewActive ||
-                                isHostStopped ||
                                 appState.currentSession?.userId != expectedUserId
                             ) {
+                                return@launch
+                            }
+                            if (isHostStopped) {
+                                pendingResumeAction = if (appState.passcodeLockEpoch.value == lockEpochAtStart) {
+                                    PasscodeBackgroundResumeAction.FINISH_SUCCESS
+                                } else {
+                                    PasscodeBackgroundResumeAction.FINISH_COMPLETED_WITHOUT_UNLOCK
+                                }
                                 return@launch
                             }
                             finishSuccess()
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (error: Exception) {
+                            if (submittedCurrent != null && error is ApiError.Server && error.statusCode in 400..404) {
+                                withContext(Dispatchers.IO) {
+                                    vault.clearSharedPasscode()
+                                }
+                            }
                             if (
                                 authGeneration != generation ||
                                 !isViewActive ||
-                                isHostStopped ||
                                 appState.currentSession?.userId != expectedUserId
                             ) {
                                 return@launch
                             }
-                            if (currentPasscode.isNotEmpty()) {
-                                if (error is ApiError.Server && error.statusCode in 400..404) {
-                                    withContext(Dispatchers.IO) {
-                                        vault.clearSharedPasscode()
-                                    }
-                                }
+                            if (isHostStopped) {
+                                pendingResumeAction = PasscodeBackgroundResumeAction.RESET_FLOW
+                                return@launch
+                            }
+                            if (submittedCurrent != null) {
                                 currentPasscode = ""
                                 draftPasscode = ""
                                 step = PasscodeStep.CURRENT
+                            } else if (draftPasscode.isEmpty()) {
+                                currentPasscode = ""
+                                step = initialStepForMode(latchedMode)
                             }
                             if (error is ApiError.RateLimited) {
                                 error.retryAfterSeconds?.let { seconds ->
@@ -422,12 +518,27 @@ fun PasscodeSheet(
                             appState = appState,
                             vault = vault,
                         )
+                        if (result.matched) {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                biometrics.resetEnrollmentInvalidation(BiometricGateDomain.PASSCODE)
+                            }
+                        }
                         if (
                             authGeneration != generation ||
                             !isViewActive ||
-                            isHostStopped ||
                             appState.currentSession?.userId != expectedUserId
                         ) {
+                            return@launch
+                        }
+                        if (isHostStopped) {
+                            pendingResumeAction = if (
+                                result.matched &&
+                                appState.passcodeLockEpoch.value == lockEpochAtStart
+                            ) {
+                                PasscodeBackgroundResumeAction.FINISH_SUCCESS
+                            } else {
+                                PasscodeBackgroundResumeAction.RESET_FLOW
+                            }
                             return@launch
                         }
                         if (result.matched) {
@@ -482,6 +593,8 @@ fun PasscodeSheet(
                         activity = hostActivity,
                         title = "Mở khóa riêng tư",
                         subtitle = biometricReason,
+                        requireUnchangedEnrollment = true,
+                        domain = BiometricGateDomain.PASSCODE,
                     )
                 }
                 if (
@@ -498,7 +611,7 @@ fun PasscodeSheet(
                     }
                     BiometricOutcome.CANCELLED -> Unit
                     BiometricOutcome.UNAVAILABLE -> {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                         errorMessage = biometrics.lastErrorMessage()?.takeIf { text -> text.isNotBlank() }
                             ?: "$biometricLabel hiện không khả dụng trên thiết bị này."
                     }
@@ -558,7 +671,7 @@ fun PasscodeSheet(
 
     LaunchedEffect(vault) {
         vault.hydrateInitialStateIfNeeded()
-        vault.refreshBiometryStateAsync()
+        vault.refreshBiometricsStateAsync()
         vault.refreshLockoutState()
     }
 
@@ -567,14 +680,6 @@ fun PasscodeSheet(
     }
 
     var lastObservedUserId by remember { mutableStateOf(session?.userId) }
-    var lastObservedMode by remember { mutableStateOf(mode) }
-
-    LaunchedEffect(mode) {
-        if (lastObservedMode != mode) {
-            lastObservedMode = mode
-            wipeSensitiveInputAndResetStep(cancelBiometrics = true)
-        }
-    }
 
     LaunchedEffect(session?.userId) {
         val currentUserId = session?.userId
@@ -638,23 +743,62 @@ fun PasscodeSheet(
         }
     }
 
-    DisposableEffect(lifecycleOwner, mode) {
+    DisposableEffect(lifecycleOwner) {
         isViewActive = true
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     isHostStopped = false
+                    val action = resolvePasscodeResumeAction(
+                        pendingAction = pendingResumeAction,
+                        isSubmitting = isSubmitting,
+                        mode = latchedMode,
+                        step = step,
+                        currentPasscode = currentPasscode,
+                        draftPasscode = draftPasscode,
+                    )
+                    pendingResumeAction = PasscodeBackgroundResumeAction.NONE
+                    when (action) {
+                        PasscodeBackgroundResumeAction.FINISH_SUCCESS -> {
+                            if (appState.currentSession?.userId != null) {
+                                finishSuccess()
+                                return@LifecycleEventObserver
+                            }
+                        }
+                        PasscodeBackgroundResumeAction.FINISH_COMPLETED_WITHOUT_UNLOCK -> {
+                            if (appState.currentSession?.userId != null) {
+                                finishCompletedWithoutUnlock()
+                                return@LifecycleEventObserver
+                            }
+                        }
+                        PasscodeBackgroundResumeAction.RESET_FLOW -> {
+                            digits = ""
+                            currentPasscode = ""
+                            draftPasscode = ""
+                            errorMessage = null
+                            step = initialStepForMode(latchedMode)
+                        }
+                        PasscodeBackgroundResumeAction.NONE -> Unit
+                    }
                     vault.refreshLockoutState()
                     coroutineScope.launch {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                     }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
-                    wipeSensitiveInputAndResetStep(cancelBiometrics = false)
+                    if (isSubmitting) {
+                        clearUnsubmittedSensitiveInput()
+                    } else {
+                        wipeSensitiveInputAndResetStep(cancelBiometrics = false)
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     isHostStopped = true
-                    wipeSensitiveInputAndResetStep(cancelBiometrics = true)
+                    if (isSubmitting) {
+                        clearUnsubmittedSensitiveInput()
+                    } else {
+                        wipeSensitiveInputAndResetStep(cancelBiometrics = true)
+                    }
                 }
                 else -> Unit
             }
@@ -681,7 +825,7 @@ fun PasscodeSheet(
         PasscodeStep.CONFIRM -> "Xác nhận mã vừa nhập."
     }
 
-    val stepIndicatorText = when (mode) {
+    val stepIndicatorText = when (latchedMode) {
         PasscodeSheetMode.UNLOCK -> null
         PasscodeSheetMode.SETUP -> when (step) {
             PasscodeStep.CREATE -> "Bước 1/2"

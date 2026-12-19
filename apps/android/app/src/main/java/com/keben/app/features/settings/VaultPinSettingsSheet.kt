@@ -85,14 +85,17 @@ import com.keben.app.core.design.RateLimitCountdownBanner
 import com.keben.app.core.design.SecondaryCapsuleButton
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.features.vault.EvidenceVaultStore
 import com.keben.app.features.vault.VaultError
 import com.keben.app.features.vault.VaultUnlockResult
 import com.keben.app.features.vault.VerifiedPinRemovalToken
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -151,6 +154,8 @@ fun VaultPinSettingsSheet(
     val isBlockedByExistingProtectedVault = !hasPin && !canUseBiometrics && !isUnlocked && hasExistingVaultData
     val isMutatingPin = isSavingPin || isVerifyingRemoval || isRemovingPin
     val isBusy = isAuthenticatingVault || isMutatingPin
+    val isBusyState = rememberUpdatedState(isBusy)
+    val isSheetDisposed = remember { AtomicBoolean(false) }
     val isPinLockedOut = hasPin && pinLockoutRemaining > 0
     val canSavePin = !isBusy &&
         !isBlockedByExistingProtectedVault &&
@@ -168,7 +173,7 @@ fun VaultPinSettingsSheet(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !isBusy
+            targetValue != SheetValue.Hidden || !isBusyState.value
         },
     )
 
@@ -176,6 +181,15 @@ fun VaultPinSettingsSheet(
         showCurrentPin = false
         showNewPin = false
         showConfirmPin = false
+    }
+
+    fun clearUnsubmittedPinInputs() {
+        currentPin = ""
+        newPin = ""
+        confirmPin = ""
+        hidePinVisibility()
+        showsRemovePinConfirm = false
+        focusManager.clearFocus(force = true)
     }
 
     fun resetPinInputs() {
@@ -228,6 +242,8 @@ fun VaultPinSettingsSheet(
                         activity = hostActivity,
                         title = "Mở khóa Két bằng chứng",
                         subtitle = "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng.",
+                        requireUnchangedEnrollment = hasPin,
+                        domain = BiometricGateDomain.VAULT,
                     )
                     biometricOutcome = outcome
                     outcome
@@ -245,7 +261,7 @@ fun VaultPinSettingsSheet(
                         pinError = "Đã hủy xác thực $biometricLabel."
                     }
                     biometricOutcome == BiometricOutcome.UNAVAILABLE -> {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                         pinError = biometrics.lastErrorMessage()?.takeIf { text -> text.isNotBlank() }
                             ?: "$biometricLabel hiện không khả dụng trên thiết bị này."
                     }
@@ -305,6 +321,8 @@ fun VaultPinSettingsSheet(
                                 activity = hostActivity,
                                 title = "Mở khóa Két bằng chứng",
                                 subtitle = "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng.",
+                                requireUnchangedEnrollment = hasPin,
+                                domain = BiometricGateDomain.VAULT,
                             )
                             biometricOutcome = outcome
                             outcome
@@ -324,7 +342,7 @@ fun VaultPinSettingsSheet(
                             return@launch
                         }
                         biometricOutcome == BiometricOutcome.UNAVAILABLE -> {
-                            vault.refreshBiometryStateAsync()
+                            vault.refreshBiometricsStateAsync()
                             pinError = biometrics.lastErrorMessage()?.takeIf { text -> text.isNotBlank() }
                                 ?: "$biometricLabel hiện không khả dụng trên thiết bị này."
                             return@launch
@@ -346,27 +364,39 @@ fun VaultPinSettingsSheet(
                 isSavingPin = true
                 try {
                     val existingPin = if (vault.hasPin.value) currentPin else null
-                    vault.configurePinFromSettings(
-                        currentPin = existingPin,
-                        newPin = cleanPin,
-                    )
-                    resetPinInputs()
-                    AppHaptics.success(view)
-                    pinMessage = "Đã lưu mã PIN cho Két bằng chứng."
+                    withContext(NonCancellable) {
+                        vault.configurePinFromSettings(
+                            currentPin = existingPin,
+                            newPin = cleanPin,
+                        )
+                    }
+                    if (!isSheetDisposed.get()) {
+                        resetPinInputs()
+                        AppHaptics.success(view)
+                        pinMessage = "Đã lưu mã PIN cho Két bằng chứng."
+                    }
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (error: VaultError) {
-                    AppHaptics.error(view)
-                    pinError = error.message
+                    if (!isSheetDisposed.get()) {
+                        AppHaptics.error(view)
+                        pinError = error.message
+                    }
                 } catch (error: Exception) {
-                    AppHaptics.error(view)
-                    pinError = error.message?.takeIf { text -> text.isNotBlank() }
-                        ?: "Không thể lưu mã PIN cho Két bằng chứng."
+                    if (!isSheetDisposed.get()) {
+                        AppHaptics.error(view)
+                        pinError = error.message?.takeIf { text -> text.isNotBlank() }
+                            ?: "Không thể lưu mã PIN cho Két bằng chứng."
+                    }
                 } finally {
-                    isSavingPin = false
+                    if (!isSheetDisposed.get()) {
+                        isSavingPin = false
+                    }
                 }
             } finally {
-                savePinJob = null
+                if (!isSheetDisposed.get()) {
+                    savePinJob = null
+                }
             }
         }
     }
@@ -383,7 +413,7 @@ fun VaultPinSettingsSheet(
         pinMessage = null
         verifyRemovalJob = coroutineScope.launch {
             try {
-                vault.refreshBiometryStateAsync()
+                vault.refreshBiometricsStateAsync()
                 if (!vault.canUseBiometrics.value) {
                     pinError = "Thiết bị chưa bật sinh trắc học nên không thể xóa mã PIN Két."
                     pinMessage = null
@@ -428,46 +458,59 @@ fun VaultPinSettingsSheet(
         pinMessage = null
         pinError = null
         val pendingToken = verifiedRemovalToken
+        val submittedCurrentPin = currentPin
         verifiedRemovalToken = null
         isRemovingPin = true
         removePinJob?.cancel()
         removePinJob = coroutineScope.launch {
             try {
-                vault.refreshBiometryStateAsync()
+                vault.refreshBiometricsStateAsync()
                 if (!vault.canUseBiometrics.value) {
                     vault.invalidatePendingPinRemoval()
-                    pinError = "Thiết bị chưa bật sinh trắc học nên không thể xóa mã PIN Két."
+                    if (!isSheetDisposed.get()) {
+                        pinError = "Thiết bị chưa bật sinh trắc học nên không thể xóa mã PIN Két."
+                    }
                     return@launch
                 }
-                if (pendingToken != null) {
-                    withContext(Dispatchers.IO) {
-                        vault.completePinRemoval(pendingToken)
+                withContext(NonCancellable) {
+                    if (pendingToken != null) {
+                        withContext(Dispatchers.IO) {
+                            vault.completePinRemoval(pendingToken)
+                        }
+                    } else {
+                        vault.removePin(submittedCurrentPin)
                     }
-                } else {
-                    vault.removePin(currentPin)
                 }
-                resetPinInputs()
-                AppHaptics.success(view)
-                pinMessage = "Đã xóa mã PIN Két."
+                if (!isSheetDisposed.get()) {
+                    resetPinInputs()
+                    AppHaptics.success(view)
+                    pinMessage = "Đã xóa mã PIN Két."
+                }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: VaultError) {
-                AppHaptics.error(view)
-                pinError = error.message
+                if (!isSheetDisposed.get()) {
+                    AppHaptics.error(view)
+                    pinError = error.message
+                }
             } catch (error: Exception) {
-                AppHaptics.error(view)
-                pinError = error.message?.takeIf { text -> text.isNotBlank() }
-                    ?: "Không thể xóa mã PIN Két lúc này."
+                if (!isSheetDisposed.get()) {
+                    AppHaptics.error(view)
+                    pinError = error.message?.takeIf { text -> text.isNotBlank() }
+                        ?: "Không thể xóa mã PIN Két lúc này."
+                }
             } finally {
-                isRemovingPin = false
-                removePinJob = null
+                if (!isSheetDisposed.get()) {
+                    isRemovingPin = false
+                    removePinJob = null
+                }
             }
         }
     }
 
     LaunchedEffect(vault) {
         vault.hydrateInitialStateIfNeeded()
-        vault.refreshBiometryStateAsync()
+        vault.refreshBiometricsStateAsync()
         vault.refreshLockoutState()
     }
 
@@ -509,24 +552,29 @@ fun VaultPinSettingsSheet(
                 Lifecycle.Event.ON_RESUME -> {
                     vault.refreshLockoutState()
                     coroutineScope.launch {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                     }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
-                    if (isAuthenticatingVault) {
-                        hidePinVisibility()
-                    } else {
-                        clearFields(cancelBiometricAuth = false)
+                    when {
+                        isAuthenticatingVault -> hidePinVisibility()
+                        isSavingPin || isRemovingPin -> clearUnsubmittedPinInputs()
+                        else -> clearFields(cancelBiometricAuth = false)
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    clearFields(cancelBiometricAuth = true)
+                    if (isSavingPin || isRemovingPin) {
+                        clearUnsubmittedPinInputs()
+                    } else {
+                        clearFields(cancelBiometricAuth = true)
+                    }
                 }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            isSheetDisposed.set(true)
             lifecycleOwner.lifecycle.removeObserver(observer)
             verifyRemovalJob?.cancel()
             verifyRemovalJob = null

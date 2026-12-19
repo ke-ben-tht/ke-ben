@@ -139,11 +139,14 @@ import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.notifications.MessageNotificationCenter
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.features.vault.EvidenceVaultStore
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -257,6 +260,8 @@ fun SettingsSheet(
         quickLabelDraft.trim() != storedQuickLabel
     val isBusy = isSavingQuickLabel || isAuthenticatingProfile || isAuthenticatingSettingsGate
     val preventsSheetDismiss = isBusy || hasUnsavedQuickLabelChanges
+    val preventsSheetDismissState = rememberUpdatedState(preventsSheetDismiss)
+    val isSheetDisposed = remember { AtomicBoolean(false) }
 
     val elevatedColors = keBenColors(
         darkTheme = KeBenTheme.isDark,
@@ -267,7 +272,7 @@ fun SettingsSheet(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !preventsSheetDismiss
+            targetValue != SheetValue.Hidden || !preventsSheetDismissState.value
         },
     )
 
@@ -280,25 +285,28 @@ fun SettingsSheet(
         val expectedUserId = appState.currentSession?.userId ?: return
         setSaving(true)
         setError(null)
-        coroutineScope.launch {
+        appState.launchSessionTask(
+            context = Dispatchers.Main.immediate,
+            expectedUserId = expectedUserId,
+        ) {
             try {
                 appState.updatePreferences(patch)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                if (appState.currentSession?.userId == expectedUserId) {
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
                     rollback()
                     AppHaptics.error(view)
                     setError(error.message)
                 }
             } catch (error: IOException) {
-                if (appState.currentSession?.userId == expectedUserId) {
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
                     rollback()
                     AppHaptics.error(view)
                     setError(appState.networkErrorMessage(error))
                 }
             } catch (error: Exception) {
-                if (appState.currentSession?.userId == expectedUserId) {
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
                     rollback()
                     AppHaptics.error(view)
                     setError(
@@ -307,7 +315,9 @@ fun SettingsSheet(
                     )
                 }
             } finally {
-                setSaving(false)
+                if (!isSheetDisposed.get()) {
+                    setSaving(false)
+                }
             }
         }
     }
@@ -490,6 +500,8 @@ fun SettingsSheet(
                             activity = hostActivity,
                             title = "Mở khóa Hồ sơ",
                             subtitle = "Mở khóa Hồ sơ của bạn.",
+                            requireUnchangedEnrollment = true,
+                            domain = BiometricGateDomain.PASSCODE,
                         )
                     }
                     if (
@@ -509,7 +521,7 @@ fun SettingsSheet(
                         BiometricOutcome.CANCELLED -> Unit
 
                         BiometricOutcome.UNAVAILABLE -> {
-                            vault.refreshBiometryStateAsync()
+                            vault.refreshBiometricsStateAsync()
                             currentOnOpenProfile()
                         }
 
@@ -547,6 +559,8 @@ fun SettingsSheet(
                             activity = hostActivity,
                             title = "Mở khóa Cài đặt",
                             subtitle = "Mở khóa để chỉnh tùy chọn và thông báo.",
+                            requireUnchangedEnrollment = true,
+                            domain = BiometricGateDomain.PASSCODE,
                         )
                     }
                     if (
@@ -565,7 +579,7 @@ fun SettingsSheet(
                         BiometricOutcome.CANCELLED -> Unit
 
                         BiometricOutcome.UNAVAILABLE -> {
-                            vault.refreshBiometryStateAsync()
+                            vault.refreshBiometricsStateAsync()
                             showsSettingsUnlockPasscodeSheet = true
                         }
 
@@ -622,6 +636,9 @@ fun SettingsSheet(
 
     fun saveQuickReportLabel() {
         val activeSession = session ?: return
+        if (isStudentAccount && !appState.isPasscodeUnlocked.value) {
+            return
+        }
         val cleanedLabel = quickLabelDraft.trim()
         val scalarCount = CaseTextFormat.unicodeScalarCount(cleanedLabel)
         val storedLabel = activeSession.prefs.quickReportLabel.orEmpty()
@@ -638,10 +655,13 @@ fun SettingsSheet(
         quickLabelError = null
         val expectedUserId = activeSession.userId
 
-        coroutineScope.launch {
+        appState.launchSessionTask(
+            context = Dispatchers.Main.immediate,
+            expectedUserId = expectedUserId,
+        ) {
             try {
                 appState.updatePreferences(UserPreferences(quickReportLabel = cleanedLabel))
-                if (appState.currentSession?.userId == expectedUserId) {
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
                     AppHaptics.success(view)
                     quickLabelDraft = cleanedLabel
                     showsQuickLabelDiscardConfirm = false
@@ -650,17 +670,25 @@ fun SettingsSheet(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                AppHaptics.error(view)
-                quickLabelError = error.message
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
+                    AppHaptics.error(view)
+                    quickLabelError = error.message
+                }
             } catch (error: IOException) {
-                AppHaptics.error(view)
-                quickLabelError = appState.networkErrorMessage(error)
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
+                    AppHaptics.error(view)
+                    quickLabelError = appState.networkErrorMessage(error)
+                }
             } catch (error: Exception) {
-                AppHaptics.error(view)
-                quickLabelError = error.message?.takeIf { text -> text.isNotBlank() }
-                    ?: GENERIC_SETTINGS_ERROR
+                if (!isSheetDisposed.get() && appState.currentSession?.userId == expectedUserId) {
+                    AppHaptics.error(view)
+                    quickLabelError = error.message?.takeIf { text -> text.isNotBlank() }
+                        ?: GENERIC_SETTINGS_ERROR
+                }
             } finally {
-                isSavingQuickLabel = false
+                if (!isSheetDisposed.get()) {
+                    isSavingQuickLabel = false
+                }
             }
         }
     }
@@ -714,19 +742,17 @@ fun SettingsSheet(
         }
     }
 
-    LaunchedEffect(isPasscodeUnlocked, isStudentAccount) {
-        if (
-            isStudentAccount &&
-            !isPasscodeUnlocked &&
-            currentPage == SettingsPage.QUICK_REPORT_LABEL &&
-            !isSavingQuickLabel
-        ) {
-            focusManager.clearFocus()
-            keyboardController?.hide()
-            quickLabelDraft = session?.prefs?.quickReportLabel.orEmpty()
-            quickLabelError = null
-            showsQuickLabelDiscardConfirm = false
-            currentPage = SettingsPage.MAIN
+    LaunchedEffect(isPasscodeUnlocked, isStudentAccount, isSavingQuickLabel) {
+        if (isStudentAccount && !isPasscodeUnlocked) {
+            showsReminderTimePicker = false
+            if (currentPage == SettingsPage.QUICK_REPORT_LABEL && !isSavingQuickLabel) {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                quickLabelDraft = session?.prefs?.quickReportLabel.orEmpty()
+                quickLabelError = null
+                showsQuickLabelDiscardConfirm = false
+                currentPage = SettingsPage.MAIN
+            }
         }
     }
 
@@ -757,6 +783,7 @@ fun SettingsSheet(
 
     DisposableEffect(Unit) {
         onDispose {
+            isSheetDisposed.set(true)
             profileAuthJob?.cancel()
             profileAuthJob = null
             settingsGateAuthJob?.cancel()
@@ -1012,7 +1039,7 @@ fun SettingsSheet(
                 )
             }
 
-            if (showsReminderTimePicker) {
+            if (showsReminderTimePicker && (!isStudentAccount || isPasscodeUnlocked)) {
                 DailyReminderTimePickerDialog(
                     initialHour = dailyReminderHour,
                     initialMinute = dailyReminderMinute,
@@ -1036,8 +1063,11 @@ fun SettingsSheet(
     }
 
     if (showsSettingsUnlockPasscodeSheet) {
+        val latchedUnlockMode = remember {
+            if (hasSharedPasscode) PasscodeSheetMode.UNLOCK else PasscodeSheetMode.SETUP
+        }
         PasscodeSheet(
-            mode = if (hasSharedPasscode) PasscodeSheetMode.UNLOCK else PasscodeSheetMode.SETUP,
+            mode = latchedUnlockMode,
             appState = appState,
             vault = vault,
             biometrics = biometrics,
@@ -1051,8 +1081,11 @@ fun SettingsSheet(
     }
 
     if (showsPasscodeSheet) {
+        val latchedManageMode = remember {
+            if (hasSharedPasscode) PasscodeSheetMode.CHANGE else PasscodeSheetMode.SETUP
+        }
         PasscodeSheet(
-            mode = if (hasSharedPasscode) PasscodeSheetMode.CHANGE else PasscodeSheetMode.SETUP,
+            mode = latchedManageMode,
             appState = appState,
             vault = vault,
             biometrics = biometrics,
@@ -2044,8 +2077,8 @@ private fun DiscardQuickReportLabelConfirmDialog(
 @Composable
 private fun SettingsSection(
     title: String,
-    footer: String? = null,
     modifier: Modifier = Modifier,
+    footer: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = KeBenTheme.colors
