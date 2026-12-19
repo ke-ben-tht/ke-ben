@@ -24,30 +24,29 @@ func (h *Handler) registerAdminRoutes(mux *http.ServeMux) {
 }
 
 func (h *Handler) listAdminSchools(w http.ResponseWriter, req *http.Request) {
-	user, ok := userPtrFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	actor := *user
 
-	key := respCacheKey{
-		route:   respRouteAdminSchools,
-		role:    actor.Role,
-		scopeID: strings.TrimSpace(actor.SchoolID),
+	key := responseCacheKey{
+		route:   cachedRouteAdminSchools,
+		role:    user.Role,
+		scopeID: strings.TrimSpace(user.SchoolID),
 	}
 	preExt, preSchool, cacheable := h.store.SchoolsCacheToken()
-	preVer := respCacheVersion{v0: preExt, v1: preSchool}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
-		schools, err := h.store.ListSchoolsView(ctx, actor)
+	preVer := responseCacheVersion{v0: preExt, v1: preSchool}
+	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		schools, err := h.store.ListSchoolsView(ctx, *user)
 		if err != nil {
-			return respCacheVersion{}, false, err
+			return responseCacheVersion{}, false, err
 		}
 		if err := marshalJSONWithNewline(buf, &schools); err != nil {
-			return respCacheVersion{}, false, err
+			return responseCacheVersion{}, false, err
 		}
 		postExt, postSchool, postOK := h.store.SchoolsCacheToken()
-		return respCacheVersion{v0: postExt, v1: postSchool}, postOK, nil
+		return responseCacheVersion{v0: postExt, v1: postSchool}, postOK, nil
 	})
 }
 
@@ -100,31 +99,30 @@ func (h *Handler) updateAdminSchool(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) listAdminInvites(w http.ResponseWriter, req *http.Request) {
-	user, ok := userPtrFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	actor := *user
-	schoolFilter := strings.TrimSpace(queryParamFast(req.URL.RawQuery, "school_id"))
-	key := respCacheKey{
-		route:   respRouteAdminInvites,
-		role:    actor.Role,
-		actorID: strings.TrimSpace(actor.SchoolID),
+	schoolFilter := strings.TrimSpace(queryParam(req.URL.RawQuery, "school_id"))
+	key := responseCacheKey{
+		route:   cachedRouteAdminInvites,
+		role:    user.Role,
+		actorID: strings.TrimSpace(user.SchoolID),
 		scopeID: schoolFilter,
 	}
 	preExt, preInvites, preSchool, cacheable := h.store.AdminInvitesCacheToken()
-	preVer := respCacheVersion{v0: preExt, v1: preInvites, v2: preSchool}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
-		invites, err := h.store.ListSchoolInviteCodesView(ctx, actor, schoolFilter)
+	preVer := responseCacheVersion{v0: preExt, v1: preInvites, v2: preSchool}
+	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		invites, err := h.store.ListSchoolInviteCodesView(ctx, *user, schoolFilter)
 		if err != nil {
-			return respCacheVersion{}, false, err
+			return responseCacheVersion{}, false, err
 		}
 		if err := marshalJSONWithNewline(buf, &invites); err != nil {
-			return respCacheVersion{}, false, err
+			return responseCacheVersion{}, false, err
 		}
 		postExt, postInvites, postSchool, postOK := h.store.AdminInvitesCacheToken()
-		return respCacheVersion{v0: postExt, v1: postInvites, v2: postSchool}, postOK, nil
+		return responseCacheVersion{v0: postExt, v1: postInvites, v2: postSchool}, postOK, nil
 	})
 }
 
@@ -153,34 +151,33 @@ func (h *Handler) createAdminSchoolInvite(w http.ResponseWriter, req *http.Reque
 }
 
 func (h *Handler) listAdminUsers(w http.ResponseWriter, req *http.Request) {
-	user, ok := userPtrFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	actor := *user
 	rawQuery := req.URL.RawQuery
-	schoolFilter := strings.TrimSpace(queryParamFast(rawQuery, "school_id"))
-	roleFilter := strings.ToLower(strings.TrimSpace(queryParamFast(rawQuery, "role")))
-	key := respCacheKey{
-		route:   respRouteAdminUsers,
-		role:    actor.Role,
-		actorID: strings.TrimSpace(actor.SchoolID),
-		scopeID: schoolFilter,
-		filter1: roleFilter,
+	schoolFilter := strings.TrimSpace(queryParam(rawQuery, "school_id"))
+	roleFilter := strings.ToLower(strings.TrimSpace(queryParam(rawQuery, "role")))
+	key := responseCacheKey{
+		route:         cachedRouteAdminUsers,
+		role:          user.Role,
+		actorID:       strings.TrimSpace(user.SchoolID),
+		scopeID:       schoolFilter,
+		primaryFilter: roleFilter,
 	}
 	preExt, preUsers, preAssign, preSchool, cacheable := h.store.AdminUsersCacheToken()
-	preVer := respCacheVersion{v0: preExt, v1: preUsers, v2: preAssign, v3: preSchool}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
-		users, err := h.store.ListManagedUsersFilteredView(ctx, actor, schoolFilter, roleFilter)
+	preVer := responseCacheVersion{v0: preExt, v1: preUsers, v2: preAssign, v3: preSchool}
+	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		users, err := h.store.ListManagedUsersFilteredView(ctx, *user, schoolFilter, roleFilter)
 		if err != nil {
-			return respCacheVersion{}, false, err
+			return responseCacheVersion{}, false, err
 		}
 		if err := marshalJSONWithNewline(buf, &users); err != nil {
-			return respCacheVersion{}, false, err
+			return responseCacheVersion{}, false, err
 		}
 		postExt, postUsers, postAssign, postSchool, postOK := h.store.AdminUsersCacheToken()
-		return respCacheVersion{v0: postExt, v1: postUsers, v2: postAssign, v3: postSchool}, postOK, nil
+		return responseCacheVersion{v0: postExt, v1: postUsers, v2: postAssign, v3: postSchool}, postOK, nil
 	})
 }
 

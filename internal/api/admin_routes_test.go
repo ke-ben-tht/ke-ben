@@ -11,6 +11,7 @@ import (
 )
 
 func TestAdminAccountProvisioningAndReadOnlySchoolViews(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	ctx := context.Background()
 
@@ -220,6 +221,7 @@ func TestAdminAccountProvisioningAndReadOnlySchoolViews(t *testing.T) {
 }
 
 func TestAdminSchoolsInvitesAndUserLifecycleRoutes(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT Nguyễn Du")
