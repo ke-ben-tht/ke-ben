@@ -25,6 +25,7 @@ func (h *Handler) logout(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
+	h.forgetValidToken(rawToken)
 	tokenHash := hashBearerToken(rawToken)
 	if h.cases != nil {
 		if h.cases.hub != nil {
@@ -54,10 +55,14 @@ func (h *Handler) registerStudent(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	preExt, preAuthSeq := h.store.AuthCacheGen()
 	user, token, err := h.store.RegisterStudent(req.Context(), in)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
+	}
+	if user.Status == store.UserStatusActive {
+		h.rememberValidTokenIfFreshRaw(token, user.ID, preExt, preAuthSeq)
 	}
 	writeJSON(w, http.StatusCreated, authResponse{User: user, Token: token})
 }

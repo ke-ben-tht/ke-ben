@@ -80,6 +80,7 @@ func doAuthJSONRequest(t *testing.T, client *http.Client, method, url, token str
 }
 
 func TestRegisterStudentRouteLifecycleAndErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newAuthRoutesTestEnv(t, nil)
 	client := env.server.Client()
@@ -165,6 +166,7 @@ func TestRegisterStudentRouteLifecycleAndErrors(t *testing.T) {
 }
 
 func TestRegisterStudentRouteConcurrentLastInviteUse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newAuthRoutesTestEnv(t, nil)
 	client := env.server.Client()
@@ -215,6 +217,7 @@ func TestRegisterStudentRouteConcurrentLastInviteUse(t *testing.T) {
 }
 
 func TestRegisterStudentRouteRateLimit(t *testing.T) {
+	t.Parallel()
 	env := newAuthRoutesTestEnv(t, nil)
 	client := env.server.Client()
 
@@ -251,43 +254,69 @@ func TestRegisterStudentRouteRateLimit(t *testing.T) {
 }
 
 func TestClientIPProxyTrust(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		remoteAddr string
-		xRealIP    string
+		xRealIP    []string
 		xFF        []string
 		want       string
 	}{
 		{
 			name:       "loopback prefers X-Forwarded-For over X-Real-IP when both are present",
 			remoteAddr: "127.0.0.1:4321",
-			xRealIP:    "203.0.113.5",
+			xRealIP:    []string{"203.0.113.5"},
 			xFF:        []string{"198.51.100.1, 10.0.0.1"},
 			want:       "10.0.0.1",
 		},
 		{
 			name:       "loopback uses valid untrusted X-Real-IP when X-Forwarded-For is absent",
 			remoteAddr: "127.0.0.1:4321",
-			xRealIP:    "203.0.113.5",
+			xRealIP:    []string{"203.0.113.5"},
 			want:       "203.0.113.5",
+		},
+		{
+			name:       "loopback uses last X-Real-IP header when duplicate headers are present",
+			remoteAddr: "127.0.0.1:4321",
+			xRealIP:    []string{"198.51.100.99", "203.0.113.5"},
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "loopback does not fall through to X-Real-IP when X-Forwarded-For is blank",
+			remoteAddr: "127.0.0.1:4321",
+			xRealIP:    []string{"203.0.113.5"},
+			xFF:        []string{"   "},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "loopback parses ip:port hops in X-Forwarded-For",
+			remoteAddr: "127.0.0.1:4321",
+			xFF:        []string{"203.0.113.5:54321"},
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "loopback parses bracketed ipv6:port hops in X-Forwarded-For",
+			remoteAddr: "127.0.0.1:4321",
+			xFF:        []string{"[2001:db8::1]:443, 127.0.0.1:8080"},
+			want:       "2001:db8::1",
 		},
 		{
 			name:       "loopback rejects X-Real-IP when it is a trusted proxy IP",
 			remoteAddr: "127.0.0.1:4321",
-			xRealIP:    "127.0.0.2",
+			xRealIP:    []string{"127.0.0.2"},
 			want:       "127.0.0.1",
 		},
 		{
 			name:       "loopback does not fall back to X-Real-IP when X-Forwarded-For only has trusted hops",
 			remoteAddr: "127.0.0.1:4321",
-			xRealIP:    "203.0.113.5",
+			xRealIP:    []string{"203.0.113.5"},
 			xFF:        []string{"127.0.0.2"},
 			want:       "127.0.0.1",
 		},
 		{
 			name:       "loopback parses multiple X-Forwarded-For header lines right-to-left",
 			remoteAddr: "127.0.0.1:4321",
-			xRealIP:    "192.0.2.99",
+			xRealIP:    []string{"192.0.2.99"},
 			xFF:        []string{"10.0.0.1", "203.0.113.55"},
 			want:       "203.0.113.55",
 		},
@@ -300,7 +329,7 @@ func TestClientIPProxyTrust(t *testing.T) {
 		{
 			name:       "loopback walks X-Forwarded-For right-to-left to rightmost untrusted hop",
 			remoteAddr: "127.0.0.1:4321",
-			xRealIP:    "not-an-ip",
+			xRealIP:    []string{"not-an-ip"},
 			xFF:        []string{"garbage, 198.51.100.7, 10.0.0.1"},
 			want:       "10.0.0.1",
 		},
@@ -330,14 +359,14 @@ func TestClientIPProxyTrust(t *testing.T) {
 		{
 			name:       "non-loopback ignores X-Real-IP and X-Forwarded-For",
 			remoteAddr: "198.51.100.99:4321",
-			xRealIP:    "203.0.113.5",
+			xRealIP:    []string{"203.0.113.5"},
 			xFF:        []string{"198.51.100.1"},
 			want:       "198.51.100.99",
 		},
 		{
 			name:       "non-loopback ipv6 ignores forwarded headers",
 			remoteAddr: "[2001:db8::99]:4321",
-			xRealIP:    "203.0.113.5",
+			xRealIP:    []string{"203.0.113.5"},
 			xFF:        []string{"198.51.100.1"},
 			want:       "2001:db8::99",
 		},
@@ -347,8 +376,8 @@ func TestClientIPProxyTrust(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 			req.RemoteAddr = tc.remoteAddr
-			if tc.xRealIP != "" {
-				req.Header.Set("X-Real-IP", tc.xRealIP)
+			for _, xReal := range tc.xRealIP {
+				req.Header.Add("X-Real-IP", xReal)
 			}
 			for _, xff := range tc.xFF {
 				req.Header.Add("X-Forwarded-For", xff)
@@ -361,6 +390,7 @@ func TestClientIPProxyTrust(t *testing.T) {
 }
 
 func TestLoginRateLimitBucketsAndSpoofResistance(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatalf("store.New(\"\") error = %v", err)
@@ -506,6 +536,7 @@ func TestLoginRateLimitBucketsAndSpoofResistance(t *testing.T) {
 }
 
 func TestLogoutRouteRevokesOnlyCurrentSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newAuthRoutesTestEnv(t, nil)
 	client := env.server.Client()
@@ -518,13 +549,14 @@ func TestLogoutRouteRevokesOnlyCurrentSession(t *testing.T) {
 		InviteCode: inv.Code,
 		Username:   "api.logout",
 		Password:   "secret123",
+		Name:       "API Logout Student",
 	})
 	if err != nil {
 		t.Fatalf("RegisterStudent() error = %v", err)
 	}
-	_, token2, err := env.store.LoginContext(ctx, user.Username, "secret123")
+	_, token2, err := env.store.Login(ctx, user.Username, "secret123")
 	if err != nil {
-		t.Fatalf("LoginContext() error = %v", err)
+		t.Fatalf("Login() error = %v", err)
 	}
 
 	unauth := doAuthJSONRequest(t, client, http.MethodPost, env.server.URL+"/api/auth/logout", "", nil)
@@ -553,13 +585,23 @@ func TestLogoutRouteRevokesOnlyCurrentSession(t *testing.T) {
 	}
 
 	me2 := doAuthJSONRequest(t, client, http.MethodGet, env.server.URL+"/api/me", token2, nil)
-	me2.Body.Close()
+	defer me2.Body.Close()
 	if me2.StatusCode != http.StatusOK {
 		t.Fatalf("me with active token2 status = %d, want 200", me2.StatusCode)
+	}
+	var meMap map[string]any
+	if err := json.NewDecoder(me2.Body).Decode(&meMap); err != nil {
+		t.Fatalf("decode /api/me error = %v", err)
+	}
+	for _, requiredKey := range []string{"id", "username", "name", "role", "school_id", "anon_code", "prefs", "status"} {
+		if _, exists := meMap[requiredKey]; !exists {
+			t.Fatalf("/api/me missing required key %q: %+v", requiredKey, meMap)
+		}
 	}
 }
 
 func TestPreferencesRouteUpdateAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newAuthRoutesTestEnv(t, nil)
 	client := env.server.Client()
@@ -651,6 +693,7 @@ func TestPreferencesRouteUpdateAndValidation(t *testing.T) {
 }
 
 func TestDisabledUserAndWrongRoleReturn403(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newAuthRoutesTestEnv(t, func(h *Handler, mux *http.ServeMux) {
 		mux.HandleFunc("GET /api/counselor-only", h.requireAuth(store.RoleCounselor)(func(w http.ResponseWriter, _ *http.Request) {
@@ -675,9 +718,9 @@ func TestDisabledUserAndWrongRoleReturn403(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateStaffUser() error = %v", err)
 	}
-	_, counselorToken, err := env.store.LoginContext(ctx, counselor.Username, "secret123")
+	_, counselorToken, err := env.store.Login(ctx, counselor.Username, "secret123")
 	if err != nil {
-		t.Fatalf("LoginContext(counselor) error = %v", err)
+		t.Fatalf("Login(counselor) error = %v", err)
 	}
 
 	wrongRole := doAuthJSONRequest(t, client, http.MethodGet, env.server.URL+"/api/counselor-only", studentToken, nil)
@@ -781,6 +824,7 @@ func TestTrustedProxiesConfigAndRateLimitBucketBounds(t *testing.T) {
 }
 
 func TestPasscodeRoutes(t *testing.T) {
+	t.Parallel()
 	env := newAuthRoutesTestEnv(t, nil)
 	client := env.server.Client()
 
