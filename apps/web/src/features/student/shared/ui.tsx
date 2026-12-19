@@ -75,7 +75,7 @@ export function Notice({
 export function Spinner({ label }: { label: string }) {
     return (
         <div className="st-spinner" role="status" aria-live="polite">
-            <Loader2 size={18} className="st-spin" aria-hidden="true" />
+            <Loader2 size={18} className="icon-spin" aria-hidden="true" />
             <span>{label}</span>
         </div>
     );
@@ -97,6 +97,137 @@ interface SheetProps {
 let activeSheetLockCount = 0;
 let savedBodyOverflow = '';
 let savedBodyPaddingRight = '';
+let activeViewportSyncCount = 0;
+let detachViewportListeners: (() => void) | null = null;
+const viewportBaselineHeightByOrientation = new Map<'portrait' | 'landscape', number>();
+let lastViewportOrientation: 'portrait' | 'landscape' = 'portrait';
+
+const NON_TEXT_INPUT_TYPES: ReadonlySet<string> = new Set([
+    'button',
+    'checkbox',
+    'color',
+    'file',
+    'hidden',
+    'image',
+    'radio',
+    'range',
+    'reset',
+    'submit',
+]);
+
+function isEditableElementFocused(): boolean {
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return false;
+    if (active instanceof HTMLTextAreaElement || active.isContentEditable) return true;
+    if (active instanceof HTMLInputElement) {
+        return !NON_TEXT_INPUT_TYPES.has((active.type || 'text').toLowerCase());
+    }
+    return false;
+}
+
+function getVirtualKeyboardHeight(): number {
+    if (typeof navigator === 'undefined') return 0;
+    const virtualKeyboard = (
+        navigator as Navigator & {
+            virtualKeyboard?: { boundingRect?: { height?: number } };
+        }
+    ).virtualKeyboard;
+    const height = virtualKeyboard?.boundingRect?.height;
+    return typeof height === 'number' && Number.isFinite(height) ? height : 0;
+}
+
+function resolveViewportOrientation(editableFocused: boolean): 'portrait' | 'landscape' {
+    if (typeof window === 'undefined') return 'portrait';
+    const orientationType = window.screen?.orientation?.type;
+    if (orientationType?.startsWith('landscape')) {
+        lastViewportOrientation = 'landscape';
+        return 'landscape';
+    }
+    if (orientationType?.startsWith('portrait')) {
+        lastViewportOrientation = 'portrait';
+        return 'portrait';
+    }
+    if (window.screen && window.screen.width > 0 && window.screen.height > 0) {
+        lastViewportOrientation =
+            window.screen.width > window.screen.height ? 'landscape' : 'portrait';
+        return lastViewportOrientation;
+    }
+    if (!editableFocused) {
+        const width = window.visualViewport?.width ?? window.innerWidth;
+        const height = window.visualViewport?.height ?? window.innerHeight;
+        lastViewportOrientation = width > height ? 'landscape' : 'portrait';
+    }
+    return lastViewportOrientation;
+}
+
+function syncVisualViewportVars(): void {
+    if (typeof window === 'undefined' || !window.visualViewport) return;
+    const viewport = window.visualViewport;
+    const heightPx = Math.round(viewport.height);
+    if (heightPx > 0) {
+        document.documentElement.style.setProperty('--st-viewport-height', `${heightPx}px`);
+    }
+    const editableFocused = isEditableElementFocused();
+    const orientation = resolveViewportOrientation(editableFocused);
+    const existingBaseline = viewportBaselineHeightByOrientation.get(orientation);
+    if (heightPx > 0 && (!editableFocused || existingBaseline === undefined || heightPx > existingBaseline)) {
+        viewportBaselineHeightByOrientation.set(orientation, heightPx);
+    }
+    const baselineHeight = viewportBaselineHeightByOrientation.get(orientation) ?? heightPx;
+    const virtualKeyboardHeight = getVirtualKeyboardHeight();
+    const layoutDelta = window.innerHeight - viewport.height;
+    const baselineDelta = baselineHeight - viewport.height;
+    const keyboardOpen =
+        virtualKeyboardHeight > 120 ||
+        layoutDelta > 120 ||
+        (baselineDelta > 120 && editableFocused);
+    if (keyboardOpen) {
+        document.documentElement.setAttribute('data-keyboard-open', 'true');
+    } else {
+        document.documentElement.removeAttribute('data-keyboard-open');
+    }
+}
+
+export function useVisualViewportSync(active: boolean): void {
+    useEffect(() => {
+        if (!active || typeof window === 'undefined') {
+            return;
+        }
+        const viewport = window.visualViewport;
+        activeViewportSyncCount += 1;
+        if (activeViewportSyncCount === 1 && viewport) {
+            syncVisualViewportVars();
+            viewport.addEventListener('resize', syncVisualViewportVars);
+            viewport.addEventListener('scroll', syncVisualViewportVars);
+            window.addEventListener('resize', syncVisualViewportVars);
+            window.addEventListener('orientationchange', syncVisualViewportVars);
+            document.addEventListener('focusin', syncVisualViewportVars);
+            document.addEventListener('focusout', syncVisualViewportVars);
+            detachViewportListeners = () => {
+                viewport.removeEventListener('resize', syncVisualViewportVars);
+                viewport.removeEventListener('scroll', syncVisualViewportVars);
+                window.removeEventListener('resize', syncVisualViewportVars);
+                window.removeEventListener('orientationchange', syncVisualViewportVars);
+                document.removeEventListener('focusin', syncVisualViewportVars);
+                document.removeEventListener('focusout', syncVisualViewportVars);
+                viewportBaselineHeightByOrientation.clear();
+                lastViewportOrientation = 'portrait';
+                document.documentElement.style.removeProperty('--st-viewport-height');
+                document.documentElement.removeAttribute('data-keyboard-open');
+            };
+        } else if (viewport) {
+            syncVisualViewportVars();
+        }
+        return () => {
+            activeViewportSyncCount = Math.max(0, activeViewportSyncCount - 1);
+            if (activeViewportSyncCount === 0 && detachViewportListeners) {
+                detachViewportListeners();
+                detachViewportListeners = null;
+            }
+        };
+    }, [active]);
+}
 
 function lockSheetBodyScroll(): void {
     if (activeSheetLockCount === 0) {
@@ -145,9 +276,13 @@ export function Sheet({
     preventCloseRef.current = preventClose;
     const backdropPointerDownRef = useRef(false);
     const discardTriggerFocusRef = useRef<HTMLElement | null>(null);
+    const discardApprovedRef = useRef(false);
+    const unmountingRef = useRef(false);
     const [showingDiscardConfirm, setShowingDiscardConfirm] = useState(false);
     const showingDiscardConfirmRef = useRef(false);
     showingDiscardConfirmRef.current = showingDiscardConfirm;
+
+    useVisualViewportSync(true);
 
     useEffect(() => {
         if (!confirmBeforeClose && showingDiscardConfirm) {
@@ -162,6 +297,7 @@ export function Sheet({
     }, [showingDiscardConfirm]);
 
     const dismissDiscardConfirm = () => {
+        discardApprovedRef.current = false;
         setShowingDiscardConfirm(false);
         const restoreTarget = discardTriggerFocusRef.current;
         discardTriggerFocusRef.current = null;
@@ -190,6 +326,8 @@ export function Sheet({
     useEffect(() => {
         const dialog = dialogRef.current;
         if (!dialog) return;
+        unmountingRef.current = false;
+        discardApprovedRef.current = false;
         const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         lockSheetBodyScroll();
         if (typeof dialog.showModal === 'function') {
@@ -205,6 +343,7 @@ export function Sheet({
             titleRef.current?.focus();
         }
         return () => {
+            unmountingRef.current = true;
             unlockSheetBodyScroll();
             if (typeof dialog.close === 'function' && dialog.open) {
                 dialog.close();
@@ -230,6 +369,19 @@ export function Sheet({
         };
     }, []);
 
+    const reopenDialogModal = (dialog: HTMLDialogElement | null) => {
+        if (!dialog || !dialog.isConnected || dialog.open) return;
+        if (typeof dialog.showModal === 'function') {
+            try {
+                dialog.showModal();
+            } catch {
+                dialog.setAttribute('open', '');
+            }
+        } else {
+            dialog.setAttribute('open', '');
+        }
+    };
+
     return (
         <dialog
             ref={dialogRef}
@@ -237,9 +389,31 @@ export function Sheet({
             aria-labelledby={titleId}
             onCancel={(event) => {
                 if (event.target !== event.currentTarget) return;
-                event.preventDefault();
                 event.stopPropagation();
+                if (!event.cancelable) return;
+                event.preventDefault();
                 requestClose();
+            }}
+            onClose={(event) => {
+                const dialog = dialogRef.current;
+                if (event.target !== event.currentTarget || unmountingRef.current || dialog?.open) return;
+                if (preventCloseRef.current) {
+                    reopenDialogModal(dialog);
+                    if (dialog && !dialog.contains(document.activeElement)) {
+                        titleRef.current?.focus();
+                    }
+                    return;
+                }
+                if (confirmBeforeCloseRef.current && !discardApprovedRef.current) {
+                    reopenDialogModal(dialog);
+                    if (showingDiscardConfirmRef.current) {
+                        dismissDiscardConfirm();
+                    } else {
+                        requestClose();
+                    }
+                    return;
+                }
+                onCloseRef.current();
             }}
             onPointerDown={(event) => {
                 backdropPointerDownRef.current = event.target === event.currentTarget;
@@ -284,6 +458,7 @@ export function Sheet({
                                 type="button"
                                 className="st-btn st-btn--danger st-btn--sm"
                                 onClick={() => {
+                                    discardApprovedRef.current = true;
                                     setShowingDiscardConfirm(false);
                                     onCloseRef.current();
                                 }}
@@ -293,7 +468,7 @@ export function Sheet({
                         </div>
                     </div>
                 ) : null}
-                <div className="st-sheet-body" data-lenis-prevent>
+                <div className="st-sheet-body" data-scroll-contain>
                     {children}
                 </div>
                 {footer ? <footer className="st-sheet-footer">{footer}</footer> : null}
