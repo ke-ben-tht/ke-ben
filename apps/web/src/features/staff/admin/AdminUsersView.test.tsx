@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, type TokenStorage } from '../../../shared/api/client';
 import type { AdminManagedUser, School, UserProfile } from '../../../shared/types/api';
@@ -26,6 +26,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
 });
@@ -109,7 +110,7 @@ describe('AdminUsersView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(<AdminUsersView user={globalAdmin} schools={sampleSchools} client={client} />);
@@ -192,7 +193,7 @@ describe('AdminUsersView', () => {
         const studentChip = within(roleFilterGroup).getByRole('button', { name: 'Học sinh' });
         fireEvent.click(studentChip);
         await waitFor(() => {
-            expect(getUrls).toContain('/api/admin/users?role=student');
+            expect(getUrls).toEqual(['/api/admin/users']);
             expect(screen.getByText('hs.binh')).toBeInTheDocument();
             expect(screen.queryByText('thay.nam')).not.toBeInTheDocument();
         });
@@ -253,7 +254,7 @@ describe('AdminUsersView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('scoped_tok');
 
         render(<AdminUsersView user={scopedAdmin} schools={[]} client={client} />);
@@ -294,7 +295,7 @@ describe('AdminUsersView', () => {
 
         fireEvent.change(screen.getByLabelText('Loại tài khoản'), { target: { value: 'counselor' } });
         const checkboxGroup = screen.getByRole('group', { name: 'Chọn trường phân công' });
-        expect(checkboxGroup).toHaveAttribute('data-lenis-prevent');
+        expect(checkboxGroup).toHaveAttribute('data-scroll-contain');
         const scopedCheckbox = within(checkboxGroup).getByRole('checkbox');
         expect(scopedCheckbox).toBeChecked();
         expect(scopedCheckbox).toBeDisabled();
@@ -363,13 +364,13 @@ describe('AdminUsersView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(<AdminUsersView user={globalAdmin} schools={sampleSchools} client={client} />);
 
-        const list = await screen.findByRole('list', { name: 'Danh sách tài khoản' });
-        const rows = within(list).getAllByRole('listitem');
+        const table = await screen.findByRole('table', { name: 'Danh sách tài khoản' });
+        const rows = Array.from(table.querySelectorAll('tbody'));
         const adminRow = rows[0];
         const staffRow = rows[1];
         const counselorRow = rows[2];
@@ -465,15 +466,15 @@ describe('AdminUsersView', () => {
             return jsonResponse({}, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(<AdminUsersView user={globalAdmin} schools={sampleSchools} client={client} />);
 
         expect(await screen.findByText(/tối đa 200 tài khoản gần nhất/)).toBeInTheDocument();
-        const firstRow = within(screen.getByRole('list', { name: 'Danh sách tài khoản' })).getAllByRole(
-            'listitem',
-        )[0];
+        const firstRow = screen
+            .getByRole('table', { name: 'Danh sách tài khoản' })
+            .querySelectorAll('tbody')[0];
 
         fireEvent.click(within(firstRow).getByRole('button', { name: 'Đổi mật khẩu' }));
         fireEvent.change(within(firstRow).getByLabelText('Mật khẩu mới cho staff_0'), {
@@ -516,7 +517,7 @@ describe('AdminUsersView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(
@@ -561,7 +562,7 @@ describe('AdminUsersView', () => {
             }
             return jsonResponse({}, 404);
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('adm_tok');
 
         render(<AdminUsersView user={globalAdmin} schools={sampleSchools} client={client} />);
@@ -629,5 +630,268 @@ describe('AdminUsersView', () => {
                 Object.defineProperty(globalThis, 'crypto', cryptoDescriptor);
             }
         }
+    });
+
+    it('filters locked accounts and unassigned counselors via the overview strip and resets unassigned filter on non-counselor role selection', async () => {
+        const storage = new MemoryTokenStorage();
+        const mixedUsers: AdminManagedUser[] = [
+            {
+                id: 'usr_coun_unassigned',
+                username: 'tvv.moi',
+                name: 'Cô Mai',
+                role: 'counselor',
+                school_ids: [],
+                status: 'active',
+                created_at: '2026-12-03T07:00:00Z',
+            },
+            {
+                id: 'usr_coun_assigned',
+                username: 'tvv.linh',
+                name: 'Cô Linh',
+                role: 'counselor',
+                school_ids: ['sch_1'],
+                status: 'active',
+                created_at: '2026-12-03T08:00:00Z',
+            },
+            {
+                id: 'usr_locked_staff',
+                username: 'thay.khoa',
+                name: 'Thầy Khoa',
+                role: 'school_staff',
+                school_id: 'sch_1',
+                status: 'disabled',
+                created_at: '2026-12-03T09:00:00Z',
+            },
+        ];
+
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.startsWith('/api/admin/users')) {
+                const parsedUrl = new URL(url, 'http://localhost');
+                const roleParam = parsedUrl.searchParams.get('role');
+                const filtered = roleParam
+                    ? mixedUsers.filter((entry) => entry.role === roleParam)
+                    : mixedUsers;
+                return jsonResponse(filtered);
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+
+        render(<AdminUsersView user={globalAdmin} schools={sampleSchools} client={client} />);
+
+        expect(await screen.findByText('tvv.moi')).toBeInTheDocument();
+        const overview = screen.getByRole('region', { name: 'Tổng quan tài khoản' });
+        const table = screen.getByRole('table', { name: 'Danh sách tài khoản' });
+
+        fireEvent.click(within(overview).getByRole('button', { name: /TVV chưa gắn trường/ }));
+        expect(within(table).getByText('tvv.moi')).toBeInTheDocument();
+        expect(within(table).queryByText('tvv.linh')).not.toBeInTheDocument();
+        expect(within(table).queryByText('thay.khoa')).not.toBeInTheDocument();
+
+        const roleFilterGroup = screen.getByRole('group', { name: 'Lọc theo vai trò' });
+        fireEvent.click(within(roleFilterGroup).getByRole('button', { name: 'Nhà trường' }));
+        await waitFor(() => {
+            expect(within(table).getByText('thay.khoa')).toBeInTheDocument();
+        });
+
+        fireEvent.click(within(roleFilterGroup).getByRole('button', { name: 'Tất cả' }));
+        await waitFor(() => {
+            expect(within(table).getByText('tvv.linh')).toBeInTheDocument();
+        });
+
+        fireEvent.click(within(overview).getByRole('button', { name: /Đã khóa/ }));
+        expect(within(table).getByText('thay.khoa')).toBeInTheDocument();
+        expect(within(table).queryByText('tvv.linh')).not.toBeInTheDocument();
+    });
+
+    it('fetches server filters when truncated at 200 users, hides stale KPIs while pending/error, and ignores stale GETs after row mutations', async () => {
+        const storage = new MemoryTokenStorage();
+        const manyUsers: AdminManagedUser[] = Array.from({ length: 200 }, (_, index) => ({
+            id: `usr_trunc_${index}`,
+            username: `staff_${index}`,
+            name: `Nhân sự ${index}`,
+            role: 'school_staff',
+            school_id: 'sch_1',
+            status: 'active',
+        }));
+        const getUrls: string[] = [];
+        let resolveStudentFilter: ((value: Response) => void) | null = null;
+        let resolveSlowRefresh: ((value: Response) => void) | null = null;
+        let refreshCount = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/admin/users' && method === 'GET') {
+                getUrls.push(url);
+                refreshCount += 1;
+                if (refreshCount === 1) {
+                    return jsonResponse(manyUsers);
+                }
+                return new Promise<Response>((resolve) => {
+                    resolveSlowRefresh = resolve;
+                });
+            }
+            if (url === '/api/admin/users?role=student' && method === 'GET') {
+                getUrls.push(url);
+                return new Promise<Response>((resolve) => {
+                    resolveStudentFilter = resolve;
+                });
+            }
+            if (url === '/api/admin/users/usr_trunc_0/status' && method === 'PATCH') {
+                return jsonResponse({ ...manyUsers[0], status: 'disabled' });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+
+        render(<AdminUsersView user={globalAdmin} schools={sampleSchools} client={client} />);
+
+        expect(await screen.findByText('staff_0')).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Tổng quan tài khoản' })).toBeInTheDocument();
+
+        const roleFilterGroup = screen.getByRole('group', { name: 'Lọc theo vai trò' });
+        fireEvent.click(within(roleFilterGroup).getByRole('button', { name: 'Học sinh' }));
+
+        await waitFor(() => expect(getUrls).toContain('/api/admin/users?role=student'));
+        expect(screen.queryByRole('region', { name: 'Tổng quan tài khoản' })).not.toBeInTheDocument();
+        expect(screen.queryByText('staff_0')).not.toBeInTheDocument();
+
+        await act(async () => {
+            resolveStudentFilter!(jsonResponse({ error: 'server error' }, 500));
+            await Promise.resolve();
+        });
+        expect(await screen.findByRole('alert')).toBeInTheDocument();
+        expect(screen.queryByRole('region', { name: 'Tổng quan tài khoản' })).not.toBeInTheDocument();
+
+        fireEvent.click(within(roleFilterGroup).getByRole('button', { name: 'Tất cả' }));
+        await waitFor(() => expect(resolveSlowRefresh).not.toBeNull());
+        await act(async () => {
+            resolveSlowRefresh!(jsonResponse(manyUsers));
+            await Promise.resolve();
+        });
+        expect(await screen.findByText('staff_0')).toBeInTheDocument();
+
+        resolveSlowRefresh = null;
+        fireEvent.click(screen.getByRole('button', { name: 'Làm mới' }));
+        await waitFor(() => expect(resolveSlowRefresh).not.toBeNull());
+
+        const firstGroup = screen
+            .getByRole('table', { name: 'Danh sách tài khoản' })
+            .querySelectorAll('tbody')[0];
+        fireEvent.click(within(firstGroup).getByRole('button', { name: 'Khóa' }));
+        fireEvent.click(within(firstGroup).getByRole('button', { name: 'Xác nhận khóa' }));
+        await waitFor(() => {
+            expect(within(firstGroup).getByText('Đã khóa')).toBeInTheDocument();
+        });
+
+        await act(async () => {
+            resolveSlowRefresh!(jsonResponse(manyUsers));
+            await Promise.resolve();
+        });
+        expect(within(firstGroup).getByText('Đã khóa')).toBeInTheDocument();
+    });
+
+    it('evicts unassigned counselors under schoolFilter, scopes Select All to visible filtered schools, restores focus, and enforces 429 cooldowns', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const storage = new MemoryTokenStorage();
+        const manySchools: School[] = Array.from({ length: 8 }, (_, index) => ({
+            id: `sch_${index + 1}`,
+            name: index < 2 ? `THPT Alpha ${index + 1}` : `THCS Beta ${index + 1}`,
+            level: index < 2 ? 'thpt' : 'thcs',
+            sla_orange_mins: 240,
+            sla_yellow_mins: 1440,
+            created_at: '2026-12-01T00:00:00Z',
+        }));
+        const counselor: AdminManagedUser = {
+            id: 'usr_cou_scope',
+            username: 'tvv.scope',
+            name: 'Cô Scope',
+            role: 'counselor',
+            school_ids: ['sch_1', 'sch_3'],
+            status: 'active',
+        };
+        const submittedSchoolIds: string[][] = [];
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            if (url === '/api/admin/users' && method === 'GET') {
+                return jsonResponse([counselor]);
+            }
+            if (url === '/api/admin/users/usr_cou_scope/schools' && method === 'PUT') {
+                const body = JSON.parse(String(init?.body ?? '{}')) as { school_ids: string[] };
+                submittedSchoolIds.push(body.school_ids);
+                return jsonResponse({ ...counselor, school_ids: body.school_ids });
+            }
+            if (url === '/api/admin/users' && method === 'POST') {
+                return new Response(JSON.stringify({ error: 'too many requests' }), {
+                    status: 429,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Retry-After': '10',
+                    },
+                });
+            }
+            return jsonResponse({}, 404);
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        client.setToken('adm_tok');
+
+        render(<AdminUsersView user={globalAdmin} schools={manySchools} client={client} />);
+
+        expect(await screen.findByText('tvv.scope')).toBeInTheDocument();
+        const schoolSelect = screen.getByLabelText('Lọc theo trường');
+        fireEvent.change(schoolSelect, { target: { value: 'sch_1' } });
+        expect(
+            screen.queryByRole('button', { name: /TVV chưa gắn trường/ }),
+        ).not.toBeInTheDocument();
+
+        const table = screen.getByRole('table', { name: 'Danh sách tài khoản' });
+        const rowGroup = table.querySelectorAll('tbody')[0];
+        fireEvent.click(within(rowGroup).getByRole('button', { name: 'Chọn trường' }));
+
+        const pickerSearch = within(rowGroup).getByLabelText('Lọc trường cho tvv.scope');
+        fireEvent.change(pickerSearch, { target: { value: 'Alpha' } });
+        fireEvent.click(
+            within(rowGroup).getByRole('button', { name: 'Chọn 2 trường đang hiện' }),
+        );
+        expect(within(rowGroup).getByText('3/8 đã chọn')).toBeInTheDocument();
+
+        fireEvent.click(within(rowGroup).getByRole('button', { name: 'Bỏ chọn đang hiện' }));
+        expect(within(rowGroup).getByText('1/8 đã chọn')).toBeInTheDocument();
+
+        fireEvent.click(within(rowGroup).getByRole('button', { name: 'Lưu' }));
+
+        await waitFor(() => {
+            expect(submittedSchoolIds).toEqual([['sch_3']]);
+            expect(screen.queryByText('tvv.scope')).not.toBeInTheDocument();
+        });
+        expect(screen.getByLabelText('Tìm kiếm tài khoản')).toHaveFocus();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Tạo tài khoản mới' }));
+        fireEvent.change(screen.getByLabelText('Tên đăng nhập'), {
+            target: { value: 'rate.limit1' },
+        });
+        fireEvent.change(screen.getByLabelText('Mật khẩu'), {
+            target: { value: 'secret123' },
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Tạo tài khoản' }));
+
+        const cooldownBtn = await screen.findByRole('button', { name: /Chờ \d+s/ });
+        expect(cooldownBtn).toBeDisabled();
+
+        await act(async () => {
+            vi.advanceTimersByTime(11_000);
+        });
+        await waitFor(() => {
+            expect(screen.getByRole('button', { name: 'Tạo tài khoản' })).toBeEnabled();
+        });
     });
 });
