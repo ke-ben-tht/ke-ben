@@ -90,9 +90,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-const val CHANNEL_MESSAGES_SOUND: String = "keben_messages_sound"
+const val CHANNEL_MESSAGES_SOUND: String = "keben_messages_sound_v2"
 const val CHANNEL_MESSAGES_SILENT: String = "keben_messages_silent"
 const val CHANNEL_DAILY_REMINDER: String = "keben_daily_reminder"
+private const val LEGACY_CHANNEL_MESSAGES_SOUND: String = "keben_messages_sound"
+private const val NOTIFY_RAW_RESOURCE_NAME: String = "keben_notify"
 
 const val ACTION_REPLY: String = MessageNotificationPayload.replyActionIdentifier
 const val ACTION_MARK_READ: String = MessageNotificationPayload.markReadActionIdentifier
@@ -139,6 +141,19 @@ data class InAppMessageBanner(
 
 private val notificationChannelsCreated = AtomicBoolean(false)
 
+internal fun buildNotificationSoundUriString(packageName: String): String {
+    return "${ContentResolver.SCHEME_ANDROID_RESOURCE}://$packageName/raw/$NOTIFY_RAW_RESOURCE_NAME"
+}
+
+internal fun buildNotificationSoundUri(packageName: String): Uri {
+    return Uri.Builder()
+        .scheme(ContentResolver.SCHEME_ANDROID_RESOURCE)
+        .authority(packageName)
+        .appendPath("raw")
+        .appendPath(NOTIFY_RAW_RESOURCE_NAME)
+        .build()
+}
+
 fun createNotificationChannels(context: Context) {
     if (notificationChannelsCreated.get()) {
         return
@@ -151,11 +166,7 @@ fun createNotificationChannels(context: Context) {
         return
     }
 
-    val soundUri = Uri.Builder()
-        .scheme(ContentResolver.SCHEME_ANDROID_RESOURCE)
-        .authority(appContext.packageName)
-        .appendPath(R.raw.keben_notify.toString())
-        .build()
+    val soundUri = buildNotificationSoundUri(appContext.packageName)
     val soundAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_NOTIFICATION)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -196,6 +207,9 @@ fun createNotificationChannels(context: Context) {
     }
 
     val created = runCatching {
+        runCatching {
+            notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_MESSAGES_SOUND)
+        }
         notificationManager.createNotificationChannels(
             listOf(
                 messagesSoundChannel,
@@ -229,12 +243,12 @@ fun parseNotificationRoute(intent: Intent?): MessageNotificationRoute? {
     if (intent == null) {
         return null
     }
-    val userInfo = hashMapOf<String, Any?>(
+    val routeExtras = hashMapOf<String, Any?>(
         MessageNotificationRoute.kindKey to intent.getStringExtra(MessageNotificationRoute.kindKey),
         MessageNotificationRoute.targetIdKey to intent.getStringExtra(MessageNotificationRoute.targetIdKey),
         MessageNotificationRoute.userIdKey to intent.getStringExtra(MessageNotificationRoute.userIdKey),
     )
-    return MessageNotificationRoute.fromUserInfo(userInfo)
+    return MessageNotificationRoute.fromRouteExtras(routeExtras)
 }
 
 @Stable
@@ -425,7 +439,6 @@ class MessageNotificationCenter private constructor(
     private var isPasscodeLocked: Boolean = true
     private var passcodeLockEpoch: Long = 0L
     private var activeBannerMessageId: String? = null
-    private var bannerDismissJob: Job? = null
     private var isSyncing: Boolean = false
     private var inFlightSyncDeferred: CompletableDeferred<MessageSyncOutcome?>? = null
     private var lastSyncStartedAtElapsedMs: Long = Long.MIN_VALUE
@@ -520,7 +533,7 @@ class MessageNotificationCenter private constructor(
             }
 
             override fun clearForSignOut(userId: String?) {
-                this@MessageNotificationCenter.clearAllForSignOut(userId)
+                this@MessageNotificationCenter.clearForSignOut(userId)
             }
 
             override fun requestFriendsReconcile() {
@@ -548,7 +561,7 @@ class MessageNotificationCenter private constructor(
                 isLatestMessage: Boolean,
                 userId: String,
             ) {
-                this@MessageNotificationCenter.handleRealtimeFriendRecalled(
+                this@MessageNotificationCenter.handleRealtimeFriendMessageRecalled(
                     friendshipId = friendshipId,
                     messageId = messageId,
                     isLatestMessage = isLatestMessage,
@@ -1118,7 +1131,7 @@ class MessageNotificationCenter private constructor(
         }
     }
 
-    suspend fun handleRealtimeFriendRecalled(
+    suspend fun handleRealtimeFriendMessageRecalled(
         friendshipId: String,
         messageId: String?,
         isLatestMessage: Boolean,
@@ -1172,20 +1185,6 @@ class MessageNotificationCenter private constructor(
                 cancelNotificationTag(tag)
             }
         }
-    }
-
-    suspend fun handleRealtimeFriendMessageRecalled(
-        friendshipId: String,
-        messageId: String?,
-        isLatestMessage: Boolean,
-        userId: String,
-    ) {
-        handleRealtimeFriendRecalled(
-            friendshipId = friendshipId,
-            messageId = messageId,
-            isLatestMessage = isLatestMessage,
-            userId = userId,
-        )
     }
 
     suspend fun handleRealtimeFriendshipRemoved(
@@ -1427,14 +1426,10 @@ class MessageNotificationCenter private constructor(
     }
 
     fun dismissBanner() {
-        val jobToCancel = synchronized(stateLock) {
-            val previous = bannerDismissJob
-            bannerDismissJob = null
+        synchronized(stateLock) {
             activeBannerMessageId = null
             _activeBanner.value = null
-            previous
         }
-        jobToCancel?.cancel()
     }
 
     fun activateBanner(banner: InAppMessageBanner) {
@@ -1599,7 +1594,7 @@ class MessageNotificationCenter private constructor(
         }
     }
 
-    fun clearAllForSignOut(userId: String? = null) {
+    fun clearForSignOut(userId: String? = null) {
         var targetUserId: String?
         var deferredToCancel: CompletableDeferred<MessageSyncOutcome?>?
         var debounceToCancel: Job?
@@ -1649,10 +1644,6 @@ class MessageNotificationCenter private constructor(
                 deletePersistedUserState(userId = userIdToDelete, generation = clearGeneration)
             }
         }
-    }
-
-    fun clearForSignOut(userId: String?) {
-        clearAllForSignOut(userId)
     }
 
     fun playTestSound() {
@@ -2193,7 +2184,7 @@ class MessageNotificationCenter private constructor(
                 )
                 val shown = showInAppBanner(
                     banner = banner,
-                    messageId = bannerPayload.userInfo[MessageNotificationRoute.messageIdKey],
+                    messageId = bannerPayload.routeExtras[MessageNotificationRoute.messageIdKey],
                     lockEpochAtCommit = lockEpochAtCommit,
                 )
                 if (!shown) {
@@ -2254,8 +2245,7 @@ class MessageNotificationCenter private constructor(
         messageId: String?,
         lockEpochAtCommit: Long,
     ): Boolean {
-        var shown = false
-        val previousJob = synchronized(stateLock) {
+        return synchronized(stateLock) {
             if (
                 boundUserId != banner.route.userId ||
                 !_isInAppTrackingEnabled.value ||
@@ -2263,7 +2253,7 @@ class MessageNotificationCenter private constructor(
                 activeThread == banner.route.thread ||
                 lockEpochAtCommit != passcodeLockEpoch
             ) {
-                null
+                false
             } else {
                 val effectiveBanner = if (_isDiscreetEnabled.value) {
                     val discreetPayload = MessageNotificationPayload.make(
@@ -2278,25 +2268,11 @@ class MessageNotificationCenter private constructor(
                 } else {
                     banner
                 }
-                val existing = bannerDismissJob
                 activeBannerMessageId = messageId
                 _activeBanner.value = effectiveBanner
-                shown = true
-                bannerDismissJob = scope.launch {
-                    delay(BANNER_AUTO_DISMISS_MILLIS)
-                    synchronized(stateLock) {
-                        if (_activeBanner.value?.id == effectiveBanner.id) {
-                            _activeBanner.value = null
-                            activeBannerMessageId = null
-                            bannerDismissJob = null
-                        }
-                    }
-                }
-                existing
+                true
             }
         }
-        previousJob?.cancel()
-        return shown
     }
 
     private suspend fun postQuickReplyFailureNotification(route: MessageNotificationRoute) {
@@ -2306,7 +2282,7 @@ class MessageNotificationCenter private constructor(
             categoryIdentifier = MessageNotificationPayload.messageCategoryIdentifier,
             title = "",
             body = QUICK_REPLY_FAILURE_BODY,
-            userInfo = route.userInfo,
+            routeExtras = route.routeExtras,
         )
         withContext(Dispatchers.IO) {
             deliverSystemNotification(
@@ -2325,7 +2301,7 @@ class MessageNotificationCenter private constructor(
             categoryIdentifier = MessageNotificationPayload.discreetMessageCategoryIdentifier,
             title = "",
             body = QUICK_REPLY_LOCKED_BODY,
-            userInfo = route.userInfo,
+            routeExtras = route.routeExtras,
         )
         withContext(Dispatchers.IO) {
             deliverSystemNotification(
@@ -2438,7 +2414,7 @@ class MessageNotificationCenter private constructor(
                 allowAuthenticatedActions = false,
             )
         }
-        val effectiveRoute = route ?: MessageNotificationRoute.fromUserInfo(payload.userInfo)
+        val effectiveRoute = route ?: MessageNotificationRoute.fromRouteExtras(payload.routeExtras)
             ?: return null
         return synchronized(stateLock) {
             if (boundUserId != effectiveRoute.userId || !_isEnabled.value) {
@@ -2473,8 +2449,8 @@ class MessageNotificationCenter private constructor(
         return MessageNotificationPayload.make(
             route = route,
             isDiscreet = true,
-            serverTimestamp = payload.userInfo[MessageNotificationRoute.serverTimestampKey],
-            messageId = payload.userInfo[MessageNotificationRoute.messageIdKey],
+            serverTimestamp = payload.routeExtras[MessageNotificationRoute.serverTimestampKey],
+            messageId = payload.routeExtras[MessageNotificationRoute.messageIdKey],
         )
     }
 
@@ -2580,7 +2556,7 @@ class MessageNotificationCenter private constructor(
     }
 
     private fun Intent.putPayloadExtras(payload: MessageNotificationPayload) {
-        for ((key, value) in payload.userInfo) {
+        for ((key, value) in payload.routeExtras) {
             putExtra(key, value)
         }
     }
@@ -2649,7 +2625,7 @@ class MessageNotificationCenter private constructor(
                 val granted = checkSystemNotificationPermission()
                 Triple(prefs, decodedSnapshot, granted)
             }
-            val shouldCancelBg = synchronized(stateLock) {
+            val shouldCancelBackgroundRefresh = synchronized(stateLock) {
                 if (
                     boundUserId != activeUserId ||
                     pendingHydrationGeneration != targetGeneration ||
@@ -2667,7 +2643,7 @@ class MessageNotificationCenter private constructor(
                     !_isEnabled.value
                 }
             }
-            if (shouldCancelBg) {
+            if (shouldCancelBackgroundRefresh) {
                 cancelBackgroundRefresh()
             }
         }
@@ -3260,7 +3236,7 @@ class MessageNotificationCenter private constructor(
     )
 
     companion object {
-        const val CHANNEL_MESSAGES_SOUND: String = "keben_messages_sound"
+        const val CHANNEL_MESSAGES_SOUND: String = "keben_messages_sound_v2"
         const val CHANNEL_MESSAGES_SILENT: String = "keben_messages_silent"
         const val CHANNEL_DAILY_REMINDER: String = "keben_daily_reminder"
 
@@ -3268,7 +3244,6 @@ class MessageNotificationCenter private constructor(
         private const val MAX_CONCURRENT_DETAIL_FETCHES: Int = 3
         private const val MINIMUM_FOREGROUND_SYNC_GAP_MS: Long = 3_000L
         private const val SNAPSHOT_PERSIST_DEBOUNCE_MS: Long = 5_000L
-        private const val BANNER_AUTO_DISMISS_MILLIS: Long = 4_500L
         private const val LIGHT_HAPTIC_DURATION_MS: Long = 12L
         private const val LIGHT_HAPTIC_AMPLITUDE: Int = 80
         private const val REQUEST_SLOT_CONTENT: Int = 1

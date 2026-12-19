@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.media.SoundPool
 import android.os.SystemClock
 import androidx.annotation.RawRes
+import androidx.compose.runtime.Stable
 import com.keben.app.R
 import java.util.EnumMap
 import java.util.EnumSet
@@ -99,6 +100,7 @@ private class AndroidSoundPoolBackend(
     }
 }
 
+@Stable
 class NotificationSoundPlayer internal constructor(
     private val appContext: Context?,
     private val clockElapsedMs: () -> Long,

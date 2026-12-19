@@ -57,7 +57,7 @@ data class MessageNotificationRoute(
     val userId: String,
     val thread: MessageThreadKey,
 ) {
-    val userInfo: Map<String, String>
+    val routeExtras: Map<String, String>
         get() = mapOf(
             kindKey to thread.kindRawValue,
             targetIdKey to thread.targetId,
@@ -71,10 +71,10 @@ data class MessageNotificationRoute(
         const val serverTimestampKey: String = "keben_notif_server_ts"
         const val messageIdKey: String = "keben_notif_msg_id"
 
-        fun fromUserInfo(userInfo: Map<String, Any?>): MessageNotificationRoute? {
-            val kind = userInfo[kindKey] as? String ?: return null
-            val rawTargetId = userInfo[targetIdKey] as? String ?: return null
-            val rawUserId = userInfo[userIdKey] as? String ?: return null
+        fun fromRouteExtras(routeExtras: Map<String, Any?>): MessageNotificationRoute? {
+            val kind = routeExtras[kindKey] as? String ?: return null
+            val rawTargetId = routeExtras[targetIdKey] as? String ?: return null
+            val rawUserId = routeExtras[userIdKey] as? String ?: return null
             val targetId = trimWhitespace(rawTargetId)
             val userId = trimWhitespace(rawUserId)
             if (targetId.isEmpty() || userId.isEmpty()) {
@@ -99,7 +99,7 @@ data class MessageNotificationPayload(
     val categoryIdentifier: String,
     val title: String,
     val body: String,
-    val userInfo: Map<String, String>,
+    val routeExtras: Map<String, String>,
 ) {
     companion object {
         const val messageCategoryIdentifier: String = "keben.message"
@@ -161,15 +161,15 @@ data class MessageNotificationPayload(
                 }
             }
 
-            val info = LinkedHashMap<String, String>(route.userInfo.size + 2)
-            info.putAll(route.userInfo)
+            val extras = LinkedHashMap<String, String>(route.routeExtras.size + 2)
+            extras.putAll(route.routeExtras)
             val cleanTimestamp = nonEmptyOrNull(serverTimestamp)
             if (cleanTimestamp != null) {
-                info[MessageNotificationRoute.serverTimestampKey] = cleanTimestamp
+                extras[MessageNotificationRoute.serverTimestampKey] = cleanTimestamp
             }
             val cleanMessageId = nonEmptyOrNull(messageId)
             if (cleanMessageId != null) {
-                info[MessageNotificationRoute.messageIdKey] = cleanMessageId
+                extras[MessageNotificationRoute.messageIdKey] = cleanMessageId
             }
 
             return MessageNotificationPayload(
@@ -178,7 +178,7 @@ data class MessageNotificationPayload(
                 categoryIdentifier = categoryIdentifier,
                 title = title,
                 body = body,
-                userInfo = Collections.unmodifiableMap(info),
+                routeExtras = Collections.unmodifiableMap(extras),
             )
         }
     }

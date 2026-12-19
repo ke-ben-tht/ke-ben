@@ -47,6 +47,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.AccessibilityManager
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -72,7 +74,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val BANNER_AUTO_DISMISS_DURATION_MS: Long = 4_500L
-private const val BANNER_FLING_VELOCITY_DP_PER_SEC: Float = 360f
+private const val BANNER_FLING_VELOCITY_DP_PER_SECOND: Float = 360f
 private const val BANNER_TRANSLUCENT_ALPHA: Float = 0.94f
 private val bannerMaxWidth = 460.dp
 private val bannerCornerRadius = 20.dp
@@ -88,6 +90,18 @@ private val bannerDismissDragThreshold = 24.dp
 private val bannerShadowElevationLight = 8.dp
 private val bannerShadowElevationDark = 10.dp
 
+internal fun resolveBannerAutoDismissTimeoutMillis(
+    accessibilityManager: AccessibilityManager?,
+): Long {
+    val recommended = accessibilityManager?.calculateRecommendedTimeoutMillis(
+        originalTimeoutMillis = BANNER_AUTO_DISMISS_DURATION_MS,
+        containsIcons = true,
+        containsText = true,
+        containsControls = true,
+    ) ?: BANNER_AUTO_DISMISS_DURATION_MS
+    return recommended.coerceAtLeast(BANNER_AUTO_DISMISS_DURATION_MS)
+}
+
 @Composable
 fun InAppNotificationBannerOverlay(
     banner: InAppMessageBanner?,
@@ -96,6 +110,7 @@ fun InAppNotificationBannerOverlay(
     modifier: Modifier = Modifier,
 ) {
     val reduceMotion = LocalReduceMotion.current
+    val accessibilityManager = LocalAccessibilityManager.current
     val currentOnActivate by rememberUpdatedState(onActivate)
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val latestBanner by rememberUpdatedState(banner)
@@ -105,9 +120,9 @@ fun InAppNotificationBannerOverlay(
         displayedBanner = banner
     }
 
-    LaunchedEffect(banner?.id) {
+    LaunchedEffect(banner?.id, accessibilityManager) {
         val active = banner ?: return@LaunchedEffect
-        delay(BANNER_AUTO_DISMISS_DURATION_MS)
+        delay(resolveBannerAutoDismissTimeoutMillis(accessibilityManager))
         if (latestBanner?.id == active.id) {
             currentOnDismiss()
         }
@@ -195,7 +210,7 @@ private fun InAppNotificationBannerCard(
         with(density) { bannerDismissDragThreshold.toPx() }
     }
     val dismissFlingVelocityPx = remember(density) {
-        with(density) { BANNER_FLING_VELOCITY_DP_PER_SEC.dp.toPx() }
+        with(density) { BANNER_FLING_VELOCITY_DP_PER_SECOND.dp.toPx() }
     }
 
     val dragOffsetY = remember(banner.id) { Animatable(0f) }
@@ -212,7 +227,7 @@ private fun InAppNotificationBannerCard(
         else -> colors.cardStroke
     }
     val shadowElevation = if (isDark) bannerShadowElevationDark else bannerShadowElevationLight
-    val frostSheenBrush = remember(isHighContrast, isDark) {
+    val topHighlightBrush = remember(isHighContrast, isDark) {
         if (isHighContrast) {
             null
         } else {
@@ -315,8 +330,8 @@ private fun InAppNotificationBannerCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
-                    if (frostSheenBrush != null) {
-                        Modifier.background(frostSheenBrush)
+                    if (topHighlightBrush != null) {
+                        Modifier.background(topHighlightBrush)
                     } else {
                         Modifier
                     },
