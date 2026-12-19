@@ -43,6 +43,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val pulseThrottleNanos = 80_000_000L
 private const val introDurationSeconds = 1.7f
@@ -62,6 +63,7 @@ private const val compactCellHeightDp = 17f
 private const val regularCellHeightDp = 20f
 private const val glyphDensity = 0.68f
 private const val glyphDepthOfField = 0.55f
+private const val shaderDegradationCooldownNanos = 30_000_000_000L
 
 private val lightFallbackGradientColors = listOf(
     Color(red = 0.24f, green = 0.56f, blue = 0.88f, alpha = 0.26f),
@@ -110,15 +112,15 @@ private val darkOklabRamp = arrayOf(
 
 private val binaryHorizonAgslSource = """
     uniform shader rampLut;
-    uniform float4 geomA;
-    uniform float4 gridGeom;
-    uniform float4 cellGeom;
-    uniform float4 skyGeom;
-    uniform float4 styleA;
+    uniform float4 viewportMetrics;
+    uniform float4 gridLayout;
+    uniform float4 cellMetrics;
+    uniform float4 skyMetrics;
+    uniform float4 renderStyle;
     uniform float4 canvasColor;
     uniform float4 gridBounds;
-    uniform float4 animA;
-    uniform float4 animB;
+    uniform float4 horizonAnimation;
+    uniform float4 interactionAnimation;
     uniform float2 touchInfo;
 
     float hash12(float2 point) {
@@ -188,15 +190,15 @@ private val binaryHorizonAgslSource = """
     float3 evaluateCellField(
         float2 cellUv,
         float aspect,
-        float invSpan,
-        float2 invSkyScale,
+        float inverseSpan,
+        float2 inverseSkyScale,
         float2 sun,
         float archBase,
         float intro,
         bool isLight
     ) {
         float2 centered = (cellUv - float2(0.5)) * float2(aspect, 1.0);
-        float normalizedX = centered.x * invSpan;
+        float normalizedX = centered.x * inverseSpan;
         float arch = archBase - 0.20 * normalizedX * normalizedX;
         float edge = centered.y - arch;
         if (edge <= -0.135) {
@@ -204,7 +206,7 @@ private val binaryHorizonAgslSource = """
         }
 
         float rim = 0.38 * smoothstep(-0.135, 0.42, edge);
-        float spreadSq = lengthSquared((centered - sun) * invSkyScale);
+        float spreadSq = lengthSquared((centered - sun) * inverseSkyScale);
         float sky;
         if (spreadSq <= 0.04) {
             sky = 0.55;
@@ -280,12 +282,12 @@ private val binaryHorizonAgslSource = """
             core = mix(sharpCore, softDigit, focusWeight);
         }
 
-        float aura = 0.0;
+        float glyphGlow = 0.0;
         if (edgeFade > 0.001 && glow > 0.001) {
-            float auraDecay = mix(21.640426, 12.262908, focus);
-            aura = exp2(-max(dist, 0.0) * auraDecay) * edgeFade * glow * 0.38;
+            float glyphGlowDecay = mix(21.640426, 12.262908, focus);
+            glyphGlow = exp2(-max(dist, 0.0) * glyphGlowDecay) * edgeFade * glow * 0.38;
         }
-        return clamp(core + aura, 0.0, 1.0);
+        return clamp(core + glyphGlow, 0.0, 1.0);
     }
 
     float4 evaluateCellGlyph(
@@ -294,8 +296,8 @@ private val binaryHorizonAgslSource = """
         float4 pixelColor,
         bool isLight
     ) {
-        float glyphOpacity = styleA.z;
-        float cellDensity = styleA.w;
+        float glyphOpacity = renderStyle.z;
+        float cellDensity = renderStyle.w;
         if (glyphOpacity <= 0.001 || cellDensity <= 0.001) {
             return float4(0.0);
         }
@@ -305,10 +307,10 @@ private val binaryHorizonAgslSource = """
             return float4(0.0);
         }
 
-        float aspect = geomA.z;
-        float2 cellCenterPos = (cell + float2(0.5)) * cellGeom.xy + gridGeom.xy;
+        float aspect = viewportMetrics.z;
+        float2 cellCenterPos = (cell + float2(0.5)) * cellMetrics.xy + gridLayout.xy;
         float2 cellUv = clamp(
-            float2(cellCenterPos.x * geomA.x, 1.0 - cellCenterPos.y * geomA.y),
+            float2(cellCenterPos.x * viewportMetrics.x, 1.0 - cellCenterPos.y * viewportMetrics.y),
             float2(0.0),
             float2(1.0)
         );
@@ -316,11 +318,11 @@ private val binaryHorizonAgslSource = """
         float3 cellSample = evaluateCellField(
             cellUv,
             aspect,
-            geomA.w,
-            skyGeom.xy,
-            float2(animB.x, skyGeom.z),
-            animA.z,
-            animA.w,
+            viewportMetrics.w,
+            skyMetrics.xy,
+            float2(interactionAnimation.x, skyMetrics.z),
+            horizonAnimation.z,
+            horizonAnimation.w,
             isLight
         );
         if (cellSample.y <= 0.004 || cellSample.x <= 0.03) {
@@ -340,7 +342,7 @@ private val binaryHorizonAgslSource = """
         float decode = cellSample.z < 0.995
             ? cellSample.z * (1.0 - cellSample.z) * 3.0
             : 0.0;
-        float touchStrength = animB.z;
+        float touchStrength = interactionAnimation.z;
         if (touchStrength > 0.01) {
             float2 cellPoint = (cellUv - float2(0.5)) * float2(aspect, 1.0);
             float2 delta = cellPoint - touchInfo;
@@ -350,14 +352,14 @@ private val binaryHorizonAgslSource = """
             }
         }
         if (decode > 0.04) {
-            float decodeFrame = animB.y;
+            float decodeFrame = interactionAnimation.y;
             if (hash12(cell * 3.7 + float2(decodeFrame * 5.3)) < decode * 0.55) {
                 isOne = hash12(cell + float2(decodeFrame * 1.37)) >= 0.5;
             }
         }
 
         float focus = 0.0;
-        float depthOfField = cellGeom.w;
+        float depthOfField = cellMetrics.w;
         if (depthOfField > 0.001) {
             float blurPick = hash12(cell * 0.71 + float2(9.2));
             if (blurPick < depthOfField) {
@@ -375,7 +377,7 @@ private val binaryHorizonAgslSource = """
         }
 
         float2 local = coord - cell - float2(0.5);
-        float coverage = evaluateDigitCoverage(local, isOne, cellGeom.z, focus, skyGeom.w);
+        float coverage = evaluateDigitCoverage(local, isOne, cellMetrics.z, focus, skyMetrics.w);
         if (coverage <= 0.002) {
             return float4(0.0);
         }
@@ -392,20 +394,20 @@ private val binaryHorizonAgslSource = """
 
     half4 main(float2 fragCoord) {
         float2 logicalPos = fragCoord * gridBounds.z;
-        float2 texCoord = logicalPos * geomA.xy;
+        float2 texCoord = logicalPos * viewportMetrics.xy;
         float2 uv = float2(texCoord.x, 1.0 - texCoord.y);
 
-        float aspect = geomA.z;
-        float invSpan = geomA.w;
-        float2 invSkyScale = skyGeom.xy;
-        float2 sun = float2(animB.x, skyGeom.z);
-        float2 warpOffsetY = animA.xy;
-        float archBase = animA.z;
-        float intro = animA.w;
+        float aspect = viewportMetrics.z;
+        float inverseSpan = viewportMetrics.w;
+        float2 inverseSkyScale = skyMetrics.xy;
+        float2 sun = float2(interactionAnimation.x, skyMetrics.z);
+        float2 warpOffsetY = horizonAnimation.xy;
+        float archBase = horizonAnimation.z;
+        float intro = horizonAnimation.w;
         float3 canvasRgb = canvasColor.rgb;
 
         float2 centered = (uv - float2(0.5)) * float2(aspect, 1.0);
-        float unwarpedNormalizedX = centered.x * invSpan;
+        float unwarpedNormalizedX = centered.x * inverseSpan;
         float unwarpedEdge = centered.y - (archBase - 0.20 * unwarpedNormalizedX * unwarpedNormalizedX);
         if (unwarpedEdge < -0.22) {
             return half4(half3(canvasRgb), 1.0);
@@ -417,7 +419,7 @@ private val binaryHorizonAgslSource = """
         ) - float2(0.5);
         float2 warped = centered + warp * 0.09;
 
-        float normalizedX = warped.x * invSpan;
+        float normalizedX = warped.x * inverseSpan;
         float arch = archBase - 0.20 * normalizedX * normalizedX;
         float edge = warped.y - arch;
         if (edge <= -0.135) {
@@ -425,7 +427,7 @@ private val binaryHorizonAgslSource = """
         }
 
         float rim = 0.38 * smoothstep(-0.135, 0.42, edge);
-        float spreadSq = lengthSquared((warped - sun) * invSkyScale);
+        float spreadSq = lengthSquared((warped - sun) * inverseSkyScale);
         float sky;
         if (spreadSq <= 0.04) {
             sky = 0.55;
@@ -466,14 +468,14 @@ private val binaryHorizonAgslSource = """
             return half4(half3(canvasRgb), 1.0);
         }
 
-        bool isLight = styleA.x > 0.5;
-        float gradientOpacity = styleA.y;
+        bool isLight = renderStyle.x > 0.5;
+        float gradientOpacity = renderStyle.y;
 
         float dither = (hash12(fragCoord) - 0.5) * 0.0039215686;
         float4 base = clamp(pixelColor + float4(dither), float4(0.0), float4(1.0)) * gradientOpacity;
 
         float4 glyph = float4(0.0);
-        float2 coord = (logicalPos - gridGeom.xy) * gridGeom.zw;
+        float2 coord = (logicalPos - gridLayout.xy) * gridLayout.zw;
         float2 cell = floor(coord);
         float cols = gridBounds.x;
         float rows = gridBounds.y;
@@ -710,9 +712,11 @@ fun BinaryHorizonBackground(
 internal class BinaryHorizonSlowFrameTracker(
     private val slowThresholdNanos: Long = defaultSlowFrameThresholdNanos,
     private val maxConsecutiveSlow: Int = defaultMaxConsecutiveSlowFrames,
+    private val warmupFrames: Int = 0,
 ) {
     var consecutiveSlowFrames: Int = 0
         private set
+    private var observedWarmupFrames: Int = 0
 
     fun recordFrame(
         frameDurationNanos: Long,
@@ -720,6 +724,10 @@ internal class BinaryHorizonSlowFrameTracker(
     ): Boolean {
         if (!isActivelyAnimating) {
             consecutiveSlowFrames = 0
+            return false
+        }
+        if (observedWarmupFrames < warmupFrames) {
+            observedWarmupFrames += 1
             return false
         }
         if (frameDurationNanos > slowThresholdNanos) {
@@ -737,6 +745,7 @@ internal class BinaryHorizonSlowFrameTracker(
     companion object {
         const val defaultSlowFrameThresholdNanos: Long = 28_000_000L
         const val defaultMaxConsecutiveSlowFrames: Int = 3
+        const val defaultWarmupFrames: Int = 6
     }
 }
 
@@ -751,22 +760,35 @@ private object BinaryHorizonShaderCache {
     private val cacheLock = Any()
     private var spareHolder: BinaryHorizonShaderHolder? = null
     private var compilationFailed: Boolean = false
-    private var degradedToFallback: Boolean = false
+    private var hasDegradationCooldown: Boolean = false
+    private var degradedUntilNanos: Long = 0L
     private var lightRampShader: BitmapShader? = null
     private var darkRampShader: BitmapShader? = null
 
     val isDegraded: Boolean
-        get() = synchronized(cacheLock) { degradedToFallback }
+        get() = synchronized(cacheLock) { isDegradedLocked(System.nanoTime()) }
 
-    fun markDegraded() {
+    private fun isDegradedLocked(nowNanos: Long): Boolean {
+        if (!hasDegradationCooldown) {
+            return false
+        }
+        if (nowNanos - degradedUntilNanos >= 0L) {
+            hasDegradationCooldown = false
+            return false
+        }
+        return true
+    }
+
+    fun markDegraded(nowNanos: Long = System.nanoTime()) {
         synchronized(cacheLock) {
-            degradedToFallback = true
+            hasDegradationCooldown = true
+            degradedUntilNanos = nowNanos + shaderDegradationCooldownNanos
             spareHolder = null
         }
     }
 
     fun checkoutShaderHolder(): BinaryHorizonShaderHolder? = synchronized(cacheLock) {
-        if (compilationFailed || degradedToFallback) {
+        if (compilationFailed || isDegradedLocked(System.nanoTime())) {
             return null
         }
         val pooled = spareHolder
@@ -787,7 +809,7 @@ private object BinaryHorizonShaderCache {
 
     fun returnShaderHolder(holder: BinaryHorizonShaderHolder) {
         synchronized(cacheLock) {
-            if (!compilationFailed && !degradedToFallback && spareHolder == null) {
+            if (!compilationFailed && !isDegradedLocked(System.nanoTime()) && spareHolder == null) {
                 spareHolder = holder
             }
         }
@@ -917,6 +939,9 @@ private fun BinaryHorizonShaderHost(
         if (!isLifecycleResumed || reduceMotion) {
             return@LaunchedEffect
         }
+        val slowFrameTracker = BinaryHorizonSlowFrameTracker(
+            warmupFrames = BinaryHorizonSlowFrameTracker.defaultWarmupFrames,
+        )
         while (coroutineContext.isActive && !isDegradedToFallback) {
             if (!driver.shouldRunFrameLoop()) {
                 driver.wakeSignal.receive()
@@ -925,7 +950,7 @@ private fun BinaryHorizonShaderHost(
             var lastAdvanceNanos = 0L
             var previousVsyncNanos = 0L
             var drewPreviousActiveFrame = false
-            val slowFrameTracker = BinaryHorizonSlowFrameTracker()
+            slowFrameTracker.reset()
             while (coroutineContext.isActive && !isDegradedToFallback && driver.shouldRunFrameLoop()) {
                 val frameNanos = withFrameNanos { it }
                 val hasViewport = viewportSize.width > 0 && viewportSize.height > 0
@@ -955,6 +980,13 @@ private fun BinaryHorizonShaderHost(
                     idleCoastMinFrameIntervalNanos
                 }
                 if (lastAdvanceNanos != 0L && frameNanos - lastAdvanceNanos < minIntervalNanos) {
+                    if (!isActivelyAnimating) {
+                        val remainingMs = ((minIntervalNanos - (frameNanos - lastAdvanceNanos)) / 1_000_000L)
+                            .coerceAtLeast(1L)
+                        withTimeoutOrNull(remainingMs) {
+                            driver.wakeSignal.receive()
+                        }
+                    }
                     continue
                 }
                 val deltaSeconds = if (lastAdvanceNanos == 0L) {
@@ -969,6 +1001,14 @@ private fun BinaryHorizonShaderHost(
                 } else if (!driver.isActivelyAnimating()) {
                     slowFrameTracker.reset()
                     drewPreviousActiveFrame = false
+                    if (driver.shouldRunFrameLoop()) {
+                        val coastSleepMs = (idleCoastMinFrameIntervalNanos / 1_000_000L) - 4L
+                        if (coastSleepMs > 0L) {
+                            withTimeoutOrNull(coastSleepMs) {
+                                driver.wakeSignal.receive()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -997,17 +1037,17 @@ private fun BinaryHorizonShaderHost(
                     return@drawWithCache onDrawBehind {}
                 }
 
-                val invScreenDensity = 1f / screenDensity
-                val logicalWidthDp = size.width * invScreenDensity
-                val logicalHeightDp = size.height * invScreenDensity
+                val inverseScreenDensity = 1f / screenDensity
+                val logicalWidthDp = size.width * inverseScreenDensity
+                val logicalHeightDp = size.height * inverseScreenDensity
                 val safeWidth = max(logicalWidthDp, 1f)
                 val safeHeight = max(logicalHeightDp, 1f)
                 val aspect = safeWidth / safeHeight
                 val span = 0.5f * max(aspect, 0.54f)
                 val smoothAspect = smoothstep(0.6f, 1.2f, aspect)
                 val skySpanX = (0.68f * aspect) * (1f - smoothAspect) + (0.95f * span) * smoothAspect
-                val invSkyScaleX = 1f / max(skySpanX, 0.18f)
-                val invSkyScaleY = 1f / 0.72f
+                val inverseSkyScaleX = 1f / max(skySpanX, 0.18f)
+                val inverseSkyScaleY = 1f / 0.72f
                 val sunY = 0.58f
 
                 val cellHeight = if (logicalWidthDp < compactWidthThresholdDp) {
@@ -1039,12 +1079,12 @@ private fun BinaryHorizonShaderHost(
                         "rampLut",
                         BinaryHorizonShaderCache.rampShaderFor(isLight = isLight),
                     )
-                    runtimeShader.setFloatUniform("geomA", 1f / safeWidth, 1f / safeHeight, aspect, 1f / span)
-                    runtimeShader.setFloatUniform("gridGeom", gridOffsetX, gridOffsetY, 1f / cellWidth, 1f / cellHeight)
-                    runtimeShader.setFloatUniform("cellGeom", cellWidth, cellHeight, antiAlias, glyphDepthOfField)
-                    runtimeShader.setFloatUniform("skyGeom", invSkyScaleX, invSkyScaleY, sunY, glowStrength)
+                    runtimeShader.setFloatUniform("viewportMetrics", 1f / safeWidth, 1f / safeHeight, aspect, 1f / span)
+                    runtimeShader.setFloatUniform("gridLayout", gridOffsetX, gridOffsetY, 1f / cellWidth, 1f / cellHeight)
+                    runtimeShader.setFloatUniform("cellMetrics", cellWidth, cellHeight, antiAlias, glyphDepthOfField)
+                    runtimeShader.setFloatUniform("skyMetrics", inverseSkyScaleX, inverseSkyScaleY, sunY, glowStrength)
                     runtimeShader.setFloatUniform(
-                        "styleA",
+                        "renderStyle",
                         if (isLight) 1f else 0f,
                         gradientOpacity,
                         glyphOpacity,
@@ -1057,7 +1097,7 @@ private fun BinaryHorizonShaderHost(
                         surfaceBackground.blue,
                         1f,
                     )
-                    runtimeShader.setFloatUniform("gridBounds", colsFloat, rowsFloat, invScreenDensity, 0f)
+                    runtimeShader.setFloatUniform("gridBounds", colsFloat, rowsFloat, inverseScreenDensity, 0f)
                     runtimeShader.setFloatUniform("touchInfo", 0f, 0f)
                 }.isSuccess
 
@@ -1071,20 +1111,20 @@ private fun BinaryHorizonShaderHost(
                     val currentTime = if (reduceMotion) 0f else driver.timeSeconds
                     val currentIntro = if (reduceMotion) 1f else driver.introProgress
                     val currentTouchStrength = if (reduceMotion) 0f else driver.touchStrength
-                    val archWaveA = sin(currentTime * 0.6f)
-                    val archWaveB = sin(currentTime * 0.31f)
-                    val sunX = 0.08f * archWaveB * skySpanX
+                    val archOscillation = sin(currentTime * 0.6f)
+                    val sunDriftOscillation = sin(currentTime * 0.31f)
+                    val sunX = 0.08f * sunDriftOscillation * skySpanX
 
                     val frameBound = runCatching {
                         runtimeShader.setFloatUniform(
-                            "animA",
+                            "horizonAnimation",
                             currentTime * 0.3f,
                             -currentTime * 0.24f,
-                            -0.52f + 0.018f * archWaveA,
+                            -0.52f + 0.018f * archOscillation,
                             currentIntro,
                         )
                         runtimeShader.setFloatUniform(
-                            "animB",
+                            "interactionAnimation",
                             sunX,
                             floor(currentTime * 10f),
                             currentTouchStrength,

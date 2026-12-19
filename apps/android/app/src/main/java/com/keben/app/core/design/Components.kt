@@ -5,7 +5,6 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import androidx.annotation.DrawableRes
@@ -76,7 +75,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -136,10 +134,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.R
+import com.keben.app.core.media.MediaBitmapSupport
 import java.util.UUID
 import kotlin.math.PI
-import kotlin.math.max
-import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -153,8 +150,6 @@ private const val statusToastDurationMillis = 2200L
 private const val horizontalShakeDurationMillis = 420
 private const val horizontalShakeCycles = 3.5f
 private const val typingCycleDurationMillis = 1496
-private const val typingReducedMotionPulseIntervalMillis = 400L
-private const val typingReducedMotionPhaseStep = 1.68f
 private const val typingDotPhaseOffset = 0.75f
 private const val typingDotCount = 3
 private const val rateLimitTickDurationMillis = 1000
@@ -162,8 +157,7 @@ private const val rateLimitCountdownTextTransitionMillis = 200
 private const val themeIconViewportUnits = 24f
 private const val cpuBlurMaxEdgePixels = 48
 private const val cpuBlurMinEdgePixels = 4
-private const val cpuBlurRadius = 3
-private const val cpuBlurPasses = 2
+private const val cpuBlurRadius = 6
 private const val defaultHotlineNumber = "111"
 private val fullTurnRadians = (2.0 * PI).toFloat()
 private val horizontalShakeAmount = 10.dp
@@ -911,9 +905,13 @@ fun ProtectedEvidenceImage(
             blurredBitmap == null &&
             clearBitmap != null
         ) {
-            value = withContext(Dispatchers.Default) {
-                createDownscaledBlurredBitmap(clearBitmap)
+            val generated = withContext(Dispatchers.Default) {
+                createDownscaledBlurredAndroidBitmap(clearBitmap)
             }
+            value = generated?.asImageBitmap()
+        }
+        awaitDispose {
+            value = null
         }
     }
 
@@ -983,6 +981,12 @@ fun ProtectedEvidenceImage(
                                 contentDescription = mediaDescription,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(colors.pillTrackBackground),
                             )
                         }
                     }
@@ -1074,6 +1078,7 @@ fun ProtectedEvidenceImage(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(8.dp)
+                    .defaultMinSize(minHeight = AppLayout.minTouchTarget)
                     .semantics {
                         role = Role.Button
                         stateDescription = toggleStateDescription
@@ -1109,7 +1114,7 @@ fun ProtectedEvidenceImage(
 }
 
 @Composable
-fun MessengerTypingBubble(
+fun TypingIndicatorBubble(
     modifier: Modifier = Modifier,
     isVisible: Boolean = true,
     accessibilityLabelText: String = "Đang soạn tin nhắn",
@@ -1121,7 +1126,7 @@ fun MessengerTypingBubble(
     val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val isActive = isVisible &&
         !isInspectionMode &&
-        lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
 
     val dotBaseColor = colors.textSecondary
     val bubbleBackground = colors.pillTrackBackground
@@ -1137,7 +1142,7 @@ fun MessengerTypingBubble(
             },
     ) {
         if (isActive && !reduceMotion) {
-            val transition = rememberInfiniteTransition(label = "messengerTypingBubble")
+            val transition = rememberInfiniteTransition(label = "typingIndicatorBubble")
             val phaseState = transition.animateFloat(
                 initialValue = 0f,
                 targetValue = fullTurnRadians,
@@ -1148,26 +1153,11 @@ fun MessengerTypingBubble(
                     ),
                     repeatMode = RepeatMode.Restart,
                 ),
-                label = "messengerTypingPhase",
+                label = "typingIndicatorPhase",
             )
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawAnimatedTypingDots(
                     phase = phaseState.value,
-                    dotBaseColor = dotBaseColor,
-                )
-            }
-        } else if (isActive) {
-            val reducedMotionPhaseState = remember { mutableFloatStateOf(0f) }
-            LaunchedEffect(Unit) {
-                while (true) {
-                    delay(typingReducedMotionPulseIntervalMillis)
-                    reducedMotionPhaseState.floatValue =
-                        (reducedMotionPhaseState.floatValue + typingReducedMotionPhaseStep) % fullTurnRadians
-                }
-            }
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawReducedMotionTypingDots(
-                    phase = reducedMotionPhaseState.floatValue,
                     dotBaseColor = dotBaseColor,
                 )
             }
@@ -1678,27 +1668,6 @@ private fun DrawScope.drawAnimatedTypingDots(
     }
 }
 
-private fun DrawScope.drawReducedMotionTypingDots(
-    phase: Float,
-    dotBaseColor: Color,
-) {
-    val dotDiameterPx = typingDotDiameter.toPx()
-    val dotRadiusPx = dotDiameterPx * 0.5f
-    val dotStepPx = dotDiameterPx + typingDotSpacing.toPx()
-    val startCenterX = typingDotStartInset.toPx() + dotRadiusPx
-    val baseCenterY = typingDotBaseTop.toPx() + dotRadiusPx
-
-    for (dotIndex in 0 until typingDotCount) {
-        val wave = (sin(phase - dotIndex * typingDotPhaseOffset) + 1f) * 0.5f
-        val centerX = startCenterX + dotIndex * dotStepPx
-        drawCircle(
-            color = dotBaseColor.copy(alpha = 0.42f + wave * 0.48f),
-            radius = dotRadiusPx,
-            center = Offset(centerX, baseCenterY),
-        )
-    }
-}
-
 private fun DrawScope.drawStaticTypingDots(dotBaseColor: Color) {
     val dotDiameterPx = typingDotDiameter.toPx()
     val dotRadiusPx = dotDiameterPx * 0.5f
@@ -1716,205 +1685,17 @@ private fun DrawScope.drawStaticTypingDots(dotBaseColor: Color) {
     }
 }
 
-private fun createDownscaledBlurredBitmap(sourceImage: ImageBitmap): ImageBitmap? {
+private fun createDownscaledBlurredAndroidBitmap(sourceImage: ImageBitmap): android.graphics.Bitmap? {
     val sourceBitmap = sourceImage.asAndroidBitmap()
     if (sourceBitmap.isRecycled) {
         return null
     }
-    val sourceWidth = sourceBitmap.width
-    val sourceHeight = sourceBitmap.height
-    if (sourceWidth <= 0 || sourceHeight <= 0) {
-        return null
-    }
-
-    val longestEdge = max(sourceWidth, sourceHeight).toFloat()
-    val scale = (cpuBlurMaxEdgePixels.toFloat() / longestEdge).coerceAtMost(1f)
-    val targetWidth = (sourceWidth * scale).roundToInt().coerceAtLeast(cpuBlurMinEdgePixels)
-    val targetHeight = (sourceHeight * scale).roundToInt().coerceAtLeast(cpuBlurMinEdgePixels)
-
-    val softwareSource = if (sourceBitmap.config == Bitmap.Config.HARDWARE) {
-        sourceBitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
-    } else {
-        sourceBitmap
-    }
-    val ownsSoftwareSource = softwareSource !== sourceBitmap
-
-    val scaledBitmap = try {
-        Bitmap.createScaledBitmap(softwareSource, targetWidth, targetHeight, true)
-    } finally {
-        if (ownsSoftwareSource) {
-            softwareSource.recycle()
-        }
-    }
-
-    val mutableBitmap = if (
-        scaledBitmap !== sourceBitmap &&
-        scaledBitmap.config == Bitmap.Config.ARGB_8888 &&
-        scaledBitmap.isMutable
-    ) {
-        scaledBitmap
-    } else {
-        val copied = scaledBitmap.copy(Bitmap.Config.ARGB_8888, true)
-        if (copied != null) {
-            if (scaledBitmap !== sourceBitmap) {
-                scaledBitmap.recycle()
-            }
-            copied
-        } else {
-            return scaledBitmap.asImageBitmap()
-        }
-    }
-
-    applyBoxBlurInPlace(
-        bitmap = mutableBitmap,
-        radius = cpuBlurRadius,
-        passes = cpuBlurPasses,
+    return MediaBitmapSupport.createBlurredBitmap(
+        source = sourceBitmap,
+        maxDimension = cpuBlurMaxEdgePixels,
+        blurRadius = cpuBlurRadius,
+        minDimension = cpuBlurMinEdgePixels,
     )
-    return mutableBitmap.asImageBitmap()
-}
-
-private fun applyBoxBlurInPlace(
-    bitmap: Bitmap,
-    radius: Int,
-    passes: Int,
-) {
-    val width = bitmap.width
-    val height = bitmap.height
-    if (width <= 1 || height <= 1 || radius <= 0) {
-        return
-    }
-    val pixels = IntArray(width * height)
-    val scratch = IntArray(width * height)
-    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-
-    repeat(passes) {
-        blurHorizontalPass(
-            source = pixels,
-            destination = scratch,
-            width = width,
-            height = height,
-            radius = radius,
-        )
-        blurVerticalPass(
-            source = scratch,
-            destination = pixels,
-            width = width,
-            height = height,
-            radius = radius,
-        )
-    }
-    bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
-}
-
-private fun blurHorizontalPass(
-    source: IntArray,
-    destination: IntArray,
-    width: Int,
-    height: Int,
-    radius: Int,
-) {
-    val initialRight = radius.coerceAtMost(width - 1)
-    for (row in 0 until height) {
-        val rowOffset = row * width
-        var alphaSum = 0
-        var redSum = 0
-        var greenSum = 0
-        var blueSum = 0
-        for (sampleColumn in 0..initialRight) {
-            val pixel = source[rowOffset + sampleColumn]
-            alphaSum += (pixel ushr 24) and 0xFF
-            redSum += (pixel ushr 16) and 0xFF
-            greenSum += (pixel ushr 8) and 0xFF
-            blueSum += pixel and 0xFF
-        }
-        var sampleCount = initialRight + 1
-        destination[rowOffset] =
-            ((alphaSum / sampleCount) shl 24) or
-            ((redSum / sampleCount) shl 16) or
-            ((greenSum / sampleCount) shl 8) or
-            (blueSum / sampleCount)
-
-        for (column in 1 until width) {
-            val leavingColumn = column - radius - 1
-            if (leavingColumn >= 0) {
-                val leavingPixel = source[rowOffset + leavingColumn]
-                alphaSum -= (leavingPixel ushr 24) and 0xFF
-                redSum -= (leavingPixel ushr 16) and 0xFF
-                greenSum -= (leavingPixel ushr 8) and 0xFF
-                blueSum -= leavingPixel and 0xFF
-                sampleCount--
-            }
-            val enteringColumn = column + radius
-            if (enteringColumn < width) {
-                val enteringPixel = source[rowOffset + enteringColumn]
-                alphaSum += (enteringPixel ushr 24) and 0xFF
-                redSum += (enteringPixel ushr 16) and 0xFF
-                greenSum += (enteringPixel ushr 8) and 0xFF
-                blueSum += enteringPixel and 0xFF
-                sampleCount++
-            }
-            destination[rowOffset + column] =
-                ((alphaSum / sampleCount) shl 24) or
-                ((redSum / sampleCount) shl 16) or
-                ((greenSum / sampleCount) shl 8) or
-                (blueSum / sampleCount)
-        }
-    }
-}
-
-private fun blurVerticalPass(
-    source: IntArray,
-    destination: IntArray,
-    width: Int,
-    height: Int,
-    radius: Int,
-) {
-    val initialBottom = radius.coerceAtMost(height - 1)
-    for (column in 0 until width) {
-        var alphaSum = 0
-        var redSum = 0
-        var greenSum = 0
-        var blueSum = 0
-        for (sampleRow in 0..initialBottom) {
-            val pixel = source[sampleRow * width + column]
-            alphaSum += (pixel ushr 24) and 0xFF
-            redSum += (pixel ushr 16) and 0xFF
-            greenSum += (pixel ushr 8) and 0xFF
-            blueSum += pixel and 0xFF
-        }
-        var sampleCount = initialBottom + 1
-        destination[column] =
-            ((alphaSum / sampleCount) shl 24) or
-            ((redSum / sampleCount) shl 16) or
-            ((greenSum / sampleCount) shl 8) or
-            (blueSum / sampleCount)
-
-        for (row in 1 until height) {
-            val leavingRow = row - radius - 1
-            if (leavingRow >= 0) {
-                val leavingPixel = source[leavingRow * width + column]
-                alphaSum -= (leavingPixel ushr 24) and 0xFF
-                redSum -= (leavingPixel ushr 16) and 0xFF
-                greenSum -= (leavingPixel ushr 8) and 0xFF
-                blueSum -= leavingPixel and 0xFF
-                sampleCount--
-            }
-            val enteringRow = row + radius
-            if (enteringRow < height) {
-                val enteringPixel = source[enteringRow * width + column]
-                alphaSum += (enteringPixel ushr 24) and 0xFF
-                redSum += (enteringPixel ushr 16) and 0xFF
-                greenSum += (enteringPixel ushr 8) and 0xFF
-                blueSum += enteringPixel and 0xFF
-                sampleCount++
-            }
-            destination[row * width + column] =
-                ((alphaSum / sampleCount) shl 24) or
-                ((redSum / sampleCount) shl 16) or
-                ((greenSum / sampleCount) shl 8) or
-                (blueSum / sampleCount)
-        }
-    }
 }
 
 private fun Context.findHostActivity(): Activity? {

@@ -68,17 +68,10 @@ object AppMotion {
         stiffness = snappyStiffness,
     )
 
-    fun <T> specOrSnap(
-        spec: FiniteAnimationSpec<T>,
-        reduceMotion: Boolean,
-    ): FiniteAnimationSpec<T> {
-        return if (reduceMotion) snap() else spec
-    }
-
     fun <T> motionSpec(
         spec: FiniteAnimationSpec<T>,
         reduceMotion: Boolean,
     ): FiniteAnimationSpec<T> {
-        return specOrSnap(spec = spec, reduceMotion = reduceMotion)
+        return if (reduceMotion) snap() else spec
     }
 }

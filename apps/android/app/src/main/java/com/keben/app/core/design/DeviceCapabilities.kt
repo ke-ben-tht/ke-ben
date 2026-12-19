@@ -16,7 +16,7 @@ object DeviceCapabilities {
 }
 
 @Composable
-fun DesktopQrUnavailableNotice(
+fun QrCameraUnavailableNotice(
     modifier: Modifier = Modifier,
 ) {
     NoticeBanner(

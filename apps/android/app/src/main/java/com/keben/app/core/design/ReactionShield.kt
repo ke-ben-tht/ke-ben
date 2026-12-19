@@ -16,19 +16,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -41,10 +43,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.random.Random
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private const val shieldUnitExtent = 1024f
@@ -64,6 +71,13 @@ private const val moodHoldEndMillis = 1160
 private const val moodTotalDurationMillis = 1520
 private const val moodHopPeakMillis = 580
 private const val moodHopEndMillis = 920
+private const val speakNanosPerSecond = 1_000_000_000.0
+private const val speakDefaultDeltaSeconds = 0.016f
+private const val speakMaxDeltaSeconds = 0.05f
+private const val speakBlinkDurationSeconds = 0.19f
+private const val speakOpenMouthThreshold = 0.08f
+private const val speakMouthStrokeFactor = 0.88f
+private const val speakMouthFillAlpha = 0.14f
 
 private val smoothCubicEasing = CubicBezierEasing(1f / 3f, 0f, 2f / 3f, 1f)
 
@@ -227,10 +241,54 @@ private val restingReactionPose = ShieldFacePose(
 )
 
 @Immutable
+enum class ReactionShieldTone(val rawValue: String) {
+    POSITIVE("positive"),
+    BALANCED("balanced"),
+    SUPPORTIVE("supportive");
+
+    val targetPose: ShieldFacePose
+        get() = when (this) {
+            POSITIVE -> ShieldFacePose(
+                eyeOffsetX = 12f / shieldUnitExtent,
+                eyeOffsetY = -4f / shieldUnitExtent,
+                smileScaleX = 0.96f,
+                smileCurve = 0.78f,
+                bodyTiltDegrees = 2.4f,
+            )
+            BALANCED -> ShieldFacePose(
+                eyeOffsetX = 14f / shieldUnitExtent,
+                eyeOffsetY = 0f,
+                smileScaleX = 0.88f,
+                smileCurve = 0.34f,
+                bodyTiltDegrees = 1.2f,
+            )
+            SUPPORTIVE -> ShieldFacePose(
+                eyeOffsetX = 10f / shieldUnitExtent,
+                eyeOffsetY = 8f / shieldUnitExtent,
+                smileScaleX = 0.84f,
+                smileCurve = -0.14f,
+                bodyTiltDegrees = -3.4f,
+            )
+        }
+
+    companion object {
+        fun fromRaw(raw: String?): ReactionShieldTone = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "positive" -> POSITIVE
+            "supportive" -> SUPPORTIVE
+            else -> BALANCED
+        }
+    }
+}
+
+@Immutable
 sealed class ReactionShieldKind {
     data object Nod : ReactionShieldKind()
     data object Breathe : ReactionShieldKind()
     data class Mood(val level: Int?) : ReactionShieldKind()
+    data class Speak(
+        val tone: ReactionShieldTone = ReactionShieldTone.BALANCED,
+        val isSpeaking: Boolean = false,
+    ) : ReactionShieldKind()
 
     val targetPose: ShieldFacePose
         get() = when (this) {
@@ -249,6 +307,7 @@ sealed class ReactionShieldKind {
                     )
                 }
             }
+            is Speak -> tone.targetPose
         }
 }
 
@@ -315,6 +374,14 @@ fun ReactionShield(
                 modifier = decorativeModifier,
             )
         }
+        is ReactionShieldKind.Speak -> {
+            SpeakReactionShield(
+                tone = kind.tone,
+                isSpeaking = kind.isSpeaking,
+                markColor = markColor,
+                modifier = decorativeModifier,
+            )
+        }
     }
 }
 
@@ -351,14 +418,11 @@ private fun NodReactionShield(
             currentProgress * 12f,
             (1f - currentProgress) * 7f,
         ).coerceAtLeast(0f)
-        val nodPose = ShieldFacePose(
+        drawKeBenShieldMark(
+            color = markColor,
             eyeScaleY = 1f - 0.88f * eyeClosedFactor,
             bodyTiltDegrees = 3f * dipAmount,
             bodyOffsetY = 0.022f * dipAmount,
-        )
-        drawKeBenShieldMark(
-            pose = nodPose,
-            color = markColor,
             strokeScale = reactionShieldStrokeScale,
             cache = pathCache,
         )
@@ -579,16 +643,162 @@ private fun MoodReactionShield(
 
     Canvas(modifier = modifier) {
         drawKeBenShieldMark(
-            pose = ShieldFacePose(
-                smileScaleX = smileScaleX.value,
-                smileCurve = smileCurve.value,
-                bodyTiltDegrees = bodyTiltDegrees.value,
-                bodyOffsetY = bodyOffsetY.value,
-            ),
             color = markColor,
+            smileScaleX = smileScaleX.value,
+            smileCurve = smileCurve.value,
+            bodyTiltDegrees = bodyTiltDegrees.value,
+            bodyOffsetY = bodyOffsetY.value,
             strokeScale = reactionShieldStrokeScale,
             cache = pathCache,
         )
+    }
+}
+
+private class SpeakShieldMotionState(initialPose: ShieldFacePose) {
+    var elapsedSeconds: Float = 0f
+    var speechClockSeconds: Float = 0f
+    var mouthOpenness: Float = 0f
+    var speakingBlend: Float = 0f
+    var smileCurve: Float = initialPose.smileCurve
+    var smileScaleX: Float = initialPose.smileScaleX
+    var bodyTiltDegrees: Float = initialPose.bodyTiltDegrees
+    var eyeOffsetX: Float = initialPose.eyeOffsetX
+    var eyeOffsetY: Float = initialPose.eyeOffsetY
+    var nextBlinkAtSeconds: Float = 2.6f
+    var blinkElapsedSeconds: Float = -1f
+    var blinkAmount: Float = 0f
+    var lastWasSpeaking: Boolean = false
+
+    fun advance(
+        deltaSeconds: Float,
+        targetPose: ShieldFacePose,
+        isSpeaking: Boolean,
+    ) {
+        val clampedDelta = if (deltaSeconds.isFinite() && deltaSeconds > 0f) {
+            deltaSeconds.coerceIn(0.001f, speakMaxDeltaSeconds)
+        } else {
+            speakDefaultDeltaSeconds
+        }
+        elapsedSeconds += clampedDelta
+
+        if (isSpeaking && !lastWasSpeaking) {
+            speechClockSeconds = 0f
+        }
+        lastWasSpeaking = isSpeaking
+
+        val poseFactor = 1f - exp((-clampedDelta / 0.24f).toDouble()).toFloat()
+        smileCurve += (targetPose.smileCurve - smileCurve) * poseFactor
+        smileScaleX += (targetPose.smileScaleX - smileScaleX) * poseFactor
+        bodyTiltDegrees += (targetPose.bodyTiltDegrees - bodyTiltDegrees) * poseFactor
+        eyeOffsetX += (targetPose.eyeOffsetX - eyeOffsetX) * poseFactor
+        eyeOffsetY += (targetPose.eyeOffsetY - eyeOffsetY) * poseFactor
+
+        val blendTarget = if (isSpeaking) 1f else 0f
+        val blendTau = if (isSpeaking) 0.14f else 0.28f
+        speakingBlend += (blendTarget - speakingBlend) * (1f - exp((-clampedDelta / blendTau).toDouble()).toFloat())
+
+        if (isSpeaking) {
+            speechClockSeconds += clampedDelta
+            val cadence = 0.52f +
+                0.34f * sin(speechClockSeconds * 13.5 + 0.8 * sin(speechClockSeconds * 4.2)).toFloat() +
+                0.18f * sin(speechClockSeconds * 21.0).toFloat()
+            val phrasePause = if (sin(speechClockSeconds * 2.15) > -0.62) 1f else 0.14f
+            val targetOpenness = (cadence * phrasePause).coerceIn(0f, 1f)
+            mouthOpenness += (targetOpenness - mouthOpenness) * (1f - exp((-clampedDelta / 0.065f).toDouble()).toFloat())
+        } else {
+            mouthOpenness += (0f - mouthOpenness) * (1f - exp((-clampedDelta / 0.12f).toDouble()).toFloat())
+        }
+
+        if (elapsedSeconds >= nextBlinkAtSeconds && blinkElapsedSeconds < 0f) {
+            blinkElapsedSeconds = 0f
+            nextBlinkAtSeconds = elapsedSeconds + 3.2f + Random.nextFloat() * 2.4f
+        }
+        if (blinkElapsedSeconds >= 0f) {
+            blinkElapsedSeconds += clampedDelta
+            if (blinkElapsedSeconds >= speakBlinkDurationSeconds) {
+                blinkElapsedSeconds = -1f
+                blinkAmount = 0f
+            } else {
+                blinkAmount = sin(((blinkElapsedSeconds / speakBlinkDurationSeconds) * PI)).toFloat().coerceIn(0f, 1f)
+            }
+        } else {
+            blinkAmount = 0f
+        }
+    }
+}
+
+@Composable
+private fun SpeakReactionShield(
+    tone: ReactionShieldTone,
+    isSpeaking: Boolean,
+    markColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val currentTone by rememberUpdatedState(tone)
+    val currentIsSpeaking by rememberUpdatedState(isSpeaking)
+    val motionState = remember { SpeakShieldMotionState(initialPose = tone.targetPose) }
+    val pathCache = remember { ShieldMarkPathCache() }
+    val frameTickState = remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        var lastFrameNanos = 0L
+        while (isActive) {
+            val frameNanos = withFrameNanos { it }
+            val deltaSeconds = if (lastFrameNanos == 0L) {
+                speakDefaultDeltaSeconds
+            } else {
+                ((frameNanos - lastFrameNanos) / speakNanosPerSecond).toFloat()
+            }
+            lastFrameNanos = frameNanos
+            motionState.advance(
+                deltaSeconds = deltaSeconds,
+                targetPose = currentTone.targetPose,
+                isSpeaking = currentIsSpeaking,
+            )
+            frameTickState.longValue = frameNanos
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        frameTickState.longValue
+        val elapsed = motionState.elapsedSeconds.toDouble()
+        val speechClock = motionState.speechClockSeconds.toDouble()
+        val speakingBlend = motionState.speakingBlend
+
+        val breathY = (sin(elapsed * 1.65) * 6.5).toFloat() / shieldUnitExtent
+        val breathScale = (1.0 + sin(elapsed * 1.65) * 0.012).toFloat()
+        val speakBobY = (-abs(sin(speechClock * 6.2)) * 8.5 * speakingBlend).toFloat() / shieldUnitExtent
+        val idleSwayTilt = (sin(elapsed * 0.9) * 0.7).toFloat()
+        val speakTilt = (sin(speechClock * 2.4) * 2.1).toFloat()
+        val combinedTilt = motionState.bodyTiltDegrees +
+            idleSwayTilt * (1f - speakingBlend) +
+            speakTilt * speakingBlend
+
+        val eyeDriftX = motionState.eyeOffsetX + (sin(elapsed * 1.1) * 4.0).toFloat() / shieldUnitExtent
+        val eyeDriftY = motionState.eyeOffsetY + (-3f * speakingBlend) / shieldUnitExtent
+        val eyeScaleY = (1f - 0.88f * motionState.blinkAmount).coerceIn(0.12f, 1f)
+
+        withTransform({
+            scale(
+                scaleX = breathScale,
+                scaleY = breathScale,
+                pivot = Offset(size.width * 0.5f, size.height * 0.5f),
+            )
+        }) {
+            drawKeBenShieldMark(
+                color = markColor,
+                eyeOffsetX = eyeDriftX,
+                eyeOffsetY = eyeDriftY,
+                eyeScaleY = eyeScaleY,
+                smileScaleX = motionState.smileScaleX,
+                smileCurve = motionState.smileCurve,
+                bodyTiltDegrees = combinedTilt,
+                bodyOffsetY = breathY + speakBobY,
+                mouthOpenness = motionState.mouthOpenness,
+                strokeScale = reactionShieldStrokeScale,
+                cache = pathCache,
+            )
+        }
     }
 }
 
@@ -597,7 +807,9 @@ class ShieldMarkPathCache {
     internal val openEyesPath: Path = Path()
     internal val closedEyesPath: Path = Path()
     internal val smilePath: Path = Path()
+    internal val speakingMouthPath: Path = Path()
     internal var cachedStroke: Stroke? = null
+    internal var cachedSpeakingMouthStroke: Stroke? = null
     internal var lastSize: Size = Size.Unspecified
     internal var lastStrokeScale: Float = Float.NaN
     internal var lastDensity: Float = Float.NaN
@@ -620,6 +832,14 @@ class ShieldMarkPathCache {
     private var lastSmileOffsetX: Float = Float.NaN
     private var lastSmileOffsetY: Float = Float.NaN
     private var lastSmileCurve: Float = Float.NaN
+
+    private var hasSpeakingMouth: Boolean = false
+    private var lastSpeakingScaleX: Float = Float.NaN
+    private var lastSpeakingScaleY: Float = Float.NaN
+    private var lastSpeakingOffsetX: Float = Float.NaN
+    private var lastSpeakingOffsetY: Float = Float.NaN
+    private var lastSpeakingCurve: Float = Float.NaN
+    private var lastSpeakingOpenness: Float = Float.NaN
 
     internal fun ensureStaticGeometry(
         size: Size,
@@ -648,6 +868,7 @@ class ShieldMarkPathCache {
             hasOpenEyes = false
             hasClosedEyes = false
             hasSmile = false
+            hasSpeakingMouth = false
         }
 
         val strokeWidthPx = maxOf(minimumStrokePx, side * strokeScale)
@@ -657,6 +878,11 @@ class ShieldMarkPathCache {
             join = StrokeJoin.Round,
         )
         cachedStroke = strokeStyle
+        cachedSpeakingMouthStroke = Stroke(
+            width = maxOf(minimumStrokePx * speakMouthStrokeFactor, strokeWidthPx * speakMouthStrokeFactor),
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round,
+        )
         lastSize = size
         lastStrokeScale = strokeScale
         lastDensity = density
@@ -774,6 +1000,50 @@ class ShieldMarkPathCache {
         }
         return smilePath
     }
+
+    internal fun resolveSpeakingMouthPath(
+        originX: Float,
+        originY: Float,
+        unitScale: Float,
+        scaleX: Float,
+        scaleY: Float,
+        offsetX: Float,
+        offsetY: Float,
+        smileCurve: Float,
+        openness: Float,
+    ): Path {
+        if (
+            !hasSpeakingMouth ||
+            lastSpeakingScaleX != scaleX ||
+            lastSpeakingScaleY != scaleY ||
+            lastSpeakingOffsetX != offsetX ||
+            lastSpeakingOffsetY != offsetY ||
+            lastSpeakingCurve != smileCurve ||
+            lastSpeakingOpenness != openness
+        ) {
+            speakingMouthPath.rewind()
+            populateSpeakingMouthPath(
+                path = speakingMouthPath,
+                originX = originX,
+                originY = originY,
+                unitScale = unitScale,
+                scaleX = scaleX,
+                scaleY = scaleY,
+                offsetX = offsetX,
+                offsetY = offsetY,
+                smileCurve = smileCurve,
+                openness = openness,
+            )
+            hasSpeakingMouth = true
+            lastSpeakingScaleX = scaleX
+            lastSpeakingScaleY = scaleY
+            lastSpeakingOffsetX = offsetX
+            lastSpeakingOffsetY = offsetY
+            lastSpeakingCurve = smileCurve
+            lastSpeakingOpenness = openness
+        }
+        return speakingMouthPath
+    }
 }
 
 private val defaultShieldMarkPathCache: ThreadLocal<ShieldMarkPathCache> =
@@ -784,6 +1054,45 @@ private val defaultShieldMarkPathCache: ThreadLocal<ShieldMarkPathCache> =
 fun DrawScope.drawKeBenShieldMark(
     pose: ShieldFacePose,
     color: Color,
+    strokeScale: Float = 0.044f,
+    fillColor: Color? = null,
+    cache: ShieldMarkPathCache? = null,
+) {
+    drawKeBenShieldMark(
+        color = color,
+        eyeOffsetX = pose.eyeOffsetX,
+        eyeOffsetY = pose.eyeOffsetY,
+        eyeScaleX = pose.eyeScaleX,
+        eyeScaleY = pose.eyeScaleY,
+        smileOffsetX = pose.smileOffsetX,
+        smileOffsetY = pose.smileOffsetY,
+        smileScaleX = pose.smileScaleX,
+        smileScaleY = pose.smileScaleY,
+        smileCurve = pose.smileCurve,
+        bodyTiltDegrees = pose.bodyTiltDegrees,
+        bodyOffsetX = pose.bodyOffsetX,
+        bodyOffsetY = pose.bodyOffsetY,
+        strokeScale = strokeScale,
+        fillColor = fillColor,
+        cache = cache,
+    )
+}
+
+fun DrawScope.drawKeBenShieldMark(
+    color: Color,
+    eyeOffsetX: Float = 0f,
+    eyeOffsetY: Float = 0f,
+    eyeScaleX: Float = 1f,
+    eyeScaleY: Float = 1f,
+    smileOffsetX: Float = 0f,
+    smileOffsetY: Float = 0f,
+    smileScaleX: Float = 1f,
+    smileScaleY: Float = 1f,
+    smileCurve: Float = 1f,
+    bodyTiltDegrees: Float = 0f,
+    bodyOffsetX: Float = 0f,
+    bodyOffsetY: Float = 0f,
+    mouthOpenness: Float = 0f,
     strokeScale: Float = 0.044f,
     fillColor: Color? = null,
     cache: ShieldMarkPathCache? = null,
@@ -803,21 +1112,21 @@ fun DrawScope.drawKeBenShieldMark(
         minimumStrokePx = minimumShieldStrokeDp.dp.toPx(),
     )
 
-    val closedProgress = ((1f - pose.eyeScaleY) / 0.88f).coerceIn(0f, 1f)
+    val closedProgress = ((1f - eyeScaleY) / 0.88f).coerceIn(0f, 1f)
     val openEyeOpacity = (1f - closedProgress * 1.55f).coerceAtLeast(0f)
-    val openEyeScaleX = pose.eyeScaleX.coerceAtLeast(0.01f)
-    val openEyeScaleY = maxOf(0.36f, pose.eyeScaleY)
+    val openEyeScaleX = eyeScaleX.coerceAtLeast(0.01f)
+    val openEyeScaleY = maxOf(0.36f, eyeScaleY)
     val closedEyeOpacity = ((closedProgress - 0.30f) / 0.55f).coerceIn(0f, 1f)
     val closedEyeScaleX = 0.94f + 0.06f * closedProgress
     val closedEyeScaleY = 0.55f + 0.45f * closedProgress
 
     withTransform({
         translate(
-            left = pose.bodyOffsetX * side,
-            top = pose.bodyOffsetY * side,
+            left = bodyOffsetX * side,
+            top = bodyOffsetY * side,
         )
         rotate(
-            degrees = pose.bodyTiltDegrees,
+            degrees = bodyTiltDegrees,
             pivot = Offset(
                 originX + bodyRotationPivotX * side,
                 originY + bodyRotationPivotY * side,
@@ -843,8 +1152,8 @@ fun DrawScope.drawKeBenShieldMark(
                 unitScale = unitScale,
                 scaleX = openEyeScaleX,
                 scaleY = openEyeScaleY,
-                offsetX = pose.eyeOffsetX * side,
-                offsetY = pose.eyeOffsetY * side,
+                offsetX = eyeOffsetX * side,
+                offsetY = eyeOffsetY * side,
             )
             drawPath(
                 path = openEyesPath,
@@ -861,8 +1170,8 @@ fun DrawScope.drawKeBenShieldMark(
                 unitScale = unitScale,
                 scaleX = closedEyeScaleX,
                 scaleY = closedEyeScaleY,
-                offsetX = pose.eyeOffsetX * side,
-                offsetY = pose.eyeOffsetY * side,
+                offsetX = eyeOffsetX * side,
+                offsetY = eyeOffsetY * side,
             )
             drawPath(
                 path = closedEyesPath,
@@ -872,21 +1181,44 @@ fun DrawScope.drawKeBenShieldMark(
             )
         }
 
-        val smilePath = resolvedCache.resolveSmilePath(
-            originX = originX,
-            originY = originY,
-            unitScale = unitScale,
-            scaleX = pose.smileScaleX,
-            scaleY = pose.smileScaleY,
-            offsetX = pose.smileOffsetX * side,
-            offsetY = pose.smileOffsetY * side,
-            smileCurve = pose.smileCurve,
-        )
-        drawPath(
-            path = smilePath,
-            color = color,
-            style = strokeStyle,
-        )
+        if (mouthOpenness > speakOpenMouthThreshold) {
+            val speakingMouthPath = resolvedCache.resolveSpeakingMouthPath(
+                originX = originX,
+                originY = originY,
+                unitScale = unitScale,
+                scaleX = smileScaleX,
+                scaleY = smileScaleY,
+                offsetX = smileOffsetX * side,
+                offsetY = smileOffsetY * side,
+                smileCurve = smileCurve,
+                openness = mouthOpenness,
+            )
+            drawPath(
+                path = speakingMouthPath,
+                color = color.copy(alpha = color.alpha * speakMouthFillAlpha),
+            )
+            drawPath(
+                path = speakingMouthPath,
+                color = color,
+                style = resolvedCache.cachedSpeakingMouthStroke ?: strokeStyle,
+            )
+        } else {
+            val smilePath = resolvedCache.resolveSmilePath(
+                originX = originX,
+                originY = originY,
+                unitScale = unitScale,
+                scaleX = smileScaleX,
+                scaleY = smileScaleY,
+                offsetX = smileOffsetX * side,
+                offsetY = smileOffsetY * side,
+                smileCurve = smileCurve,
+            )
+            drawPath(
+                path = smilePath,
+                color = color,
+                style = strokeStyle,
+            )
+        }
     }
 }
 
@@ -956,21 +1288,19 @@ private fun populateOpenEyesPath(
     fun mapX(unitX: Float): Float = destinationX + (unitX - eyeAnchorUnitX) * effectiveScaleX
     fun mapY(unitY: Float): Float = destinationY + (unitY - eyeAnchorUnitY) * effectiveScaleY
 
-    path.addRoundRect(
-        RoundRect(
-            left = mapX(369f),
-            top = mapY(398f),
-            right = mapX(455f),
-            bottom = mapY(534f),
-            cornerRadius = CornerRadius(
-                x = 43f * effectiveScaleX,
-                y = 43f * effectiveScaleY,
-            ),
-        ),
+    val nativePath = path.asAndroidPath()
+    nativePath.addRoundRect(
+        mapX(369f),
+        mapY(398f),
+        mapX(455f),
+        mapY(534f),
+        43f * effectiveScaleX,
+        43f * effectiveScaleY,
+        android.graphics.Path.Direction.CW,
     )
-    path.moveTo(mapX(567f), mapY(431f))
-    path.lineTo(mapX(608f), mapY(398f))
-    path.lineTo(mapX(608f), mapY(534f))
+    nativePath.moveTo(mapX(567f), mapY(431f))
+    nativePath.lineTo(mapX(608f), mapY(398f))
+    nativePath.lineTo(mapX(608f), mapY(534f))
 }
 
 private fun populateClosedEyesPath(
@@ -1019,4 +1349,38 @@ private fun populateSmilePath(
 
     path.moveTo(mapX(394f), mapY(edgeUnitY))
     path.quadraticTo(mapX(512f), mapY(controlUnitY), mapX(630f), mapY(edgeUnitY))
+}
+
+private fun populateSpeakingMouthPath(
+    path: Path,
+    originX: Float,
+    originY: Float,
+    unitScale: Float,
+    scaleX: Float,
+    scaleY: Float,
+    offsetX: Float,
+    offsetY: Float,
+    smileCurve: Float,
+    openness: Float,
+) {
+    val destinationX = originX + smileAnchorUnitX * unitScale + offsetX
+    val destinationY = originY + smileAnchorUnitY * unitScale + offsetY
+    val effectiveScaleX = scaleX * unitScale
+    val effectiveScaleY = scaleY * unitScale
+    fun mapX(unitX: Float): Float = destinationX + (unitX - smileAnchorUnitX) * effectiveScaleX
+    fun mapY(unitY: Float): Float = destinationY + (unitY - smileAnchorUnitY) * effectiveScaleY
+
+    val clampedOpenness = openness.coerceIn(0f, 1f)
+    val halfWidth = 104f + 14f * (1f - clampedOpenness * 0.35f)
+    val leftUnitX = smileAnchorUnitX - halfWidth
+    val rightUnitX = smileAnchorUnitX + halfWidth
+    val baseUnitY = 646f
+    val edgeUnitY = baseUnitY - 26f * smileCurve
+    val upperControlUnitY = baseUnitY + 34f * smileCurve - 28f * clampedOpenness
+    val lowerControlUnitY = baseUnitY + 54f * smileCurve + 74f * clampedOpenness
+
+    path.moveTo(mapX(leftUnitX), mapY(edgeUnitY))
+    path.quadraticTo(mapX(smileAnchorUnitX), mapY(upperControlUnitY), mapX(rightUnitX), mapY(edgeUnitY))
+    path.quadraticTo(mapX(smileAnchorUnitX), mapY(lowerControlUnitY), mapX(leftUnitX), mapY(edgeUnitY))
+    path.close()
 }

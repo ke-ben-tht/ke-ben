@@ -57,10 +57,6 @@ fun resolvedFontWeight(weight: FontWeight, boldTextEnabled: Boolean): FontWeight
     }
 }
 
-fun resolveBoldTextWeight(weight: FontWeight, boldTextEnabled: Boolean): FontWeight {
-    return resolvedFontWeight(weight = weight, boldTextEnabled = boldTextEnabled)
-}
-
 private fun googleSansStyle(
     fontSize: TextUnit,
     lineHeight: TextUnit,
