@@ -18,7 +18,7 @@ struct AuthView: View {
 
     var body: some View {
         NavigationStack {
-            LiquidGlassIntroView(
+            IntroView(
                 onLogin: {
                     initialMode = .login
                     showsAuth = true

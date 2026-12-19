@@ -2,7 +2,7 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-private struct ShieldHaloNode {
+private struct IntroRingAccentDot {
     let ringFactor: Double
     let angleRadians: Double
     let radiusPt: Double
@@ -10,14 +10,14 @@ private struct ShieldHaloNode {
     let phase: Double
 }
 
-private let shieldHaloNodes: [ShieldHaloNode] = [
-    ShieldHaloNode(ringFactor: 1.62, angleRadians: 208.0 * .pi / 180.0, radiusPt: 3.1, delay: 0.14, phase: 0.4),
-    ShieldHaloNode(ringFactor: 1.28, angleRadians: 236.0 * .pi / 180.0, radiusPt: 3.7, delay: 0.08, phase: 1.9),
-    ShieldHaloNode(ringFactor: 1.28, angleRadians: 304.0 * .pi / 180.0, radiusPt: 3.7, delay: 0.08, phase: 3.6),
-    ShieldHaloNode(ringFactor: 1.62, angleRadians: 332.0 * .pi / 180.0, radiusPt: 3.1, delay: 0.14, phase: 5.1)
+private let introRingAccentDots: [IntroRingAccentDot] = [
+    IntroRingAccentDot(ringFactor: 1.62, angleRadians: 208.0 * .pi / 180.0, radiusPt: 3.1, delay: 0.14, phase: 0.4),
+    IntroRingAccentDot(ringFactor: 1.28, angleRadians: 236.0 * .pi / 180.0, radiusPt: 3.7, delay: 0.08, phase: 1.9),
+    IntroRingAccentDot(ringFactor: 1.28, angleRadians: 304.0 * .pi / 180.0, radiusPt: 3.7, delay: 0.08, phase: 3.6),
+    IntroRingAccentDot(ringFactor: 1.62, angleRadians: 332.0 * .pi / 180.0, radiusPt: 3.1, delay: 0.14, phase: 5.1)
 ]
 
-private let haloRevealStart = 0.82
+private let ringRevealStart = 0.82
 
 private func smoothStep(_ edge0: Double, _ edge1: Double, _ value: Double) -> Double {
     guard edge1 > edge0 else {
@@ -27,27 +27,27 @@ private func smoothStep(_ edge0: Double, _ edge1: Double, _ value: Double) -> Do
     return ratio * ratio * (3.0 - 2.0 * ratio)
 }
 
-private func orbBaseY(height: CGFloat, progress: Double) -> CGFloat {
+private func badgeCenterY(height: CGFloat, progress: Double) -> CGFloat {
     height * (1.03 - 0.72 * progress)
 }
 
-private func orbRadiusFor(span: CGFloat, progress: Double) -> CGFloat {
+private func badgeRadius(span: CGFloat, progress: Double) -> CGFloat {
     span * (0.58 - 0.455 * smoothStep(0.20, 0.98, progress))
 }
 
-private func orbTopY(height: CGFloat, span: CGFloat, progress: Double) -> CGFloat {
-    orbBaseY(height: height, progress: progress) - max(22, orbRadiusFor(span: span, progress: progress))
+private func badgeTopY(height: CGFloat, span: CGFloat, progress: Double) -> CGFloat {
+    badgeCenterY(height: height, progress: progress) - max(22, badgeRadius(span: span, progress: progress))
 }
 
 private func liftProgress(at edgeY: CGFloat, height: CGFloat, span: CGFloat) -> Double {
-    if edgeY >= orbTopY(height: height, span: span, progress: 0) { return 0 }
-    if edgeY <= orbTopY(height: height, span: span, progress: 1) { return 1 }
+    if edgeY >= badgeTopY(height: height, span: span, progress: 0) { return 0 }
+    if edgeY <= badgeTopY(height: height, span: span, progress: 1) { return 1 }
 
     var lower = 0.0
     var upper = 1.0
     for _ in 0..<12 {
         let middle = (lower + upper) * 0.5
-        if orbTopY(height: height, span: span, progress: middle) > edgeY {
+        if badgeTopY(height: height, span: span, progress: middle) > edgeY {
             lower = middle
         } else {
             upper = middle
@@ -70,18 +70,18 @@ private final class DisplayLinkProxy: NSObject {
     var onTick: ((CADisplayLink, TimeInterval, TimeInterval) -> Void)?
 
     @objc func handleFrame(_ link: CADisplayLink) {
-        let ts = link.targetTimestamp > 0 ? link.targetTimestamp : link.timestamp
-        let nominal = link.targetTimestamp > link.timestamp
+        let frameTimestamp = link.targetTimestamp > 0 ? link.targetTimestamp : link.timestamp
+        let nominalDeltaSeconds = link.targetTimestamp > link.timestamp
             ? (link.targetTimestamp - link.timestamp)
             : (1.0 / 120.0)
-        onTick?(link, ts, min(max(nominal, 1.0 / 240.0), 1.0 / 30.0))
+        onTick?(link, frameTimestamp, min(max(nominalDeltaSeconds, 1.0 / 240.0), 1.0 / 30.0))
     }
 }
 
-private struct OrbFrame: Equatable {
+private struct IntroMotionFrame: Equatable {
     var progress = 0.0
-    var bloom = 0.0
-    var charge = 0.62
+    var ringsReveal = 0.0
+    var innerGlowIntensity = 0.62
     var offset: CGPoint = .zero
     var driftTime = 0.0
     var domeApexOffset: CGFloat = 0
@@ -94,7 +94,7 @@ private struct OrbFrame: Equatable {
         ParabolicDomeInput(
             enabled: enabled,
             progress: Float(progress),
-            charge: Float(charge),
+            innerGlowIntensity: Float(innerGlowIntensity),
             offsetX: Float(offset.x),
             offsetY: Float(offset.y),
             apexBounce: Float(domeApexOffset),
@@ -104,32 +104,56 @@ private struct OrbFrame: Equatable {
     }
 }
 
+enum IntroMotionFrameRatePolicy {
+    private static let activeFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+    private static let gentleDriftFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    private static let constrainedActiveFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    private static let criticalActiveFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+    private static let constrainedGentleDriftFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+
+    static func preferredRange(
+        gentleDrift: Bool,
+        isLowPowerModeEnabled: Bool,
+        thermalState: ProcessInfo.ThermalState
+    ) -> CAFrameRateRange {
+        if thermalState == .critical {
+            return gentleDrift ? constrainedGentleDriftFrameRateRange : criticalActiveFrameRateRange
+        }
+        if isLowPowerModeEnabled || thermalState == .serious {
+            return gentleDrift ? constrainedGentleDriftFrameRateRange : constrainedActiveFrameRateRange
+        }
+        return gentleDrift ? gentleDriftFrameRateRange : activeFrameRateRange
+    }
+}
+
 @MainActor
 @Observable
-private final class OrbEngine {
+private final class IntroMotionController {
     private(set) var progress = 0.0
+    private(set) var actionRevealProgress = 0.0
     private(set) var showsActions = false
-    private(set) var bloom = 0.0
-    private(set) var charge = 0.62
+    private(set) var ringsReveal = 0.0
+    private(set) var innerGlowIntensity = 0.62
     private(set) var offset: CGPoint = .zero
     private(set) var driftTime = 0.0
-    private(set) var orbTapCount = 0
+    private(set) var emblemTapCount = 0
     private(set) var domeApexOffset: CGFloat = 0
     private(set) var domeRippleOffset: CGFloat = 0
     private(set) var domeWaveCenterNorm = 0.0
-    @ObservationIgnored private var currentFrame = OrbFrame()
+    @ObservationIgnored private var publishesFallbackDomeFields = true
+    @ObservationIgnored private var currentFrame = IntroMotionFrame()
     @ObservationIgnored private var domeOscillator = ParabolicDampedOscillator()
-    @ObservationIgnored var onFrameCommitted: ((OrbFrame) -> Void)?
+    @ObservationIgnored var onFrameCommitted: ((IntroMotionFrame) -> Void)?
     @ObservationIgnored private var isSettled = true
     @ObservationIgnored private var isActive = false
 
-    var snapshotFrame: OrbFrame { currentFrame }
+    var snapshotFrame: IntroMotionFrame { currentFrame }
 
     @ObservationIgnored private var targetProgress: Double = 0
     @ObservationIgnored private var pointerTargetProgress: Double = 0
     @ObservationIgnored private var pointerTargetOffset: CGPoint = .zero
-    @ObservationIgnored private var progressVel: Double = 0
-    @ObservationIgnored private var orbVel: CGPoint = .zero
+    @ObservationIgnored private var progressVelocity: Double = 0
+    @ObservationIgnored private var badgeVelocity: CGPoint = .zero
     @ObservationIgnored private var idleDriftLeft: Double = 0
     @ObservationIgnored private var isDragging = false
     @ObservationIgnored private var dragMode: DragMode = .lift
@@ -140,18 +164,43 @@ private final class OrbEngine {
     @ObservationIgnored private var lastTick: TimeInterval = 0
     @ObservationIgnored private var reduceMotion = false
     @ObservationIgnored private var isGentleDriftRate = false
+    @ObservationIgnored private var isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @ObservationIgnored private var thermalState = ProcessInfo.processInfo.thermalState
     @ObservationIgnored nonisolated(unsafe) private var displayLink: CADisplayLink?
     @ObservationIgnored private var proxy: DisplayLinkProxy?
+    @ObservationIgnored nonisolated(unsafe) private var systemObserverTokens: [NSObjectProtocol] = []
 
-    private static let activeFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
-    private static let gentleDriftFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    private static let hintBounceProgressCutoff = 0.14
+
+    init() {
+        let center = NotificationCenter.default
+        let powerToken = center.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPowerAndThermalBudget()
+            }
+        }
+        let thermalToken = center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPowerAndThermalBudget()
+            }
+        }
+        systemObserverTokens = [powerToken, thermalToken]
+    }
 
     private struct AdvanceMotionState {
-        var springOrBloomMoving = false
+        var isSpringOrRevealMoving = false
         var driftMoving = false
 
-        var isMoving: Bool { springOrBloomMoving || driftMoving }
-        var isOnlyGentleDrift: Bool { !springOrBloomMoving && driftMoving }
+        var isMoving: Bool { isSpringOrRevealMoving || driftMoving }
+        var isOnlyGentleDrift: Bool { !isSpringOrRevealMoving && driftMoving }
     }
 
     private struct UncheckedDisplayLink: @unchecked Sendable {
@@ -159,6 +208,10 @@ private final class OrbEngine {
     }
 
     deinit {
+        let tokens = systemObserverTokens
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
         guard let link = displayLink else { return }
         if Thread.isMainThread {
             link.invalidate()
@@ -172,32 +225,46 @@ private final class OrbEngine {
 
     private enum DragMode {
         case lift
-        case orb
+        case badge
+    }
+
+    private func effectiveFrameRateRange(gentleDrift: Bool) -> CAFrameRateRange {
+        IntroMotionFrameRatePolicy.preferredRange(
+            gentleDrift: gentleDrift,
+            isLowPowerModeEnabled: isLowPowerModeEnabled,
+            thermalState: thermalState
+        )
+    }
+
+    private func refreshPowerAndThermalBudget() {
+        isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+        thermalState = ProcessInfo.processInfo.thermalState
+        displayLink?.preferredFrameRateRange = effectiveFrameRateRange(gentleDrift: isGentleDriftRate)
     }
 
     private func updatePreferredFrameRate(gentleDrift: Bool) {
         guard isGentleDriftRate != gentleDrift else { return }
         isGentleDriftRate = gentleDrift
-        displayLink?.preferredFrameRateRange = gentleDrift
-            ? Self.gentleDriftFrameRateRange
-            : Self.activeFrameRateRange
+        displayLink?.preferredFrameRateRange = effectiveFrameRateRange(gentleDrift: gentleDrift)
     }
 
     private func startDisplayLinkIfNeeded() {
         guard displayLink == nil, isActive, !reduceMotion else {
             return
         }
+        isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+        thermalState = ProcessInfo.processInfo.thermalState
         let target = DisplayLinkProxy()
-        target.onTick = { [weak self] link, now, nominalDt in
+        target.onTick = { [weak self] link, now, nominalDeltaSeconds in
             guard let self else {
                 link.invalidate()
                 return
             }
-            self.step(now: now, nominalDt: nominalDt)
+            self.step(now: now, nominalDeltaSeconds: nominalDeltaSeconds)
         }
         let link = CADisplayLink(target: target, selector: #selector(DisplayLinkProxy.handleFrame(_:)))
         isGentleDriftRate = false
-        link.preferredFrameRateRange = Self.activeFrameRateRange
+        link.preferredFrameRateRange = effectiveFrameRateRange(gentleDrift: false)
         link.add(to: .main, forMode: .common)
         displayLink = link
         proxy = target
@@ -215,6 +282,7 @@ private final class OrbEngine {
     func setActive(_ active: Bool) {
         isActive = active
         if active {
+            refreshPowerAndThermalBudget()
             if !isSettled {
                 wake()
             }
@@ -262,27 +330,52 @@ private final class OrbEngine {
         wake()
     }
 
-    private func syncOscillator(into frame: inout OrbFrame) {
+    private func syncOscillator(into frame: inout IntroMotionFrame) {
         frame.domeApexOffset = CGFloat(domeOscillator.apexOffsetPt)
         frame.domeRippleOffset = CGFloat(domeOscillator.rippleOffsetPt)
         frame.domeWaveCenterNorm = domeOscillator.waveCenterNorm
     }
 
-    private func commitFrame(_ next: OrbFrame) {
+    func setPublishesFallbackDomeFields(_ publishes: Bool) {
+        guard publishesFallbackDomeFields != publishes else { return }
+        publishesFallbackDomeFields = publishes
+        if publishes {
+            innerGlowIntensity = currentFrame.innerGlowIntensity
+            domeApexOffset = currentFrame.domeApexOffset
+            domeRippleOffset = currentFrame.domeRippleOffset
+            domeWaveCenterNorm = currentFrame.domeWaveCenterNorm
+        } else {
+            let desiredApexOffset = currentFrame.progress < Self.hintBounceProgressCutoff
+                ? currentFrame.domeApexOffset
+                : 0
+            if domeApexOffset != desiredApexOffset {
+                domeApexOffset = desiredApexOffset
+            }
+            if domeRippleOffset != 0 {
+                domeRippleOffset = 0
+            }
+            if domeWaveCenterNorm != 0 {
+                domeWaveCenterNorm = 0
+            }
+        }
+    }
+
+    private func commitFrame(_ next: IntroMotionFrame) {
         guard next != currentFrame else { return }
         currentFrame = next
         if progress != next.progress {
             progress = next.progress
         }
+        let nextActionRevealProgress = next.progress >= 0.84 ? next.progress : 0.0
+        if actionRevealProgress != nextActionRevealProgress {
+            actionRevealProgress = nextActionRevealProgress
+        }
         let nextShows = next.showsActions
         if showsActions != nextShows {
             showsActions = nextShows
         }
-        if bloom != next.bloom {
-            bloom = next.bloom
-        }
-        if charge != next.charge {
-            charge = next.charge
+        if ringsReveal != next.ringsReveal {
+            ringsReveal = next.ringsReveal
         }
         if offset != next.offset {
             offset = next.offset
@@ -290,14 +383,26 @@ private final class OrbEngine {
         if driftTime != next.driftTime {
             driftTime = next.driftTime
         }
-        if domeApexOffset != next.domeApexOffset {
-            domeApexOffset = next.domeApexOffset
-        }
-        if domeRippleOffset != next.domeRippleOffset {
-            domeRippleOffset = next.domeRippleOffset
-        }
-        if domeWaveCenterNorm != next.domeWaveCenterNorm {
-            domeWaveCenterNorm = next.domeWaveCenterNorm
+        if publishesFallbackDomeFields {
+            if innerGlowIntensity != next.innerGlowIntensity {
+                innerGlowIntensity = next.innerGlowIntensity
+            }
+            if domeApexOffset != next.domeApexOffset {
+                domeApexOffset = next.domeApexOffset
+            }
+            if domeRippleOffset != next.domeRippleOffset {
+                domeRippleOffset = next.domeRippleOffset
+            }
+            if domeWaveCenterNorm != next.domeWaveCenterNorm {
+                domeWaveCenterNorm = next.domeWaveCenterNorm
+            }
+        } else {
+            let desiredApexOffset = next.progress < Self.hintBounceProgressCutoff
+                ? next.domeApexOffset
+                : 0
+            if domeApexOffset != desiredApexOffset {
+                domeApexOffset = desiredApexOffset
+            }
         }
         onFrameCommitted?(next)
     }
@@ -317,13 +422,13 @@ private final class OrbEngine {
             let span = min(size.width, size.height * 0.56)
             let progress = currentFrame.progress
             let offset = currentFrame.offset
-            let orbCenter = CGPoint(
+            let badgeCenter = CGPoint(
                 x: size.width * 0.5 + offset.x,
-                y: orbBaseY(height: size.height, progress: progress) + offset.y
+                y: badgeCenterY(height: size.height, progress: progress) + offset.y
             )
-            let orbRadius = orbRadiusFor(span: span, progress: progress)
-            let distToOrb = hypot(startLocation.x - orbCenter.x, startLocation.y - orbCenter.y)
-            dragMode = (progress >= 0.90 && distToOrb <= max(orbRadius + 44, 88)) ? .orb : .lift
+            let currentBadgeRadius = badgeRadius(span: span, progress: progress)
+            let distanceToBadge = hypot(startLocation.x - badgeCenter.x, startLocation.y - badgeCenter.y)
+            dragMode = (progress >= 0.90 && distanceToBadge <= max(currentBadgeRadius + 44, 88)) ? .badge : .lift
             if !reduceMotion && progress < 0.72 {
                 domeOscillator.triggerTouchWave(centerNorm: touchCenterNorm)
             }
@@ -331,29 +436,29 @@ private final class OrbEngine {
             dragStartOffset = offset
             pointerTargetProgress = progress
             pointerTargetOffset = offset
-            progressVel = 0
-            orbVel = .zero
+            progressVelocity = 0
+            badgeVelocity = .zero
             lastDragTime = CACurrentMediaTime()
         }
 
         let now = CACurrentMediaTime()
-        let rawDt = now - lastDragTime
-        let dt = max(0.001, min(0.025, rawDt))
+        let rawDeltaSeconds = now - lastDragTime
+        let deltaSeconds = max(0.001, min(0.025, rawDeltaSeconds))
         lastDragTime = now
 
         if dragMode == .lift {
             let span = min(size.width, size.height * 0.56)
-            let targetY = orbTopY(height: size.height, span: span, progress: dragStartProgress) + translation.height
+            let targetY = badgeTopY(height: size.height, span: span, progress: dragStartProgress) + translation.height
             let progress = liftProgress(at: targetY, height: size.height, span: span)
-            if rawDt >= 0.004 {
-                let rawVel = min(max((progress - pointerTargetProgress) / dt, -5.0), 5.0)
-                let velBlend = 1.0 - exp(-dt / 0.032)
-                progressVel += (rawVel - progressVel) * velBlend
+            if rawDeltaSeconds >= 0.004 {
+                let rawVelocity = min(max((progress - pointerTargetProgress) / deltaSeconds, -5.0), 5.0)
+                let velocityBlend = 1.0 - exp(-deltaSeconds / 0.032)
+                progressVelocity += (rawVelocity - progressVelocity) * velocityBlend
             }
             pointerTargetProgress = progress
 
             if progress == 0 || progress == 1 {
-                let overshoot = targetY - orbTopY(height: size.height, span: span, progress: progress)
+                let overshoot = targetY - badgeTopY(height: size.height, span: span, progress: progress)
                 pointerTargetOffset = CGPoint(x: 0, y: rubberBand(overshoot, limit: progress == 1 ? 30 : 22))
             } else {
                 pointerTargetOffset = .zero
@@ -363,22 +468,22 @@ private final class OrbEngine {
             let rawY = dragStartOffset.y + translation.height
             let nextX = rubberBand(rawX, limit: 76)
             let nextY = rubberBand(rawY, limit: 76)
-            if rawDt >= 0.004 {
-                let speedX = min(max((nextX - pointerTargetOffset.x) / dt, -900), 900)
-                let speedY = min(max((nextY - pointerTargetOffset.y) / dt, -900), 900)
-                let velBlend = 1.0 - exp(-dt / 0.032)
-                orbVel.x += (speedX - orbVel.x) * velBlend
-                orbVel.y += (speedY - orbVel.y) * velBlend
+            if rawDeltaSeconds >= 0.004 {
+                let speedX = min(max((nextX - pointerTargetOffset.x) / deltaSeconds, -900), 900)
+                let speedY = min(max((nextY - pointerTargetOffset.y) / deltaSeconds, -900), 900)
+                let velocityBlend = 1.0 - exp(-deltaSeconds / 0.032)
+                badgeVelocity.x += (speedX - badgeVelocity.x) * velocityBlend
+                badgeVelocity.y += (speedY - badgeVelocity.y) * velocityBlend
             }
             pointerTargetOffset = CGPoint(x: nextX, y: nextY)
         }
 
-        if currentFrame.bloom > 0.004 {
+        if currentFrame.ringsReveal > 0.004 {
             idleDriftLeft = max(idleDriftLeft, 0.4)
         }
         guard !reduceMotion else { return }
         if dragMode == .lift && pointerTargetProgress < 0.72 {
-            domeOscillator.nudgeDragWave(progressVelocity: progressVel, centerNorm: touchCenterNorm)
+            domeOscillator.nudgeDragWave(progressVelocity: progressVelocity, centerNorm: touchCenterNorm)
         }
         wake()
     }
@@ -401,10 +506,10 @@ private final class OrbEngine {
                     )
                 }
                 settle(to: 1.0)
-            } else if mode == .orb {
-                orbTapCount += 1
+            } else if mode == .badge {
+                emblemTapCount += 1
                 if !reduceMotion {
-                    orbVel.y = -210
+                    badgeVelocity.y = -210
                     idleDriftLeft = max(idleDriftLeft, 0.65)
                     wake()
                 }
@@ -419,21 +524,25 @@ private final class OrbEngine {
 
         if mode == .lift {
             let span = min(size.width, size.height * 0.56)
-            let travel = max(120, orbTopY(height: size.height, span: span, progress: 0) - orbTopY(height: size.height, span: span, progress: 1))
-            let nativeProgressVel = min(max(Double(-velocity.height / travel), -5.0), 5.0)
-            progressVel = abs(nativeProgressVel) > abs(progressVel * decay)
-                ? nativeProgressVel
-                : progressVel * decay
-            let pullPred = -predicted.height
-            let goHub: Bool
+            let travel = max(
+                120,
+                badgeTopY(height: size.height, span: span, progress: 0)
+                    - badgeTopY(height: size.height, span: span, progress: 1)
+            )
+            let nativeProgressVelocity = min(max(Double(-velocity.height / travel), -5.0), 5.0)
+            progressVelocity = abs(nativeProgressVelocity) > abs(progressVelocity * decay)
+                ? nativeProgressVelocity
+                : progressVelocity * decay
+            let predictedPullDistance = -predicted.height
+            let shouldOpenActions: Bool
             if dragStartProgress >= 0.90 {
-                goHub = pointerTargetProgress >= 0.68 && predicted.height < 220
+                shouldOpenActions = pointerTargetProgress >= 0.68 && predicted.height < 220
             } else {
-                goHub = pointerTargetProgress >= 0.36 || pullPred > 160
+                shouldOpenActions = pointerTargetProgress >= 0.36 || predictedPullDistance > 160
             }
             pointerTargetOffset = .zero
             if !reduceMotion {
-                if goHub {
+                if shouldOpenActions {
                     domeOscillator.impulse(
                         apexVelocityDeltaPt: -62.0,
                         rippleVelocityDeltaPt: 60.0,
@@ -456,13 +565,13 @@ private final class OrbEngine {
                     }
                 }
             }
-            settle(to: goHub ? 1.0 : 0.0)
+            settle(to: shouldOpenActions ? 1.0 : 0.0)
         } else {
             let dampFactor: CGFloat = 0.42
-            let nativeVelX = min(max(velocity.width * dampFactor, -900), 900)
-            let nativeVelY = min(max(velocity.height * dampFactor, -900), 900)
-            orbVel.x = abs(nativeVelX) > abs(orbVel.x * decay) ? nativeVelX : orbVel.x * decay
-            orbVel.y = abs(nativeVelY) > abs(orbVel.y * decay) ? nativeVelY : orbVel.y * decay
+            let nativeVelocityX = min(max(velocity.width * dampFactor, -900), 900)
+            let nativeVelocityY = min(max(velocity.height * dampFactor, -900), 900)
+            badgeVelocity.x = abs(nativeVelocityX) > abs(badgeVelocity.x * decay) ? nativeVelocityX : badgeVelocity.x * decay
+            badgeVelocity.y = abs(nativeVelocityY) > abs(badgeVelocity.y * decay) ? nativeVelocityY : badgeVelocity.y * decay
             if translation.height > 150 && predicted.height > 260 {
                 pointerTargetOffset = .zero
                 settle(to: 0.0)
@@ -489,23 +598,23 @@ private final class OrbEngine {
             var next = currentFrame
             next.progress = target
             next.offset = .zero
-            next.bloom = target >= 0.9 ? 1.0 : 0.0
-            next.charge = targetCharge(at: target)
+            next.ringsReveal = target >= 0.9 ? 1.0 : 0.0
+            next.innerGlowIntensity = targetInnerGlowIntensity(at: target)
             domeOscillator.reset()
             syncOscillator(into: &next)
-            progressVel = 0
-            orbVel = .zero
+            progressVelocity = 0
+            badgeVelocity = .zero
             commitFrame(next)
-            sleepEngine()
+            sleepController()
             return
         }
         wake()
     }
 
-    private func step(now: TimeInterval, nominalDt: TimeInterval) {
+    private func step(now: TimeInterval, nominalDeltaSeconds: TimeInterval) {
         let elapsed: TimeInterval
         if lastTick == 0 {
-            elapsed = nominalDt
+            elapsed = nominalDeltaSeconds
         } else {
             elapsed = min(0.05, now - lastTick)
         }
@@ -513,31 +622,31 @@ private final class OrbEngine {
         lastTick = now
 
         let steps = isGentleDriftRate ? 1 : max(1, Int(ceil(elapsed * 120 - 0.001)))
-        let dt = elapsed / Double(steps)
+        let stepSeconds = elapsed / Double(steps)
         var next = currentFrame
         var motion = AdvanceMotionState()
         for _ in 0..<steps {
-            let stepMotion = advance(&next, by: dt)
-            motion.springOrBloomMoving = motion.springOrBloomMoving || stepMotion.springOrBloomMoving
+            let stepMotion = advance(&next, by: stepSeconds)
+            motion.isSpringOrRevealMoving = motion.isSpringOrRevealMoving || stepMotion.isSpringOrRevealMoving
             motion.driftMoving = stepMotion.driftMoving
         }
         commitFrame(next)
         if !motion.isMoving {
-            sleepEngine()
+            sleepController()
         } else {
             updatePreferredFrameRate(gentleDrift: motion.isOnlyGentleDrift)
         }
     }
 
-    private func advance(_ next: inout OrbFrame, by dt: TimeInterval) -> AdvanceMotionState {
+    private func advance(_ next: inout IntroMotionFrame, by stepSeconds: TimeInterval) -> AdvanceMotionState {
         var motion = AdvanceMotionState()
 
         if isDragging {
-            let followBlend = 1.0 - exp(-dt / 0.024)
-            let progGap = pointerTargetProgress - next.progress
-            if abs(progGap) > 0.0002 {
-                next.progress += progGap * followBlend
-                motion.springOrBloomMoving = true
+            let followBlend = 1.0 - exp(-stepSeconds / 0.024)
+            let progressGap = pointerTargetProgress - next.progress
+            if abs(progressGap) > 0.0002 {
+                next.progress += progressGap * followBlend
+                motion.isSpringOrRevealMoving = true
             } else {
                 next.progress = pointerTargetProgress
             }
@@ -549,114 +658,120 @@ private final class OrbEngine {
                     x: next.offset.x + offsetGapX * CGFloat(followBlend),
                     y: next.offset.y + offsetGapY * CGFloat(followBlend)
                 )
-                motion.springOrBloomMoving = true
+                motion.isSpringOrRevealMoving = true
             } else {
                 next.offset = pointerTargetOffset
             }
         } else {
-            let progDiff = next.progress - targetProgress
-            if abs(progDiff) > 0.0004 || abs(progressVel) > 0.004 {
-                let stiff = 180.0
-                let damp = 24.2
-                let accel = -stiff * progDiff - damp * progressVel
-                progressVel += accel * dt
-                let nextProg = next.progress + progressVel * dt
-                if nextProg >= 1.0 {
-                    let excessVel = progressVel
+            let progressDelta = next.progress - targetProgress
+            if abs(progressDelta) > 0.0004 || abs(progressVelocity) > 0.004 {
+                let stiffness = 180.0
+                let damping = 24.2
+                let acceleration = -stiffness * progressDelta - damping * progressVelocity
+                progressVelocity += acceleration * stepSeconds
+                let nextProgress = next.progress + progressVelocity * stepSeconds
+                if nextProgress >= 1.0 {
+                    let excessVelocity = progressVelocity
                     next.progress = 1.0
-                    progressVel = 0
-                    if excessVel > 0.10 {
-                        orbVel.y = max(-220, orbVel.y - CGFloat(excessVel * 56))
-                        motion.springOrBloomMoving = true
+                    progressVelocity = 0
+                    if excessVelocity > 0.10 {
+                        badgeVelocity.y = max(-220, badgeVelocity.y - CGFloat(excessVelocity * 56))
+                        motion.isSpringOrRevealMoving = true
                     }
-                } else if nextProg <= 0.0 {
-                    let impactVel = progressVel
+                } else if nextProgress <= 0.0 {
+                    let impactVelocity = progressVelocity
                     next.progress = 0.0
-                    progressVel = 0
-                    if impactVel < -0.08 {
-                        let apexImpact = min(max(-impactVel * 72.0, 55.0), 220.0)
-                        let rippleImpact = min(max(impactVel * 58.0, -150.0), -52.0)
+                    progressVelocity = 0
+                    if impactVelocity < -0.08 {
+                        let apexImpact = min(max(-impactVelocity * 72.0, 55.0), 220.0)
+                        let rippleImpact = min(max(impactVelocity * 58.0, -150.0), -52.0)
                         domeOscillator.impulse(
                             apexVelocityDeltaPt: apexImpact,
                             rippleVelocityDeltaPt: rippleImpact,
                             centerNorm: domeOscillator.waveCenterNorm
                         )
-                        motion.springOrBloomMoving = true
+                        motion.isSpringOrRevealMoving = true
                     }
                 } else {
-                    next.progress = nextProg
-                    motion.springOrBloomMoving = true
+                    next.progress = nextProgress
+                    motion.isSpringOrRevealMoving = true
                 }
             } else {
                 next.progress = targetProgress
-                progressVel = 0
+                progressVelocity = 0
             }
 
-            if abs(next.offset.x) > 0.12 || abs(orbVel.x) > 1.0 || abs(next.offset.y) > 0.12 || abs(orbVel.y) > 1.0 {
-                let stiff = 215.0
-                let damp = 22.0
-                let accX = -stiff * Double(next.offset.x) - damp * Double(orbVel.x)
-                let accY = -stiff * Double(next.offset.y) - damp * Double(orbVel.y)
-                orbVel.x += accX * dt
-                orbVel.y += accY * dt
-                next.offset = CGPoint(x: next.offset.x + orbVel.x * dt, y: next.offset.y + orbVel.y * dt)
-                motion.springOrBloomMoving = true
+            if abs(next.offset.x) > 0.12
+                || abs(badgeVelocity.x) > 1.0
+                || abs(next.offset.y) > 0.12
+                || abs(badgeVelocity.y) > 1.0 {
+                let stiffness = 215.0
+                let damping = 22.0
+                let accelerationX = -stiffness * Double(next.offset.x) - damping * Double(badgeVelocity.x)
+                let accelerationY = -stiffness * Double(next.offset.y) - damping * Double(badgeVelocity.y)
+                badgeVelocity.x += accelerationX * stepSeconds
+                badgeVelocity.y += accelerationY * stepSeconds
+                next.offset = CGPoint(
+                    x: next.offset.x + badgeVelocity.x * stepSeconds,
+                    y: next.offset.y + badgeVelocity.y * stepSeconds
+                )
+                motion.isSpringOrRevealMoving = true
             } else {
                 next.offset = .zero
-                orbVel = .zero
+                badgeVelocity = .zero
             }
         }
 
         if !isDragging && next.progress >= 0.90 && targetProgress >= 0.90 {
             domeOscillator.reset()
-        } else if domeOscillator.step(deltaSeconds: dt) {
-            motion.springOrBloomMoving = true
+        } else if domeOscillator.step(deltaSeconds: stepSeconds) {
+            motion.isSpringOrRevealMoving = true
         }
         syncOscillator(into: &next)
 
-        let appearance = advanceAppearance(&next, by: dt)
-        motion.springOrBloomMoving = motion.springOrBloomMoving || appearance.springOrBloomMoving
+        let appearance = advanceAppearance(&next, by: stepSeconds)
+        motion.isSpringOrRevealMoving = motion.isSpringOrRevealMoving || appearance.isSpringOrRevealMoving
         motion.driftMoving = appearance.driftMoving
         return motion
     }
 
-    private func advanceAppearance(_ next: inout OrbFrame, by dt: TimeInterval) -> AdvanceMotionState {
+    private func advanceAppearance(_ next: inout IntroMotionFrame, by stepSeconds: TimeInterval) -> AdvanceMotionState {
         var motion = AdvanceMotionState()
         if next.progress >= 0.84 {
-            if next.bloom < 1.0 {
-                let gap = 1.0 - next.bloom
-                next.bloom = min(1.0, next.bloom + max(dt * 1.4, gap * (1.0 - exp(-dt / 0.18))))
+            if next.ringsReveal < 1.0 {
+                let gap = 1.0 - next.ringsReveal
+                next.ringsReveal = min(1.0, next.ringsReveal + max(stepSeconds * 1.4, gap * (1.0 - exp(-stepSeconds / 0.18))))
                 if gap < 0.004 {
-                    next.bloom = 1.0
+                    next.ringsReveal = 1.0
                 } else {
-                    motion.springOrBloomMoving = true
+                    motion.isSpringOrRevealMoving = true
                 }
                 idleDriftLeft = max(idleDriftLeft, 0.4)
             }
-        } else if next.bloom > 0.0 {
-            next.bloom = max(0.0, next.bloom - dt / 0.36)
-            motion.springOrBloomMoving = true
+        } else if next.ringsReveal > 0.0 {
+            next.ringsReveal = max(0.0, next.ringsReveal - stepSeconds / 0.36)
+            motion.isSpringOrRevealMoving = true
         }
 
-        if !isDragging, next.bloom > 0.01, idleDriftLeft > 0 {
-            next.driftTime += dt
-            idleDriftLeft = max(0.0, idleDriftLeft - dt)
+        if !isDragging, next.ringsReveal > 0.01, idleDriftLeft > 0 {
+            next.driftTime += stepSeconds
+            idleDriftLeft = max(0.0, idleDriftLeft - stepSeconds)
             motion.driftMoving = true
         }
 
-        let desiredCharge = targetCharge(at: next.progress)
-        let chargeBlend = 1.0 - exp(-dt / 0.05)
-        next.charge += (desiredCharge - next.charge) * chargeBlend
-        if abs(desiredCharge - next.charge) > 0.004 {
-            motion.springOrBloomMoving = true
+        let desiredGlowIntensity = targetInnerGlowIntensity(at: next.progress)
+        let glowBlend = 1.0 - exp(-stepSeconds / 0.05)
+        next.innerGlowIntensity += (desiredGlowIntensity - next.innerGlowIntensity) * glowBlend
+        if abs(desiredGlowIntensity - next.innerGlowIntensity) > 0.004 {
+            motion.isSpringOrRevealMoving = true
         } else {
-            next.charge = desiredCharge
+            next.innerGlowIntensity = desiredGlowIntensity
         }
 
         return motion
     }
 
-    private func targetCharge(at progress: Double) -> Double {
+    private func targetInnerGlowIntensity(at progress: Double) -> Double {
         let liftFade = 1.0 - smoothStep(0.62, 0.94, progress)
         let activeLevel = (isDragging || progress > 0.005) ? 0.90 : 0.62
         let dragGlow = isDragging ? 0.16 * smoothStep(0.86, 0.96, progress) : 0.0
@@ -676,13 +791,13 @@ private final class OrbEngine {
         }
     }
 
-    private func sleepEngine() {
+    private func sleepController() {
         isSettled = true
         stopDisplayLink()
     }
 }
 
-struct LiquidGlassIntroView: View {
+struct IntroView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -693,7 +808,7 @@ struct LiquidGlassIntroView: View {
     let onLogin: () -> Void
     var onRegister: (() -> Void)? = nil
 
-    @State private var engine = OrbEngine()
+    @State private var motionController = IntroMotionController()
     @State private var horizon = BinaryHorizonDriver()
     @State private var isVisible = false
     @State private var hasTriggeredEntranceWave = false
@@ -704,24 +819,25 @@ struct LiquidGlassIntroView: View {
 
     private func bindMetalDomeCallback() {
         let enabled = usesMetalParabolicDome
+        motionController.setPublishesFallbackDomeFields(!enabled)
         let targetHorizon = horizon
         guard enabled else {
-            engine.onFrameCommitted = nil
+            motionController.onFrameCommitted = nil
             targetHorizon.updateDome(ParabolicDomeInput(enabled: false))
             return
         }
-        engine.onFrameCommitted = { frame in
+        motionController.onFrameCommitted = { frame in
             targetHorizon.updateDome(frame.parabolicDomeInput(enabled: true))
         }
-        targetHorizon.updateDome(engine.snapshotFrame.parabolicDomeInput(enabled: true))
+        targetHorizon.updateDome(motionController.snapshotFrame.parabolicDomeInput(enabled: true))
     }
 
     var body: some View {
-        GeometryReader { safeGeo in
-            let safeInsets = safeGeo.safeAreaInsets
+        GeometryReader { safeGeometry in
+            let safeInsets = safeGeometry.safeAreaInsets
             let size = CGSize(
-                width: safeGeo.size.width + safeInsets.leading + safeInsets.trailing,
-                height: safeGeo.size.height + safeInsets.top + safeInsets.bottom
+                width: safeGeometry.size.width + safeInsets.leading + safeInsets.trailing,
+                height: safeGeometry.size.height + safeInsets.top + safeInsets.bottom
             )
 
             ZStack(alignment: .center) {
@@ -733,8 +849,8 @@ struct LiquidGlassIntroView: View {
                 )
                 .equatable()
 
-                OrbIntroStageContent(
-                    engine: engine,
+                IntroStageContent(
+                    motionController: motionController,
                     horizon: horizon,
                     scheme: scheme,
                     increasedContrast: contrast == .increased,
@@ -744,13 +860,14 @@ struct LiquidGlassIntroView: View {
                     compactHeight: verticalSizeClass == .compact,
                     size: size,
                     safeInsets: safeInsets,
-                    isVisible: isVisible
+                    isVisible: isVisible,
+                    isSceneActive: scenePhase == .active
                 )
             }
             .frame(width: size.width, height: size.height)
             .overlay {
-                OrbIntroActionOverlay(
-                    engine: engine,
+                IntroActionOverlay(
+                    motionController: motionController,
                     scheme: scheme,
                     increasedContrast: contrast == .increased,
                     compactHeight: verticalSizeClass == .compact,
@@ -761,36 +878,36 @@ struct LiquidGlassIntroView: View {
                 )
             }
             .position(
-                x: safeGeo.size.width * 0.5 + (safeInsets.trailing - safeInsets.leading) * 0.5,
-                y: safeGeo.size.height * 0.5 + (safeInsets.bottom - safeInsets.top) * 0.5
+                x: safeGeometry.size.width * 0.5 + (safeInsets.trailing - safeInsets.leading) * 0.5,
+                y: safeGeometry.size.height * 0.5 + (safeInsets.bottom - safeInsets.top) * 0.5
             )
         }
         .onAppear {
             isVisible = true
             bindMetalDomeCallback()
-            engine.setReduceMotion(reduceMotion)
-            engine.setActive(scenePhase == .active)
+            motionController.setReduceMotion(reduceMotion)
+            motionController.setActive(scenePhase == .active)
             horizon.setReduceMotion(reduceMotion)
             horizon.setActive(scenePhase == .active)
-            if scenePhase == .active && !reduceMotion && !hasTriggeredEntranceWave && engine.progress < 0.05 {
+            if scenePhase == .active && !reduceMotion && !hasTriggeredEntranceWave && motionController.progress < 0.05 {
                 hasTriggeredEntranceWave = true
-                engine.triggerDomeEntranceWave()
+                motionController.triggerDomeEntranceWave()
             }
         }
         .onChange(of: scenePhase) { _, phase in
             let active = isVisible && phase == .active
-            engine.setActive(active)
+            motionController.setActive(active)
             horizon.setActive(active)
             if active {
                 bindMetalDomeCallback()
-                if !reduceMotion && !hasTriggeredEntranceWave && engine.progress < 0.05 {
+                if !reduceMotion && !hasTriggeredEntranceWave && motionController.progress < 0.05 {
                     hasTriggeredEntranceWave = true
-                    engine.triggerDomeEntranceWave()
+                    motionController.triggerDomeEntranceWave()
                 }
             }
         }
         .onChange(of: reduceMotion) { _, next in
-            engine.setReduceMotion(next)
+            motionController.setReduceMotion(next)
             horizon.setReduceMotion(next)
             if isVisible {
                 bindMetalDomeCallback()
@@ -803,15 +920,15 @@ struct LiquidGlassIntroView: View {
         }
         .onDisappear {
             isVisible = false
-            engine.onFrameCommitted = nil
-            engine.setActive(false)
+            motionController.onFrameCommitted = nil
+            motionController.setActive(false)
             horizon.setActive(false)
         }
     }
 }
 
-private struct OrbIntroStageContent: View {
-    let engine: OrbEngine
+private struct IntroStageContent: View {
+    let motionController: IntroMotionController
     let horizon: BinaryHorizonDriver
     let scheme: ColorScheme
     let increasedContrast: Bool
@@ -822,56 +939,51 @@ private struct OrbIntroStageContent: View {
     let size: CGSize
     let safeInsets: EdgeInsets
     let isVisible: Bool
+    let isSceneActive: Bool
 
     @GestureState private var dragging = false
     @State private var lastHorizonPulseTime: CFTimeInterval = 0
 
     var body: some View {
-        let prog = engine.progress
-        let showsActions = engine.showsActions
-        let bloom = engine.bloom
-        let offset = engine.offset
-        let driftTime = engine.driftTime
+        let progress = motionController.progress
+        let showsActions = motionController.showsActions
+        let offset = motionController.offset
         let span = min(size.width, size.height * 0.56)
-        let baseCY = orbBaseY(height: size.height, progress: prog)
-        let stage2BaseY = orbBaseY(height: size.height, progress: 1.0)
-        let radius = orbRadiusFor(span: span, progress: prog)
-        let dia = max(radius * 2.0, 44)
-        let stage2Dia = max(span * 0.25, 92)
-        let orbScale = dia / stage2Dia
-        let haloAmount = bloom * smoothStep(haloRevealStart, 0.96, prog)
-        let markAlpha = smoothStep(0.74, 0.96, prog)
-        let markScale = markAlpha > 0.005 ? (0.76 + 0.24 * markAlpha) * orbScale : 1.0
-        let stage2Radius = max(22, orbRadiusFor(span: span, progress: 1.0))
-        let haloExtent = max(stage2Radius * 2.45, span * 0.34)
-        let orbDeltaY = baseCY - size.height * 0.5 + offset.y
-        let stage2DeltaY = stage2BaseY - size.height * 0.5
-        let stage1DomeHeight = max(size.height - orbTopY(height: size.height, span: span, progress: 0), 96)
-        let hintAlpha = 1.0 - smoothStep(0.0, 0.14, prog)
+        let badgeCurrentCenterY = badgeCenterY(height: size.height, progress: progress)
+        let expandedBadgeCenterY = badgeCenterY(height: size.height, progress: 1.0)
+        let radius = badgeRadius(span: span, progress: progress)
+        let badgeDiameter = max(radius * 2.0, 44)
+        let expandedBadgeDiameter = max(span * 0.25, 92)
+        let badgeScale = badgeDiameter / expandedBadgeDiameter
+        let ringsProgressFactor = smoothStep(ringRevealStart, 0.96, progress)
+        let markAlpha = smoothStep(0.74, 0.96, progress)
+        let markScale = markAlpha > 0.005 ? (0.76 + 0.24 * markAlpha) * badgeScale : 1.0
+        let expandedBadgeRadius = max(22, badgeRadius(span: span, progress: 1.0))
+        let ringsExtent = max(expandedBadgeRadius * 2.45, span * 0.34)
+        let badgeOffsetY = badgeCurrentCenterY - size.height * 0.5 + offset.y
+        let expandedBadgeOffsetY = expandedBadgeCenterY - size.height * 0.5
+        let restingDomeHeight = max(size.height - badgeTopY(height: size.height, span: span, progress: 0), 96)
+        let hintAlpha = 1.0 - smoothStep(0.0, 0.14, progress)
         let handlePaddingBottom = max(
             safeInsets.bottom + (compactHeight ? 14 : 20),
-            stage1DomeHeight * 0.40 - 24
+            restingDomeHeight * 0.40 - 24
         )
-        let excludeOrbOffset = usesMetalParabolicDome
-            ? CGPoint(x: offset.x, y: (baseCY - stage2BaseY) + offset.y)
+        let excludedBadgeOffset = usesMetalParabolicDome
+            ? CGPoint(x: offset.x, y: (badgeCurrentCenterY - expandedBadgeCenterY) + offset.y)
             : .zero
-        let excludeOrbRadius: CGFloat = usesMetalParabolicDome ? (max(22, radius) + 1) : 0
+        let excludedBadgeRadius: CGFloat = usesMetalParabolicDome ? (max(22, radius) + 1) : 0
 
         ZStack(alignment: .center) {
-            ProtectiveShieldHalo(
+            IntroShieldRingsOverlay(
+                motionController: motionController,
                 scheme: scheme,
                 span: span,
-                amount: haloAmount > 0.002 ? haloAmount : 0,
-                driftTime: haloAmount > 0.002 ? driftTime : 0,
-                excludeOrbCenterOffset: excludeOrbOffset,
-                excludeOrbRadius: excludeOrbRadius
+                ringsProgressFactor: ringsProgressFactor,
+                ringsExtent: ringsExtent,
+                expandedBadgeOffsetY: expandedBadgeOffsetY,
+                excludedBadgeCenterOffset: excludedBadgeOffset,
+                excludedBadgeRadius: excludedBadgeRadius
             )
-            .equatable()
-            .frame(width: haloExtent * 2, height: haloExtent * 2)
-            .offset(y: stage2DeltaY)
-            .opacity(haloAmount > 0.002 ? 1 : 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
 
             IntroTitlesLayer(
                 scheme: scheme,
@@ -880,51 +992,44 @@ private struct OrbIntroStageContent: View {
                 span: span,
                 compactHeight: compactHeight,
                 introFade: usesMetalParabolicDome
-                    ? smoothStep(0.22, 0.44, prog)
-                    : smoothStep(0.34, 0.56, prog)
+                    ? smoothStep(0.22, 0.44, progress)
+                    : smoothStep(0.34, 0.56, progress)
             )
             .equatable()
             .allowsHitTesting(false)
 
             if !usesMetalParabolicDome {
-                ParabolicLiquidGlassFallbackLayer(
+                IntroParabolicDomeFallbackOverlay(
+                    motionController: motionController,
                     scheme: scheme,
                     increasedContrast: increasedContrast,
                     opaqueSurface: usesOpaqueFallback,
-                    input: ParabolicDomeInput(
-                        enabled: true,
-                        progress: Float(prog),
-                        charge: Float(engine.charge),
-                        offsetX: Float(offset.x),
-                        offsetY: Float(offset.y),
-                        apexBounce: Float(engine.domeApexOffset),
-                        rippleOffset: Float(engine.domeRippleOffset),
-                        waveCenterNorm: Float(engine.domeWaveCenterNorm)
-                    )
+                    progress: progress,
+                    offset: offset,
+                    size: size
                 )
-                .equatable()
-                .frame(width: size.width, height: size.height)
             }
 
-            Stage2MarkLayer(
+            IntroShieldMarkLayer(
                 strokeColor: AppTheme.mark(scheme),
-                size: stage2Dia * 0.56,
+                size: expandedBadgeDiameter * 0.56,
                 scale: markScale,
                 alpha: markAlpha,
                 animated: showsActions && isVisible,
-                restartTrigger: engine.orbTapCount
+                restartTrigger: motionController.emblemTapCount
             )
             .equatable()
-            .offset(x: offset.x, y: orbDeltaY)
+            .offset(x: offset.x, y: badgeOffsetY)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
 
             if hintAlpha > 0.01 {
                 ParabolicHintHandleOverlay(
-                    engine: engine,
+                    motionController: motionController,
                     increasedContrast: increasedContrast,
                     reduceMotion: reduceMotion,
-                    progress: prog,
+                    isAnimationActive: isVisible && isSceneActive,
+                    progress: progress,
                     hintAlpha: hintAlpha,
                     handlePaddingBottom: handlePaddingBottom,
                     size: size
@@ -947,7 +1052,7 @@ private struct OrbIntroStageContent: View {
                                     ))
                                 }
                             }
-                            engine.dragChanged(
+                            motionController.dragChanged(
                                 startLocation: gesture.startLocation,
                                 translation: gesture.translation,
                                 in: size
@@ -955,7 +1060,7 @@ private struct OrbIntroStageContent: View {
                         }
                         .onEnded { gesture in
                             lastHorizonPulseTime = 0
-                            engine.dragEnded(
+                            motionController.dragEnded(
                                 translation: gesture.translation,
                                 predicted: gesture.predictedEndTranslation,
                                 velocity: gesture.velocity,
@@ -966,18 +1071,79 @@ private struct OrbIntroStageContent: View {
                 .accessibilityHidden(true)
         }
         .sensoryFeedback(.impact(weight: .medium), trigger: showsActions) { _, shown in shown }
-        .sensoryFeedback(.impact(weight: .light), trigger: engine.orbTapCount)
+        .sensoryFeedback(.impact(weight: .light), trigger: motionController.emblemTapCount)
         .onChange(of: dragging) { _, active in
             if !active {
                 lastHorizonPulseTime = 0
-                engine.cancelDrag()
+                motionController.cancelDrag()
             }
         }
     }
 }
 
-private struct OrbIntroActionOverlay: View {
-    let engine: OrbEngine
+private struct IntroShieldRingsOverlay: View {
+    let motionController: IntroMotionController
+    let scheme: ColorScheme
+    let span: CGFloat
+    let ringsProgressFactor: Double
+    let ringsExtent: CGFloat
+    let expandedBadgeOffsetY: CGFloat
+    let excludedBadgeCenterOffset: CGPoint
+    let excludedBadgeRadius: CGFloat
+
+    var body: some View {
+        let ringsRevealAmount = motionController.ringsReveal * ringsProgressFactor
+        let showsRings = ringsRevealAmount > 0.002
+
+        IntroShieldRingsLayer(
+            scheme: scheme,
+            span: span,
+            amount: showsRings ? ringsRevealAmount : 0,
+            driftTime: showsRings ? motionController.driftTime : 0,
+            excludedBadgeCenterOffset: excludedBadgeCenterOffset,
+            excludedBadgeRadius: excludedBadgeRadius
+        )
+        .equatable()
+        .frame(width: ringsExtent * 2, height: ringsExtent * 2)
+        .offset(y: expandedBadgeOffsetY)
+        .opacity(showsRings ? 1 : 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct IntroParabolicDomeFallbackOverlay: View {
+    let motionController: IntroMotionController
+    let scheme: ColorScheme
+    let increasedContrast: Bool
+    let opaqueSurface: Bool
+    let progress: Double
+    let offset: CGPoint
+    let size: CGSize
+
+    var body: some View {
+        ParabolicDomeFallbackLayer(
+            scheme: scheme,
+            increasedContrast: increasedContrast,
+            opaqueSurface: opaqueSurface,
+            input: ParabolicDomeInput(
+                enabled: true,
+                progress: Float(progress),
+                innerGlowIntensity: Float(motionController.innerGlowIntensity),
+                offsetX: Float(offset.x),
+                offsetY: Float(offset.y),
+                apexBounce: Float(motionController.domeApexOffset),
+                rippleOffset: Float(motionController.domeRippleOffset),
+                waveCenterNorm: Float(motionController.domeWaveCenterNorm)
+            )
+        )
+        .equatable()
+        .frame(width: size.width, height: size.height)
+    }
+}
+
+private struct IntroActionOverlay: View {
+    let motionController: IntroMotionController
     let scheme: ColorScheme
     let increasedContrast: Bool
     let compactHeight: Bool
@@ -987,22 +1153,22 @@ private struct OrbIntroActionOverlay: View {
     let onRegister: (() -> Void)?
 
     var body: some View {
-        let prog = engine.progress
+        let progress = motionController.actionRevealProgress
         let span = min(stageSize.width, stageSize.height * 0.56)
-        let stage2OrbBottom = orbBaseY(height: stageSize.height, progress: 1.0)
-            + max(22, orbRadiusFor(span: span, progress: 1.0))
+        let expandedBadgeBottom = badgeCenterY(height: stageSize.height, progress: 1.0)
+            + max(22, badgeRadius(span: span, progress: 1.0))
 
         IntroActionControls(
             scheme: scheme,
             increasedContrast: increasedContrast,
             compactHeight: compactHeight,
-            stage2TopInset: max(safeInsets.top + 12, stage2OrbBottom + 12),
+            actionsTopInset: max(safeInsets.top + 12, expandedBadgeBottom + 12),
             safeLeadingInset: safeInsets.leading,
             safeTrailingInset: safeInsets.trailing,
             safeBottomInset: safeInsets.bottom,
-            titleAlpha: smoothStep(0.86, 0.96, prog),
-            actionAlpha: smoothStep(0.84, 1.0, prog),
-            interactive: engine.showsActions,
+            titleAlpha: smoothStep(0.86, 0.96, progress),
+            actionAlpha: smoothStep(0.84, 1.0, progress),
+            interactive: motionController.showsActions,
             showsRegisterShortcut: onRegister != nil,
             onLogin: onLogin,
             onRegister: onRegister
@@ -1022,9 +1188,9 @@ private struct IntroTitlesLayer: View, Equatable {
     var body: some View {
         let introAlpha = 1.0 - introFade
         let isDark = scheme == .dark
-        let inkMain = isDark ? Color(white: 0.96) : Color(red: 0.09, green: 0.09, blue: 0.11)
+        let primaryTextColor = isDark ? Color(white: 0.96) : Color(red: 0.09, green: 0.09, blue: 0.11)
         let wordmarkY = compactHeight
-            ? max(safeInsets.top + 40, orbTopY(height: size.height, span: span, progress: 0) * 0.50)
+            ? max(safeInsets.top + 40, badgeTopY(height: size.height, span: span, progress: 0) * 0.50)
             : size.height * 0.44
 
         ZStack(alignment: .top) {
@@ -1033,7 +1199,7 @@ private struct IntroTitlesLayer: View, Equatable {
                 .tracking(-0.8)
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
-                .foregroundStyle(inkMain)
+                .foregroundStyle(primaryTextColor)
                 .padding(.horizontal, 28)
                 .opacity(introAlpha)
                 .offset(y: -10 * introFade)
@@ -1045,57 +1211,57 @@ private struct IntroTitlesLayer: View, Equatable {
     }
 }
 
-private struct ProtectiveShieldHalo: View, Equatable {
+private struct IntroShieldRingsLayer: View, Equatable {
     let scheme: ColorScheme
     let span: CGFloat
     let amount: Double
     let driftTime: Double
-    let excludeOrbCenterOffset: CGPoint
-    let excludeOrbRadius: CGFloat
+    let excludedBadgeCenterOffset: CGPoint
+    let excludedBadgeRadius: CGFloat
 
     var body: some View {
         let isDark = scheme == .dark
-        let baseRadius = max(22, orbRadiusFor(span: span, progress: 1.0))
+        let baseRadius = max(22, badgeRadius(span: span, progress: 1.0))
 
-        return Canvas(rendersAsynchronously: true) { ctx, size in
+        return Canvas(rendersAsynchronously: true) { context, size in
             guard amount > 0.001 else { return }
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            var drawCtx = ctx
-            if excludeOrbRadius > 0 {
-                let orbRect = CGRect(
-                    x: center.x + excludeOrbCenterOffset.x - excludeOrbRadius,
-                    y: center.y + excludeOrbCenterOffset.y - excludeOrbRadius,
-                    width: excludeOrbRadius * 2.0,
-                    height: excludeOrbRadius * 2.0
+            var drawContext = context
+            if excludedBadgeRadius > 0 {
+                let badgeRect = CGRect(
+                    x: center.x + excludedBadgeCenterOffset.x - excludedBadgeRadius,
+                    y: center.y + excludedBadgeCenterOffset.y - excludedBadgeRadius,
+                    width: excludedBadgeRadius * 2.0,
+                    height: excludedBadgeRadius * 2.0
                 )
-                drawCtx.clip(to: Path(ellipseIn: orbRect), options: .inverse)
+                drawContext.clip(to: Path(ellipseIn: badgeRect), options: .inverse)
             }
 
-            let sapphire = isDark
+            let ringAccentBlue = isDark
                 ? Color(red: 0.28, green: 0.70, blue: 1.0)
                 : Color(red: 0.08, green: 0.42, blue: 0.90)
-            let iceWhite = isDark
+            let ringHighlightBlue = isDark
                 ? Color(red: 0.88, green: 0.96, blue: 1.0)
                 : Color(red: 0.20, green: 0.58, blue: 0.96)
 
-            let auraRadius = baseRadius * (1.88 + 0.05 * sin(driftTime * 0.8))
-            let auraRect = CGRect(
-                x: center.x - auraRadius,
-                y: center.y - auraRadius,
-                width: auraRadius * 2.0,
-                height: auraRadius * 2.0
+            let backdropGlowRadius = baseRadius * (1.88 + 0.05 * sin(driftTime * 0.8))
+            let backdropGlowRect = CGRect(
+                x: center.x - backdropGlowRadius,
+                y: center.y - backdropGlowRadius,
+                width: backdropGlowRadius * 2.0,
+                height: backdropGlowRadius * 2.0
             )
-            drawCtx.fill(
-                Path(ellipseIn: auraRect),
+            drawContext.fill(
+                Path(ellipseIn: backdropGlowRect),
                 with: .radialGradient(
                     Gradient(stops: [
-                        .init(color: sapphire.opacity((isDark ? 0.16 : 0.10) * amount), location: 0.42),
-                        .init(color: sapphire.opacity((isDark ? 0.06 : 0.035) * amount), location: 0.74),
+                        .init(color: ringAccentBlue.opacity((isDark ? 0.16 : 0.10) * amount), location: 0.42),
+                        .init(color: ringAccentBlue.opacity((isDark ? 0.06 : 0.035) * amount), location: 0.74),
                         .init(color: .clear, location: 1.0)
                     ]),
                     center: center,
                     startRadius: 0,
-                    endRadius: auraRadius
+                    endRadius: backdropGlowRadius
                 )
             )
 
@@ -1110,12 +1276,12 @@ private struct ProtectiveShieldHalo: View, Equatable {
                     endAngle: .degrees(380),
                     clockwise: false
                 )
-                drawCtx.stroke(
+                drawContext.stroke(
                     ring1Path,
                     with: .linearGradient(
                         Gradient(stops: [
-                            .init(color: iceWhite.opacity((isDark ? 0.42 : 0.44) * ease1), location: 0.0),
-                            .init(color: sapphire.opacity((isDark ? 0.24 : 0.26) * ease1), location: 0.58),
+                            .init(color: ringHighlightBlue.opacity((isDark ? 0.42 : 0.44) * ease1), location: 0.0),
+                            .init(color: ringAccentBlue.opacity((isDark ? 0.24 : 0.26) * ease1), location: 0.58),
                             .init(color: .clear, location: 1.0)
                         ]),
                         startPoint: CGPoint(x: center.x, y: center.y - ring1Radius),
@@ -1128,20 +1294,20 @@ private struct ProtectiveShieldHalo: View, Equatable {
             let ease2 = smoothStep(0.10, 0.60, amount)
             let ring2Radius = baseRadius * (1.62 + 0.04 * sin(driftTime * 0.85 + 1.1)) * (0.84 + 0.16 * ease2)
             if ease2 > 0.005 {
-                var crestPath = Path()
-                crestPath.addArc(
+                var topArcPath = Path()
+                topArcPath.addArc(
                     center: center,
                     radius: ring2Radius,
                     startAngle: .degrees(222),
                     endAngle: .degrees(318),
                     clockwise: false
                 )
-                drawCtx.stroke(
-                    crestPath,
+                drawContext.stroke(
+                    topArcPath,
                     with: .linearGradient(
                         Gradient(stops: [
                             .init(color: .clear, location: 0.0),
-                            .init(color: iceWhite.opacity((isDark ? 0.52 : 0.50) * ease2), location: 0.5),
+                            .init(color: ringHighlightBlue.opacity((isDark ? 0.52 : 0.50) * ease2), location: 0.5),
                             .init(color: .clear, location: 1.0)
                         ]),
                         startPoint: CGPoint(x: center.x - ring2Radius * 0.78, y: center.y - ring2Radius),
@@ -1150,32 +1316,32 @@ private struct ProtectiveShieldHalo: View, Equatable {
                     style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
                 )
 
-                var leftWingPath = Path()
-                leftWingPath.addArc(
+                var leftArcPath = Path()
+                leftArcPath.addArc(
                     center: center,
                     radius: ring2Radius,
                     startAngle: .degrees(152),
                     endAngle: .degrees(208),
                     clockwise: false
                 )
-                var rightWingPath = Path()
-                rightWingPath.addArc(
+                var rightArcPath = Path()
+                rightArcPath.addArc(
                     center: center,
                     radius: ring2Radius,
                     startAngle: .degrees(332),
                     endAngle: .degrees(388),
                     clockwise: false
                 )
-                let wingShading = GraphicsContext.Shading.linearGradient(
+                let sideArcShading = GraphicsContext.Shading.linearGradient(
                     Gradient(stops: [
-                        .init(color: sapphire.opacity((isDark ? 0.30 : 0.28) * ease2), location: 0.0),
+                        .init(color: ringAccentBlue.opacity((isDark ? 0.30 : 0.28) * ease2), location: 0.0),
                         .init(color: .clear, location: 1.0)
                     ]),
                     startPoint: CGPoint(x: center.x, y: center.y - ring2Radius * 0.52),
                     endPoint: CGPoint(x: center.x, y: center.y + ring2Radius * 0.52)
                 )
-                drawCtx.stroke(leftWingPath, with: wingShading, style: StrokeStyle(lineWidth: 1.05, lineCap: .round))
-                drawCtx.stroke(rightWingPath, with: wingShading, style: StrokeStyle(lineWidth: 1.05, lineCap: .round))
+                drawContext.stroke(leftArcPath, with: sideArcShading, style: StrokeStyle(lineWidth: 1.05, lineCap: .round))
+                drawContext.stroke(rightArcPath, with: sideArcShading, style: StrokeStyle(lineWidth: 1.05, lineCap: .round))
             }
 
             let ease3 = smoothStep(0.22, 0.76, amount)
@@ -1189,12 +1355,12 @@ private struct ProtectiveShieldHalo: View, Equatable {
                     endAngle: .degrees(368),
                     clockwise: false
                 )
-                drawCtx.stroke(
+                drawContext.stroke(
                     outerPath,
                     with: .linearGradient(
                         Gradient(stops: [
-                            .init(color: sapphire.opacity((isDark ? 0.20 : 0.18) * ease3), location: 0.0),
-                            .init(color: sapphire.opacity((isDark ? 0.10 : 0.09) * ease3), location: 0.60),
+                            .init(color: ringAccentBlue.opacity((isDark ? 0.20 : 0.18) * ease3), location: 0.0),
+                            .init(color: ringAccentBlue.opacity((isDark ? 0.10 : 0.09) * ease3), location: 0.60),
                             .init(color: .clear, location: 1.0)
                         ]),
                         startPoint: CGPoint(x: center.x, y: center.y - ring3Radius),
@@ -1204,51 +1370,51 @@ private struct ProtectiveShieldHalo: View, Equatable {
                 )
             }
 
-            for node in shieldHaloNodes {
-                let nodeEase = smoothStep(node.delay, 0.50 + node.delay, amount)
-                if nodeEase <= 0.005 {
+            for dot in introRingAccentDots {
+                let dotEase = smoothStep(dot.delay, 0.50 + dot.delay, amount)
+                if dotEase <= 0.005 {
                     continue
                 }
-                let ringScale = node.ringFactor < 1.45 ? ring1Radius : ring2Radius
-                let driftAngle = node.angleRadians + 0.038 * sin(driftTime * 0.9 + node.phase)
-                let pearlCenter = CGPoint(
+                let ringScale = dot.ringFactor < 1.45 ? ring1Radius : ring2Radius
+                let driftAngle = dot.angleRadians + 0.038 * sin(driftTime * 0.9 + dot.phase)
+                let dotCenter = CGPoint(
                     x: center.x + cos(driftAngle) * ringScale,
                     y: center.y + sin(driftAngle) * ringScale
                 )
-                let coreRadius = CGFloat(node.radiusPt * (0.55 + 0.45 * nodeEase))
+                let coreRadius = CGFloat(dot.radiusPt * (0.55 + 0.45 * dotEase))
                 let glowRadius = coreRadius * 3.1
                 let glowRect = CGRect(
-                    x: pearlCenter.x - glowRadius,
-                    y: pearlCenter.y - glowRadius,
+                    x: dotCenter.x - glowRadius,
+                    y: dotCenter.y - glowRadius,
                     width: glowRadius * 2.0,
                     height: glowRadius * 2.0
                 )
-                drawCtx.fill(
+                drawContext.fill(
                     Path(ellipseIn: glowRect),
                     with: .radialGradient(
                         Gradient(stops: [
-                            .init(color: sapphire.opacity((isDark ? 0.44 : 0.30) * nodeEase), location: 0.0),
+                            .init(color: ringAccentBlue.opacity((isDark ? 0.44 : 0.30) * dotEase), location: 0.0),
                             .init(color: .clear, location: 1.0)
                         ]),
-                        center: pearlCenter,
+                        center: dotCenter,
                         startRadius: 0,
                         endRadius: glowRadius
                     )
                 )
 
                 let coreRect = CGRect(
-                    x: pearlCenter.x - coreRadius,
-                    y: pearlCenter.y - coreRadius,
+                    x: dotCenter.x - coreRadius,
+                    y: dotCenter.y - coreRadius,
                     width: coreRadius * 2.0,
                     height: coreRadius * 2.0
                 )
                 let coreColor = isDark
-                    ? Color(red: 0.90, green: 0.97, blue: 1.0).opacity(0.92 * nodeEase)
-                    : Color.white.opacity(0.96 * nodeEase)
-                drawCtx.fill(Path(ellipseIn: coreRect), with: .color(coreColor))
-                drawCtx.stroke(
+                    ? Color(red: 0.90, green: 0.97, blue: 1.0).opacity(0.92 * dotEase)
+                    : Color.white.opacity(0.96 * dotEase)
+                drawContext.fill(Path(ellipseIn: coreRect), with: .color(coreColor))
+                drawContext.stroke(
                     Path(ellipseIn: coreRect),
-                    with: .color(sapphire.opacity((isDark ? 0.55 : 0.72) * nodeEase)),
+                    with: .color(ringAccentBlue.opacity((isDark ? 0.55 : 0.72) * dotEase)),
                     style: StrokeStyle(lineWidth: 0.9)
                 )
             }
@@ -1256,7 +1422,7 @@ private struct ProtectiveShieldHalo: View, Equatable {
     }
 }
 
-private struct Stage2MarkLayer: View, Equatable {
+private struct IntroShieldMarkLayer: View, Equatable {
     let strokeColor: Color
     let size: CGFloat
     let scale: CGFloat
@@ -1264,7 +1430,7 @@ private struct Stage2MarkLayer: View, Equatable {
     let animated: Bool
     let restartTrigger: Int
 
-    nonisolated static func == (lhs: Stage2MarkLayer, rhs: Stage2MarkLayer) -> Bool {
+    nonisolated static func == (lhs: IntroShieldMarkLayer, rhs: IntroShieldMarkLayer) -> Bool {
         lhs.strokeColor == rhs.strokeColor
             && lhs.size == rhs.size
             && lhs.scale == rhs.scale
@@ -1282,27 +1448,28 @@ private struct Stage2MarkLayer: View, Equatable {
 }
 
 private struct ParabolicHintHandleOverlay: View {
-    let engine: OrbEngine
+    let motionController: IntroMotionController
     let increasedContrast: Bool
     let reduceMotion: Bool
+    let isAnimationActive: Bool
     let progress: Double
     let hintAlpha: Double
     let handlePaddingBottom: CGFloat
     let size: CGSize
 
     var body: some View {
-        let hintOffsetY = engine.offset.y + engine.domeApexOffset * 0.45 - CGFloat(progress) * 36
+        let hintOffsetY = motionController.offset.y + motionController.domeApexOffset * 0.45 - CGFloat(progress) * 36
 
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             Button {
-                engine.triggerDomeLiftWave()
-                engine.settle(to: 1.0)
+                motionController.triggerDomeLiftWave()
+                motionController.settle(to: 1.0)
             } label: {
                 ParabolicHintHandle(
                     increasedContrast: increasedContrast,
                     reduceMotion: reduceMotion,
-                    active: hintAlpha > 0.5
+                    active: isAnimationActive && hintAlpha > 0.5
                 )
             }
             .buttonStyle(.plain)
@@ -1317,11 +1484,17 @@ private struct ParabolicHintHandleOverlay: View {
 }
 
 private struct ParabolicHintHandle: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     let increasedContrast: Bool
     let reduceMotion: Bool
     let active: Bool
 
     @State private var floating = false
+
+    private var shouldFloat: Bool {
+        !reduceMotion && active && scenePhase == .active
+    }
 
     var body: some View {
         let handleColor = Color.white.opacity(increasedContrast ? 0.94 : 0.78)
@@ -1339,7 +1512,7 @@ private struct ParabolicHintHandle: View {
                     style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
                 )
                 .frame(width: 16, height: 16)
-                .offset(y: (!reduceMotion && active && floating) ? -2.5 : 0)
+                .offset(y: (shouldFloat && floating) ? -2.5 : 0)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, 24)
@@ -1355,10 +1528,18 @@ private struct ParabolicHintHandle: View {
         .onChange(of: active) { _, _ in
             syncFloating()
         }
+        .onChange(of: scenePhase) { _, _ in
+            syncFloating()
+        }
+        .onDisappear {
+            withAnimation(.linear(duration: 0.01)) {
+                floating = false
+            }
+        }
     }
 
     private func syncFloating() {
-        if !reduceMotion && active {
+        if shouldFloat {
             withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
                 floating = true
             }
@@ -1379,7 +1560,7 @@ private struct IntroActionControls: View, Equatable {
     let scheme: ColorScheme
     let increasedContrast: Bool
     let compactHeight: Bool
-    let stage2TopInset: CGFloat
+    let actionsTopInset: CGFloat
     let safeLeadingInset: CGFloat
     let safeTrailingInset: CGFloat
     let safeBottomInset: CGFloat
@@ -1394,7 +1575,7 @@ private struct IntroActionControls: View, Equatable {
         lhs.scheme == rhs.scheme
             && lhs.increasedContrast == rhs.increasedContrast
             && lhs.compactHeight == rhs.compactHeight
-            && lhs.stage2TopInset == rhs.stage2TopInset
+            && lhs.actionsTopInset == rhs.actionsTopInset
             && lhs.safeLeadingInset == rhs.safeLeadingInset
             && lhs.safeTrailingInset == rhs.safeTrailingInset
             && lhs.safeBottomInset == rhs.safeBottomInset
@@ -1406,39 +1587,49 @@ private struct IntroActionControls: View, Equatable {
 
     var body: some View {
         let isDark = scheme == .dark
-        let inkMain = isDark ? Color(white: 0.96) : Color(red: 0.09, green: 0.09, blue: 0.11)
-        let inkSub = isDark ? Color.white.opacity(0.76) : Color.black.opacity(0.62)
-        let hintInk: Color = if isDark {
+        let primaryTextColor = isDark ? Color(white: 0.96) : Color(red: 0.09, green: 0.09, blue: 0.11)
+        let secondaryTextColor = isDark ? Color.white.opacity(0.76) : Color.black.opacity(0.62)
+        let actionHintColor: Color = if isDark {
             Color.white.opacity(increasedContrast ? 1.0 : 0.90)
         } else {
             increasedContrast
                 ? Color(red: 0.02, green: 0.10, blue: 0.32)
                 : Color(red: 0.04, green: 0.18, blue: 0.50)
         }
-        let needsScrollableStage2 = compactHeight || dynamicTypeSize.isAccessibilitySize
+        let needsScrollableActions = compactHeight || dynamicTypeSize.isAccessibilitySize
 
         ZStack(alignment: .bottom) {
-            if needsScrollableStage2 {
+            if needsScrollableActions {
                 ScrollView(showsIndicators: false) {
-                    stage2Stack(inkMain: inkMain, inkSub: inkSub, hintInk: hintInk, flexibleSpacers: false)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 8)
-                        .padding(.bottom, safeBottomInset + (compactHeight ? 12 : 18))
+                    actionsStack(
+                        primaryTextColor: primaryTextColor,
+                        secondaryTextColor: secondaryTextColor,
+                        actionHintColor: actionHintColor,
+                        flexibleSpacers: false
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
+                    .padding(.bottom, safeBottomInset + (compactHeight ? 12 : 18))
                 }
                 .scrollBounceBehavior(.basedOnSize)
-                .padding(.top, stage2TopInset)
+                .padding(.top, actionsTopInset)
                 .padding(.leading, safeLeadingInset)
                 .padding(.trailing, safeTrailingInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(interactive)
             } else {
-                stage2Stack(inkMain: inkMain, inkSub: inkSub, hintInk: hintInk, flexibleSpacers: true)
-                    .padding(.top, stage2TopInset)
-                    .padding(.leading, safeLeadingInset)
-                    .padding(.trailing, safeTrailingInset)
-                    .padding(.bottom, safeBottomInset + 18)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .allowsHitTesting(interactive)
+                actionsStack(
+                    primaryTextColor: primaryTextColor,
+                    secondaryTextColor: secondaryTextColor,
+                    actionHintColor: actionHintColor,
+                    flexibleSpacers: true
+                )
+                .padding(.top, actionsTopInset)
+                .padding(.leading, safeLeadingInset)
+                .padding(.trailing, safeTrailingInset)
+                .padding(.bottom, safeBottomInset + 18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .allowsHitTesting(interactive)
             }
         }
         .onChange(of: interactive) { wasInteractive, isInteractive in
@@ -1461,10 +1652,10 @@ private struct IntroActionControls: View, Equatable {
     }
 
     @ViewBuilder
-    private func stage2Stack(
-        inkMain: Color,
-        inkSub: Color,
-        hintInk: Color,
+    private func actionsStack(
+        primaryTextColor: Color,
+        secondaryTextColor: Color,
+        actionHintColor: Color,
         flexibleSpacers: Bool
     ) -> some View {
         VStack(spacing: compactHeight ? 14 : 20) {
@@ -1478,7 +1669,7 @@ private struct IntroActionControls: View, Equatable {
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
                     .minimumScaleFactor(0.65)
-                    .foregroundStyle(inkMain)
+                    .foregroundStyle(primaryTextColor)
                     .padding(.horizontal, 28)
                     .accessibilityAddTraits(.isHeader)
 
@@ -1487,7 +1678,7 @@ private struct IntroActionControls: View, Equatable {
                     .multilineTextAlignment(.center)
                     .lineLimit(4)
                     .minimumScaleFactor(0.8)
-                    .foregroundStyle(inkSub)
+                    .foregroundStyle(secondaryTextColor)
                     .padding(.horizontal, 32)
             }
             .opacity(titleAlpha)
@@ -1506,7 +1697,7 @@ private struct IntroActionControls: View, Equatable {
                     Button(action: onRegister) {
                         Text("Đăng ký bằng mã mời")
                             .font(AppTheme.detailSemibold)
-                            .foregroundStyle(hintInk)
+                            .foregroundStyle(actionHintColor)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
@@ -1576,6 +1767,7 @@ struct ShieldFacePose: Equatable, Sendable {
     var smileCurve: CGFloat = 1
     var bodyTiltDegrees: Double = 0.0
     var bodyOffset: CGSize = .zero
+    var mouthOpenness: CGFloat = 0.0
 
     static let neutral = ShieldFacePose()
     static let maxTrackedCharacters = 22
@@ -2278,6 +2470,23 @@ private enum ShieldVectorUnitPaths {
         path.addQuadCurve(to: CGPoint(x: 630, y: edge), control: CGPoint(x: 512, y: 644 + 83 * curve))
         return path
     }
+
+    static func speakingMouth(curve: CGFloat, openness: CGFloat) -> Path {
+        let clamped = min(max(openness, 0.0), 1.0)
+        let halfWidth = 104.0 + 14.0 * (1.0 - clamped * 0.35)
+        let leftX = 512.0 - halfWidth
+        let rightX = 512.0 + halfWidth
+        let baseY: CGFloat = 646.0
+        let edgeY = baseY - 26.0 * curve
+        let upperControlY = baseY + 34.0 * curve - 28.0 * clamped
+        let lowerControlY = baseY + 54.0 * curve + 74.0 * clamped
+        var path = Path()
+        path.move(to: CGPoint(x: leftX, y: edgeY))
+        path.addQuadCurve(to: CGPoint(x: rightX, y: edgeY), control: CGPoint(x: 512.0, y: upperControlY))
+        path.addQuadCurve(to: CGPoint(x: leftX, y: edgeY), control: CGPoint(x: 512.0, y: lowerControlY))
+        path.closeSubpath()
+        return path
+    }
 }
 
 private struct StaticKeBenVectorMark: View {
@@ -2317,6 +2526,7 @@ private struct AnimatedShieldMarkCanvas: View, Animatable {
     var smileScaleX: CGFloat
     var smileScaleY: CGFloat
     var smileCurve: CGFloat
+    var mouthOpenness: CGFloat
     var bodyOffsetX: CGFloat
     var bodyOffsetY: CGFloat
     var bodyTiltDegrees: Double
@@ -2339,6 +2549,7 @@ private struct AnimatedShieldMarkCanvas: View, Animatable {
         self.smileScaleX = pose.smileScaleX
         self.smileScaleY = pose.smileScaleY
         self.smileCurve = pose.smileCurve
+        self.mouthOpenness = pose.mouthOpenness
         self.bodyOffsetX = pose.bodyOffset.width
         self.bodyOffsetY = pose.bodyOffset.height
         self.bodyTiltDegrees = pose.bodyTiltDegrees
@@ -2348,7 +2559,7 @@ private struct AnimatedShieldMarkCanvas: View, Animatable {
         AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>>,
         AnimatablePair<
             AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>>,
-            AnimatablePair<AnimatablePair<CGFloat, Double>, AnimatablePair<CGFloat, CGFloat>>
+            AnimatablePair<AnimatablePair<AnimatablePair<CGFloat, CGFloat>, Double>, AnimatablePair<CGFloat, CGFloat>>
         >
     > {
         get {
@@ -2363,7 +2574,7 @@ private struct AnimatedShieldMarkCanvas: View, Animatable {
                         AnimatablePair(smileScaleX, smileScaleY)
                     ),
                     AnimatablePair(
-                        AnimatablePair(smileCurve, bodyTiltDegrees),
+                        AnimatablePair(AnimatablePair(smileCurve, mouthOpenness), bodyTiltDegrees),
                         AnimatablePair(bodyOffsetX, bodyOffsetY)
                     )
                 )
@@ -2378,7 +2589,8 @@ private struct AnimatedShieldMarkCanvas: View, Animatable {
             smileOffsetY = newValue.second.first.first.second
             smileScaleX = newValue.second.first.second.first
             smileScaleY = newValue.second.first.second.second
-            smileCurve = newValue.second.second.first.first
+            smileCurve = newValue.second.second.first.first.first
+            mouthOpenness = newValue.second.second.first.first.second
             bodyTiltDegrees = newValue.second.second.first.second
             bodyOffsetX = newValue.second.second.second.first
             bodyOffsetY = newValue.second.second.second.second
@@ -2473,11 +2685,31 @@ private struct AnimatedShieldMarkCanvas: View, Animatable {
                 offsetX: smileOffsetX * side,
                 offsetY: smileOffsetY * side
             )
-            bodyContext.stroke(
-                ShieldVectorUnitPaths.smile(curve: smileCurve).applying(smileTransform),
-                with: .color(strokeColor),
-                style: strokeStyle
-            )
+            let openMouthProgress = min(max((mouthOpenness - 0.05) / 0.07, 0.0), 1.0)
+            if openMouthProgress < 0.999 {
+                var lineMouthContext = bodyContext
+                lineMouthContext.opacity = 1.0 - openMouthProgress
+                lineMouthContext.stroke(
+                    ShieldVectorUnitPaths.smile(curve: smileCurve).applying(smileTransform),
+                    with: .color(strokeColor),
+                    style: strokeStyle
+                )
+            }
+            if openMouthProgress > 0.001 {
+                let openMouthPath = ShieldVectorUnitPaths.speakingMouth(
+                    curve: smileCurve,
+                    openness: mouthOpenness
+                ).applying(smileTransform)
+                let openStrokeStyle = StrokeStyle(
+                    lineWidth: max(minimumLineWidth, line * 0.90),
+                    lineCap: .round,
+                    lineJoin: .round
+                )
+                var openMouthContext = bodyContext
+                openMouthContext.opacity = openMouthProgress
+                openMouthContext.fill(openMouthPath, with: .color(strokeColor.opacity(0.14)))
+                openMouthContext.stroke(openMouthPath, with: .color(strokeColor), style: openStrokeStyle)
+            }
         }
     }
 
@@ -2590,23 +2822,23 @@ private struct AnimatedKeBenVectorMark: View {
 
 struct ShieldOutlineShape: Shape {
     func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height)
-        let ox = rect.midX - s * 0.5
-        let oy = rect.midY - s * 0.5
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: ox + (x / 1024.0) * s, y: oy + (y / 1024.0) * s)
+        let side = min(rect.width, rect.height)
+        let originX = rect.midX - side * 0.5
+        let originY = rect.midY - side * 0.5
+        func scaledPoint(_ unitX: CGFloat, _ unitY: CGFloat) -> CGPoint {
+            CGPoint(x: originX + (unitX / 1024.0) * side, y: originY + (unitY / 1024.0) * side)
         }
 
         var path = Path()
-        path.move(to: pt(512, 188))
-        path.addQuadCurve(to: pt(650, 286), control: pt(581, 293))
-        path.addQuadCurve(to: pt(799, 234), control: pt(730, 293))
-        path.addCurve(to: pt(776, 496), control1: pt(799, 339), control2: pt(793, 417))
-        path.addCurve(to: pt(512, 850), control1: pt(742, 653), control2: pt(615, 771))
-        path.addCurve(to: pt(248, 496), control1: pt(409, 771), control2: pt(282, 653))
-        path.addCurve(to: pt(225, 234), control1: pt(231, 417), control2: pt(225, 339))
-        path.addQuadCurve(to: pt(374, 286), control: pt(294, 293))
-        path.addQuadCurve(to: pt(512, 188), control: pt(443, 293))
+        path.move(to: scaledPoint(512, 188))
+        path.addQuadCurve(to: scaledPoint(650, 286), control: scaledPoint(581, 293))
+        path.addQuadCurve(to: scaledPoint(799, 234), control: scaledPoint(730, 293))
+        path.addCurve(to: scaledPoint(776, 496), control1: scaledPoint(799, 339), control2: scaledPoint(793, 417))
+        path.addCurve(to: scaledPoint(512, 850), control1: scaledPoint(742, 653), control2: scaledPoint(615, 771))
+        path.addCurve(to: scaledPoint(248, 496), control1: scaledPoint(409, 771), control2: scaledPoint(282, 653))
+        path.addCurve(to: scaledPoint(225, 234), control1: scaledPoint(231, 417), control2: scaledPoint(225, 339))
+        path.addQuadCurve(to: scaledPoint(374, 286), control: scaledPoint(294, 293))
+        path.addQuadCurve(to: scaledPoint(512, 188), control: scaledPoint(443, 293))
         path.closeSubpath()
         return path
     }
@@ -2614,25 +2846,25 @@ struct ShieldOutlineShape: Shape {
 
 struct ShieldEyesShape: Shape {
     func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height)
-        let ox = rect.midX - s * 0.5
-        let oy = rect.midY - s * 0.5
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: ox + (x / 1024.0) * s, y: oy + (y / 1024.0) * s)
+        let side = min(rect.width, rect.height)
+        let originX = rect.midX - side * 0.5
+        let originY = rect.midY - side * 0.5
+        func scaledPoint(_ unitX: CGFloat, _ unitY: CGFloat) -> CGPoint {
+            CGPoint(x: originX + (unitX / 1024.0) * side, y: originY + (unitY / 1024.0) * side)
         }
 
         var path = Path()
         let zeroRect = CGRect(
-            x: ox + (369.0 / 1024.0) * s,
-            y: oy + (398.0 / 1024.0) * s,
-            width: (86.0 / 1024.0) * s,
-            height: (136.0 / 1024.0) * s
+            x: originX + (369.0 / 1024.0) * side,
+            y: originY + (398.0 / 1024.0) * side,
+            width: (86.0 / 1024.0) * side,
+            height: (136.0 / 1024.0) * side
         )
         path.addRoundedRect(in: zeroRect, cornerSize: CGSize(width: zeroRect.width * 0.5, height: zeroRect.width * 0.5))
 
-        path.move(to: pt(567, 431))
-        path.addLine(to: pt(608, 398))
-        path.addLine(to: pt(608, 534))
+        path.move(to: scaledPoint(567, 431))
+        path.addLine(to: scaledPoint(608, 398))
+        path.addLine(to: scaledPoint(608, 534))
         return path
     }
 }
@@ -2646,17 +2878,17 @@ struct ShieldSmileShape: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height)
-        let ox = rect.midX - s * 0.5
-        let oy = rect.midY - s * 0.5
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: ox + (x / 1024.0) * s, y: oy + (y / 1024.0) * s)
+        let side = min(rect.width, rect.height)
+        let originX = rect.midX - side * 0.5
+        let originY = rect.midY - side * 0.5
+        func scaledPoint(_ unitX: CGFloat, _ unitY: CGFloat) -> CGPoint {
+            CGPoint(x: originX + (unitX / 1024.0) * side, y: originY + (unitY / 1024.0) * side)
         }
 
         var path = Path()
         let edge = 644 - 35 * curve
-        path.move(to: pt(394, edge))
-        path.addQuadCurve(to: pt(630, edge), control: pt(512, 644 + 83 * curve))
+        path.move(to: scaledPoint(394, edge))
+        path.addQuadCurve(to: scaledPoint(630, edge), control: scaledPoint(512, 644 + 83 * curve))
         return path
     }
 }
