@@ -1,23 +1,20 @@
-import { memo, useEffect, useRef, type KeyboardEvent, type MouseEvent } from 'react';
-import { FooterWordmark } from './FooterWordmark';
-import { ArrowUpIcon, GlobeIcon } from './Icons';
-import { LoopMedia } from './LoopMedia';
-import { ShieldPose } from './ShieldPose';
+import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { ChunkLoadFallback } from './ChunkErrorBoundary';
+import { GlobeIcon } from './Icons';
+import { RestingShieldIllustration } from './RestingShieldIllustration';
+import { ShowcaseVideo } from './ShowcaseVideo';
+import { readPrefersReducedMotion, subscribeReducedMotion } from '../hooks/usePrefersReducedMotion';
 import { subscribeScroll } from '../hooks/useSmoothScroll';
-import { DOWNLOAD_SECTION_COPY, type PlatformId } from '../i18n/downloads';
-import { FOOTNOTES_COPY } from '../i18n/footnotes';
-import type { LandingMessages, Locale } from '../i18n/messages';
+import { HERO_MESSAGES } from '../i18n/hero';
+import {
+    getCachedSectionMessages,
+    loadSectionMessages,
+    tryReloadAfterPreloadError,
+} from '../i18n/loaders';
+import type { Locale, PlatformId, SectionMessages } from '../i18n/types';
 import './LandingSections.css';
 
-const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
-
-const CONTACT_INFO = {
-    facebookUrl: 'https://www.facebook.com/keben.dl/',
-    email: 'keben.dl.2026@gmail.com',
-    phone: '0866044623',
-} as const;
-
-function PlatformMark({ id }: { id: PlatformId }) {
+function PlatformIcon({ id }: { id: PlatformId }) {
     if (id === 'ios') {
         return (
             <svg viewBox="0 0 24 24" width={19} height={19} fill="currentColor" aria-hidden="true">
@@ -35,20 +32,9 @@ function PlatformMark({ id }: { id: PlatformId }) {
     return <GlobeIcon size={19} />;
 }
 
-function blockDisabledClick(event: MouseEvent<HTMLButtonElement>) {
-    event.preventDefault();
-}
-
-function blockDisabledKey(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-    }
-}
-
 interface LandingSectionsProps {
     locale: Locale;
-    messages: LandingMessages;
-    onBackToTop: () => void;
+    onSectionsMounted?: () => void;
 }
 
 interface ParallaxFrameState {
@@ -62,51 +48,94 @@ interface ParallaxFrameState {
 
 export const LandingSections = memo(function LandingSections({
     locale,
-    messages,
-    onBackToTop,
+    onSectionsMounted,
 }: LandingSectionsProps) {
     const sectionsRef = useRef<HTMLDivElement | null>(null);
-    const downloadCopy = DOWNLOAD_SECTION_COPY[locale];
-    const footnotes = FOOTNOTES_COPY[locale];
+    const downloadGroupRef = useRef<HTMLDivElement | null>(null);
+    const [activeTooltipId, setActiveTooltipId] = useState<PlatformId | null>(null);
+    const [dismissedTooltipId, setDismissedTooltipId] = useState<PlatformId | null>(null);
+    const [messages, setMessages] = useState<SectionMessages | null>(() => getCachedSectionMessages(locale));
+    const [hasLoadError, setHasLoadError] = useState(false);
+    const [retryAttempt, setRetryAttempt] = useState(0);
 
     useEffect(() => {
+        const cached = getCachedSectionMessages(locale);
+        if (cached) {
+            setMessages(cached);
+            setHasLoadError(false);
+            return;
+        }
+        let cancelled = false;
+        setHasLoadError(false);
+        loadSectionMessages(locale).then(
+            (loaded) => {
+                if (!cancelled) {
+                    setMessages(loaded);
+                    setHasLoadError(false);
+                }
+            },
+            () => {
+                if (!cancelled) {
+                    setHasLoadError(true);
+                }
+            },
+        );
+        return () => {
+            cancelled = true;
+        };
+    }, [locale, retryAttempt]);
+
+    const handleRetryLocaleLoad = useCallback(() => {
+        if (tryReloadAfterPreloadError()) {
+            return;
+        }
+        setHasLoadError(false);
+        setRetryAttempt((previous) => previous + 1);
+    }, []);
+
+    const isContentReady = messages !== null && !hasLoadError;
+
+    useEffect(() => {
+        if (isContentReady) {
+            onSectionsMounted?.();
+        }
+    }, [isContentReady, onSectionsMounted]);
+
+    useEffect(() => {
+        if (!activeTooltipId) {
+            return;
+        }
+        const handleOutsidePointerDown = (event: PointerEvent) => {
+            const target = event.target as Node | null;
+            if (target && downloadGroupRef.current?.contains(target)) {
+                return;
+            }
+            setActiveTooltipId(null);
+        };
+        const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                setActiveTooltipId(null);
+            }
+        };
+        document.addEventListener('pointerdown', handleOutsidePointerDown);
+        window.addEventListener('keydown', handleWindowKeyDown);
+        return () => {
+            document.removeEventListener('pointerdown', handleOutsidePointerDown);
+            window.removeEventListener('keydown', handleWindowKeyDown);
+        };
+    }, [activeTooltipId]);
+
+    useEffect(() => {
+        if (!isContentReady) {
+            return;
+        }
         const container = sectionsRef.current;
         if (!container || typeof window === 'undefined') {
             return;
         }
-        const mediaQuery =
-            typeof window.matchMedia === 'function' ? window.matchMedia(REDUCED_MOTION_QUERY) : null;
-
-        if (mediaQuery?.matches || typeof IntersectionObserver === 'undefined') {
-            return;
-        }
+        let reducedMotion = readPrefersReducedMotion();
 
         const revealBlocks = Array.from(container.querySelectorAll<HTMLElement>('[data-scroll-reveal]'));
-        let remaining = revealBlocks.length;
-
-        const revealObserver = new IntersectionObserver(
-            (entries) => {
-                for (const entry of entries) {
-                    if (!entry.isIntersecting) {
-                        continue;
-                    }
-                    const target = entry.target as HTMLElement;
-                    target.classList.add('is-revealed');
-                    revealObserver.unobserve(target);
-                    remaining -= 1;
-                    if (remaining <= 0) {
-                        revealObserver.disconnect();
-                    }
-                }
-            },
-            { rootMargin: '0px 0px -10% 0px', threshold: 0.06 },
-        );
-
-        container.classList.add('landing-flow--reveal-ready');
-        for (const block of revealBlocks) {
-            revealObserver.observe(block);
-        }
-
         const parallaxFrames = Array.from(container.querySelectorAll<HTMLElement>('[data-scroll-parallax]'));
         const frameStates = new Map<HTMLElement, ParallaxFrameState>();
         for (const frame of parallaxFrames) {
@@ -119,34 +148,13 @@ export const LandingSections = memo(function LandingSections({
                 hasRect: false,
             });
         }
-        const visibleFrames = new Set<ParallaxFrameState>();
-        const wordmark = container.querySelector<HTMLElement>('[data-footer-wordmark]');
-        let wordmarkVisible = false;
-        let wordmarkBaseTop = 0;
-        let wordmarkBaseHeight = 0;
-        let wordmarkAppliedYPercent = 0;
-        let wordmarkAppliedScale = 1;
-        let wordmarkLastTransform = '';
-        let wordmarkLastOpacity = '';
-        let wordmarkHasRect = false;
-        let viewportHeight = window.innerHeight || 1;
-        let unsubscribeScroll: (() => void) | null = null;
 
-        const clearWordmarkStyle = () => {
-            if (!wordmark) {
-                return;
-            }
-            if (wordmarkLastTransform !== '') {
-                wordmark.style.transform = '';
-                wordmarkLastTransform = '';
-            }
-            if (wordmarkLastOpacity !== '') {
-                wordmark.style.opacity = '';
-                wordmarkLastOpacity = '';
-            }
-            wordmarkAppliedYPercent = 0;
-            wordmarkAppliedScale = 1;
-        };
+        const visibleFrames = new Set<ParallaxFrameState>();
+        let viewportHeight = window.innerHeight || 1;
+        let revealObserver: IntersectionObserver | null = null;
+        let frameObserver: IntersectionObserver | null = null;
+        let unsubscribeScroll: (() => void) | null = null;
+        let resizeBound = false;
 
         const readScrollMotion = () => {
             for (const state of visibleFrames) {
@@ -155,26 +163,14 @@ export const LandingSections = memo(function LandingSections({
                 state.height = rect.height;
                 state.hasRect = true;
             }
-
-            if (wordmark && wordmarkVisible) {
-                const rect = wordmark.getBoundingClientRect();
-                const baseHeight = wordmarkAppliedScale > 0 ? rect.height / wordmarkAppliedScale : rect.height;
-                const centerY = rect.top + rect.height * 0.5;
-                const baseCenterY = centerY - (wordmarkAppliedYPercent / 100) * baseHeight;
-                wordmarkBaseTop = baseCenterY - baseHeight * 0.5;
-                wordmarkBaseHeight = baseHeight;
-                wordmarkHasRect = true;
-            }
         };
 
         const writeScrollMotion = () => {
-            const vh = viewportHeight;
-
             for (const state of visibleFrames) {
                 if (!state.hasRect) {
                     continue;
                 }
-                const centerRatio = (state.baseTop + state.height * 0.5) / vh;
+                const centerRatio = (state.baseTop + state.height * 0.5) / viewportHeight;
                 const offset = Math.max(-1, Math.min(1, centerRatio - 0.5)) * 14;
                 const roundedOffset = Math.round(offset * 10) / 10;
                 const nextTransform = `translateY(${roundedOffset.toFixed(1)}px)`;
@@ -182,31 +178,6 @@ export const LandingSections = memo(function LandingSections({
                     state.element.style.transform = nextTransform;
                     state.lastTransform = nextTransform;
                     state.appliedOffset = roundedOffset;
-                }
-            }
-
-            if (wordmark && wordmarkVisible && wordmarkHasRect) {
-                const total = Math.max(1, wordmarkBaseHeight * 1.15);
-                const progress = Math.min(1, Math.max(0, (vh - wordmarkBaseTop) / total));
-                if (progress >= 0.995) {
-                    clearWordmarkStyle();
-                } else {
-                    const eased = 1 - (1 - progress) * (1 - progress);
-                    const yPercent = (1 - eased) * 22;
-                    const scale = 0.96 + eased * 0.04;
-                    const opacity = 0.22 + eased * 0.78;
-                    const nextTransform = `translateY(${yPercent.toFixed(2)}%) scale(${scale.toFixed(4)})`;
-                    const nextOpacity = opacity.toFixed(3);
-                    if (nextTransform !== wordmarkLastTransform) {
-                        wordmark.style.transform = nextTransform;
-                        wordmarkLastTransform = nextTransform;
-                        wordmarkAppliedYPercent = yPercent;
-                        wordmarkAppliedScale = scale;
-                    }
-                    if (nextOpacity !== wordmarkLastOpacity) {
-                        wordmark.style.opacity = nextOpacity;
-                        wordmarkLastOpacity = nextOpacity;
-                    }
                 }
             }
         };
@@ -218,98 +189,185 @@ export const LandingSections = memo(function LandingSections({
 
         const handleViewportResize = () => {
             viewportHeight = window.innerHeight || 1;
-            if (visibleFrames.size > 0 || wordmarkVisible) {
+            if (visibleFrames.size > 0) {
                 readScrollMotion();
                 writeScrollMotion();
             }
         };
 
-        window.addEventListener('resize', handleViewportResize, { passive: true });
-
         const syncScrollSubscription = () => {
-            const needed = visibleFrames.size > 0 || wordmarkVisible;
-            if (needed && !unsubscribeScroll) {
+            const shouldSubscribe = visibleFrames.size > 0;
+            if (shouldSubscribe && !unsubscribeScroll) {
                 unsubscribeScroll = subscribeScroll(scrollSubscriber);
                 readScrollMotion();
                 writeScrollMotion();
-            } else if (!needed && unsubscribeScroll) {
+            } else if (!shouldSubscribe && unsubscribeScroll) {
                 unsubscribeScroll();
                 unsubscribeScroll = null;
             }
         };
 
-        const frameObserver = new IntersectionObserver(
-            (entries) => {
-                for (const entry of entries) {
-                    const state = frameStates.get(entry.target as HTMLElement);
-                    if (!state) {
-                        continue;
-                    }
-                    if (entry.isIntersecting) {
-                        visibleFrames.add(state);
-                    } else {
-                        visibleFrames.delete(state);
-                        if (state.lastTransform !== '') {
-                            state.element.style.transform = '';
-                            state.lastTransform = '';
-                        }
-                        state.appliedOffset = 0;
-                        state.hasRect = false;
-                    }
+        const disableMotion = () => {
+            revealObserver?.disconnect();
+            revealObserver = null;
+            frameObserver?.disconnect();
+            frameObserver = null;
+            visibleFrames.clear();
+            if (unsubscribeScroll) {
+                unsubscribeScroll();
+                unsubscribeScroll = null;
+            }
+            if (resizeBound) {
+                window.removeEventListener('resize', handleViewportResize);
+                resizeBound = false;
+            }
+            for (const state of frameStates.values()) {
+                if (state.lastTransform !== '') {
+                    state.element.style.transform = '';
+                    state.lastTransform = '';
                 }
-                syncScrollSubscription();
-            },
-            { rootMargin: '80px 0px' },
-        );
+                state.appliedOffset = 0;
+                state.hasRect = false;
+            }
+            container.classList.remove('landing-sections--reveal-ready');
+        };
 
-        for (const frame of parallaxFrames) {
-            frameObserver.observe(frame);
-        }
+        const enableMotion = () => {
+            if (reducedMotion || typeof IntersectionObserver === 'undefined' || frameObserver) {
+                return;
+            }
+            const unrevealedBlocks = revealBlocks.filter((block) => !block.classList.contains('is-revealed'));
+            let remaining = unrevealedBlocks.length;
 
-        let wordmarkObserver: IntersectionObserver | null = null;
-        if (wordmark) {
-            wordmarkObserver = new IntersectionObserver(
+            if (remaining > 0) {
+                revealObserver = new IntersectionObserver(
+                    (entries) => {
+                        for (const entry of entries) {
+                            if (!entry.isIntersecting) {
+                                continue;
+                            }
+                            const target = entry.target as HTMLElement;
+                            target.classList.add('is-revealed');
+                            revealObserver?.unobserve(target);
+                            remaining -= 1;
+                            if (remaining <= 0) {
+                                revealObserver?.disconnect();
+                                revealObserver = null;
+                            }
+                        }
+                    },
+                    { rootMargin: '0px 0px -10% 0px', threshold: 0.06 },
+                );
+
+                container.classList.add('landing-sections--reveal-ready');
+                for (const block of unrevealedBlocks) {
+                    revealObserver.observe(block);
+                }
+            }
+
+            if (!resizeBound) {
+                window.addEventListener('resize', handleViewportResize, { passive: true });
+                resizeBound = true;
+            }
+
+            frameObserver = new IntersectionObserver(
                 (entries) => {
-                    wordmarkVisible = entries.some((entry) => entry.isIntersecting);
-                    if (!wordmarkVisible) {
-                        clearWordmarkStyle();
-                        wordmarkHasRect = false;
+                    for (const entry of entries) {
+                        const state = frameStates.get(entry.target as HTMLElement);
+                        if (!state) {
+                            continue;
+                        }
+                        if (entry.isIntersecting) {
+                            visibleFrames.add(state);
+                        } else {
+                            visibleFrames.delete(state);
+                            if (state.lastTransform !== '') {
+                                state.element.style.transform = '';
+                                state.lastTransform = '';
+                            }
+                            state.appliedOffset = 0;
+                            state.hasRect = false;
+                        }
                     }
                     syncScrollSubscription();
                 },
                 { rootMargin: '80px 0px' },
             );
-            wordmarkObserver.observe(wordmark);
-        }
+
+            for (const frame of parallaxFrames) {
+                frameObserver.observe(frame);
+            }
+        };
+
+        const handleMotionChange = (nextReduced: boolean) => {
+            reducedMotion = nextReduced;
+            if (reducedMotion) {
+                disableMotion();
+            } else {
+                enableMotion();
+            }
+        };
+
+        enableMotion();
+        const unsubscribeReducedMotion = subscribeReducedMotion(handleMotionChange);
 
         return () => {
-            window.removeEventListener('resize', handleViewportResize);
-            revealObserver.disconnect();
-            frameObserver.disconnect();
-            wordmarkObserver?.disconnect();
-            if (unsubscribeScroll) {
-                unsubscribeScroll();
-                unsubscribeScroll = null;
-            }
-            for (const state of frameStates.values()) {
-                if (state.lastTransform !== '') {
-                    state.element.style.transform = '';
-                }
-            }
-            clearWordmarkStyle();
-            container.classList.remove('landing-flow--reveal-ready');
+            unsubscribeReducedMotion();
+            disableMotion();
         };
-    }, []);
+    }, [isContentReady]);
+
+    const handleDisabledDownloadClick = (id: PlatformId) => (event: MouseEvent<HTMLButtonElement>) => {
+        event.preventDefault();
+        setDismissedTooltipId(null);
+        setActiveTooltipId((previous) => (previous === id ? null : id));
+    };
+
+    const handleDisabledDownloadKeyDown = (id: PlatformId) => (event: KeyboardEvent<HTMLButtonElement>) => {
+        if (event.key === 'Escape') {
+            setActiveTooltipId(null);
+            setDismissedTooltipId(id);
+            return;
+        }
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            setDismissedTooltipId(null);
+            setActiveTooltipId((previous) => (previous === id ? null : id));
+        }
+    };
+
+    if (hasLoadError) {
+        const recovery = HERO_MESSAGES[locale].recovery;
+        return (
+            <ChunkLoadFallback
+                message={recovery.sectionsMessage}
+                retryLabel={recovery.retryLabel}
+                hotlineLabel={recovery.hotlineLabel}
+                onRetry={handleRetryLocaleLoad}
+            />
+        );
+    }
+
+    if (!messages) {
+        return <div className="landing-sections-fallback" aria-hidden="true" />;
+    }
+
+    const downloadCopy = messages.download;
 
     return (
-        <div ref={sectionsRef} className="landing-flow">
-            <section id="showcase" className="story-section showcase-section" aria-labelledby="showcase-heading">
-                <div className="section-shell">
+        <div ref={sectionsRef} className="landing-sections">
+            <section
+                id="showcase"
+                tabIndex={-1}
+                className="landing-section showcase-section"
+                aria-labelledby="showcase-heading"
+            >
+                <div className="section-container">
                     <h2 id="showcase-heading" className="sr-only">
                         {messages.showcase.sectionLabel}
                     </h2>
 
-                    <div className="showcase-beats">
+                    <div className="showcase-list">
                         {messages.showcase.items.map((item) => {
                             const isPortrait = item.orientation === 'portrait';
                             return (
@@ -317,8 +375,8 @@ export const LandingSections = memo(function LandingSections({
                                     key={item.id}
                                     className={
                                         isPortrait
-                                            ? 'showcase-beat showcase-beat--portrait'
-                                            : 'showcase-beat showcase-beat--landscape'
+                                            ? 'showcase-item showcase-item--portrait'
+                                            : 'showcase-item showcase-item--landscape'
                                     }
                                     data-scroll-reveal
                                 >
@@ -326,10 +384,13 @@ export const LandingSections = memo(function LandingSections({
                                         <>
                                             <div className="showcase-frame-reveal" data-scroll-parallax>
                                                 <div className="showcase-frame showcase-frame--portrait">
-                                                    <LoopMedia
+                                                    <ShowcaseVideo
                                                         src={item.src}
                                                         poster={item.poster}
                                                         alt={item.alt}
+                                                        playLabel={`${messages.showcase.playVideo}: ${item.title}`}
+                                                        pauseLabel={`${messages.showcase.pauseVideo}: ${item.title}`}
+                                                        replayLabel={`${messages.showcase.replayVideo}: ${item.title}`}
                                                         className="showcase-media showcase-media--portrait"
                                                     />
                                                 </div>
@@ -347,10 +408,13 @@ export const LandingSections = memo(function LandingSections({
                                             </div>
                                             <div className="showcase-frame-reveal" data-scroll-parallax>
                                                 <div className="showcase-frame showcase-frame--landscape">
-                                                    <LoopMedia
+                                                    <ShowcaseVideo
                                                         src={item.src}
                                                         poster={item.poster}
                                                         alt={item.alt}
+                                                        playLabel={`${messages.showcase.playVideo}: ${item.title}`}
+                                                        pauseLabel={`${messages.showcase.pauseVideo}: ${item.title}`}
+                                                        replayLabel={`${messages.showcase.replayVideo}: ${item.title}`}
                                                         className="showcase-media showcase-media--landscape"
                                                     />
                                                 </div>
@@ -364,13 +428,13 @@ export const LandingSections = memo(function LandingSections({
                 </div>
             </section>
 
-            <section id="roles" className="story-section roles-section" aria-labelledby="roles-heading">
-                <div className="section-shell">
+            <section id="roles" className="landing-section roles-section" aria-labelledby="roles-heading">
+                <div className="section-container">
                     <div className="section-intro" data-scroll-reveal>
                         <h2 id="roles-heading" className="section-heading">
                             {messages.roles.heading}
                         </h2>
-                        <p className="section-lead">{messages.roles.lead}</p>
+                        <p className="section-lead">{messages.roles.description}</p>
                     </div>
 
                     <div className="roles-grid" data-scroll-reveal>
@@ -384,38 +448,42 @@ export const LandingSections = memo(function LandingSections({
                 </div>
             </section>
 
-            <section id="lanes" className="story-section lanes-section" aria-labelledby="lanes-heading">
-                <div className="section-shell">
-                    <h2 id="lanes-heading" className="lanes-heading" data-scroll-reveal>
+            <section id="lanes" className="landing-section lanes-section" aria-labelledby="lanes-heading">
+                <div className="section-container">
+                    <h2 id="lanes-heading" className="section-heading" data-scroll-reveal>
                         {messages.lanes.heading}
                     </h2>
 
                     <div className="lanes-table-wrap" data-scroll-reveal>
-                        <table className="lanes-table">
-                            <thead>
-                                <tr>
-                                    <th scope="col" className="lanes-col-tier">
+                        <table className="lanes-table" role="table">
+                            <thead role="rowgroup">
+                                <tr role="row">
+                                    <th scope="col" role="columnheader" className="lanes-col-tier">
                                         {messages.lanes.columns.tier}
                                     </th>
-                                    <th scope="col" className="lanes-col-response">
+                                    <th scope="col" role="columnheader" className="lanes-col-response">
                                         {messages.lanes.columns.response}
                                     </th>
-                                    <th scope="col" className="lanes-col-scope">
+                                    <th scope="col" role="columnheader" className="lanes-col-scope">
                                         {messages.lanes.columns.scope}
                                     </th>
                                 </tr>
                             </thead>
-                            <tbody>
+                            <tbody role="rowgroup">
                                 {messages.lanes.items.map((lane) => (
-                                    <tr key={lane.id} className="lane-table-row">
-                                        <th scope="row" className="lane-cell-tier">
+                                    <tr key={lane.id} role="row" className="lane-table-row">
+                                        <th scope="row" role="rowheader" className="lane-cell-tier">
                                             <span className="lane-tier-inner">
                                                 <span className={`lane-dot lane-dot--${lane.id}`} aria-hidden="true" />
                                                 <span className="lane-name">{lane.label}</span>
                                             </span>
                                         </th>
-                                        <td className="lane-cell-response font-tabular">{lane.sla}</td>
-                                        <td className="lane-cell-scope">{lane.detail}</td>
+                                        <td role="cell" className="lane-cell-response font-tabular">
+                                            {lane.responseTime}
+                                        </td>
+                                        <td role="cell" className="lane-cell-scope">
+                                            {lane.detail}
+                                        </td>
                                     </tr>
                                 ))}
                             </tbody>
@@ -424,17 +492,17 @@ export const LandingSections = memo(function LandingSections({
                 </div>
             </section>
 
-            <section id="workflow" className="story-section workflow-section" aria-labelledby="workflow-heading">
-                <div className="section-shell">
+            <section id="workflow" className="landing-section workflow-section" aria-labelledby="workflow-heading">
+                <div className="section-container">
                     <h2 id="workflow-heading" className="section-heading" data-scroll-reveal>
                         {messages.workflow.heading}
                     </h2>
 
                     <ol className="workflow-grid" data-scroll-reveal>
                         {messages.workflow.items.map((item) => (
-                            <li key={item.step} className="workflow-step">
+                            <li key={item.stepNumber} className="workflow-step">
                                 <span className="workflow-step-number font-tabular" aria-hidden="true">
-                                    {item.step}
+                                    {item.stepNumber}
                                 </span>
                                 <h3 className="workflow-step-title">{item.title}</h3>
                                 <p className="workflow-step-body">{item.body}</p>
@@ -444,8 +512,8 @@ export const LandingSections = memo(function LandingSections({
                 </div>
             </section>
 
-            <section id="boundaries" className="story-section boundaries-section" aria-labelledby="boundaries-heading">
-                <div className="section-shell">
+            <section id="boundaries" className="landing-section boundaries-section" aria-labelledby="boundaries-heading">
+                <div className="section-container">
                     <h2 id="boundaries-heading" className="section-heading" data-scroll-reveal>
                         {messages.boundaries.heading}
                     </h2>
@@ -461,8 +529,8 @@ export const LandingSections = memo(function LandingSections({
                 </div>
             </section>
 
-            <section id="faq" className="story-section faq-section" aria-labelledby="faq-heading">
-                <div className="section-shell">
+            <section id="faq" className="landing-section faq-section" aria-labelledby="faq-heading">
+                <div className="section-container">
                     <h2 id="faq-heading" className="section-heading" data-scroll-reveal>
                         {messages.faq.heading}
                     </h2>
@@ -472,7 +540,7 @@ export const LandingSections = memo(function LandingSections({
                             <details key={item.id} className="faq-item">
                                 <summary className="faq-question">
                                     <span>{item.question}</span>
-                                    <span className="faq-chevron" aria-hidden="true" />
+                                    <span className="faq-toggle-icon" aria-hidden="true" />
                                 </summary>
                                 <p className="faq-answer">{item.answer}</p>
                             </details>
@@ -481,29 +549,54 @@ export const LandingSections = memo(function LandingSections({
                 </div>
             </section>
 
-            <section id="status" className="story-section closing-section" aria-labelledby="closing-heading">
-                <div className="section-shell">
-                    <div className="closing-band" data-scroll-reveal>
-                        <ShieldPose pose="rest" size={80} />
-                        <h2 id="closing-heading" className="closing-heading">
+            <section id="download" className="landing-section download-section" aria-labelledby="download-heading">
+                <div className="section-container">
+                    <div className="download-cta" data-scroll-reveal>
+                        <RestingShieldIllustration size={80} />
+                        <h2 id="download-heading" className="download-heading">
                             {downloadCopy.headline}
                         </h2>
 
-                        <div className="download-group">
+                        <div ref={downloadGroupRef} className="download-group">
                             {downloadCopy.downloads.map((item) => {
-                                const tooltipId = `download-tip-${item.id}`;
+                                const tooltipId = `download-tooltip-${item.id}`;
+                                const isTooltipOpen = activeTooltipId === item.id;
+                                const isTooltipDismissed = dismissedTooltipId === item.id;
+                                const itemClassName = [
+                                    'download-item',
+                                    isTooltipOpen ? 'download-item--tooltip-open' : '',
+                                    isTooltipDismissed ? 'download-item--tooltip-dismissed' : '',
+                                ]
+                                    .filter(Boolean)
+                                    .join(' ');
                                 return (
-                                    <div key={item.id} className="download-item">
+                                    <div
+                                        key={item.id}
+                                        className={itemClassName}
+                                        onPointerLeave={() => {
+                                            if (dismissedTooltipId === item.id) {
+                                                setDismissedTooltipId(null);
+                                            }
+                                        }}
+                                    >
                                         <button
                                             type="button"
-                                            className="download-btn"
+                                            className="download-button"
                                             aria-disabled="true"
                                             aria-describedby={tooltipId}
-                                            onClick={blockDisabledClick}
-                                            onKeyDown={blockDisabledKey}
+                                            onClick={handleDisabledDownloadClick(item.id)}
+                                            onKeyDown={handleDisabledDownloadKeyDown(item.id)}
+                                            onBlur={() => {
+                                                if (dismissedTooltipId === item.id) {
+                                                    setDismissedTooltipId(null);
+                                                }
+                                                if (activeTooltipId === item.id) {
+                                                    setActiveTooltipId(null);
+                                                }
+                                            }}
                                         >
                                             <span className="download-icon">
-                                                <PlatformMark id={item.id} />
+                                                <PlatformIcon id={item.id} />
                                             </span>
                                             <span className="download-copy">
                                                 <span className="download-sublabel">{item.sublabel}</span>
@@ -511,104 +604,19 @@ export const LandingSections = memo(function LandingSections({
                                             </span>
                                         </button>
                                         <span id={tooltipId} role="tooltip" className="download-tooltip">
-                                            {downloadCopy.wipTooltip}
+                                            {downloadCopy.inDevelopmentTooltip}
                                         </span>
                                     </div>
                                 );
                             })}
                         </div>
+
+                        <p className="download-status">{downloadCopy.inDevelopmentStatus}</p>
                     </div>
-
-                    <aside className="landing-footnotes" aria-label={footnotes.ariaLabel}>
-                        <ul className="footnotes-symbols">
-                            {footnotes.symbols.map((entry) => (
-                                <li key={entry.marker} className="footnote-item">
-                                    <span className="footnote-marker" aria-hidden="true">
-                                        {entry.marker}
-                                    </span>
-                                    <span>{entry.text}</span>
-                                </li>
-                            ))}
-                        </ul>
-
-                        <ol className="footnotes-list">
-                            {footnotes.numbered.map((entry, index) => (
-                                <li key={index} className="footnote-item">
-                                    {entry}
-                                </li>
-                            ))}
-                        </ol>
-
-                        {footnotes.closing.map((paragraph, index) => (
-                            <p key={index} className="footnote-note">
-                                {paragraph}
-                            </p>
-                        ))}
-
-                        <p className="footnote-note">
-                            {footnotes.attribution.prefix}
-                            <a
-                                href={footnotes.attribution.sourceUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="footnote-link"
-                            >
-                                {footnotes.attribution.sourceLabel}
-                            </a>
-                            {footnotes.attribution.middle}
-                            <a
-                                href={footnotes.attribution.licenseUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="footnote-link"
-                            >
-                                {footnotes.attribution.licenseLabel}
-                            </a>
-                            {footnotes.attribution.suffix}
-                        </p>
-                    </aside>
-
-                    <footer className="landing-footer">
-                        <div className="footer-bar">
-                            <p className="footer-meta">{downloadCopy.footerMeta}</p>
-
-                            <address className="footer-contact" aria-label={messages.footer.contactAria}>
-                                <a
-                                    href={CONTACT_INFO.facebookUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="footer-contact-link"
-                                >
-                                    Facebook
-                                </a>
-                                <span className="footer-contact-sep" aria-hidden="true">
-                                    ·
-                                </span>
-                                <a href={`mailto:${CONTACT_INFO.email}`} className="footer-contact-link">
-                                    {CONTACT_INFO.email}
-                                </a>
-                                <span className="footer-contact-sep" aria-hidden="true">
-                                    ·
-                                </span>
-                                <a href={`tel:${CONTACT_INFO.phone}`} className="footer-contact-link font-tabular">
-                                    {CONTACT_INFO.phone}
-                                </a>
-                            </address>
-
-                            <button type="button" className="footer-top-btn" onClick={onBackToTop}>
-                                <ArrowUpIcon size={14} />
-                                <span>{messages.footer.backToTop}</span>
-                            </button>
-                        </div>
-
-                        <FooterWordmark
-                            ariaLabel={downloadCopy.wordmarkAria}
-                            peekMessage={downloadCopy.easterEggPeek}
-                            binaryCaption={downloadCopy.easterEggBinary}
-                        />
-                    </footer>
                 </div>
             </section>
         </div>
     );
 });
+
+export default LandingSections;
