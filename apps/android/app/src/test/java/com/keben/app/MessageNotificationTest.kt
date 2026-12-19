@@ -72,7 +72,7 @@ class MessageNotificationTest {
         assertEquals("", friendPayload.title)
         assertEquals("Bạn có tin nhắn mới.", friendPayload.body)
         assertFalse(friendPayload.body.contains("frd_secret_42"))
-        assertEquals(friendRoute, MessageNotificationRoute.fromUserInfo(friendPayload.userInfo))
+        assertEquals(friendRoute, MessageNotificationRoute.fromRouteExtras(friendPayload.routeExtras))
 
         val caseRoute = MessageNotificationRoute(
             userId = "usr_1",
@@ -91,7 +91,7 @@ class MessageNotificationTest {
         assertFalse(casePayload.body.lowercase(Locale.ROOT).contains("hồ sơ"))
         assertFalse(casePayload.body.lowercase(Locale.ROOT).contains("tư vấn"))
         assertFalse(casePayload.body.contains("case_kb_99"))
-        assertEquals(caseRoute, MessageNotificationRoute.fromUserInfo(casePayload.userInfo))
+        assertEquals(caseRoute, MessageNotificationRoute.fromRouteExtras(casePayload.routeExtras))
 
         val casePayloadWithSensitiveArgs = MessageNotificationPayload.make(
             route = caseRoute,
@@ -106,9 +106,9 @@ class MessageNotificationTest {
         assertFalse(casePayloadWithSensitiveArgs.body.lowercase(Locale.ROOT).contains("tư vấn"))
         assertFalse(casePayloadWithSensitiveArgs.body.contains("case_kb_99"))
 
-        assertNull(MessageNotificationRoute.fromUserInfo(emptyMap()))
+        assertNull(MessageNotificationRoute.fromRouteExtras(emptyMap()))
         assertNull(
-            MessageNotificationRoute.fromUserInfo(
+            MessageNotificationRoute.fromRouteExtras(
                 mapOf(
                     MessageNotificationRoute.kindKey to "unknown",
                     MessageNotificationRoute.targetIdKey to "id_1",
@@ -117,7 +117,7 @@ class MessageNotificationTest {
             ),
         )
         assertNull(
-            MessageNotificationRoute.fromUserInfo(
+            MessageNotificationRoute.fromRouteExtras(
                 mapOf(
                     MessageNotificationRoute.kindKey to "friend",
                     MessageNotificationRoute.targetIdKey to "   ",
@@ -126,7 +126,7 @@ class MessageNotificationTest {
             ),
         )
         assertNull(
-            MessageNotificationRoute.fromUserInfo(
+            MessageNotificationRoute.fromRouteExtras(
                 mapOf(
                     MessageNotificationRoute.kindKey to "friend",
                     MessageNotificationRoute.targetIdKey to "frd_1",
@@ -135,15 +135,15 @@ class MessageNotificationTest {
             ),
         )
 
-        val messengerPayload = MessageNotificationPayload.make(
+        val friendMessagePayload = MessageNotificationPayload.make(
             route = friendRoute,
             senderName = "Minh Anh",
             messageBody = "Cậu ơi tan học chưa?",
             isRecalled = false,
             isDiscreet = false,
         )
-        assertEquals("Minh Anh", messengerPayload.title)
-        assertEquals("Cậu ơi tan học chưa?", messengerPayload.body)
+        assertEquals("Minh Anh", friendMessagePayload.title)
+        assertEquals("Cậu ơi tan học chưa?", friendMessagePayload.body)
 
         val recalledPayload = MessageNotificationPayload.make(
             route = friendRoute,
@@ -470,7 +470,7 @@ class MessageNotificationTest {
         val changedForStatus = tracker.reconcileCases(listOf(statusOnlyUpdate), activeThread = null)
         assertEquals(listOf("case_1"), changedForStatus.changedCaseIds)
 
-        val oldCounselorMsg = CaseMessage(
+        val olderCounselorMessage = CaseMessage(
             id = "msg_old",
             caseId = "case_1",
             senderRole = "counselor",
@@ -481,7 +481,7 @@ class MessageNotificationTest {
             tracker.applyCaseDetail(
                 detail = CaseDetail(
                     caseItem = statusOnlyUpdate,
-                    messages = listOf(oldCounselorMsg),
+                    messages = listOf(olderCounselorMessage),
                     attachments = emptyList(),
                 ),
                 activeThread = null,
@@ -490,7 +490,7 @@ class MessageNotificationTest {
         assertTrue(tracker.unreadCaseIds.isEmpty())
 
         val repliedCase = makeCase(id = "case_1", updatedAt = "2026-12-08T02:10:00.000000Z")
-        val newCounselorMsg = CaseMessage(
+        val newerCounselorMessage = CaseMessage(
             id = "msg_new",
             caseId = "case_1",
             senderRole = "counselor",
@@ -501,7 +501,7 @@ class MessageNotificationTest {
             tracker.applyCaseDetail(
                 detail = CaseDetail(
                     caseItem = repliedCase,
-                    messages = listOf(oldCounselorMsg, newCounselorMsg),
+                    messages = listOf(olderCounselorMessage, newerCounselorMessage),
                     attachments = emptyList(),
                 ),
                 activeThread = null,
@@ -513,7 +513,7 @@ class MessageNotificationTest {
             tracker.applyCaseDetail(
                 detail = CaseDetail(
                     caseItem = repliedCase,
-                    messages = listOf(oldCounselorMsg, newCounselorMsg),
+                    messages = listOf(olderCounselorMessage, newerCounselorMessage),
                     attachments = emptyList(),
                 ),
                 activeThread = null,
@@ -524,7 +524,7 @@ class MessageNotificationTest {
             tracker.markCaseSeen(
                 caseId = "case_1",
                 updatedAt = repliedCase.updatedAt,
-                latestIncomingMessageId = newCounselorMsg.id,
+                latestIncomingMessageId = newerCounselorMessage.id,
             ),
         )
         assertTrue(tracker.unreadCaseIds.isEmpty())
@@ -541,7 +541,7 @@ class MessageNotificationTest {
             tracker.applyCaseDetail(
                 detail = CaseDetail(
                     caseItem = secondReplyCase,
-                    messages = listOf(oldCounselorMsg, newCounselorMsg, staffReply),
+                    messages = listOf(olderCounselorMessage, newerCounselorMessage, staffReply),
                     attachments = emptyList(),
                 ),
                 activeThread = MessageThreadKey.CaseThread("case_1"),
@@ -561,7 +561,7 @@ class MessageNotificationTest {
             tracker.applyCaseDetail(
                 detail = CaseDetail(
                     caseItem = thirdReplyCase,
-                    messages = listOf(oldCounselorMsg, newCounselorMsg, staffReply, thirdReply),
+                    messages = listOf(olderCounselorMessage, newerCounselorMessage, staffReply, thirdReply),
                     attachments = emptyList(),
                 ),
                 activeThread = null,
@@ -581,7 +581,7 @@ class MessageNotificationTest {
             tracker.applyCaseDetail(
                 detail = CaseDetail(
                     caseItem = studentReplyCase,
-                    messages = listOf(oldCounselorMsg, newCounselorMsg, staffReply, thirdReply, studentReply),
+                    messages = listOf(olderCounselorMessage, newerCounselorMessage, staffReply, thirdReply, studentReply),
                     attachments = emptyList(),
                 ),
                 activeThread = null,
@@ -602,8 +602,8 @@ class MessageNotificationTest {
                 detail = CaseDetail(
                     caseItem = fourthReplyCase,
                     messages = listOf(
-                        oldCounselorMsg,
-                        newCounselorMsg,
+                        olderCounselorMessage,
+                        newerCounselorMessage,
                         staffReply,
                         thirdReply,
                         studentReply,
@@ -620,7 +620,7 @@ class MessageNotificationTest {
     }
 
     @Test
-    fun payloadPreservesServerTimestampAndMessageIdInUserInfo() {
+    fun payloadPreservesServerTimestampAndMessageIdInRouteExtras() {
         val route = MessageNotificationRoute(
             userId = "usr_1",
             thread = MessageThreadKey.Friend("frd_42"),
@@ -632,16 +632,16 @@ class MessageNotificationTest {
             serverTimestamp = "2026-12-16T08:00:00Z",
             messageId = "fmsg_42",
         )
-        assertEquals(route, MessageNotificationRoute.fromUserInfo(payload.userInfo))
+        assertEquals(route, MessageNotificationRoute.fromRouteExtras(payload.routeExtras))
         assertEquals(
             "2026-12-16T08:00:00Z",
-            payload.userInfo[MessageNotificationRoute.serverTimestampKey],
+            payload.routeExtras[MessageNotificationRoute.serverTimestampKey],
         )
-        assertEquals("fmsg_42", payload.userInfo[MessageNotificationRoute.messageIdKey])
+        assertEquals("fmsg_42", payload.routeExtras[MessageNotificationRoute.messageIdKey])
     }
 
     @Test
-    fun trackerRecallAndNilWatermarkMarkSeenPreserveServerWatermarks() {
+    fun trackerRecallAndNullWatermarkMarkSeenPreserveServerWatermarks() {
         val tracker = MessageNotificationTracker()
         val firstIncoming = FriendMessage(
             id = "fmsg_1",
@@ -1461,7 +1461,7 @@ class MessageNotificationTest {
                 )
             }
             assertTrue(signOutEntered.await(3, TimeUnit.SECONDS))
-            center.clearAllForSignOut(session.userId)
+            center.clearForSignOut(session.userId)
             assertTrue(signOutCancelled.await(3, TimeUnit.SECONDS))
             signOutRelease.countDown()
             signOutRaceJob.await()

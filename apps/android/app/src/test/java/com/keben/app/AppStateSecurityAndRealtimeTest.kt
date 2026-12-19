@@ -20,7 +20,11 @@ import com.keben.app.core.models.FriendMessage
 import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.networking.APIClient
 import com.keben.app.core.networking.ApiError
+import com.keben.app.core.security.ClipboardAccess
+import com.keben.app.core.security.KeystoreLockedException
+import com.keben.app.core.security.PrivateClipboard
 import com.keben.app.core.security.SecureKeyValueStore
+import com.keben.app.core.security.SessionLoadResult
 import com.keben.app.core.security.SessionStore
 import com.keben.app.features.report.CrossTabReportDraft
 import java.io.PipedInputStream
@@ -90,13 +94,16 @@ private class ReconcileTrackingNotificationCoordinator(
     val realtimeMessages = CopyOnWriteArrayList<String>()
     val realtimeCaseEvents = CopyOnWriteArrayList<CaseSseEvent>()
     val passcodeLockEvents = CopyOnWriteArrayList<Boolean>()
+    val boundSessions = CopyOnWriteArrayList<AuthSession?>()
 
     override val hasFriendsBaseline: Boolean = false
     override val isSyncInProgress: Boolean = false
     override var requiresFriendsReconcile: Boolean = true
         private set
 
-    override fun bindSession(session: AuthSession?) = Unit
+    override fun bindSession(session: AuthSession?) {
+        boundSessions.add(session)
+    }
 
     override fun syncUserPreferences(prefs: UserPreferences) = Unit
 
@@ -791,5 +798,235 @@ class AppStateSecurityAndRealtimeTest {
             delay(15L)
         }
         assertTrue(predicate())
+    }
+
+    @Test
+    fun testLoginPersistsSessionAndBindsNotificationsWhenCallerScopeCancelsOnSessionEmit() = runBlocking {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val okHttp = OkHttpClient.Builder().build()
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val keyValueStore = InMemoryKeyValueStore()
+        val persistDelayEntered = CountDownLatch(1)
+        val allowPersistComplete = CountDownLatch(1)
+        val slowKeyValueStore = object : SecureKeyValueStore {
+            override fun loadItem(service: String, account: String): ByteArray? =
+                keyValueStore.loadItem(service, account)
+
+            override fun saveItem(data: ByteArray, service: String, account: String) {
+                persistDelayEntered.countDown()
+                allowPersistComplete.await(5, TimeUnit.SECONDS)
+                keyValueStore.saveItem(data, service, account)
+            }
+
+            override fun deleteItem(service: String, account: String) =
+                keyValueStore.deleteItem(service, account)
+        }
+        val sessionStore = SessionStore(slowKeyValueStore)
+        val coordinator = ReconcileTrackingNotificationCoordinator()
+        val appState = AppState(
+            sessionStore = sessionStore,
+            api = APIClient(baseClient = okHttp),
+            notifications = coordinator,
+            friendRealtime = FriendRealtimeHub(externalScope = testScope),
+            defaultHost = "http://127.0.0.1:${server.port}",
+            externalScope = testScope,
+        )
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                        "token": "tok_login_persist",
+                        "user": {
+                            "id": "usr_login_1",
+                            "username": "hs_login",
+                            "name": "Học sinh",
+                            "role": "student"
+                        }
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val callerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val cancelOnEmitJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            appState.session.collect { currentSession ->
+                if (currentSession != null) {
+                    callerScope.cancel()
+                }
+            }
+        }
+        try {
+            val loginJob = callerScope.launch {
+                appState.login(username = "hs_login", password = "Password123!")
+            }
+            assertTrue(persistDelayEntered.await(3, TimeUnit.SECONDS))
+            allowPersistComplete.countDown()
+            loginJob.join()
+
+            val persisted = SessionStore(keyValueStore).load()
+            assertEquals("tok_login_persist", persisted?.token)
+            assertTrue(coordinator.boundSessions.any { session -> session?.token == "tok_login_persist" })
+        } finally {
+            cancelOnEmitJob.cancel()
+            callerScope.cancel()
+            appState.close()
+            testScope.cancel()
+            okHttp.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun testSessionStoreClearSurvivesLockedKeystoreAndPreventsResurrection() {
+        val backingStore = InMemoryKeyValueStore()
+        val keystoreLocked = AtomicBoolean(false)
+        val flakyStore = object : SecureKeyValueStore {
+            override fun loadItem(service: String, account: String): ByteArray? {
+                if (keystoreLocked.get()) {
+                    throw KeystoreLockedException("locked")
+                }
+                return backingStore.loadItem(service, account)
+            }
+
+            override fun saveItem(data: ByteArray, service: String, account: String) =
+                backingStore.saveItem(data, service, account)
+
+            override fun deleteItem(service: String, account: String) {
+                if (keystoreLocked.get()) {
+                    throw KeystoreLockedException("locked")
+                }
+                backingStore.deleteItem(service, account)
+            }
+        }
+
+        val sessionStore = SessionStore(flakyStore)
+        val session = AuthSession(
+            userId = "usr_clear_1",
+            username = "hs_clear",
+            name = "Học sinh",
+            token = "tok_clear_1",
+            serverHost = "https://clear.invalid",
+        )
+        assertTrue(sessionStore.save(session))
+
+        keystoreLocked.set(true)
+        assertFalse(sessionStore.clear())
+        assertEquals(SessionLoadResult.NotFound, sessionStore.loadWithStatus())
+
+        keystoreLocked.set(false)
+        assertEquals(SessionLoadResult.NotFound, sessionStore.loadWithStatus())
+        assertNull(backingStore.loadItem(SessionStore.SERVICE, SessionStore.ACCOUNT))
+    }
+
+    @Test
+    fun testPrivateClipboardRetainsExpiryOnBackgroundDenialAndClearsOnForeground() {
+        PrivateClipboard.resetForTesting()
+        try {
+            var nowElapsed = 1_000L
+            PrivateClipboard.elapsedRealtimeProvider = { nowElapsed }
+
+            val secret = "FR-9999-SECRET"
+            PrivateClipboard.recordPendingCopyForTesting(text = secret, expiresAfterMs = 120_000L)
+
+            var clipText: String? = secret
+            var hasFocus = false
+            var clearCalls = 0
+            val simulatedClipboard = object : ClipboardAccess {
+                override fun hasGuaranteedClipboardAccess(): Boolean = hasFocus
+
+                override fun hasPrimaryClip(): Boolean = hasFocus && clipText != null
+
+                override fun readPrimaryClipText(): String? = if (hasFocus) clipText else null
+
+                override fun readPrimaryClipLabel(): String? = if (hasFocus && clipText != null) {
+                    PrivateClipboard.CLIP_LABEL
+                } else {
+                    null
+                }
+
+                override fun clearPrimaryClip(): Boolean {
+                    clearCalls += 1
+                    clipText = null
+                    return true
+                }
+            }
+
+            nowElapsed = 125_000L
+            assertFalse(
+                PrivateClipboard.clearWithAccess(
+                    access = simulatedClipboard,
+                    forceImmediate = false,
+                    nowElapsedMs = nowElapsed,
+                ),
+            )
+            assertTrue(PrivateClipboard.hasPendingClearForTesting())
+            assertEquals(0, clearCalls)
+
+            hasFocus = true
+            assertTrue(
+                PrivateClipboard.clearWithAccess(
+                    access = simulatedClipboard,
+                    forceImmediate = false,
+                    nowElapsedMs = nowElapsed,
+                ),
+            )
+            assertFalse(PrivateClipboard.hasPendingClearForTesting())
+            assertEquals(1, clearCalls)
+            assertNull(clipText)
+
+            PrivateClipboard.recordPendingCopyForTesting(text = "secret-two", expiresAfterMs = 120_000L)
+            clipText = "user-copied-something-else"
+            nowElapsed = 260_000L
+            assertFalse(
+                PrivateClipboard.clearWithAccess(
+                    access = simulatedClipboard,
+                    forceImmediate = false,
+                    nowElapsedMs = nowElapsed,
+                ),
+            )
+            assertFalse(PrivateClipboard.hasPendingClearForTesting())
+            assertEquals("user-copied-something-else", clipText)
+        } finally {
+            PrivateClipboard.resetForTesting()
+        }
+    }
+
+    @Test
+    fun testAppStateCloseCancelsSessionTaskJobWithExternalScope() = runBlocking {
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val okHttp = OkHttpClient.Builder().build()
+        val appState = AppState(
+            sessionStore = SessionStore(InMemoryKeyValueStore()),
+            api = APIClient(baseClient = okHttp),
+            notifications = ReconcileTrackingNotificationCoordinator(),
+            friendRealtime = FriendRealtimeHub(externalScope = testScope),
+            externalScope = testScope,
+        )
+        val taskStarted = CountDownLatch(1)
+        val taskCancelled = AtomicBoolean(false)
+        val sessionJob = appState.launchSessionTask(context = Dispatchers.Default) {
+            taskStarted.countDown()
+            try {
+                CompletableDeferred<Unit>().await()
+            } catch (cancellation: CancellationException) {
+                taskCancelled.set(true)
+                throw cancellation
+            }
+        }
+        try {
+            assertTrue(taskStarted.await(3, TimeUnit.SECONDS))
+            appState.close()
+            sessionJob.join()
+            assertTrue(taskCancelled.get())
+            assertTrue(sessionJob.isCancelled)
+        } finally {
+            testScope.cancel()
+            okHttp.connectionPool.evictAll()
+        }
     }
 }

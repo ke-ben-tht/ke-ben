@@ -30,6 +30,7 @@ import com.keben.app.core.networking.FriendStreamUpdate
 import com.keben.app.core.security.AndroidBiometricAuthenticator
 import com.keben.app.core.security.BiometricOutcome
 import androidx.biometric.BiometricPrompt
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.time.Instant
@@ -118,7 +119,7 @@ class APIClientTest {
         assertTrue(disabledError.isAuthTermination)
 
         val transitionMessage = ApiError.Server(400, "invalid case status transition").message
-        assertTrue(transitionMessage.contains("đã đóng"))
+        assertEquals("Không chuyển được sang trạng thái này.", transitionMessage)
 
         val aiBusyMessage = ApiError.Server(503, "ai companion unavailable").message
         assertTrue(aiBusyMessage.contains("Trợ lý"))
@@ -293,7 +294,7 @@ class APIClientTest {
             fail("Expected ApiError.Server")
         } catch (error: ApiError) {
             assertEquals(ApiError.Server(400, "invalid case status transition"), error)
-            assertTrue(error.message.contains("đã đóng"))
+            assertEquals("Không chuyển được sang trạng thái này.", error.message)
         }
     }
 
@@ -1482,10 +1483,10 @@ class APIClientTest {
             ),
         )
         assertEquals("sch_1", createdSchool.school.id)
-        val createSchoolReq = server.takeRequest()
-        assertEquals("POST", createSchoolReq.method)
-        assertEquals("/api/admin/schools", createSchoolReq.requestUrl?.encodedPath)
-        val createSchoolBody = Json.decodeFromString(JsonObject.serializer(), createSchoolReq.body.readUtf8())
+        val createSchoolRequest = server.takeRequest()
+        assertEquals("POST", createSchoolRequest.method)
+        assertEquals("/api/admin/schools", createSchoolRequest.requestUrl?.encodedPath)
+        val createSchoolBody = Json.decodeFromString(JsonObject.serializer(), createSchoolRequest.body.readUtf8())
         assertEquals("thpt", createSchoolBody["level"]?.jsonPrimitive?.content)
         assertEquals(240, createSchoolBody["sla_orange_mins"]?.jsonPrimitive?.int)
 
@@ -1495,16 +1496,16 @@ class APIClientTest {
             schoolId = "sch_1",
             request = UpdateSchoolRequest(name = "THPT Nguyễn Du Mới", level = SchoolLevel.THPT),
         )
-        val updateSchoolReq = server.takeRequest()
-        assertEquals("PATCH", updateSchoolReq.method)
-        assertEquals("/api/admin/schools/sch_1", updateSchoolReq.requestUrl?.encodedPath)
+        val updateSchoolRequest = server.takeRequest()
+        assertEquals("PATCH", updateSchoolRequest.method)
+        assertEquals("/api/admin/schools/sch_1", updateSchoolRequest.requestUrl?.encodedPath)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("[$sampleInviteJson]"))
         val invites = client.listAdminInvites(auth = adminSession, schoolId = "sch_1")
         assertEquals(1, invites.size)
-        val listInvitesReq = server.takeRequest()
-        assertEquals("/api/admin/invites", listInvitesReq.requestUrl?.encodedPath)
-        assertEquals("sch_1", listInvitesReq.requestUrl?.queryParameter("school_id"))
+        val listInvitesRequest = server.takeRequest()
+        assertEquals("/api/admin/invites", listInvitesRequest.requestUrl?.encodedPath)
+        assertEquals("sch_1", listInvitesRequest.requestUrl?.queryParameter("school_id"))
 
         server.enqueue(MockResponse().setResponseCode(201).setBody(sampleInviteJson))
         client.createAdminSchoolInvite(
@@ -1512,17 +1513,17 @@ class APIClientTest {
             schoolId = "sch_1",
             request = CreateInviteCodeRequest(code = "INV-ND01", maxUses = 500, expiresDays = 30),
         )
-        val createInviteReq = server.takeRequest()
-        assertEquals("POST", createInviteReq.method)
-        assertEquals("/api/admin/schools/sch_1/invites", createInviteReq.requestUrl?.encodedPath)
+        val createInviteRequest = server.takeRequest()
+        assertEquals("POST", createInviteRequest.method)
+        assertEquals("/api/admin/schools/sch_1/invites", createInviteRequest.requestUrl?.encodedPath)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("[$sampleManagedUserJson]"))
         val adminUsers = client.listAdminUsers(auth = adminSession, role = "counselor", schoolId = "sch_1")
         assertEquals(listOf("sch_1", "sch_2"), adminUsers.first().schoolIds)
-        val listUsersReq = server.takeRequest()
-        assertEquals("/api/admin/users", listUsersReq.requestUrl?.encodedPath)
-        assertEquals("counselor", listUsersReq.requestUrl?.queryParameter("role"))
-        assertEquals("sch_1", listUsersReq.requestUrl?.queryParameter("school_id"))
+        val listUsersRequest = server.takeRequest()
+        assertEquals("/api/admin/users", listUsersRequest.requestUrl?.encodedPath)
+        assertEquals("counselor", listUsersRequest.requestUrl?.queryParameter("role"))
+        assertEquals("sch_1", listUsersRequest.requestUrl?.queryParameter("school_id"))
 
         server.enqueue(MockResponse().setResponseCode(201).setBody(sampleManagedUserJson))
         client.createAdminUser(
@@ -1535,38 +1536,38 @@ class APIClientTest {
                 schoolIds = listOf("sch_1", "sch_2"),
             ),
         )
-        val createUserReq = server.takeRequest()
-        assertEquals("POST", createUserReq.method)
-        assertEquals("/api/admin/users", createUserReq.requestUrl?.encodedPath)
+        val createUserRequest = server.takeRequest()
+        assertEquals("POST", createUserRequest.method)
+        assertEquals("/api/admin/users", createUserRequest.requestUrl?.encodedPath)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody(sampleManagedUserJson))
         client.updateAdminUserStatus(auth = adminSession, userId = "usr_staff_1", status = "disabled")
-        val statusReq = server.takeRequest()
-        assertEquals("PATCH", statusReq.method)
-        assertEquals("/api/admin/users/usr_staff_1/status", statusReq.requestUrl?.encodedPath)
+        val statusRequest = server.takeRequest()
+        assertEquals("PATCH", statusRequest.method)
+        assertEquals("/api/admin/users/usr_staff_1/status", statusRequest.requestUrl?.encodedPath)
         assertEquals(
             "disabled",
-            Json.decodeFromString(JsonObject.serializer(), statusReq.body.readUtf8())["status"]?.jsonPrimitive?.content,
+            Json.decodeFromString(JsonObject.serializer(), statusRequest.body.readUtf8())["status"]?.jsonPrimitive?.content,
         )
 
         server.enqueue(MockResponse().setResponseCode(200).setBody(sampleManagedUserJson))
         client.resetAdminUserPassword(auth = adminSession, userId = "usr_staff_1", password = "NewPassword123!")
-        val resetReq = server.takeRequest()
-        assertEquals("POST", resetReq.method)
-        assertEquals("/api/admin/users/usr_staff_1/reset-password", resetReq.requestUrl?.encodedPath)
+        val resetPasswordRequest = server.takeRequest()
+        assertEquals("POST", resetPasswordRequest.method)
+        assertEquals("/api/admin/users/usr_staff_1/reset-password", resetPasswordRequest.requestUrl?.encodedPath)
         assertEquals(
             "NewPassword123!",
-            Json.decodeFromString(JsonObject.serializer(), resetReq.body.readUtf8())["password"]?.jsonPrimitive?.content,
+            Json.decodeFromString(JsonObject.serializer(), resetPasswordRequest.body.readUtf8())["password"]?.jsonPrimitive?.content,
         )
 
         server.enqueue(MockResponse().setResponseCode(200).setBody(sampleManagedUserJson))
         client.setAdminCounselorSchools(auth = adminSession, userId = "usr_staff_1", schoolIds = listOf("sch_1", "sch_2"))
-        val setSchoolsReq = server.takeRequest()
-        assertEquals("PUT", setSchoolsReq.method)
-        assertEquals("/api/admin/users/usr_staff_1/schools", setSchoolsReq.requestUrl?.encodedPath)
+        val setSchoolsRequest = server.takeRequest()
+        assertEquals("PUT", setSchoolsRequest.method)
+        assertEquals("/api/admin/users/usr_staff_1/schools", setSchoolsRequest.requestUrl?.encodedPath)
         assertEquals(
             2,
-            Json.decodeFromString(JsonObject.serializer(), setSchoolsReq.body.readUtf8())["school_ids"]?.jsonArray?.size,
+            Json.decodeFromString(JsonObject.serializer(), setSchoolsRequest.body.readUtf8())["school_ids"]?.jsonArray?.size,
         )
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("[$sampleSchoolJson]"))
@@ -1585,13 +1586,13 @@ class APIClientTest {
             ),
         )
         assertEquals(1, filteredCases.size)
-        val counselorCasesReq = server.takeRequest()
-        assertEquals("/api/counselor/cases", counselorCasesReq.requestUrl?.encodedPath)
-        assertEquals("sch_1", counselorCasesReq.requestUrl?.queryParameter("school_id"))
-        assertEquals("yellow", counselorCasesReq.requestUrl?.queryParameter("lane"))
-        assertEquals("in_progress", counselorCasesReq.requestUrl?.queryParameter("status"))
-        assertEquals("20", counselorCasesReq.requestUrl?.queryParameter("limit"))
-        assertNull(counselorCasesReq.requestUrl?.queryParameter("offset"))
+        val counselorCasesRequest = server.takeRequest()
+        assertEquals("/api/counselor/cases", counselorCasesRequest.requestUrl?.encodedPath)
+        assertEquals("sch_1", counselorCasesRequest.requestUrl?.queryParameter("school_id"))
+        assertEquals("yellow", counselorCasesRequest.requestUrl?.queryParameter("lane"))
+        assertEquals("in_progress", counselorCasesRequest.requestUrl?.queryParameter("status"))
+        assertEquals("20", counselorCasesRequest.requestUrl?.queryParameter("limit"))
+        assertNull(counselorCasesRequest.requestUrl?.queryParameter("offset"))
 
         server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"c-cases-after\"").setBody("[$sampleCaseJson]"))
         server.enqueue(MockResponse().setResponseCode(200).setBody("[$sampleCaseJson]"))
@@ -1603,12 +1604,12 @@ class APIClientTest {
             auth = counselorSession,
             filter = CounselorCaseFilter(afterId = "case_0"),
         )
-        val afterFirstReq = server.takeRequest()
-        assertEquals("case_0", afterFirstReq.requestUrl?.queryParameter("after_id"))
-        assertNull(afterFirstReq.getHeader("If-None-Match"))
-        val afterSecondReq = server.takeRequest()
-        assertEquals("case_0", afterSecondReq.requestUrl?.queryParameter("after_id"))
-        assertNull(afterSecondReq.getHeader("If-None-Match"))
+        val firstCursorRequest = server.takeRequest()
+        assertEquals("case_0", firstCursorRequest.requestUrl?.queryParameter("after_id"))
+        assertNull(firstCursorRequest.getHeader("If-None-Match"))
+        val secondCursorRequest = server.takeRequest()
+        assertEquals("case_0", secondCursorRequest.requestUrl?.queryParameter("after_id"))
+        assertNull(secondCursorRequest.getHeader("If-None-Match"))
 
         server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"cd-1\"").setBody(sampleDetailJson))
         server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"cd-2\"").setBody(sampleDetailJson))
@@ -1623,25 +1624,25 @@ class APIClientTest {
             caseId = "case_staff_1",
             patch = CounselorCasePatch(assignedTo = ""),
         )
-        val patchReq = server.takeRequest()
-        assertEquals("PATCH", patchReq.method)
-        assertEquals("/api/counselor/cases/case_staff_1", patchReq.requestUrl?.encodedPath)
+        val patchCaseRequest = server.takeRequest()
+        assertEquals("PATCH", patchCaseRequest.method)
+        assertEquals("/api/counselor/cases/case_staff_1", patchCaseRequest.requestUrl?.encodedPath)
         assertEquals(
             "",
-            Json.decodeFromString(JsonObject.serializer(), patchReq.body.readUtf8())["assigned_to"]?.jsonPrimitive?.content,
+            Json.decodeFromString(JsonObject.serializer(), patchCaseRequest.body.readUtf8())["assigned_to"]?.jsonPrimitive?.content,
         )
 
         server.enqueue(MockResponse().setResponseCode(201).setBody(sampleMessageJson))
         client.sendCounselorMessage(auth = counselorSession, caseId = "case_staff_1", body = "Thầy cô đã tiếp nhận")
-        val cMsgReq = server.takeRequest()
-        assertEquals("POST", cMsgReq.method)
-        assertEquals("/api/counselor/cases/case_staff_1/messages", cMsgReq.requestUrl?.encodedPath)
+        val counselorMessageRequest = server.takeRequest()
+        assertEquals("POST", counselorMessageRequest.method)
+        assertEquals("/api/counselor/cases/case_staff_1/messages", counselorMessageRequest.requestUrl?.encodedPath)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("[$sampleCaseJson]"))
         client.listSchoolCases(auth = schoolSession, schoolId = "sch_1")
-        val sCasesReq = server.takeRequest()
-        assertEquals("/api/school/cases", sCasesReq.requestUrl?.encodedPath)
-        assertEquals("sch_1", sCasesReq.requestUrl?.queryParameter("school_id"))
+        val schoolCasesRequest = server.takeRequest()
+        assertEquals("/api/school/cases", schoolCasesRequest.requestUrl?.encodedPath)
+        assertEquals("sch_1", schoolCasesRequest.requestUrl?.queryParameter("school_id"))
 
         server.enqueue(MockResponse().setResponseCode(200).setBody(sampleDetailJson))
         client.getSchoolCase(auth = schoolSession, caseId = "case_staff_1", skipCache = true)
@@ -1649,9 +1650,9 @@ class APIClientTest {
 
         server.enqueue(MockResponse().setResponseCode(201).setBody(sampleMessageJson))
         client.sendSchoolMessage(auth = schoolSession, caseId = "case_staff_1", body = "Nhà trường đã nhận")
-        val sMsgReq = server.takeRequest()
-        assertEquals("POST", sMsgReq.method)
-        assertEquals("/api/school/cases/case_staff_1/messages", sMsgReq.requestUrl?.encodedPath)
+        val schoolMessageRequest = server.takeRequest()
+        assertEquals("POST", schoolMessageRequest.method)
+        assertEquals("/api/school/cases/case_staff_1/messages", schoolMessageRequest.requestUrl?.encodedPath)
 
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
@@ -1673,10 +1674,10 @@ class APIClientTest {
         val heatmap = client.getSchoolHeatmap(auth = schoolSession, days = 30, schoolId = "sch_1")
         assertFalse(heatmap.sufficientSample)
         assertTrue(heatmap.byLocation.isEmpty())
-        val heatmapReq = server.takeRequest()
-        assertEquals("/api/school/heatmap", heatmapReq.requestUrl?.encodedPath)
-        assertEquals("30", heatmapReq.requestUrl?.queryParameter("days"))
-        assertEquals("sch_1", heatmapReq.requestUrl?.queryParameter("school_id"))
+        val heatmapRequest = server.takeRequest()
+        assertEquals("/api/school/heatmap", heatmapRequest.requestUrl?.encodedPath)
+        assertEquals("30", heatmapRequest.requestUrl?.queryParameter("days"))
+        assertEquals("sch_1", heatmapRequest.requestUrl?.queryParameter("school_id"))
 
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
@@ -1694,10 +1695,10 @@ class APIClientTest {
         val moodSummary = client.getSchoolMoodSummary(auth = schoolSession, days = 14, schoolId = "sch_1")
         assertFalse(moodSummary.sufficientSample)
         assertTrue(moodSummary.daily.isEmpty())
-        val moodReq = server.takeRequest()
-        assertEquals("/api/school/mood-summary", moodReq.requestUrl?.encodedPath)
-        assertEquals("14", moodReq.requestUrl?.queryParameter("days"))
-        assertEquals("sch_1", moodReq.requestUrl?.queryParameter("school_id"))
+        val moodSummaryRequest = server.takeRequest()
+        assertEquals("/api/school/mood-summary", moodSummaryRequest.requestUrl?.encodedPath)
+        assertEquals("14", moodSummaryRequest.requestUrl?.queryParameter("days"))
+        assertEquals("sch_1", moodSummaryRequest.requestUrl?.queryParameter("school_id"))
 
         server.enqueue(
             MockResponse()
@@ -2006,5 +2007,248 @@ class APIClientTest {
 
         client.listFriends(auth = sessionB)
         assertEquals(listOf("", "\"friends-b\"", ""), sessionBIfNoneMatchHeaders.toList())
+    }
+
+    @Test
+    fun testSseParsersOnlyAdvanceLastEventIdAfterValidDecodedFrame() = runTest {
+        val caseParser = CaseSseParser()
+        val initialFrames = caseParser.feed(
+            "id: 41\nevent: case_updated\ndata: {\"type\":\"case_updated\",\"case_id\":\"cas_41\"}\n\n"
+                .toByteArray(Charsets.UTF_8),
+        )
+        assertEquals(1, initialFrames.size)
+        assertEquals("41", caseParser.lastEventId)
+
+        val truncatedFrames = caseParser.feed(
+            "id: 99\nevent: case_message\n".toByteArray(Charsets.UTF_8),
+        )
+        assertTrue(truncatedFrames.isEmpty())
+        assertEquals("41", caseParser.lastEventId)
+
+        val malformedFrames = caseParser.feed(
+            "\nid: 100\nevent: case_message\ndata: {invalid-json\n\n".toByteArray(Charsets.UTF_8),
+        )
+        assertTrue(malformedFrames.isEmpty())
+        assertEquals("41", caseParser.lastEventId)
+
+        val friendParser = FriendSseParser()
+        val friendOk = friendParser.feed(
+            "id: 12\nevent: message_recalled\ndata: {\"type\":\"message_recalled\",\"friendship_id\":\"frd_1\"}\n\n"
+                .toByteArray(Charsets.UTF_8),
+        )
+        assertEquals(1, friendOk.size)
+        assertEquals("12", friendParser.lastEventId)
+        assertTrue(
+            friendParser.feed(
+                "id: 13\nevent: message_created\ndata: {broken-json\n\n".toByteArray(Charsets.UTF_8),
+            ).isEmpty(),
+        )
+        assertEquals("12", friendParser.lastEventId)
+
+        val observedLastEventIds = CopyOnWriteArrayList<String>()
+        val attemptCount = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                observedLastEventIds.add(request.getHeader("Last-Event-ID").orEmpty())
+                val attempt = attemptCount.incrementAndGet()
+                return if (attempt == 1) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                            "id: 41\nevent: case_updated\ndata: {\"type\":\"case_updated\",\"case_id\":\"cas_41\"}\n\n" +
+                                "id: 42\nevent: case_updated\n",
+                        )
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                            "id: 42\nevent: case_updated\ndata: {\"type\":\"case_updated\",\"case_id\":\"cas_42\"}\n\n",
+                        )
+                }
+            }
+        }
+
+        val updates = client.caseEventStream(auth = createSession())
+            .take(5)
+            .toList()
+        val eventCaseIds = updates.filterIsInstance<CaseStreamUpdate.Event>().map { it.frame.event.caseId }
+        assertEquals(listOf("cas_41", "cas_42"), eventCaseIds)
+        assertEquals(listOf("", "41"), observedLastEventIds.take(2))
+    }
+
+    @Test
+    fun testCounselorEventStreamRetriesOnTransientSchoolAssignmentsChanged403() = runTest {
+        val attemptCount = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val attempt = attemptCount.incrementAndGet()
+                return if (attempt == 1) {
+                    MockResponse()
+                        .setResponseCode(403)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody("""{"error":"counselor school assignments changed"}""")
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                            "id: 7\nevent: case_updated\ndata: {\"type\":\"case_updated\",\"case_id\":\"cas_7\"}\n\n",
+                        )
+                }
+            }
+        }
+
+        val counselorSession = AuthSession(
+            userId = "usr_c1",
+            username = "tvv01",
+            name = "Tư vấn viên",
+            role = "counselor",
+            token = "tok_c1",
+            serverHost = serverBaseUrl,
+        )
+        val updates = client.counselorEventStream(auth = counselorSession)
+            .take(3)
+            .toList()
+        assertFalse(updates.any { update -> update is CaseStreamUpdate.Unauthorized })
+        assertEquals(CaseStreamUpdate.Disconnected, updates[0])
+        assertEquals(CaseStreamUpdate.Connected, updates[1])
+        val receivedEvent = updates[2] as CaseStreamUpdate.Event
+        assertEquals("cas_7", receivedEvent.frame.event.caseId)
+        assertTrue(attemptCount.get() >= 2)
+    }
+
+    @Test
+    fun testApiErrorMapsStaffAdminValidationAnd422Messages() {
+        assertTrue(
+            ApiError.fromHttpResponse(
+                statusCode = 403,
+                responseBody = """{"error":"counselor school assignments changed"}""",
+            ).isCounselorAssignmentsChanged,
+        )
+        assertEquals(
+            "Không chuyển được sang trạng thái này.",
+            ApiError.fromHttpResponse(400, """{"error":"invalid case status transition"}""").message,
+        )
+        assertEquals(
+            "Vui lòng nhập kết quả xử lý trước khi đóng hồ sơ.",
+            ApiError.fromHttpResponse(400, """{"error":"resolution note is required to close case"}""").message,
+        )
+        assertEquals(
+            "Tên trường cần từ 1 đến 120 ký tự.",
+            ApiError.fromHttpResponse(400, """{"error":"school name is required"}""").message,
+        )
+        assertEquals(
+            "Mã mời tối đa 64 ký tự và không chứa khoảng trắng.",
+            ApiError.fromHttpResponse(400, """{"error":"invite code cannot contain whitespace"}""").message,
+        )
+        assertEquals(
+            "Mã mời đã tồn tại. Hãy nhập mã khác hoặc để trống.",
+            ApiError.fromHttpResponse(409, """{"error":"invite code already exists"}""").message,
+        )
+        assertEquals(
+            "Không sửa được tài khoản Quản trị viên trên ứng dụng.",
+            ApiError.fromHttpResponse(403, """{"error":"cannot modify admin accounts via web"}""").message,
+        )
+        assertEquals(
+            "Chỉ thao tác được trong trường của bạn.",
+            ApiError.fromHttpResponse(403, """{"error":"case is outside your school"}""").message,
+        )
+        assertEquals(
+            "Không tìm thấy trường.",
+            ApiError.fromHttpResponse(404, """{"error":"school not found"}""").message,
+        )
+        assertEquals(
+            "Thông tin gửi lên chưa hợp lệ. Vui lòng kiểm tra lại.",
+            ApiError.fromHttpResponse(422, """{"error":"unprocessable field"}""").message,
+        )
+        assertTrue(
+            ApiError.fromHttpResponse(422, """{"error":"profanity detected"}""").message
+                .contains("từ ngữ"),
+        )
+    }
+
+    @Test
+    fun testClearETagCachePreventsInFlightGetPollutionAndTrimMemoryEvicts() = runTest {
+        val sessionA = createSession(userId = "usr_inflight_a", token = "token-inflight-a")
+        val firstRequestArrived = CountDownLatch(1)
+        val releaseFirstResponse = CountDownLatch(1)
+        val observedIfNoneMatch = CopyOnWriteArrayList<String>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                observedIfNoneMatch.add(request.getHeader("If-None-Match").orEmpty())
+                if (observedIfNoneMatch.size == 1) {
+                    firstRequestArrived.countDown()
+                    releaseFirstResponse.await(5, TimeUnit.SECONDS)
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("ETag", "\"etag-inflight-1\"")
+                    .setBody("""{"friends":[]}""")
+            }
+        }
+
+        val inFlightFetch = async(Dispatchers.IO) {
+            client.listFriends(auth = sessionA)
+        }
+        assertTrue(firstRequestArrived.await(3, TimeUnit.SECONDS))
+        client.clearETagCache(matchingToken = sessionA.token)
+        releaseFirstResponse.countDown()
+        inFlightFetch.await()
+
+        client.listFriends(auth = sessionA)
+        client.listFriends(auth = sessionA)
+        assertEquals(listOf("", "", "\"etag-inflight-1\""), observedIfNoneMatch.toList())
+
+        client.trimMemoryCaches()
+        client.listFriends(auth = sessionA)
+        assertEquals(listOf("", "", "\"etag-inflight-1\"", ""), observedIfNoneMatch.toList())
+    }
+
+    @Test
+    fun testUploadCaseAttachmentMultipartFromFileStreamsContent() = runTest {
+        val payloadText = "PDF-STREAM-UPLOAD-PAYLOAD-0123456789"
+        val tempFile = File.createTempFile("keben-upload-test-", ".pdf")
+        try {
+            tempFile.writeBytes(payloadText.toByteArray(Charsets.UTF_8))
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(201)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """
+                        {
+                            "id": "att_file_1",
+                            "case_id": "cas_file_1",
+                            "sha256_hash": "deadbeef",
+                            "file_path": "/uploads/pack.pdf",
+                            "mime_type": "application/pdf",
+                            "metadata_note": "Gói PDF",
+                            "sensitive_under_18": true,
+                            "created_at": "2026-12-08T00:00:00Z"
+                        }
+                        """.trimIndent(),
+                    ),
+            )
+            val uploaded = client.uploadCaseAttachmentMultipart(
+                caseId = "cas_file_1",
+                file = tempFile,
+                filename = "pack.pdf",
+                mimeType = "application/pdf",
+                metadataNote = "Gói PDF",
+                sha256Hash = "deadbeef",
+                sensitiveUnder18 = true,
+                auth = createSession(),
+            )
+            assertEquals("att_file_1", uploaded.id)
+            val recorded = server.takeRequest(3, TimeUnit.SECONDS)
+            val requestBody = recorded!!.body.readUtf8()
+            assertTrue(requestBody.contains(payloadText))
+            assertTrue(requestBody.contains("name=\"sensitive_under_18\""))
+        } finally {
+            tempFile.delete()
+        }
     }
 }

@@ -1,8 +1,11 @@
 package com.keben.app
 
+import androidx.biometric.BiometricManager
+import com.keben.app.app.AppContainer
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.security.AesGcmCrypto
+import com.keben.app.core.security.AndroidBiometricAuthenticator
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.core.security.KeystoreCorruptionException
 import com.keben.app.core.security.KeystoreLockedException
@@ -23,6 +26,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FilterOutputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.time.Instant
 import java.util.Base64
@@ -353,71 +357,71 @@ class EvidenceVaultStoreTest {
 
     @Test
     fun biometricVaultRejectsSettingPinWithoutAuthAndAllowsAfterBiometricUnlock() = runTest {
-        val lockedBioStore = EvidenceVaultStore(
+        val lockedBiometricStore = EvidenceVaultStore(
             rootDir = vaultRootDir,
             tempDir = tempDir,
             secureStore = secureStore,
             biometricsAvailable = { true },
         )
 
-        assertTrue(lockedBioStore.canUseBiometrics.value)
-        assertFalse(lockedBioStore.hasPin.value)
-        assertFalse(lockedBioStore.isUnlocked.value)
+        assertTrue(lockedBiometricStore.canUseBiometrics.value)
+        assertFalse(lockedBiometricStore.hasPin.value)
+        assertFalse(lockedBiometricStore.isUnlocked.value)
 
         assertThrowsVaultError(VaultError.ExistingDataRequiresAuth) {
-            lockedBioStore.setPin("1234")
+            lockedBiometricStore.setPin("1234")
         }
         assertThrowsVaultError(VaultError.ExistingDataRequiresAuth) {
-            lockedBioStore.configurePinFromSettings(currentPin = null, newPin = "1234")
+            lockedBiometricStore.configurePinFromSettings(currentPin = null, newPin = "1234")
         }
         assertThrowsVaultError(VaultError.ExistingDataRequiresAuth) {
-            lockedBioStore.setupPinAndUnlock("1234")
+            lockedBiometricStore.setupPinAndUnlock("1234")
         }
-        assertFalse(lockedBioStore.hasPin.value)
-        assertFalse(lockedBioStore.isUnlocked.value)
+        assertFalse(lockedBiometricStore.hasPin.value)
+        assertFalse(lockedBiometricStore.isUnlocked.value)
 
-        val cancelledOutcome = lockedBioStore.unlockWithBiometrics { BiometricOutcome.CANCELLED }
+        val cancelledOutcome = lockedBiometricStore.unlockWithBiometrics { BiometricOutcome.CANCELLED }
         assertEquals(VaultUnlockResult.Failed, cancelledOutcome)
-        assertFalse(lockedBioStore.isUnlocked.value)
+        assertFalse(lockedBiometricStore.isUnlocked.value)
         assertThrowsVaultError(VaultError.ExistingDataRequiresAuth) {
-            lockedBioStore.configurePinFromSettings(currentPin = null, newPin = "1234")
+            lockedBiometricStore.configurePinFromSettings(currentPin = null, newPin = "1234")
         }
 
-        val authedBioStore = EvidenceVaultStore(
+        val authenticatedBiometricStore = EvidenceVaultStore(
             rootDir = vaultRootDir,
             tempDir = tempDir,
             secureStore = secureStore,
             biometricsAvailable = { true },
         )
-        val unlockedOutcome = authedBioStore.unlockWithBiometrics { BiometricOutcome.SUCCESS }
+        val unlockedOutcome = authenticatedBiometricStore.unlockWithBiometrics { BiometricOutcome.SUCCESS }
         assertEquals(VaultUnlockResult.Unlocked, unlockedOutcome)
-        assertTrue(authedBioStore.isUnlocked.value)
+        assertTrue(authenticatedBiometricStore.isUnlocked.value)
 
         assertThrowsVaultError(VaultError.ExistingDataRequiresAuth) {
-            authedBioStore.setupPinAndUnlock("1234")
+            authenticatedBiometricStore.setupPinAndUnlock("1234")
         }
 
-        authedBioStore.configurePinFromSettings(currentPin = null, newPin = "1234")
-        assertTrue(authedBioStore.hasPin.value)
+        authenticatedBiometricStore.configurePinFromSettings(currentPin = null, newPin = "1234")
+        assertTrue(authenticatedBiometricStore.hasPin.value)
 
-        authedBioStore.lock()
-        assertFalse(authedBioStore.isUnlocked.value)
-        assertEquals(VaultUnlockResult.Unlocked, authedBioStore.unlockWithPin("1234"))
-        assertTrue(authedBioStore.isUnlocked.value)
+        authenticatedBiometricStore.lock()
+        assertFalse(authenticatedBiometricStore.isUnlocked.value)
+        assertEquals(VaultUnlockResult.Unlocked, authenticatedBiometricStore.unlockWithPin("1234"))
+        assertTrue(authenticatedBiometricStore.isUnlocked.value)
     }
 
     @Test
     fun configurePinFromSettingsAndRemovePinRequireCurrentPinAndBiometrics() = runTest {
-        val nonBioStore = EvidenceVaultStore(
+        val pinOnlyStore = EvidenceVaultStore(
             rootDir = vaultRootDir,
             tempDir = tempDir,
             secureStore = secureStore,
             biometricsAvailable = { false },
         )
-        nonBioStore.setupPinAndUnlock("1234")
-        nonBioStore.lock()
+        pinOnlyStore.setupPinAndUnlock("1234")
+        pinOnlyStore.lock()
 
-        val bioStore = EvidenceVaultStore(
+        val biometricStore = EvidenceVaultStore(
             rootDir = vaultRootDir,
             tempDir = tempDir,
             secureStore = secureStore,
@@ -425,28 +429,28 @@ class EvidenceVaultStoreTest {
         )
 
         assertThrowsVaultError(VaultError.Locked) {
-            bioStore.setPin("5678")
+            biometricStore.setPin("5678")
         }
         assertThrowsVaultError(VaultError.InvalidCurrentPin) {
-            bioStore.configurePinFromSettings(currentPin = null, newPin = "5678")
+            biometricStore.configurePinFromSettings(currentPin = null, newPin = "5678")
         }
         assertThrowsVaultError(VaultError.InvalidCurrentPin) {
-            bioStore.configurePinFromSettings(currentPin = "0000", newPin = "5678")
+            biometricStore.configurePinFromSettings(currentPin = "0000", newPin = "5678")
         }
 
-        bioStore.configurePinFromSettings(currentPin = "1234", newPin = "5678")
-        assertFalse(bioStore.verifyPin("1234"))
-        assertTrue(bioStore.verifyPin("5678"))
+        biometricStore.configurePinFromSettings(currentPin = "1234", newPin = "5678")
+        assertFalse(biometricStore.verifyPin("1234"))
+        assertTrue(biometricStore.verifyPin("5678"))
 
         assertThrowsVaultError(VaultError.BiometricsRequiredToRemovePin) {
-            nonBioStore.removePin("5678")
+            pinOnlyStore.removePin("5678")
         }
         assertThrowsVaultError(VaultError.InvalidCurrentPin) {
-            bioStore.removePin("0000")
+            biometricStore.removePin("0000")
         }
 
-        bioStore.removePin("5678")
-        assertFalse(bioStore.hasPin.value)
+        biometricStore.removePin("5678")
+        assertFalse(biometricStore.hasPin.value)
     }
 
     @Test
@@ -707,7 +711,11 @@ class EvidenceVaultStoreTest {
             VaultUnlockResult.Unlocked,
             throttledStore.unlockWithBiometrics { BiometricOutcome.SUCCESS },
         )
-        assertEquals(0, throttledStore.pinLockoutRemainingSeconds.value)
+        assertTrue(throttledStore.pinLockoutRemainingSeconds.value > 0)
+        assertEquals(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG,
+            AndroidBiometricAuthenticator.ALLOWED_AUTHENTICATORS,
+        )
     }
 
     @Test
@@ -1028,7 +1036,7 @@ class EvidenceVaultStoreTest {
     }
 
     @Test
-    fun deferredInitialProbeSurvivesBiometryRefreshBeforeHydration() = runTest {
+    fun deferredInitialProbeSurvivesBiometricsRefreshBeforeHydration() = runTest {
         val probeRoot = File(sandboxRoot, "probe-scope")
         val seedStore = EvidenceVaultStore(
             rootDir = probeRoot,
@@ -1052,8 +1060,8 @@ class EvidenceVaultStoreTest {
         assertFalse(deferredStore.hasPin.value)
         assertFalse(deferredStore.hasSharedPasscode.value)
 
-        deferredStore.refreshBiometryState()
-        deferredStore.refreshBiometryStateAsync()
+        deferredStore.refreshBiometricsState()
+        deferredStore.refreshBiometricsStateAsync()
         deferredStore.hydrateInitialStateIfNeeded()
 
         assertTrue(deferredStore.hasPin.value)
@@ -1158,10 +1166,53 @@ class EvidenceVaultStoreTest {
         assertEquals(plaintext.size.toLong(), sealResult.byteCount)
         assertEquals(expectedSha256, sealResult.sha256Hex)
         assertTrue(encryptedFile.exists())
+        val expectedChunkCount =
+            (plaintext.size + AesGcmCrypto.CHUNKED_AEAD_CHUNK_SIZE_BYTES - 1) /
+                AesGcmCrypto.CHUNKED_AEAD_CHUNK_SIZE_BYTES
         assertEquals(
-            (AesGcmCrypto.IV_SIZE_BYTES + plaintext.size + AesGcmCrypto.TAG_SIZE_BYTES).toLong(),
+            AesGcmCrypto.CHUNKED_AEAD_HEADER_SIZE_BYTES.toLong() +
+                plaintext.size.toLong() +
+                expectedChunkCount.toLong() * AesGcmCrypto.TAG_SIZE_BYTES.toLong(),
             encryptedFile.length(),
         )
+        assertArrayEquals(plaintext, AesGcmCrypto.open(encryptedFile.readBytes(), encryptionKey))
+
+        val legacyV1File = File(cryptoDir, "legacy-v1.enc")
+        legacyV1File.writeBytes(AesGcmCrypto.seal(plaintext, encryptionKey))
+        val legacyDecryptedFile = File(cryptoDir, "legacy-v1.dec")
+        AesGcmCrypto.openToFile(
+            source = legacyV1File,
+            key = encryptionKey,
+            destination = legacyDecryptedFile,
+            syncToDisk = false,
+        )
+        assertArrayEquals(plaintext, legacyDecryptedFile.readBytes())
+        assertArrayEquals(plaintext, AesGcmCrypto.open(legacyV1File.readBytes(), encryptionKey))
+
+        val emptyFile = File(cryptoDir, "empty.enc")
+        val emptySeal = AesGcmCrypto.sealToFile(
+            input = ByteArrayInputStream(ByteArray(0)),
+            key = encryptionKey,
+            destination = emptyFile,
+            syncToDisk = false,
+        )
+        assertEquals(0L, emptySeal.byteCount)
+        assertArrayEquals(ByteArray(0), AesGcmCrypto.open(emptyFile.readBytes(), encryptionKey))
+        val emptyDecFile = File(cryptoDir, "empty.dec")
+        AesGcmCrypto.openToFile(emptyFile, encryptionKey, emptyDecFile, syncToDisk = false)
+        assertEquals(0L, emptyDecFile.length())
+
+        val exactChunkPlaintext = ByteArray(AesGcmCrypto.CHUNKED_AEAD_CHUNK_SIZE_BYTES) { index ->
+            (index and 0xFF).toByte()
+        }
+        val exactChunkFile = File(cryptoDir, "exact-chunk.enc")
+        AesGcmCrypto.sealToFile(
+            input = ByteArrayInputStream(exactChunkPlaintext),
+            key = encryptionKey,
+            destination = exactChunkFile,
+            syncToDisk = false,
+        )
+        assertArrayEquals(exactChunkPlaintext, AesGcmCrypto.open(exactChunkFile.readBytes(), encryptionKey))
         assertTrue(
             cryptoDir.listFiles().orEmpty().none { file -> file.name.endsWith(".tmp") },
         )
@@ -1578,7 +1629,7 @@ class EvidenceVaultStoreTest {
             VaultUnlockResult.Unlocked,
             throttledStore.unlockWithBiometrics { BiometricOutcome.SUCCESS },
         )
-        assertNull(throttledStore.remainingPinAttemptsBeforeLockout())
+        assertEquals(2, throttledStore.remainingPinAttemptsBeforeLockout())
 
         val fullHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         assertEquals("0123456789ab…89abcdef", EvidenceVaultStore.shortSha256(fullHash))
@@ -1975,6 +2026,329 @@ class EvidenceVaultStoreTest {
         assertEquals(8, VaultPdfExporter.computeBitmapSampleSize(800, 6000, targetWidth, targetHeight))
         assertEquals(4, VaultPdfExporter.computeBitmapSampleSize(6000, 400, targetWidth, targetHeight))
         assertEquals(1, VaultPdfExporter.computeBitmapSampleSize(0, 3000, targetWidth, targetHeight))
+    }
+
+    @Test
+    fun rejectsCorruptedPrecomputedSha256AndRollsBackWrittenFiles() = runTest {
+        store.setupPinAndUnlock("2468")
+        val payload = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0xFF.toByte(), 0xD9.toByte(),
+        )
+        assertThrowsVaultError(VaultError.CorruptedData) {
+            store.addEvidence(
+                data = payload,
+                filename = "tampered.jpg",
+                mimeType = "image/jpeg",
+                who = "",
+                platform = "",
+                occurredNote = "",
+                isSensitiveUnder18 = false,
+                precomputedSha256 = "0".repeat(64),
+            )
+        }
+        assertTrue(store.items.value.isEmpty())
+        val encFiles = vaultRootDir.listFiles().orEmpty().filter { file ->
+            file.name.endsWith(".enc") && file.name != "manifest.enc"
+        }
+        assertTrue(encFiles.isEmpty())
+    }
+
+    @Test
+    fun postLockRaceBlocksMasterKeyReloadAndMediaDecryption() = runTest {
+        val backingStore = InMemorySecureKeyValueStore()
+        val masterKeyLoadEntered = CountDownLatch(1)
+        val allowMasterKeyLoadContinue = CountDownLatch(1)
+        val shouldPauseMasterKeyLoad = AtomicBoolean(false)
+        val racingStore = object : SecureKeyValueStore {
+            override fun loadItem(service: String, account: String): ByteArray? {
+                if (shouldPauseMasterKeyLoad.get() && account.contains("masterkey")) {
+                    masterKeyLoadEntered.countDown()
+                    allowMasterKeyLoadContinue.await(5, TimeUnit.SECONDS)
+                }
+                return backingStore.loadItem(service, account)
+            }
+
+            override fun saveItem(data: ByteArray, service: String, account: String) =
+                backingStore.saveItem(data, service, account)
+
+            override fun deleteItem(service: String, account: String) =
+                backingStore.deleteItem(service, account)
+        }
+
+        val raceRoot = File(sandboxRoot, "lock-race-root")
+        val raceTemp = File(sandboxRoot, "lock-race-temp")
+        val vault = EvidenceVaultStore(
+            rootDir = raceRoot,
+            tempDir = raceTemp,
+            secureStore = racingStore,
+            userScope = "usr_race",
+            ioDispatcher = Dispatchers.IO,
+        )
+        vault.setupPinAndUnlock("1357")
+        val saved = (
+            vault.addEvidence(
+                data = byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32),
+                filename = "clip.mp4",
+                mimeType = "video/mp4",
+                who = "",
+                platform = "",
+                occurredNote = "",
+                isSensitiveUnder18 = false,
+            ) as AddEvidenceResult.Saved
+            ).item
+
+        vault.evictCachedMasterKeyForTesting()
+        shouldPauseMasterKeyLoad.set(true)
+        val decryptDeferred = async(Dispatchers.IO) {
+            runCatching { vault.temporaryVideoPlaybackFile(saved) }
+        }
+        assertTrue(masterKeyLoadEntered.await(3, TimeUnit.SECONDS))
+        vault.lock()
+        allowMasterKeyLoadContinue.countDown()
+
+        val outcome = decryptDeferred.await()
+        assertTrue(outcome.isFailure)
+        val failure = outcome.exceptionOrNull()
+        assertTrue(failure is VaultError.Locked || failure is CancellationException)
+        assertTrue(raceTemp.listFiles().orEmpty().isEmpty())
+        vault.close()
+    }
+
+    @Test
+    fun initialProbeLockedKeystoreDoesNotPoisonPinOrThrottleState() = runTest {
+        val backingStore = InMemorySecureKeyValueStore()
+        val probeRoot = File(sandboxRoot, "locked-probe-root")
+        val probeTemp = File(sandboxRoot, "locked-probe-temp")
+        val setupStore = EvidenceVaultStore(
+            rootDir = probeRoot,
+            tempDir = probeTemp,
+            secureStore = backingStore,
+            userScope = "usr_probe",
+            ioDispatcher = Dispatchers.IO,
+        )
+        setupStore.setupPinAndUnlock("2468")
+        setupStore.lock()
+        repeat(EvidenceVaultStore.MAX_PIN_FAILURES_BEFORE_LOCKOUT) {
+            setupStore.unlockWithPin("9999")
+        }
+        assertTrue(setupStore.pinLockoutRemainingSeconds.value > 0)
+        setupStore.close()
+
+        val keystoreLocked = AtomicBoolean(true)
+        val lockableStore = object : SecureKeyValueStore {
+            override fun loadItem(service: String, account: String): ByteArray? {
+                if (keystoreLocked.get()) {
+                    throw KeystoreLockedException("locked")
+                }
+                return backingStore.loadItem(service, account)
+            }
+
+            override fun saveItem(data: ByteArray, service: String, account: String) =
+                backingStore.saveItem(data, service, account)
+
+            override fun deleteItem(service: String, account: String) =
+                backingStore.deleteItem(service, account)
+        }
+
+        val coldStore = EvidenceVaultStore(
+            rootDir = probeRoot,
+            tempDir = probeTemp,
+            secureStore = lockableStore,
+            userScope = "usr_probe",
+            deferInitialProbe = true,
+            ioDispatcher = Dispatchers.IO,
+        )
+        coldStore.hydrateInitialStateIfNeeded()
+        assertTrue(coldStore.isInitialProbePending.value)
+        assertFalse(coldStore.hasPin.value)
+        assertEquals(0, coldStore.pinLockoutRemainingSeconds.value)
+
+        keystoreLocked.set(false)
+        coldStore.hydrateInitialStateIfNeeded()
+        assertFalse(coldStore.isInitialProbePending.value)
+        assertTrue(coldStore.hasPin.value)
+        assertTrue(coldStore.pinLockoutRemainingSeconds.value > 0)
+        coldStore.close()
+    }
+
+    @Test
+    fun cancelledAddEvidenceCleansUpOrphanedEncryptedFiles() = runTest {
+        val backingStore = InMemorySecureKeyValueStore()
+        val blurStageEntered = CountDownLatch(1)
+        val allowBlurContinue = CountDownLatch(1)
+        val cancelRoot = File(sandboxRoot, "cancel-orphan-root")
+        val cancelTemp = File(sandboxRoot, "cancel-orphan-temp")
+        val defaultProcessor = DefaultVaultImageProcessor()
+        val hookingProcessor = object : VaultImageProcessor {
+            override fun downscaleToJpeg(imageData: ByteArray, maxDimension: Int, quality: Int): ByteArray? =
+                imageData.copyOf()
+
+            override fun blurToJpeg(
+                imageData: ByteArray,
+                maxDimension: Int,
+                blurRadius: Int,
+                quality: Int,
+            ): ByteArray? {
+                blurStageEntered.countDown()
+                allowBlurContinue.await(5, TimeUnit.SECONDS)
+                return imageData.copyOf()
+            }
+
+            override fun extractVideoPosterJpeg(videoFile: File, maxDimension: Int, quality: Int): ByteArray? =
+                defaultProcessor.extractVideoPosterJpeg(videoFile, maxDimension, quality)
+
+            override fun preparePdfJpeg(
+                imageData: ByteArray,
+                mimeType: String,
+                maxDimension: Int,
+                quality: Int,
+            ): ByteArray? = defaultProcessor.preparePdfJpeg(imageData, mimeType, maxDimension, quality)
+
+            override fun transcodeToJpeg(imageData: ByteArray, maxBytes: Int): ByteArray? =
+                defaultProcessor.transcodeToJpeg(imageData, maxBytes)
+        }
+        val vault = EvidenceVaultStore(
+            rootDir = cancelRoot,
+            tempDir = cancelTemp,
+            secureStore = backingStore,
+            imageProcessor = hookingProcessor,
+            userScope = "usr_cancel",
+            ioDispatcher = Dispatchers.IO,
+        )
+        vault.setupPinAndUnlock("4321")
+
+        val saveJob = launch(Dispatchers.IO) {
+            vault.addEvidence(
+                data = byteArrayOf(
+                    0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+                    0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+                    0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+                    0xFF.toByte(), 0xD9.toByte(),
+                ),
+                filename = "orphan.jpg",
+                mimeType = "image/jpeg",
+                who = "",
+                platform = "",
+                occurredNote = "",
+                isSensitiveUnder18 = false,
+            )
+        }
+        assertTrue(blurStageEntered.await(3, TimeUnit.SECONDS))
+        saveJob.cancel()
+        allowBlurContinue.countDown()
+        saveJob.join()
+
+        assertTrue(vault.items.value.isEmpty())
+        val strayFiles = cancelRoot.walkTopDown().filter { file ->
+            file.isFile && file.name != "manifest.enc"
+        }.toList()
+        assertTrue(strayFiles.isEmpty())
+        vault.close()
+    }
+
+    @Test
+    fun androidPdfExporterThrowsInsteadOfAsciiFallbackAndFileExportCapsDiskOutput() = runTest {
+        store.setupPinAndUnlock("2468")
+        val saved = (
+            store.addEvidence(
+                data = byteArrayOf(
+                    0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+                    0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+                    0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+                    0xFF.toByte(), 0xD9.toByte(),
+                ),
+                filename = "bang-chung.jpg",
+                mimeType = "image/jpeg",
+                who = "Nguyễn Văn Ánh",
+                platform = "Nhắn tin",
+                occurredNote = "Ghi chú tiếng Việt đầy đủ dấu",
+                isSensitiveUnder18 = false,
+            ) as AddEvidenceResult.Saved
+            ).item
+
+        val androidExporter = VaultPdfExporter(context = null, isAndroidRuntime = { true })
+        try {
+            androidExporter.exportPdfBytes(
+                items = listOf(saved),
+                exportInstant = Instant.parse("2026-12-08T10:00:00Z"),
+                preparedImages = emptyMap(),
+            )
+            fail("Expected IOException when Android PdfDocument rendering fails")
+        } catch (_: IOException) {
+        }
+
+        val fixedExportInstant = Instant.ofEpochMilli(1_765_188_000_000L)
+        val uncapped = store.exportPackagePdfFile(
+            items = listOf(saved),
+            maxBytes = 1024L * 1024L,
+            exportInstant = fixedExportInstant,
+        )
+        val uncappedFile = uncapped.file ?: throw AssertionError("Expected PDF file when within size cap")
+        try {
+            assertFalse(uncapped.exceedsMaxBytes)
+            assertTrue(uncappedFile.exists())
+            assertEquals(uncappedFile.length(), uncapped.byteCount)
+            assertEquals(AesGcmCrypto.sha256Hex(uncappedFile.readBytes()), uncapped.sha256)
+        } finally {
+            uncappedFile.delete()
+        }
+
+        val capped = store.exportPackagePdfFile(
+            items = listOf(saved),
+            maxBytes = 64L,
+            exportInstant = fixedExportInstant,
+        )
+        assertTrue(capped.exceedsMaxBytes)
+        assertTrue(capped.byteCount > 64L)
+        assertEquals(uncapped.byteCount, capped.byteCount)
+        assertEquals(uncapped.sha256, capped.sha256)
+        assertNull(capped.file)
+    }
+
+    @Test
+    fun staleTempCleanupPreservesPostLaunchFilesAndCloseCancelsBackgroundScope() = runTest {
+        val cleanupRoot = File(sandboxRoot, "cleanup-root")
+        val cleanupTemp = File(sandboxRoot, "cleanup-temp")
+        cleanupTemp.mkdirs()
+        val staleFile = File(cleanupTemp, "keben-vplay-stale.mp4").apply {
+            writeText("stale")
+            setLastModified(1_000L)
+        }
+        val freshFile = File(cleanupTemp, "keben-vplay-fresh.mp4").apply {
+            writeText("fresh")
+            setLastModified(5_000L)
+        }
+
+        val vault = EvidenceVaultStore(
+            rootDir = cleanupRoot,
+            tempDir = cleanupTemp,
+            secureStore = InMemorySecureKeyValueStore(),
+            userScope = "usr_cleanup",
+            ioDispatcher = Dispatchers.IO,
+        )
+        assertTrue(vault.isBackgroundScopeActive)
+        vault.purgeStaleTemporaryArtifacts(modifiedBeforeMillis = 3_000L)
+        assertFalse(staleFile.exists())
+        assertTrue(freshFile.exists())
+
+        val shareDir = File(sandboxRoot, "cleanup-share").apply { mkdirs() }
+        val staleShare = File(shareDir, "old.pdf").apply {
+            writeText("old")
+            setLastModified(1_000L)
+        }
+        val freshShare = File(shareDir, "new.pdf").apply {
+            writeText("new")
+            setLastModified(5_000L)
+        }
+        AppContainer.purgeDirectoryFiles(directory = shareDir, modifiedBeforeMillis = 3_000L)
+        assertFalse(staleShare.exists())
+        assertTrue(freshShare.exists())
+
+        vault.close()
+        assertFalse(vault.isBackgroundScopeActive)
     }
 
     private suspend fun assertThrowsVaultError(

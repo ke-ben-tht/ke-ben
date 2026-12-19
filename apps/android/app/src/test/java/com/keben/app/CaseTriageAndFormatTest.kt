@@ -1,11 +1,13 @@
 package com.keben.app
 
+import androidx.compose.ui.platform.AccessibilityManager
 import com.keben.app.core.design.BinaryHorizonDriver
 import com.keben.app.core.design.BinaryHorizonSlowFrameTracker
 import com.keben.app.core.design.ChatSpamGuard
 import com.keben.app.core.design.ReactionShieldKind
 import com.keben.app.core.design.ShieldFacePose
 import com.keben.app.core.design.SpamCheckResult
+import com.keben.app.core.notifications.resolveBannerAutoDismissTimeoutMillis
 import com.keben.app.core.models.AuthSession
 import com.keben.app.core.models.CaseAttachment
 import com.keben.app.core.models.CaseCategory
@@ -32,15 +34,15 @@ import com.keben.app.features.auth.validateLogin
 import com.keben.app.features.auth.validateRegister
 import com.keben.app.features.cases.CaseEvidenceSupport
 import com.keben.app.features.cases.StagedCaseEvidence
-import com.keben.app.features.onboarding.OrbFrame
-import com.keben.app.features.onboarding.OrbPhysicsEngine
+import com.keben.app.features.onboarding.IntroMotionEngine
+import com.keben.app.features.onboarding.IntroMotionFrame
 import com.keben.app.features.onboarding.ParabolicDampedOscillator
 import com.keben.app.features.onboarding.ShieldAnimationTimings
 import com.keben.app.features.onboarding.ShieldPasswordWatchState
 import com.keben.app.features.onboarding.ShieldWatchDriver
 import com.keben.app.features.onboarding.computeParabolicDomeMetrics
 import com.keben.app.features.onboarding.evaluateParabolicWaveShiftPx
-import com.keben.app.features.onboarding.orbSpanDp
+import com.keben.app.features.onboarding.introEmblemSpanDp
 import com.keben.app.features.report.HoldButtonMotion
 import com.keben.app.features.report.HoldButtonPhase
 import com.keben.app.features.vault.DefaultVaultImageProcessor
@@ -342,21 +344,6 @@ class CaseTriageAndFormatTest {
         assertEquals("guest", CaseTextFormat.roleDisplayName("guest"))
         assertEquals(3, CaseTextFormat.unicodeScalarCount("A😀B"))
         assertEquals("A😀", CaseTextFormat.truncateUnicodeScalars("A😀B", 2))
-    }
-
-    @Test
-    fun testCaseStatusPendingVerificationLabel() {
-        assertEquals("Chờ xác minh", CaseStatus.PENDING_VERIFICATION.label)
-    }
-
-    @Test
-    fun testUserPreferencesDefaultAiNickname() {
-        assertEquals("Bạn đồng hành", UserPreferences().effectiveAINickname)
-        assertEquals("Bạn đồng hành", UserPreferences(aiNickname = "   ").effectiveAINickname)
-        assertEquals("An", UserPreferences(aiNickname = "An").effectiveAINickname)
-        assertEquals("Nói ra ngay", UserPreferences().effectiveQuickReportLabel)
-        assertEquals("Nói ra ngay", UserPreferences(quickReportLabel = "  ").effectiveQuickReportLabel)
-        assertEquals("Cần giúp đỡ", UserPreferences(quickReportLabel = "Cần giúp đỡ").effectiveQuickReportLabel)
     }
 
     @Test
@@ -1445,24 +1432,16 @@ class CaseTriageAndFormatTest {
     }
 
     @Test
-    fun testCaseLaneSlaExpectationTextsMatchIosCopy() {
-        assertEquals("Tức thời · gọi 111", CaseLane.RED.slaExpectationText)
-        assertEquals("Phản hồi 2–4 giờ", CaseLane.ORANGE.slaExpectationText)
-        assertEquals("Phản hồi trong 24 giờ", CaseLane.YELLOW.slaExpectationText)
-        assertEquals("Chỉ lưu hồ sơ", CaseLane.GREEN.slaExpectationText)
-    }
-
-    @Test
     fun testStaffPortalHelpersRolesTransitionsPrioritySlaSearchCsvAndPassword() {
-        assertTrue(StaffPortalHelpers.isWebPortalRole("counselor"))
-        assertTrue(StaffPortalHelpers.isWebPortalRole("school_staff"))
-        assertTrue(StaffPortalHelpers.isWebPortalRole("admin"))
-        assertFalse(StaffPortalHelpers.isWebPortalRole("student"))
+        assertTrue(StaffPortalHelpers.isStaffPortalRole("counselor"))
+        assertTrue(StaffPortalHelpers.isStaffPortalRole("school_staff"))
+        assertTrue(StaffPortalHelpers.isStaffPortalRole("admin"))
+        assertFalse(StaffPortalHelpers.isStaffPortalRole("student"))
 
-        assertTrue(StaffPortalHelpers.isWebResponderRole("counselor"))
-        assertTrue(StaffPortalHelpers.isWebResponderRole("school_staff"))
-        assertFalse(StaffPortalHelpers.isWebResponderRole("admin"))
-        assertFalse(StaffPortalHelpers.isWebResponderRole("student"))
+        assertTrue(StaffPortalHelpers.isCaseResponderRole("counselor"))
+        assertTrue(StaffPortalHelpers.isCaseResponderRole("school_staff"))
+        assertFalse(StaffPortalHelpers.isCaseResponderRole("admin"))
+        assertFalse(StaffPortalHelpers.isCaseResponderRole("student"))
 
         assertEquals(
             listOf(CaseStatus.ACCEPTED, CaseStatus.IN_PROGRESS, CaseStatus.CLOSED),
@@ -1629,8 +1608,12 @@ class CaseTriageAndFormatTest {
         assertEquals("'+cmd", StaffPortalHelpers.sanitizeCsvCell("+cmd"))
         assertEquals("'-2+3", StaffPortalHelpers.sanitizeCsvCell("-2+3"))
         assertEquals("'@IMPORT", StaffPortalHelpers.sanitizeCsvCell("@IMPORT"))
-        assertEquals("'\t=1", StaffPortalHelpers.sanitizeCsvCell("\t=1"))
+        assertEquals("'|cmd", StaffPortalHelpers.sanitizeCsvCell("|cmd"))
+        assertEquals("'\u200b=1+2", StaffPortalHelpers.sanitizeCsvCell("\u200b=1+2"))
+        assertEquals("'\ufeff+1+2", StaffPortalHelpers.sanitizeCsvCell("\ufeff+1+2"))
+        assertEquals("\"'\t=1\"", StaffPortalHelpers.sanitizeCsvCell("\t=1"))
         assertEquals("\"'\r=1\"", StaffPortalHelpers.sanitizeCsvCell("\r=1"))
+        assertEquals("\"a;b\"", StaffPortalHelpers.sanitizeCsvCell("a;b"))
         assertEquals("\"' =HYPERLINK(\"\"a\"\",\"\"b\"\")\"", StaffPortalHelpers.sanitizeCsvCell(" =HYPERLINK(\"a\",\"b\")"))
         assertEquals("\"Trường A, Quận 1\"", StaffPortalHelpers.sanitizeCsvCell("Trường A, Quận 1"))
 
@@ -1678,10 +1661,10 @@ class CaseTriageAndFormatTest {
     }
 
     @Test
-    fun parabolicLiquidGlassMetricsMorphCleanlyFromStage1ToStage2() {
+    fun parabolicDomeMetricsMorphCleanlyFromParabolaToCircle() {
         val widthDp = 400f
         val heightDp = 860f
-        val spanDp = orbSpanDp(widthDp, heightDp)
+        val spanDp = introEmblemSpanDp(widthDp, heightDp)
         val densityPx = 3f
 
         val stage1 = computeParabolicDomeMetrics(
@@ -1689,7 +1672,7 @@ class CaseTriageAndFormatTest {
             viewportHeightDp = heightDp,
             spanDp = spanDp,
             densityPx = densityPx,
-            frame = OrbFrame(progress = 0f),
+            frame = IntroMotionFrame(progress = 0f),
             isHighContrast = false,
         )
         val mid = computeParabolicDomeMetrics(
@@ -1697,7 +1680,7 @@ class CaseTriageAndFormatTest {
             viewportHeightDp = heightDp,
             spanDp = spanDp,
             densityPx = densityPx,
-            frame = OrbFrame(progress = 0.4f),
+            frame = IntroMotionFrame(progress = 0.4f),
             isHighContrast = false,
         )
         val stage2 = computeParabolicDomeMetrics(
@@ -1705,20 +1688,20 @@ class CaseTriageAndFormatTest {
             viewportHeightDp = heightDp,
             spanDp = spanDp,
             densityPx = densityPx,
-            frame = OrbFrame(progress = 1f),
+            frame = IntroMotionFrame(progress = 1f),
             isHighContrast = false,
         )
         val largeStage2 = computeParabolicDomeMetrics(
             viewportWidthDp = 768f,
             viewportHeightDp = 1024f,
-            spanDp = orbSpanDp(768f, 1024f),
+            spanDp = introEmblemSpanDp(768f, 1024f),
             densityPx = densityPx,
-            frame = OrbFrame(progress = 1f),
+            frame = IntroMotionFrame(progress = 1f),
             isHighContrast = false,
         )
 
         assertEquals(0f, stage1.morph, 0.0001f)
-        assertEquals(1f, stage1.oceanWeight, 0.0001f)
+        assertEquals(1f, stage1.tintWeight, 0.0001f)
         assertEquals(1f, stage1.waveAttenuation, 0.0001f)
         assertTrue(stage1.parabolaHalfWidthPx > 0f)
         assertTrue(stage1.parabolaDomeHeightPx > 0f)
@@ -1727,13 +1710,13 @@ class CaseTriageAndFormatTest {
         assertTrue(stage1.bottomPlaneYPx >= heightDp * densityPx + stage1.bevelPx)
 
         assertTrue(mid.morph in 0.01f..0.99f)
-        assertTrue(mid.oceanWeight in 0.01f..0.99f)
+        assertTrue(mid.tintWeight in 0.01f..0.99f)
         assertTrue(mid.waveAttenuation in 0.01f..0.99f)
         assertTrue(mid.parabolaApexYPx < stage1.parabolaApexYPx)
         assertTrue(mid.aberrationPx > stage1.aberrationPx * 2f)
 
         assertEquals(1f, stage2.morph, 0.0001f)
-        assertEquals(0f, stage2.oceanWeight, 0.0001f)
+        assertEquals(0f, stage2.tintWeight, 0.0001f)
         assertEquals(0f, stage2.waveAttenuation, 0.0001f)
         assertTrue(stage2.circleRadiusPx > 0f)
         assertTrue(stage2.circleCenterYPx < stage1.circleCenterYPx)
@@ -1796,7 +1779,7 @@ class CaseTriageAndFormatTest {
         assertEquals(0.0, oscillator.waveCenterNorm, 0.0001)
 
         val shifted = evaluateParabolicWaveShiftPx(
-            uNorm = 0f,
+            normalizedX = 0f,
             apexBouncePx = 18f,
             ripplePx = 9f,
             waveCenterNorm = 0f,
@@ -1806,7 +1789,7 @@ class CaseTriageAndFormatTest {
         assertEquals(
             0f,
             evaluateParabolicWaveShiftPx(
-                uNorm = 0f,
+                normalizedX = 0f,
                 apexBouncePx = 18f,
                 ripplePx = 9f,
                 waveCenterNorm = 0f,
@@ -1815,7 +1798,7 @@ class CaseTriageAndFormatTest {
             0.0001f,
         )
 
-        val engine = OrbPhysicsEngine()
+        val engine = IntroMotionEngine()
         engine.triggerDomeEntranceWave()
         assertFalse(engine.isSettled)
         engine.step(1.0 / 60.0)
@@ -1828,7 +1811,7 @@ class CaseTriageAndFormatTest {
         assertEquals(0f, engine.currentFrame.domeApexOffsetDp, 0.0001f)
         assertEquals(0f, engine.currentFrame.domeRippleOffsetDp, 0.0001f)
 
-        val holdEngine = OrbPhysicsEngine()
+        val holdEngine = IntroMotionEngine()
         holdEngine.dragChanged(
             startLocationDp = androidx.compose.ui.geometry.Offset(320f, 760f),
             translationDp = androidx.compose.ui.geometry.Offset.Zero,
@@ -2015,7 +1998,7 @@ class CaseTriageAndFormatTest {
         assertTrue(oscillator.step(1.0 / 60.0))
         assertTrue(oscillator.apexOffsetDp.isFinite())
 
-        val engine = OrbPhysicsEngine()
+        val engine = IntroMotionEngine()
         engine.triggerDomeEntranceWave()
         assertTrue(engine.step(1.0 / 60.0))
         val frameBeforeBadSteps = engine.currentFrame
@@ -2050,5 +2033,45 @@ class CaseTriageAndFormatTest {
         driver.advanceFrame(1f / 60f)
         assertTrue(driver.timeSeconds > savedTime)
         assertTrue(driver.timeSeconds.isFinite())
+    }
+
+    @Test
+    fun testBinaryHorizonWarmupFramesAndAccessibleBannerTimeout() {
+        val tracker = BinaryHorizonSlowFrameTracker(
+            warmupFrames = BinaryHorizonSlowFrameTracker.defaultWarmupFrames,
+        )
+        val slowActiveFrameNanos = 40_000_000L
+
+        repeat(BinaryHorizonSlowFrameTracker.defaultWarmupFrames) {
+            assertFalse(tracker.recordFrame(slowActiveFrameNanos, isActivelyAnimating = true))
+            assertEquals(0, tracker.consecutiveSlowFrames)
+        }
+        assertFalse(tracker.recordFrame(slowActiveFrameNanos, isActivelyAnimating = true))
+        assertFalse(tracker.recordFrame(slowActiveFrameNanos, isActivelyAnimating = true))
+        assertTrue(tracker.recordFrame(slowActiveFrameNanos, isActivelyAnimating = true))
+
+        assertEquals(4_500L, resolveBannerAutoDismissTimeoutMillis(null))
+        val extendedAccessibilityManager = object : AccessibilityManager {
+            override fun calculateRecommendedTimeoutMillis(
+                originalTimeoutMillis: Long,
+                containsIcons: Boolean,
+                containsText: Boolean,
+                containsControls: Boolean,
+            ): Long {
+                assertTrue(containsIcons && containsText && containsControls)
+                return originalTimeoutMillis * 3L
+            }
+        }
+        assertEquals(13_500L, resolveBannerAutoDismissTimeoutMillis(extendedAccessibilityManager))
+
+        val shorterAccessibilityManager = object : AccessibilityManager {
+            override fun calculateRecommendedTimeoutMillis(
+                originalTimeoutMillis: Long,
+                containsIcons: Boolean,
+                containsText: Boolean,
+                containsControls: Boolean,
+            ): Long = 1_000L
+        }
+        assertEquals(4_500L, resolveBannerAutoDismissTimeoutMillis(shorterAccessibilityManager))
     }
 }

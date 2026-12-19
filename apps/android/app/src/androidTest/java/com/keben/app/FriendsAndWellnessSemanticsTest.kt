@@ -257,7 +257,7 @@ class FriendsAndWellnessSemanticsTest {
         }
 
         composeTestRule
-            .onNode(hasText("Tự nhìn lại WHO-5") and isHeading())
+            .onNode(hasText("Nhìn lại 2 tuần") and isHeading())
             .assertIsDisplayed()
         composeTestRule
             .onNodeWithContentDescription("Đóng")
@@ -412,7 +412,7 @@ class FriendsAndWellnessSemanticsTest {
         }
 
         composeTestRule
-            .onNodeWithContentDescription("Điểm WHO-5: 18 trên 25, tương đương 72 phần trăm")
+            .onNodeWithContentDescription("Điểm Nhìn lại 2 tuần: 18 trên 25, tương đương 72 phần trăm")
             .performScrollTo()
             .assertIsDisplayed()
 
@@ -450,7 +450,7 @@ class FriendsAndWellnessSemanticsTest {
             .assertIsDisplayed()
 
         val chartNode = composeTestRule.onNode(
-            hasContentDescription("Biểu đồ WHO-5 gồm 2 lần đánh giá.", substring = true),
+            hasContentDescription("Biểu đồ Nhìn lại 2 tuần gồm 2 lần ghi nhận.", substring = true),
         )
         chartNode
             .performScrollTo()
