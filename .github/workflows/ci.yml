@@ -29,6 +29,22 @@ jobs:
                   go-version-file: go.mod
                   cache: true
 
+            - name: Check shell scripts
+              run: |
+                  sh -n keben
+                  if [ -f scripts/keben-env.sh ]; then
+                      sh -n scripts/keben-env.sh
+                      bash -n scripts/keben-env.sh
+                  fi
+                  if [ -f scripts/keben-build-lock.sh ]; then
+                      sh -n scripts/keben-build-lock.sh
+                      bash -n scripts/keben-build-lock.sh
+                  fi
+                  if [ -f scripts/keben-autostart.sh ]; then
+                      sh -n scripts/keben-autostart.sh
+                      bash -n scripts/keben-autostart.sh
+                  fi
+
             - name: Check Go formatting
               run: |
                   unformatted=$(gofmt -l cmd internal)
@@ -63,7 +79,17 @@ jobs:
                   cache: true
                   cache-dependency-path: go.sum
 
+            - name: Check E2E Go formatting
+              run: |
+                  unformatted=$(gofmt -l .)
+                  if [ -n "${unformatted}" ]; then
+                      printf '%s\n' "${unformatted}"
+                      exit 1
+                  fi
+
             - name: Vet and run E2E tests
+              env:
+                  KEBEN_E2E_RACE: "1"
               run: |
                   go vet ./...
                   go test -race -count=1 ./...
@@ -146,11 +172,11 @@ jobs:
             - name: Set up Gradle
               uses: gradle/actions/setup-gradle@v6
 
-            - name: Run unit tests, lint, and debug build
+            - name: Run unit tests, lint, debug and release builds
               working-directory: apps/android
               run: |
                   chmod +x gradlew
-                  ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+                  ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
 
     ios:
         name: iOS App
@@ -163,7 +189,46 @@ jobs:
             - name: Print Xcode version
               run: xcodebuild -version
 
-            - name: Build iOS app
+            - name: Typecheck Swift app and test sources for iphoneos
+              run: |
+                  ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+                  ios_platform=$(xcrun --sdk iphoneos --show-sdk-platform-path)
+                  swift_files=()
+                  while IFS= read -r -d '' swift_file; do
+                      swift_files+=("${swift_file}")
+                  done < <(find apps/ios/KeBen -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
+                  test_files=()
+                  while IFS= read -r -d '' test_file; do
+                      test_files+=("${test_file}")
+                  done < <(find apps/ios/KeBenTests -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
+                  if [ "${#swift_files[@]}" -eq 0 ] || [ "${#test_files[@]}" -eq 0 ]; then
+                      echo "error: missing Swift app or test sources" >&2
+                      exit 1
+                  fi
+                  module_dir=$(mktemp -d)
+                  trap 'rm -rf "${module_dir}"' EXIT
+                  xcrun swiftc \
+                      -emit-module \
+                      -enable-testing \
+                      -parse-as-library \
+                      -module-name KeBen \
+                      -sdk "${ios_sdk}" \
+                      -target arm64-apple-ios17.0 \
+                      -swift-version 6 \
+                      -emit-module-path "${module_dir}/KeBen.swiftmodule" \
+                      "${swift_files[@]}"
+                  xcrun swiftc \
+                      -typecheck \
+                      -parse-as-library \
+                      -sdk "${ios_sdk}" \
+                      -target arm64-apple-ios17.0 \
+                      -swift-version 6 \
+                      -I "${module_dir}" \
+                      -I "${ios_platform}/Developer/usr/lib" \
+                      -F "${ios_platform}/Developer/Library/Frameworks" \
+                      "${test_files[@]}"
+
+            - name: Build iOS app and tests for iphoneos
               run: |
                   xcodebuild \
                       -project apps/ios/KeBen.xcodeproj \
@@ -174,34 +239,4 @@ jobs:
                       CODE_SIGNING_ALLOWED=NO \
                       CODE_SIGNING_REQUIRED=NO \
                       CODE_SIGN_IDENTITY="" \
-                      build
-
-            - name: Run iOS unit tests
-              run: |
-                  simulator_id=$(xcrun simctl list devices available -j | python3 -c '
-                  import json, sys
-                  devices_by_runtime = json.load(sys.stdin).get("devices", {})
-                  candidates = []
-                  for runtime, devices in devices_by_runtime.items():
-                      if "SimRuntime.iOS-" not in runtime:
-                          continue
-                      version = tuple(int(part) for part in runtime.split("SimRuntime.iOS-")[1].split("-"))
-                      for device in devices:
-                          if device.get("isAvailable") and "iPhone" in device.get("name", ""):
-                              candidates.append((version, device["name"], device["udid"]))
-                  if not candidates:
-                      sys.exit("No available iPhone simulator found")
-                  candidates.sort(reverse=True)
-                  print(candidates[0][2])
-                  ')
-                  xcodebuild \
-                      -project apps/ios/KeBen.xcodeproj \
-                      -scheme KeBen \
-                      -configuration Debug \
-                      -sdk iphonesimulator \
-                      -destination "id=${simulator_id}" \
-                      CODE_SIGNING_ALLOWED=YES \
-                      CODE_SIGNING_REQUIRED=NO \
-                      CODE_SIGN_IDENTITY="-" \
-                      CODE_SIGN_ENTITLEMENTS="" \
-                      test
+                      build-for-testing
