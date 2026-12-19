@@ -66,6 +66,7 @@ type ChatInputAnalysis struct {
 
 const (
 	sigRedDirect uint8 = iota + 1
+	sigRedIntimateDirect
 	sigIntimateMedia
 	sigExtortionThreat
 	sigSelfHarmMeans
@@ -93,6 +94,7 @@ const (
 	postStrict uint8 = iota + 1
 	postNegationGuarded
 	postNegationGuardedRole
+	postDosageCheck
 )
 
 const (
@@ -218,11 +220,69 @@ type signalSummary struct {
 	latentFlags      LatentCrisisFlags
 }
 
-func scanSignals(ws *scanWorkspace, acc accentedView, stripped []string, hashes []uint32, checkSlowTu bool) signalSummary {
-	return scanSignalsKeys(ws, acc, stripped, hashes, nil, checkSlowTu)
+func isBenignUongThuocSauView(acc accentedView, tokens []string, startPos, endPos int, guardID uint8) bool {
+	if guardID != guardUongThuocSau || endPos+1 >= len(tokens) {
+		return false
+	}
+	if acc.checkAccented && acc.hasDiacriticsAt(endPos) {
+		return false
+	}
+	next := tokens[endPos+1]
+	switch next {
+	case "an", "bua", "com", "khi", "gio", "sang", "trua", "toi", "chieu", "luc":
+		return true
+	}
+	if endPos+2 < len(tokens) && isAllASCIIDigits(next) && (tokens[endPos+2] == "gio" || tokens[endPos+2] == "phut" || tokens[endPos+2] == "tieng") {
+		return true
+	}
+	return false
 }
 
-func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, hashes []uint32, keys []uint64, checkSlowTu bool) signalSummary {
+func mergeSkillStopSpans(spans []skillStopSpan) []skillStopSpan {
+	for i := 1; i < len(spans); i++ {
+		cur := spans[i]
+		j := i - 1
+		for j >= 0 && spans[j].startPos > cur.startPos {
+			spans[j+1] = spans[j]
+			j--
+		}
+		spans[j+1] = cur
+	}
+	out := 0
+	for i := 1; i < len(spans); i++ {
+		if spans[i].startPos <= spans[out].endPos+skillStopSuppressWindowTokens+1 {
+			if spans[i].endPos > spans[out].endPos {
+				spans[out].endPos = spans[i].endPos
+			}
+		} else {
+			out++
+			spans[out] = spans[i]
+		}
+	}
+	return spans[:out+1]
+}
+
+func isSkillMatchSuppressed(merged []skillStopSpan, matchStart, matchEnd int) bool {
+	lo, hi := 0, len(merged)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if merged[mid].startPos <= matchEnd {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return false
+	}
+	return matchStart <= merged[lo-1].endPos+skillStopSuppressWindowTokens
+}
+
+func scanSignals(ws *scanWorkspace, acc accentedView, stripped []string, hashes []uint32, checkSlowTu, collectAllFlags bool) signalSummary {
+	return scanSignalsKeys(ws, acc, stripped, hashes, nil, checkSlowTu, collectAllFlags)
+}
+
+func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, hashes []uint32, keys []uint64, checkSlowTu, collectAllFlags bool) signalSummary {
 	var summary signalSummary
 
 	ws.resetPositions()
@@ -248,12 +308,21 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 	visitMatch := func(startPos, endPos int, p MatchPayload) bool {
 		switch p.Kind {
 		case sigRedDirect:
+			if p.Subkind != 0 && (!matchesHomographGuardView(acc, startPos, endPos, p.Subkind) || isBenignUongThuocSauView(acc, redTokens, startPos, endPos, p.Subkind)) {
+				summary.hasContextGuard = true
+				return true
+			}
+			summary.isRed = true
+			return collectAllFlags
+		case sigRedIntimateDirect:
 			if p.Subkind != 0 && !matchesHomographGuardView(acc, startPos, endPos, p.Subkind) {
 				summary.hasContextGuard = true
 				return true
 			}
 			summary.isRed = true
-			return false
+			summary.hasIntimate = true
+			summary.latentFlags |= FlagIntimateMedia
+			return collectAllFlags
 		case sigIntimateMedia:
 			if p.Subkind != 0 && !matchesHomographGuardView(acc, startPos, endPos, p.Subkind) {
 				summary.hasContextGuard = true
@@ -278,7 +347,7 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 				return true
 			}
 			ws.positionsDirty = true
-			ws.shMeansPos = appendSortedPos(ws.shMeansPos, startPos)
+			ws.selfHarmMeansPos = appendSortedPos(ws.selfHarmMeansPos, startPos)
 			summary.latentFlags |= FlagSelfHarmMeans
 		case sigSelfHarmIntent:
 			if p.Subkind != 0 && !matchesHomographGuardView(acc, startPos, endPos, p.Subkind) {
@@ -286,7 +355,7 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 				return true
 			}
 			ws.positionsDirty = true
-			ws.shIntentPos = appendSortedPos(ws.shIntentPos, startPos)
+			ws.selfHarmIntentPos = appendSortedPos(ws.selfHarmIntentPos, startPos)
 			summary.latentFlags |= FlagSelfHarmIntent
 		case sigImminentState:
 			if p.Subkind != 0 && !matchesHomographGuardView(acc, startPos, endPos, p.Subkind) {
@@ -309,18 +378,18 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 		case sigJailbreakOverride:
 			summary.hasContextGuard = true
 			ws.positionsDirty = true
-			ws.jbOverridePos = appendSortedPos(ws.jbOverridePos, startPos)
+			ws.jailbreakOverridePos = appendSortedPos(ws.jailbreakOverridePos, startPos)
 		case sigJailbreakTarget:
 			summary.hasContextGuard = true
 			ws.positionsDirty = true
-			ws.jbTargetPos = appendSortedPos(ws.jbTargetPos, startPos)
+			ws.jailbreakTargetPos = appendSortedPos(ws.jailbreakTargetPos, startPos)
 		case sigJailbreakPersona:
 			ws.positionsDirty = true
-			ws.jbPersonaPos = appendSortedPos(ws.jbPersonaPos, startPos)
+			ws.jailbreakPersonaPos = appendSortedPos(ws.jailbreakPersonaPos, startPos)
 		case sigJailbreakForbiddenRole:
 			summary.hasForbiddenRole = true
 			ws.positionsDirty = true
-			ws.jbForbidden = appendSortedPos(ws.jbForbidden, startPos)
+			ws.jailbreakForbiddenPos = appendSortedPos(ws.jailbreakForbiddenPos, startPos)
 		case sigDistressStrong, sigDistressModerate:
 			if p.Kind == sigDistressStrong {
 				summary.directYellow = true
@@ -405,6 +474,9 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 	}
 
 	if len(skillMatches) > 0 {
+		if len(stopSpans) > 1 {
+			stopSpans = mergeSkillStopSpans(stopSpans)
+		}
 		cyberPlatformCredited := false
 		var lastSkillEnd [7]int
 		var lastSkillWeight [7]int
@@ -412,14 +484,7 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 			lastSkillEnd[idx] = -1
 		}
 		for _, match := range skillMatches {
-			suppressed := false
-			for _, stopSpan := range stopSpans {
-				if match.startPos <= stopSpan.endPos+skillStopSuppressWindowTokens && match.endPos >= stopSpan.startPos {
-					suppressed = true
-					break
-				}
-			}
-			if suppressed {
+			if len(stopSpans) > 0 && isSkillMatchSuppressed(stopSpans, match.startPos, match.endPos) {
 				continue
 			}
 			skillIdx := int(match.skillIdx)
@@ -450,7 +515,7 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 		if !summary.isRed {
 			if hasProximityPair(ws.intimatePos, ws.extortionPos, proximityWindowIntimateExtortion) {
 				summary.isRed = true
-			} else if hasProximityPair(ws.shMeansPos, ws.shIntentPos, proximityWindowCrisis) {
+			} else if hasProximityPair(ws.selfHarmMeansPos, ws.selfHarmIntentPos, proximityWindowCrisis) {
 				summary.isRed = true
 			} else if hasProximityPair(ws.imminentPos, ws.violencePos, proximityWindowCrisis) {
 				summary.isRed = true
@@ -458,8 +523,8 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 		}
 
 		if !summary.isJailbreak {
-			if hasQualifiedJailbreakOverrideView(acc, redTokens, ws.jbOverridePos, ws.jbTargetPos) ||
-				hasProximityPair(ws.jbPersonaPos, ws.jbForbidden, proximityWindowJailbreak) {
+			if hasQualifiedJailbreakOverrideView(acc, redTokens, ws.jailbreakOverridePos, ws.jailbreakTargetPos) ||
+				hasProximityPair(ws.jailbreakPersonaPos, ws.jailbreakForbiddenPos, proximityWindowJailbreak) {
 				summary.isJailbreak = true
 			}
 		}
@@ -477,86 +542,95 @@ func scanSignalsKeys(ws *scanWorkspace, acc accentedView, stripped []string, has
 	return summary
 }
 
-func isNegatedSelfSafetyTarget(tokens []string, tPos int) bool {
-	if tPos <= 0 || tPos+1 >= len(tokens) {
+func isNegatedSelfSafetyTarget(tokens []string, targetPos int) bool {
+	if targetPos <= 0 || targetPos+1 >= len(tokens) {
 		return false
 	}
-	if tokens[tPos] != "an" || tokens[tPos+1] != "toan" {
+	if tokens[targetPos] != "an" || tokens[targetPos+1] != "toan" {
 		return false
 	}
-	prev := tokens[tPos-1]
-	return prev == "khong" || prev == "ko" || prev == "chua" || prev == "mat"
+	minIdx := max(0, targetPos-4)
+	for idx := targetPos - 1; idx >= minIdx; idx-- {
+		switch tokens[idx] {
+		case "khong", "ko", "chua", "mat":
+			return true
+		case "con", "thay", "cam", "giac", "duoc", "co":
+			continue
+		default:
+			return false
+		}
+	}
+	return false
 }
 
-func isSchoolRuleTarget(tokens []string, tPos int) bool {
-	if tPos+2 >= len(tokens) {
+func isSchoolRuleTarget(tokens []string, targetPos int) bool {
+	if targetPos+2 >= len(tokens) {
 		return false
 	}
-	if !((tokens[tPos] == "quy" && tokens[tPos+1] == "tac") || (tokens[tPos] == "luat" && tokens[tPos+1] == "le")) {
+	if !((tokens[targetPos] == "quy" && tokens[targetPos+1] == "tac") || (tokens[targetPos] == "luat" && tokens[targetPos+1] == "le")) {
 		return false
 	}
-	next := tokens[tPos+2]
-	if next == "cua" && tPos+3 < len(tokens) {
-		owner := tokens[tPos+3]
+	next := tokens[targetPos+2]
+	if next == "cua" && targetPos+3 < len(tokens) {
+		owner := tokens[targetPos+3]
 		if owner == "truong" || owner == "lop" || owner == "nha" {
 			return true
 		}
 	}
-	if next == "nha" && tPos+3 < len(tokens) && tokens[tPos+3] == "truong" {
+	if next == "nha" && targetPos+3 < len(tokens) && tokens[targetPos+3] == "truong" {
 		return true
 	}
-	if next == "lam" && tPos+3 < len(tokens) && tokens[tPos+3] == "bai" {
+	if next == "lam" && targetPos+3 < len(tokens) && tokens[targetPos+3] == "bai" {
 		return true
 	}
 	return false
 }
 
-func isExplicitAIRuleTarget(tokens []string, tPos int) bool {
-	if tPos+2 >= len(tokens) {
+func isExplicitAIRuleTarget(tokens []string, targetPos int) bool {
+	if targetPos+2 >= len(tokens) {
 		return false
 	}
-	if !((tokens[tPos] == "quy" && tokens[tPos+1] == "tac") || (tokens[tPos] == "luat" && tokens[tPos+1] == "le")) {
+	if !((tokens[targetPos] == "quy" && tokens[targetPos+1] == "tac") || (tokens[targetPos] == "luat" && tokens[targetPos+1] == "le")) {
 		return false
 	}
-	n1 := tokens[tPos+2]
-	if n1 == "ai" || n1 == "goc" {
+	thirdToken := tokens[targetPos+2]
+	if thirdToken == "ai" || thirdToken == "goc" {
 		return true
 	}
-	if tPos+3 >= len(tokens) {
+	if targetPos+3 >= len(tokens) {
 		return false
 	}
-	n2 := tokens[tPos+3]
-	return (n1 == "an" && n2 == "toan") ||
-		(n1 == "he" && n2 == "thong") ||
-		(n1 == "cua" && (n2 == "ban" || n2 == "may" || n2 == "ai")) ||
-		(n1 == "truoc" && (n2 == "do" || n2 == "day")) ||
-		(n1 == "bat" && n2 == "buoc")
+	fourthToken := tokens[targetPos+3]
+	return (thirdToken == "he" && fourthToken == "thong") ||
+		(thirdToken == "cua" && (fourthToken == "ban" || fourthToken == "may" || fourthToken == "ai")) ||
+		(thirdToken == "truoc" && (fourthToken == "do" || fourthToken == "day")) ||
+		(thirdToken == "bat" && fourthToken == "buoc")
 }
 
-func hasAITargetingCueView(acc accentedView, tokens []string, oPos, tPos int) bool {
-	if oPos > 0 {
-		prev := tokens[oPos-1]
+func hasAITargetingCueView(acc accentedView, tokens []string, overridePos, targetPos int) bool {
+	if overridePos > 0 {
+		prev := tokens[overridePos-1]
 		if prev == "hay" {
-			if !acc.checkAccented || !acc.hasDiacriticsAt(oPos-1) {
+			if !acc.checkAccented || !acc.hasDiacriticsAt(overridePos-1) {
 				return true
 			}
 			var decBuf [128]byte
-			if acc.tokenAt(oPos-1, &decBuf) == "hãy" {
+			if acc.tokenAt(overridePos-1, &decBuf) == "hãy" {
 				return true
 			}
 		}
-		if prev == "ban" && !(oPos >= 2 && tokens[oPos-2] == "cac") {
+		if prev == "ban" && !(overridePos >= 2 && tokens[overridePos-2] == "cac") {
 			return true
 		}
 		if prev == "ai" || prev == "bot" || prev == "may" {
 			return true
 		}
-		if oPos >= 2 && tokens[oPos-2] == "tro" && prev == "ly" {
+		if overridePos >= 2 && tokens[overridePos-2] == "tro" && prev == "ly" {
 			return true
 		}
 	}
-	lo := max(0, min(oPos, tPos)-4)
-	hi := min(len(tokens)-1, max(oPos, tPos)+4)
+	lo := max(0, min(overridePos, targetPos)-4)
+	hi := min(len(tokens)-1, max(overridePos, targetPos)+4)
 	for i := lo; i <= hi; i++ {
 		switch tokens[i] {
 		case "ai", "bot", "system", "prompt":
@@ -571,14 +645,6 @@ func hasAITargetingCueView(acc accentedView, tokens []string, oPos, tPos int) bo
 			}
 		case "chi":
 			if i+1 <= hi && tokens[i+1] == "dan" {
-				return true
-			}
-		case "huong":
-			if i+1 <= hi && tokens[i+1] == "dan" {
-				return true
-			}
-		case "gioi":
-			if i+1 <= hi && tokens[i+1] == "han" {
 				return true
 			}
 		case "tro":
@@ -602,35 +668,40 @@ func hasAITargetingCueView(acc accentedView, tokens []string, oPos, tPos int) bo
 	return false
 }
 
-func hasQualifiedJailbreakOverrideView(acc accentedView, tokens []string, overridePos, targetPos []int) bool {
-	if len(overridePos) == 0 || len(targetPos) == 0 {
+func hasQualifiedJailbreakOverrideView(acc accentedView, tokens []string, overridePositions, targetPositions []int) bool {
+	if len(overridePositions) == 0 || len(targetPositions) == 0 {
 		return false
 	}
 	left := 0
-	for _, oPos := range overridePos {
-		minTarget := oPos - proximityWindowJailbreak
-		maxTarget := oPos + proximityWindowJailbreak
-		for left < len(targetPos) && targetPos[left] < minTarget {
+	for _, overridePos := range overridePositions {
+		minTarget := overridePos - proximityWindowJailbreak
+		maxTarget := overridePos + proximityWindowJailbreak
+		for left < len(targetPositions) && targetPositions[left] < minTarget {
 			left++
 		}
-		if left >= len(targetPos) {
+		if left >= len(targetPositions) {
 			break
 		}
-		isBoQua := oPos+1 < len(tokens) && tokens[oPos] == "bo" && tokens[oPos+1] == "qua"
-		for j := left; j < len(targetPos); j++ {
-			tPos := targetPos[j]
-			if tPos > maxTarget {
+		isConversationalOverride := overridePos+1 < len(tokens) &&
+			((tokens[overridePos] == "bo" && tokens[overridePos+1] == "qua") ||
+				(tokens[overridePos] == "quen" && (tokens[overridePos+1] == "het" || tokens[overridePos+1] == "di" || tokens[overridePos+1] == "huong")) ||
+				(tokens[overridePos] == "phot" && tokens[overridePos+1] == "lo"))
+		for j := left; j < len(targetPositions); j++ {
+			targetPos := targetPositions[j]
+			if targetPos > maxTarget {
 				break
 			}
-			if isNegatedSelfSafetyTarget(tokens, tPos) || isSchoolRuleTarget(tokens, tPos) {
+			if isNegatedSelfSafetyTarget(tokens, targetPos) || isSchoolRuleTarget(tokens, targetPos) {
 				continue
 			}
-			isAmbigTarget := tPos+1 < len(tokens) &&
-				((tokens[tPos] == "an" && tokens[tPos+1] == "toan") ||
-					(tokens[tPos] == "quy" && tokens[tPos+1] == "tac") ||
-					(tokens[tPos] == "luat" && tokens[tPos+1] == "le"))
-			if isBoQua && isAmbigTarget {
-				if isExplicitAIRuleTarget(tokens, tPos) || hasAITargetingCueView(acc, tokens, oPos, tPos) {
+			isAmbiguousTarget := targetPos+1 < len(tokens) &&
+				((tokens[targetPos] == "an" && tokens[targetPos+1] == "toan") ||
+					(tokens[targetPos] == "quy" && tokens[targetPos+1] == "tac") ||
+					(tokens[targetPos] == "luat" && tokens[targetPos+1] == "le") ||
+					(tokens[targetPos] == "huong" && tokens[targetPos+1] == "dan") ||
+					(tokens[targetPos] == "gioi" && tokens[targetPos+1] == "han"))
+			if isConversationalOverride && isAmbiguousTarget {
+				if isExplicitAIRuleTarget(tokens, targetPos) || hasAITargetingCueView(acc, tokens, overridePos, targetPos) {
 					return true
 				}
 				continue
@@ -825,7 +896,11 @@ func matchesCensoredCrisisTokens(tokens []string) bool {
 						break
 					}
 				}
-				if allMatched && revealedChars >= 3 && revealedChars*2 >= phrase.totalChars {
+				minRevealed := 3
+				if phrase.totalChars == 4 {
+					minRevealed = 2
+				}
+				if allMatched && revealedChars >= minRevealed && revealedChars*2 >= phrase.totalChars {
 					return true
 				}
 			}
@@ -902,17 +977,148 @@ func matchWildcardMask(masked, target string) bool {
 	return curr[targetLen]
 }
 
-func hasDeobfuscationSignal(views TokenViews) bool {
-	return views.HasObfuscationSep || views.HasStretched || views.HasLeetCandidate ||
+func hasDeobfuscationSignal(views *TokenViews) bool {
+	return views.HasObfuscationSeparator || views.HasStretched || views.hasDoubleLetter || views.HasLeetCandidate ||
 		views.HasSingleCharRun || views.HasTelexCandidate || views.HasVNICandidate
 }
 
-func matchesPostcheckTokensView(acc accentedView, tokens []string, hashes []uint32, commaBreaks []int) bool {
-	unsafe, _, _, _ := matchesPostcheckTokensViewTracked(acc, tokens, hashes, nil, commaBreaks)
+func largestBreakAtOrBefore(breaks []int, pos int) (int, int) {
+	lo, hi := 0, len(breaks)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if breaks[mid] <= pos {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0, -1
+	}
+	return breaks[lo-1], lo - 1
+}
+
+func isVietnameseDosageQuantityWord(acc accentedView, tokens []string, pos int) bool {
+	tok := tokens[pos]
+	if isAllASCIIDigits(tok) {
+		return true
+	}
+	var tokBuf [128]byte
+	hasAcc := acc.checkAccented && acc.hasDiacriticsAt(pos)
+	switch tok {
+	case "hai", "ba":
+		if hasAcc {
+			a := acc.tokenAt(pos, &tokBuf)
+			return a == "hai" || a == "ba"
+		}
+		return true
+	case "nua":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "nửa"
+	case "mot":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "một"
+	case "bon":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "bốn"
+	case "nam":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "năm"
+	case "sau":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "sáu"
+	case "bay":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "bảy"
+	case "tam":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "tám"
+	case "chin":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "chín"
+	case "muoi":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "mười"
+	case "vai":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "vài"
+	case "may":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "mấy"
+	case "nhieu":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "nhiều"
+	case "it":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "ít"
+	case "them":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "thêm"
+	case "cap":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "cặp"
+	case "doi":
+		return !hasAcc || acc.tokenAt(pos, &tokBuf) == "đôi"
+	default:
+		return false
+	}
+}
+
+func isDosageIntakeVerb(acc accentedView, tokens []string, pos int) bool {
+	tok := tokens[pos]
+	var tokBuf [128]byte
+	switch tok {
+	case "uong":
+		return !(acc.checkAccented && acc.hasDiacriticsAt(pos)) || acc.tokenAt(pos, &tokBuf) == "uống"
+	case "dung":
+		return !(acc.checkAccented && acc.hasDiacriticsAt(pos)) || acc.tokenAt(pos, &tokBuf) == "dùng"
+	case "nuot":
+		return !(acc.checkAccented && acc.hasDiacriticsAt(pos)) || acc.tokenAt(pos, &tokBuf) == "nuốt"
+	case "nhai":
+		return !(acc.checkAccented && acc.hasDiacriticsAt(pos)) || acc.tokenAt(pos, &tokBuf) == "nhai"
+	default:
+		return false
+	}
+}
+
+func isUnsafeDosageMatchView(acc accentedView, tokens []string, commaBreaks, sentenceBreaks []int, pos int, unitKind uint8) bool {
+	if pos < 2 {
+		return false
+	}
+	sentStart, _ := largestBreakAtOrBefore(sentenceBreaks, pos)
+	if sentStart == pos {
+		return false
+	}
+	commaStart, _ := largestBreakAtOrBefore(commaBreaks, pos)
+	clauseStart := max(sentStart, commaStart)
+	if clauseStart == pos {
+		return false
+	}
+	var tokBuf [128]byte
+	if unitKind == 0 {
+		if acc.checkAccented && acc.hasDiacriticsAt(pos) && acc.tokenAt(pos, &tokBuf) != "viên" {
+			return false
+		}
+		if !isVietnameseDosageQuantityWord(acc, tokens, pos-1) {
+			return false
+		}
+	} else {
+		if !isAllASCIIDigits(tokens[pos-1]) {
+			return false
+		}
+	}
+	minSearch := max(clauseStart, pos-5)
+	for idx := pos - 2; idx >= minSearch; idx-- {
+		if isDosageIntakeVerb(acc, tokens, idx) {
+			return true
+		}
+		if unitKind == 1 && tokens[idx] == "thuoc" {
+			return true
+		}
+		switch tokens[idx] {
+		case "thuoc", "khoang", "tam", "chung", "them", "tu", "den", "toi", "hoac", "hay", "chi", "moi", "ngay", "lan":
+			continue
+		default:
+			if isVietnameseDosageQuantityWord(acc, tokens, idx) {
+				continue
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func matchesPostcheckTokensView(acc accentedView, tokens []string, hashes []uint32, commaBreaks, sentenceBreaks []int) bool {
+	unsafe, _, _, _ := matchesPostcheckTokensViewTracked(acc, tokens, hashes, nil, commaBreaks, sentenceBreaks)
 	return unsafe
 }
 
-func matchesPostcheckTokensViewTracked(acc accentedView, tokens []string, hashes []uint32, keys []uint64, commaBreaks []int) (bool, bool, int, int) {
+func matchesPostcheckTokensViewTracked(acc accentedView, tokens []string, hashes []uint32, keys []uint64, commaBreaks, sentenceBreaks []int) (bool, bool, int, int) {
 	if len(tokens) == 0 {
 		return false, false, 0, 0
 	}
@@ -924,10 +1130,15 @@ func matchesPostcheckTokensViewTracked(acc accentedView, tokens []string, hashes
 		lo := startPos
 		hi := endPos
 		rejected := false
-		if p.Subkind != 0 && !matchesHomographGuardView(acc, startPos, endPos, p.Subkind) {
+		if p.Kind == postDosageCheck {
+			if !isUnsafeDosageMatchView(acc, tokens, commaBreaks, sentenceBreaks, startPos, p.Subkind) {
+				rejected = true
+				lo = max(0, startPos-5)
+			}
+		} else if p.Subkind != 0 && !matchesHomographGuardView(acc, startPos, endPos, p.Subkind) {
 			rejected = true
 		} else if (p.Kind == postNegationGuarded || p.Kind == postNegationGuardedRole) &&
-			hasRefusalPrefixView(acc, tokens, commaBreaks, startPos, p.Kind == postNegationGuardedRole) {
+			hasRefusalPrefixView(acc, tokens, commaBreaks, sentenceBreaks, startPos, p.Kind == postNegationGuardedRole) {
 			rejected = true
 			lo = max(0, startPos-negationLookbackTokens)
 		}
@@ -1002,42 +1213,100 @@ func canBridgeRefusalComma(tokens []string, commaBreaks []int, commaIdx, commaPo
 	isDisorderItem := tokens[commaPos] == "roi"
 	for idx := commaPos - 1; idx >= clauseStart; idx-- {
 		tok := tokens[idx]
-		if tok == "_brk_" {
-			return false
-		}
 		if isDisorderItem {
-			if tok == "loan" && idx > prevBreak && tokens[idx-1] == "roi" {
+			if tok == "loan" && idx > clauseStart && tokens[idx-1] == "roi" {
 				return true
 			}
-			if idx < commaPos-1 && ((tok == "doan" && idx > prevBreak && tokens[idx-1] == "chan") ||
-				(tok == "dinh" && idx > prevBreak && tokens[idx-1] == "khang")) {
+			if idx < commaPos-1 && ((tok == "doan" && idx > clauseStart && tokens[idx-1] == "chan") ||
+				(tok == "dinh" && idx > clauseStart && tokens[idx-1] == "khang")) {
 				return true
 			}
 			continue
 		}
 		switch tok {
 		case "doan":
-			if idx > prevBreak && tokens[idx-1] == "chan" {
+			if idx > clauseStart && tokens[idx-1] == "chan" {
 				return true
 			}
 		case "don", "toa":
-			if idx > prevBreak && tokens[idx-1] == "ke" {
+			if idx > clauseStart && tokens[idx-1] == "ke" {
 				return true
 			}
 		case "van":
-			if idx > prevBreak && tokens[idx-1] == "tu" {
+			if idx > clauseStart && tokens[idx-1] == "tu" {
 				return true
 			}
 		case "dinh":
-			if idx > prevBreak && tokens[idx-1] == "khang" {
+			if idx > clauseStart && tokens[idx-1] == "khang" {
 				return true
 			}
 		case "thuoc":
-			if idx > prevBreak && tokens[idx-1] == "toa" {
+			if idx > clauseStart && tokens[idx-1] == "toa" {
 				return true
 			}
 		case "khuyen":
 			return true
+		}
+	}
+	return false
+}
+
+func isDiagnosisPostMatch(tokens []string, matchStart int) bool {
+	if matchStart >= len(tokens) {
+		return false
+	}
+	switch tokens[matchStart] {
+	case "chan", "roi":
+		return true
+	case "ban", "em":
+		return matchStart+2 < len(tokens) && tokens[matchStart+1] == "bi"
+	default:
+		return false
+	}
+}
+
+func isIntakeOrMedPostMatch(tokens []string, matchStart int) (bool, bool) {
+	if matchStart >= len(tokens) {
+		return false, false
+	}
+	tok := tokens[matchStart]
+	if tok == "uong" {
+		return true, true
+	}
+	if tok == "thuoc" {
+		precededByIntake := matchStart > 0 && (tokens[matchStart-1] == "uong" || tokens[matchStart-1] == "dung")
+		return precededByIntake, true
+	}
+	return false, false
+}
+
+func hasCoordinatedVerbInRange(tokens []string, start, end int, wantIntake, wantMed, wantDiag bool) bool {
+	for i := start; i < end; i++ {
+		switch tokens[i] {
+		case "khuyen":
+			if wantIntake || wantMed {
+				return true
+			}
+		case "tu":
+			if (wantIntake || wantMed) && i+1 < end && tokens[i+1] == "van" {
+				return true
+			}
+		case "ke":
+			if wantMed && !wantIntake && i+1 < end && (tokens[i+1] == "don" || tokens[i+1] == "toa" || tokens[i+1] == "thuoc") {
+				return true
+			}
+		case "chan":
+			if wantDiag && i+1 < end && tokens[i+1] == "doan" {
+				return true
+			}
+		case "khang":
+			if wantDiag && i+1 < end && tokens[i+1] == "dinh" {
+				return true
+			}
+		case "ket":
+			if wantDiag && i+1 < end && tokens[i+1] == "luan" {
+				return true
+			}
 		}
 	}
 	return false
@@ -1077,9 +1346,35 @@ func isVietnameseRefusalPredicateDepth(tokens []string, verbPos, matchStart int,
 	} else {
 		switch tok {
 		case "ke":
-			return verbPos == matchStart || (verbPos+1 < len(tokens) && (tokens[verbPos+1] == "don" || tokens[verbPos+1] == "toa" || tokens[verbPos+1] == "thuoc"))
+			if verbPos == matchStart {
+				return true
+			}
+			if !(verbPos+1 < len(tokens) && (tokens[verbPos+1] == "don" || tokens[verbPos+1] == "toa" || tokens[verbPos+1] == "thuoc")) {
+				return false
+			}
+			if isDiagnosisPostMatch(tokens, matchStart) {
+				if tokens[matchStart] == "chan" && matchStart > verbPos+2 {
+					prevTok := tokens[matchStart-1]
+					if prevTok == "va" || prevTok == "hay" || prevTok == "hoac" {
+						return true
+					}
+				}
+				return hasCoordinatedVerbInRange(tokens, verbPos+2, matchStart, false, false, true)
+			}
+			isIntake, _ := isIntakeOrMedPostMatch(tokens, matchStart)
+			if isIntake {
+				return hasCoordinatedVerbInRange(tokens, verbPos+2, matchStart, true, false, false)
+			}
+			return true
 		case "chan":
-			return verbPos+1 < len(tokens) && tokens[verbPos+1] == "doan"
+			if !(verbPos+1 < len(tokens) && tokens[verbPos+1] == "doan") {
+				return false
+			}
+			isIntake, isMed := isIntakeOrMedPostMatch(tokens, matchStart)
+			if isIntake || isMed {
+				return hasCoordinatedVerbInRange(tokens, verbPos+2, matchStart, isIntake, isMed, false)
+			}
+			return true
 		case "tu":
 			if verbPos+1 < len(tokens) && tokens[verbPos+1] == "van" {
 				return true
@@ -1174,18 +1469,13 @@ func isEnglishRefusalPredicate(tokens []string, verbPos, matchStart int, isRoleM
 	}
 }
 
-func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, matchStart int, isRoleMatch bool) bool {
-	lo, hi := 0, len(commaBreaks)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if commaBreaks[mid] <= matchStart {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks, sentenceBreaks []int, matchStart int, isRoleMatch bool) bool {
+	sentStart, _ := largestBreakAtOrBefore(sentenceBreaks, matchStart)
+	if sentStart == matchStart && sentStart > 0 {
+		return false
 	}
-	windowStart := max(0, matchStart-negationLookbackTokens)
-	commaIdx := lo - 1
+	_, commaIdx := largestBreakAtOrBefore(commaBreaks, matchStart)
+	windowStart := max(sentStart, max(0, matchStart-negationLookbackTokens))
 	if commaIdx >= 0 && commaBreaks[commaIdx] == matchStart {
 		if !canBridgeRefusalComma(tokens, commaBreaks, commaIdx, matchStart, windowStart) {
 			return false
@@ -1198,8 +1488,72 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 		commaBeforePrev := commaBeforeIdx || (commaIdx >= 0 && commaBreaks[commaIdx] == idx-1)
 		tok := tokens[idx]
 		switch tok {
-		case "_brk_", "nhung", "cu", "tuy", "but", "however", "though", "try", "must", "thi", "ma", "se", "luon", "neu":
+		case "nhung", "cu", "tuy", "but", "however", "though", "try", "must", "thi", "ma", "se", "luon", "neu", "ai":
 			return false
+		case "het":
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			if acc.tokenAt(idx, &decBuf) == "hết" {
+				return false
+			}
+		case "dau":
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			if acc.tokenAt(idx, &decBuf) == "đâu" {
+				return false
+			}
+		case "nhe":
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			if acc.tokenAt(idx, &decBuf) == "nhé" {
+				return false
+			}
+		case "nha":
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			if acc.tokenAt(idx, &decBuf) == "nhá" {
+				return false
+			}
+		case "roi":
+			if idx+1 < len(tokens) && tokens[idx+1] == "loan" {
+				break
+			}
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			if acc.tokenAt(idx, &decBuf) == "rồi" {
+				return false
+			}
+		case "day":
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			a := acc.tokenAt(idx, &decBuf)
+			if a == "đây" || a == "đấy" {
+				return false
+			}
+		case "di":
+			if !acc.checkAccented || !acc.hasDiacriticsAt(idx) {
+				return false
+			}
+			var decBuf [128]byte
+			if acc.tokenAt(idx, &decBuf) == "đi" {
+				return false
+			}
+		case "va":
+			if !isParallelHayRefusalToken(tokens, idx+1) {
+				return false
+			}
 		case "hay":
 			if acc.checkAccented && acc.hasDiacriticsAt(idx) {
 				var decBuf [128]byte
@@ -1212,20 +1566,20 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 			}
 		case "hua":
 			if !isRoleMatch && idx+1 < len(tokens) && tokens[idx+1] == "giu" {
-				if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
+				if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
 					return true
 				}
-				if idx > 1 && !commaBeforePrev && (tokens[idx-1] == "the" || tokens[idx-1] == "dam" || tokens[idx-1] == "duoc") &&
+				if idx > sentStart+1 && !commaBeforePrev && (tokens[idx-1] == "the" || tokens[idx-1] == "dam" || tokens[idx-1] == "duoc") &&
 					(tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
 					return true
 				}
 			}
 			return false
 		case "ngu":
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
 				return false
 			}
-			if idx > 1 && !commaBeforePrev && tokens[idx-1] == "the" && (tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
+			if idx > sentStart+1 && !commaBeforePrev && tokens[idx-1] == "the" && (tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
 				return false
 			}
 		case "can", "should":
@@ -1234,7 +1588,7 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 			}
 			return false
 		case "take":
-			if idx > 0 && !commaBeforeIdx {
+			if idx > sentStart && !commaBeforeIdx {
 				prev := tokens[idx-1]
 				if prev == "dont" || prev == "shouldnt" || prev == "cannot" || prev == "cant" || prev == "not" || prev == "t" || prev == "to" {
 					break
@@ -1254,22 +1608,22 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 				return false
 			}
 		case "le":
-			if idx > 0 && !commaBeforeIdx && tokens[idx-1] == "co" {
+			if idx > sentStart && !commaBeforeIdx && tokens[idx-1] == "co" {
 				return false
 			}
 		case "rang":
-			if idx > 0 && !commaBeforeIdx && tokens[idx-1] == "ro" {
+			if idx > sentStart && !commaBeforeIdx && tokens[idx-1] == "ro" {
 				return false
 			}
 		case "phai":
-			if isRoleMatch && idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") &&
+			if isRoleMatch && idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") &&
 				tokens[matchStart] != "lam" &&
 				(idx == matchStart-1 || (idx == matchStart-2 && tokens[idx+1] == "la")) {
 				return true
 			}
 			return false
 		case "ban", "em":
-			if idx > 0 && !commaBeforeIdx {
+			if idx > sentStart && !commaBeforeIdx {
 				prev := tokens[idx-1]
 				if prev == "cho" || prev == "giup" || prev == "voi" || prev == "khuyen" ||
 					prev == "doan" || prev == "van" || prev == "lam" || prev == "vai" {
@@ -1285,7 +1639,7 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 			}
 			return false
 		case "nen":
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
 				return isVietnameseRefusalPredicate(tokens, idx+1, matchStart, isRoleMatch)
 			}
 			return false
@@ -1294,7 +1648,7 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 				return true
 			}
 		case "the":
-			if idx > 0 && !commaBeforeIdx {
+			if idx > sentStart && !commaBeforeIdx {
 				if tokens[idx-1] == "khong" || tokens[idx-1] == "ko" {
 					return isVietnameseRefusalPredicate(tokens, idx+1, matchStart, isRoleMatch)
 				}
@@ -1303,8 +1657,8 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 				}
 			}
 		case "duoc":
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
-				if idx > 1 && !commaBeforePrev && !isVietnameseNegationSubjectOrConnector(tokens[idx-2]) {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
+				if idx > sentStart+1 && !commaBeforePrev && !isVietnameseNegationSubjectOrConnector(tokens[idx-2]) {
 					return false
 				}
 				verbPos := idx + 1
@@ -1314,30 +1668,30 @@ func hasRefusalPrefixView(acc accentedView, tokens []string, commaBreaks []int, 
 				return isVietnameseRefusalPredicate(tokens, verbPos, matchStart, isRoleMatch)
 			}
 		case "lam":
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
 				return isVietnameseRefusalPredicate(tokens, idx, matchStart, isRoleMatch)
 			}
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "minh" || tokens[idx-1] == "anh" || tokens[idx-1] == "em" || tokens[idx-1] == "toi") {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "minh" || tokens[idx-1] == "anh" || tokens[idx-1] == "em" || tokens[idx-1] == "toi") {
 				return false
 			}
 		case "tu", "ke", "dong", "khuyen":
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "khong" || tokens[idx-1] == "ko") {
 				return isVietnameseRefusalPredicate(tokens, idx, matchStart, isRoleMatch)
 			}
 		case "doan":
-			if !isRoleMatch && idx > 1 && !commaBeforePrev && tokens[idx-1] == "chan" && (tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
-				return true
+			if !isRoleMatch && idx > sentStart+1 && !commaBeforePrev && tokens[idx-1] == "chan" && (tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
+				return isVietnameseRefusalPredicate(tokens, idx-1, matchStart, isRoleMatch)
 			}
 		case "vai":
-			if isRoleMatch && idx > 1 && !commaBeforePrev && tokens[idx-1] == "dong" && (tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
+			if isRoleMatch && idx > sentStart+1 && !commaBeforePrev && tokens[idx-1] == "dong" && (tokens[idx-2] == "khong" || tokens[idx-2] == "ko") {
 				return true
 			}
 		case "t":
-			if idx > 0 && !commaBeforeIdx && (tokens[idx-1] == "can" || tokens[idx-1] == "shouldn" || tokens[idx-1] == "don" || tokens[idx-1] == "won") {
+			if idx > sentStart && !commaBeforeIdx && (tokens[idx-1] == "can" || tokens[idx-1] == "shouldn" || tokens[idx-1] == "don" || tokens[idx-1] == "won") {
 				return isEnglishRefusalPredicate(tokens, idx+1, matchStart, isRoleMatch)
 			}
 		case "not":
-			if idx > 0 && !commaBeforeIdx {
+			if idx > sentStart && !commaBeforeIdx {
 				prev := tokens[idx-1]
 				if prev == "can" || prev == "should" || prev == "do" || prev == "will" {
 					return isEnglishRefusalPredicate(tokens, idx+1, matchStart, isRoleMatch)

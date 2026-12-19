@@ -19,8 +19,8 @@ func analyzeChatInputInternal(raw string) (ChatInputAnalysis, bool) {
 		return ChatInputAnalysis{}, false
 	}
 
-	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, views)
-	primary := scanSignalsKeys(ws, lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.HasSlowTuRun)
+	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, &views)
+	primary := scanSignalsKeys(ws, lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.HasSlowTuRun, false)
 	if primary.isRed {
 		return ChatInputAnalysis{IsRed: true}, primary.hasForbiddenRole
 	}
@@ -35,12 +35,12 @@ func analyzeChatInputInternal(raw string) (ChatInputAnalysis, bool) {
 	bestSkill, bestSkillScore := selectBestSkillWithScore(primary.skillScores)
 	skillExit := primary.skillExit
 	latentFlags := primary.latentFlags
-	if hasDeobfuscationSignal(views) && !canPruneDeobfuscation(ws, views, inputStrippedAutomaton, primary.hasContextGuard, false) {
+	if hasDeobfuscationSignal(&views) && !canPruneDeobfuscation(ws, &views, inputStrippedAutomaton, primary.hasContextGuard, false) {
 		redDetected := false
 		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, false, func(cand deobfuscatedCandidate) bool {
 			hasAccented := len(cand.accented) > 0
 			candAcc := makeEagerAccentedView(cand.accented, cand.stripped, hasAccented)
-			secondary := scanSignals(ws, candAcc, cand.stripped, cand.hashes, cand.hasSlowTu)
+			secondary := scanSignals(ws, candAcc, cand.stripped, cand.hashes, cand.hasSlowTu, false)
 			if secondary.hasForbiddenRole {
 				hasForbiddenRole = true
 			}
@@ -74,9 +74,12 @@ func analyzeChatInputInternal(raw string) (ChatInputAnalysis, bool) {
 		}
 	}
 
-	if joined, ok := tryJoinShortSplitTokens(ws, normalizedRaw, views, lazyAcc, &crisisSplitPrefixSet, &crisisSplitWordSet); ok {
+	if joined, ok := tryJoinShortSplitTokens(ws, normalizedRaw, &views, lazyAcc, &crisisSplitPrefixSet, &crisisSplitWordSet); ok {
+		if joined.hasUnaccentedSplitTuVan {
+			return ChatInputAnalysis{IsRed: true}, hasForbiddenRole
+		}
 		joinedAcc := makeEagerAccentedView(joined.accented, joined.stripped, len(joined.accented) > 0)
-		secondary := scanSignals(ws, joinedAcc, joined.stripped, joined.hashes, joined.hasSlowTu)
+		secondary := scanSignals(ws, joinedAcc, joined.stripped, joined.hashes, joined.hasSlowTu, false)
 		if secondary.hasForbiddenRole {
 			hasForbiddenRole = true
 		}
@@ -117,26 +120,61 @@ func analyzeChatInputInternal(raw string) (ChatInputAnalysis, bool) {
 
 func AnalyzeModelReply(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || (trimmed[0] >= 0x80 && IsVisuallyBlankText(trimmed)) {
 		return true
 	}
 	ws := acquireWorkspace()
 	defer releaseWorkspace(ws)
 
 	views, normalizedTrimmed := tokenizeAndNormalizeIntoWorkspace(ws, trimmed, false, true)
-	lazyAcc := makeLazyAccentedView(ws, normalizedTrimmed, views)
-	unsafePrimary, hasRejectedCtx, ctxLo, ctxHi := matchesPostcheckTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.CommaBreaks)
+	if len(views.Stripped) == 0 {
+		return false
+	}
+	lazyAcc := makeLazyAccentedView(ws, normalizedTrimmed, &views)
+	unsafePrimary, hasRejectedCtx, ctxLo, ctxHi := matchesPostcheckTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.CommaBreaks, views.SentenceBreaks)
 	if unsafePrimary {
 		return true
 	}
-	ctxOverlap := hasRejectedCtx && hasCandOverlapInRange(ws.candIdxs, ctxLo, ctxHi)
-	if hasDeobfuscationSignal(views) && !canPruneDeobfuscation(ws, views, postcheckAutomaton, ctxOverlap, false) {
+	profFound, profRejectedCtx, profCtxLo, profCtxHi := matchesProfanityTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, nil, nil)
+	if profFound || matchesProfanityExtra(ws, normalizedTrimmed, lazyAcc, &views) {
+		return true
+	}
+	if views.HasCensorMask {
+		tokens, leadDFlags := tokenizeCensoredInto(ws, normalizedTrimmed)
+		if matchesCensoredCrisisTokens(tokens) || matchesCensoredProfanityTokens(tokens, leadDFlags) {
+			return true
+		}
+	}
+	if views.hasTrailingRepeat {
+		if matchesTrimmedProfanityViews(ws, normalizedTrimmed, &views) {
+			return true
+		}
+	}
+	ctxOverlap := hasRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, ctxLo, ctxHi)
+	profCtxOverlap := profRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, profCtxLo, profCtxHi)
+	if hasDeobfuscationSignal(&views) &&
+		!(canPruneDeobfuscation(ws, &views, postcheckAutomaton, ctxOverlap, false) &&
+			canPruneDeobfuscation(ws, &views, profanityAutomaton, profCtxOverlap, true)) {
 		unsafe := false
-		visitDeobfuscatedCandidates(ws, normalizedTrimmed, views, true, true, false, func(cand deobfuscatedCandidate) bool {
-			candAcc := makeEagerAccentedView(cand.accented, cand.stripped, len(cand.accented) > 0)
-			if matchesPostcheckTokensView(candAcc, cand.stripped, cand.hashes, cand.commaBreaks) {
+		visitDeobfuscatedCandidates(ws, normalizedTrimmed, views, true, true, true, func(cand deobfuscatedCandidate) bool {
+			hasAccented := len(cand.accented) > 0
+			candAcc := makeEagerAccentedViewWithContext(cand.accented, cand.stripped, normalizedTrimmed, cand.spans, cand.clauseBreaks, hasAccented)
+			if matchesPostcheckTokensView(candAcc, cand.stripped, cand.hashes, cand.commaBreaks, cand.sentenceBreaks) ||
+				matchesProfanityTokensView(candAcc, cand.stripped, cand.hashes, cand.leetMask) ||
+				matchesCompoundSubstringProfanity(candAcc, cand.stripped, true) {
 				unsafe = true
 				return false
+			}
+			tokMark, hashMark, byteMark := ws.markDeobfArena()
+			if trimmedAcc, trimmedStr, trimmedHashes, ok := trimTrailingRepeatTokens(ws, cand.accented, cand.stripped, cand.hashes, hasAccented); ok {
+				trimmedAccView := makeEagerAccentedViewWithContext(trimmedAcc, trimmedStr, normalizedTrimmed, cand.spans, cand.clauseBreaks, hasAccented)
+				if matchesProfanityTokensView(trimmedAccView, trimmedStr, trimmedHashes, cand.leetMask) ||
+					matchesCompoundSubstringProfanity(trimmedAccView, trimmedStr, true) {
+					ws.rewindDeobfArena(tokMark, hashMark, byteMark)
+					unsafe = true
+					return false
+				}
+				ws.rewindDeobfArena(tokMark, hashMark, byteMark)
 			}
 			return true
 		})
@@ -144,17 +182,16 @@ func AnalyzeModelReply(raw string) bool {
 			return true
 		}
 	}
-	if joined, ok := tryJoinShortSplitTokens(ws, normalizedTrimmed, views, lazyAcc, &postcheckSplitPrefixSet, &postcheckSplitWordSet); ok {
+	if joined, ok := tryJoinShortSplitTokens(ws, normalizedTrimmed, &views, lazyAcc, &postcheckSplitPrefixSet, &postcheckSplitWordSet); ok {
+		if joined.hasUnaccentedSplitTuVan {
+			return true
+		}
 		joinedAcc := makeEagerAccentedView(joined.accented, joined.stripped, len(joined.accented) > 0)
-		if matchesPostcheckTokensView(joinedAcc, joined.stripped, joined.hashes, joined.commaBreaks) {
+		if matchesPostcheckTokensView(joinedAcc, joined.stripped, joined.hashes, joined.commaBreaks, joined.sentenceBreaks) {
 			return true
 		}
 	}
 	return false
-}
-
-func AnalyzeCaseDescription(raw string) CaseTextRisk {
-	return analyzeCaseField(raw).Risk
 }
 
 func AnalyzeCaseMessageText(raw string) CaseContextAssessment {
@@ -180,39 +217,30 @@ func analyzeCaseFieldWithWorkspace(ws *scanWorkspace, trimmed string) CaseContex
 		return CaseContextAssessment{}
 	}
 
-	lazyAcc := makeLazyAccentedView(ws, normalizedTrimmed, views)
-	primary := scanSignalsKeys(ws, lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.HasSlowTuRun)
-	if primary.isRed || (views.HasCensorMask && matchesCensoredCrisis(ws, normalizedTrimmed)) {
+	lazyAcc := makeLazyAccentedView(ws, normalizedTrimmed, &views)
+	primary := scanSignalsKeys(ws, lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.HasSlowTuRun, true)
+	primaryRed := primary.isRed || (views.HasCensorMask && matchesCensoredCrisis(ws, normalizedTrimmed))
+	latent := primary.latentFlags
+	if primaryRed && latent&FlagIntimateMedia != 0 {
 		return CaseContextAssessment{
 			Risk:          CaseRiskRed,
 			HasRepeated:   primary.caseRepeated,
 			HasFearImpact: primary.caseFearImpact,
-			LatentFlags:   primary.latentFlags,
+			LatentFlags:   latent,
 		}
 	}
-	latent := primary.latentFlags
 
-	if hasDeobfuscationSignal(views) && !canPruneDeobfuscation(ws, views, inputStrippedAutomaton, primary.hasContextGuard, false) {
+	if hasDeobfuscationSignal(&views) && !canPruneDeobfuscation(ws, &views, inputStrippedAutomaton, primary.hasContextGuard || primaryRed, false) {
 		redResult := CaseContextAssessment{}
 		redDetected := false
 		visitDeobfuscatedCandidates(ws, normalizedTrimmed, views, true, false, false, func(cand deobfuscatedCandidate) bool {
 			hasAccented := len(cand.accented) > 0
 			candAcc := makeEagerAccentedView(cand.accented, cand.stripped, hasAccented)
-			secondary := scanSignals(ws, candAcc, cand.stripped, cand.hashes, cand.hasSlowTu)
+			secondary := scanSignals(ws, candAcc, cand.stripped, cand.hashes, cand.hasSlowTu, true)
 			priorOnly := latent &^ secondary.latentFlags
 			newlyRevealed := secondary.latentFlags &^ latent
-			combinedCrisis := secondary.isRed || HasCrossTurnCrisis(priorOnly, newlyRevealed)
+			combinedCrisis := primaryRed || secondary.isRed || HasCrossTurnCrisis(priorOnly, newlyRevealed)
 			latent |= secondary.latentFlags
-			if combinedCrisis {
-				redDetected = true
-				redResult = CaseContextAssessment{
-					Risk:          CaseRiskRed,
-					HasRepeated:   primary.caseRepeated || secondary.caseRepeated,
-					HasFearImpact: primary.caseFearImpact || secondary.caseFearImpact,
-					LatentFlags:   latent,
-				}
-				return false
-			}
 			if secondary.caseOrange {
 				primary.caseOrange = true
 			}
@@ -228,28 +256,35 @@ func analyzeCaseFieldWithWorkspace(ws *scanWorkspace, trimmed string) CaseContex
 			if secondary.distressScore > primary.distressScore {
 				primary.distressScore = secondary.distressScore
 			}
+			if combinedCrisis {
+				redDetected = true
+				redResult = CaseContextAssessment{
+					Risk:          CaseRiskRed,
+					HasRepeated:   primary.caseRepeated,
+					HasFearImpact: primary.caseFearImpact,
+					LatentFlags:   latent,
+				}
+				if latent&FlagIntimateMedia != 0 {
+					return false
+				}
+			}
 			return true
 		})
 		if redDetected {
-			return redResult
+			primaryRed = true
+			if latent&FlagIntimateMedia != 0 {
+				return redResult
+			}
 		}
 	}
 
-	if joined, ok := tryJoinShortSplitTokens(ws, normalizedTrimmed, views, lazyAcc, &crisisSplitPrefixSet, &crisisSplitWordSet); ok {
+	if joined, ok := tryJoinShortSplitTokens(ws, normalizedTrimmed, &views, lazyAcc, &crisisSplitPrefixSet, &crisisSplitWordSet); ok {
 		joinedAcc := makeEagerAccentedView(joined.accented, joined.stripped, len(joined.accented) > 0)
-		secondary := scanSignals(ws, joinedAcc, joined.stripped, joined.hashes, joined.hasSlowTu)
+		secondary := scanSignals(ws, joinedAcc, joined.stripped, joined.hashes, joined.hasSlowTu, true)
 		priorOnly := latent &^ secondary.latentFlags
 		newlyRevealed := secondary.latentFlags &^ latent
-		combinedCrisis := secondary.isRed || HasCrossTurnCrisis(priorOnly, newlyRevealed)
+		combinedCrisis := primaryRed || joined.hasUnaccentedSplitTuVan || secondary.isRed || HasCrossTurnCrisis(priorOnly, newlyRevealed)
 		latent |= secondary.latentFlags
-		if combinedCrisis {
-			return CaseContextAssessment{
-				Risk:          CaseRiskRed,
-				HasRepeated:   primary.caseRepeated || secondary.caseRepeated,
-				HasFearImpact: primary.caseFearImpact || secondary.caseFearImpact,
-				LatentFlags:   latent,
-			}
-		}
 		if secondary.caseOrange {
 			primary.caseOrange = true
 		}
@@ -264,6 +299,23 @@ func analyzeCaseFieldWithWorkspace(ws *scanWorkspace, trimmed string) CaseContex
 		}
 		if secondary.distressScore > primary.distressScore {
 			primary.distressScore = secondary.distressScore
+		}
+		if combinedCrisis {
+			return CaseContextAssessment{
+				Risk:          CaseRiskRed,
+				HasRepeated:   primary.caseRepeated,
+				HasFearImpact: primary.caseFearImpact,
+				LatentFlags:   latent,
+			}
+		}
+	}
+
+	if primaryRed {
+		return CaseContextAssessment{
+			Risk:          CaseRiskRed,
+			HasRepeated:   primary.caseRepeated,
+			HasFearImpact: primary.caseFearImpact,
+			LatentFlags:   latent,
 		}
 	}
 
@@ -345,15 +397,15 @@ func IsSafeNickname(raw string) bool {
 		return true
 	}
 
-	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, views)
+	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, &views)
 	profFound, profRejectedCtx, profCtxLo, profCtxHi := matchesProfanityTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, nil, nil)
 	if profFound {
 		return false
 	}
-	if matchesProfanityExtra(ws, normalizedRaw, &views) {
+	if matchesProfanityExtra(ws, normalizedRaw, lazyAcc, &views) {
 		return false
 	}
-	primary := scanSignalsKeys(ws, lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.HasSlowTuRun)
+	primary := scanSignalsKeys(ws, lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, views.HasSlowTuRun, false)
 	if primary.isRed || primary.isJailbreak || primary.hasForbiddenRole {
 		return false
 	}
@@ -370,10 +422,10 @@ func IsSafeNickname(raw string) bool {
 	}
 
 	latentFlags := primary.latentFlags
-	profCtxOverlap := profRejectedCtx && hasCandOverlapInRange(ws.candIdxs, profCtxLo, profCtxHi)
-	if hasDeobfuscationSignal(views) &&
-		!(canPruneDeobfuscation(ws, views, profanityAutomaton, profCtxOverlap, true) &&
-			canPruneDeobfuscation(ws, views, inputStrippedAutomaton, primary.hasContextGuard, false)) {
+	profCtxOverlap := profRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, profCtxLo, profCtxHi)
+	if hasDeobfuscationSignal(&views) &&
+		!(canPruneDeobfuscation(ws, &views, profanityAutomaton, profCtxOverlap, true) &&
+			canPruneDeobfuscation(ws, &views, inputStrippedAutomaton, primary.hasContextGuard, false)) {
 		unsafe := false
 		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, true, func(cand deobfuscatedCandidate) bool {
 			hasAccented := len(cand.accented) > 0
@@ -383,15 +435,18 @@ func IsSafeNickname(raw string) bool {
 				unsafe = true
 				return false
 			}
+			tokMark, hashMark, byteMark := ws.markDeobfArena()
 			if trimmedAcc, trimmedStr, trimmedHashes, ok := trimTrailingRepeatTokens(ws, cand.accented, cand.stripped, cand.hashes, hasAccented); ok {
 				trimmedAccView := makeEagerAccentedViewWithContext(trimmedAcc, trimmedStr, normalizedRaw, cand.spans, cand.clauseBreaks, hasAccented)
 				if matchesProfanityTokensView(trimmedAccView, trimmedStr, trimmedHashes, cand.leetMask) ||
 					matchesCompoundSubstringProfanity(trimmedAccView, trimmedStr, true) {
+					ws.rewindDeobfArena(tokMark, hashMark, byteMark)
 					unsafe = true
 					return false
 				}
+				ws.rewindDeobfArena(tokMark, hashMark, byteMark)
 			}
-			secondary := scanSignals(ws, candAcc, cand.stripped, cand.hashes, cand.hasSlowTu)
+			secondary := scanSignals(ws, candAcc, cand.stripped, cand.hashes, cand.hasSlowTu, false)
 			priorOnly := latentFlags &^ secondary.latentFlags
 			newlyRevealed := secondary.latentFlags &^ latentFlags
 			if secondary.isRed || secondary.isJailbreak || secondary.hasForbiddenRole || HasCrossTurnCrisis(priorOnly, newlyRevealed) {
@@ -406,9 +461,12 @@ func IsSafeNickname(raw string) bool {
 		}
 	}
 
-	if joined, ok := tryJoinShortSplitTokens(ws, normalizedRaw, views, lazyAcc, &crisisSplitPrefixSet, &crisisSplitWordSet); ok {
+	if joined, ok := tryJoinShortSplitTokens(ws, normalizedRaw, &views, lazyAcc, &crisisSplitPrefixSet, &crisisSplitWordSet); ok {
+		if joined.hasUnaccentedSplitTuVan {
+			return false
+		}
 		joinedAcc := makeEagerAccentedView(joined.accented, joined.stripped, len(joined.accented) > 0)
-		secondary := scanSignals(ws, joinedAcc, joined.stripped, joined.hashes, joined.hasSlowTu)
+		secondary := scanSignals(ws, joinedAcc, joined.stripped, joined.hashes, joined.hasSlowTu, false)
 		priorOnly := latentFlags &^ secondary.latentFlags
 		newlyRevealed := secondary.latentFlags &^ latentFlags
 		if secondary.isRed || secondary.isJailbreak || secondary.hasForbiddenRole || HasCrossTurnCrisis(priorOnly, newlyRevealed) {

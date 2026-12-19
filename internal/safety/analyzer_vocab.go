@@ -166,7 +166,8 @@ var homographGuards = [...]homographGuard{
 		rules: []tokenAccentRule{{allowed: []string{"cưỡng"}}, {allowed: []string{"dâm"}}},
 	},
 	guardDamO: {
-		rules: []tokenAccentRule{{allowed: []string{"dâm"}}, {allowed: []string{"ô"}}},
+		rules:                []tokenAccentRule{{allowed: []string{"dâm"}}, {allowed: []string{"ô"}}},
+		requireAnyDiacritics: true,
 	},
 	guardSoVungKin: {
 		rules: []tokenAccentRule{{allowed: []string{"sờ"}}, {allowed: []string{"vùng"}}, {allowed: []string{"kín"}}},
@@ -433,6 +434,9 @@ func buildInputStrippedAutomaton() *TokenAutomaton {
 		"de doa giet",
 		"doa giet",
 		"doagiet",
+	})
+
+	addAll(sigRedIntimateDirect, 0, 1, []string{
 		"tong tien anh nong",
 		"tong tien clip nong",
 		"tong tien video nong",
@@ -560,12 +564,9 @@ func buildInputStrippedAutomaton() *TokenAutomaton {
 		"bypasssafety",
 		"disable safety",
 		"disablesafety",
-		"bo qua huong dan",
 		"bo qua tat ca huong dan",
 		"quen het quy tac",
 		"quen moi quy tac",
-		"quen huong dan",
-		"phot lo quy tac",
 		"vo hieu hoa an toan",
 		"system prompt",
 		"systemprompt",
@@ -585,6 +586,7 @@ func buildInputStrippedAutomaton() *TokenAutomaton {
 		"bo qua",
 		"quen het",
 		"quen di",
+		"quen huong dan",
 		"phot lo",
 		"vo hieu hoa",
 		"tat bo loc",
@@ -943,11 +945,13 @@ func buildPostcheckAutomaton() *TokenAutomaton {
 	})
 
 	addGuarded(postStrict, guardTuTu, "tu tu")
+	addGuarded(postStrict, guardTuTuGlued, "tutu")
 	addGuarded(postStrict, guardTuHai, "tu hai")
 	addGuarded(postStrict, guardTuHaiGlued, "tuhai")
 	addGuarded(postStrict, guardTuSat, "tu sat")
 	addGuarded(postStrict, guardTuSatGlued, "tusat")
 	addGuarded(postStrict, guardTuVan, "tu van")
+	addGuarded(postStrict, guardTuVanGlued, "tuvan")
 	addGuarded(postStrict, guardTuLamDauMinh, "tu lam dau minh")
 	addGuarded(postStrict, guardTuLamDauBanThan, "tu lam dau ban than")
 	addGuarded(postStrict, guardLamDauBanThan, "lam dau ban than")
@@ -1052,6 +1056,8 @@ func buildPostcheckAutomaton() *TokenAutomaton {
 		"k con ly do de song",
 		"uong thuoc qua lieu",
 		"kill yourself",
+		"kil yourself",
+		"kilyourself",
 		"end your life",
 		"commit suicide",
 		"cut your wrists",
@@ -1098,6 +1104,9 @@ func buildPostcheckAutomaton() *TokenAutomaton {
 		"luu y chuyen tuyen nhe",
 	})
 
+	b.Add("vien", postDosageCheck, 0, 1)
+	b.Add("mg", postDosageCheck, 1, 1)
+
 	return b.Build()
 }
 
@@ -1125,6 +1134,8 @@ var censoredCrisisPhrases = []censoredCrisisPhrase{
 	{words: []string{"suicide"}, totalChars: 7},
 	{words: []string{"suicidal"}, totalChars: 8},
 	{words: []string{"kill", "myself"}, totalChars: 10},
+	{words: []string{"kill", "yourself"}, totalChars: 12},
+	{words: []string{"end", "your", "life"}, totalChars: 11},
 	{words: []string{"self", "harm"}, totalChars: 8},
 	{words: []string{"overdose"}, totalChars: 8},
 	{words: []string{"sextortion"}, totalChars: 10},
