@@ -233,4 +233,37 @@ describe('CompanionView', () => {
         const freshComposer = await screen.findByRole('textbox', { name: 'Soạn tin nhắn' });
         expect(freshComposer).toHaveValue('');
     });
+
+    it('sends Turn 0 with who5_assessment_id when opened via WHO-5 handoff', async () => {
+        const aiTurn = vi.spyOn(apiClient, 'aiTurn').mockResolvedValue(
+            turnResponse({ reply: 'Nghe bạn hơi đuối mấy hôm nay ha, chuyện gì làm bạn mệt nhất?' }),
+        );
+        const onWHO5HandoffConsumed = vi.fn();
+        render(
+            <CompanionView
+                user={student}
+                who5Handoff={{
+                    assessmentId: 'who5_handoff_1',
+                    openerMessage: 'Hai tuần vừa rồi mình thấy khá mệt, mình muốn tâm sự một chút.',
+                }}
+                onWHO5HandoffConsumed={onWHO5HandoffConsumed}
+                onTriggerRedReport={vi.fn()}
+                onOpenReport={vi.fn()}
+                onOpenCases={vi.fn()}
+            />,
+        );
+
+        expect(
+            await screen.findByText('Nghe bạn hơi đuối mấy hôm nay ha, chuyện gì làm bạn mệt nhất?'),
+        ).toBeInTheDocument();
+        expect(onWHO5HandoffConsumed).toHaveBeenCalledTimes(1);
+        expect(aiTurn).toHaveBeenCalledWith(
+            expect.objectContaining({
+                message: 'Hai tuần vừa rồi mình thấy khá mệt, mình muốn tâm sự một chút.',
+                who5_assessment_id: 'who5_handoff_1',
+                flow: 'auto',
+            }),
+            expect.any(AbortSignal),
+        );
+    });
 });

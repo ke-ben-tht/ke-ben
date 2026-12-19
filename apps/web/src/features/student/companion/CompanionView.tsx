@@ -21,7 +21,6 @@ import {
     Info,
     OctagonAlert,
     Pencil,
-    Phone,
     Plus,
     RotateCcw,
     ShieldAlert,
@@ -34,13 +33,13 @@ import {
     type LucideIcon,
 } from 'lucide-react';
 import { ApiError, apiClient } from '../../../shared/api/client';
-import { CopyButton } from '../../../shared/components/arc/CopyButton';
 import { useDeviceCapabilities } from '../../../shared/device';
 import { useStickToBottom } from '../../../shared/useStickToBottom';
 import { isCoarsePointerDevice, isImeComposing, syncTextareaHeight } from '../../../shared/ux';
 import type { AITurnResponse, UserProfile } from '../../../shared/types/api';
 import {
     aiNickname,
+    capUnicodeScalars,
     EMPTY_COMPANION_SESSION,
     formatTime,
     type CompanionFailedSendAttempt,
@@ -48,7 +47,9 @@ import {
     type CompanionRetryAction,
     type CompanionSessionSnapshot,
     type Tone,
+    type WHO5ChatHandoff,
 } from '../shared/meta';
+import { Hotline111Actions } from '../shared/Hotline111Actions';
 import { Notice, Sheet } from '../shared/ui';
 import { CompanionAvatar } from '../shared/CompanionAvatar';
 import './CompanionView.css';
@@ -61,6 +62,8 @@ export interface CompanionViewProps {
     user: UserProfile;
     sessionState?: CompanionSessionSnapshot;
     onSessionStateChange?: (next: CompanionSessionSnapshot) => void;
+    who5Handoff?: WHO5ChatHandoff | null;
+    onWHO5HandoffConsumed?: () => void;
     onUserUpdated?: (user: UserProfile) => void;
     onTriggerRedReport: () => void;
     onOpenReport: (prefilledDescription: string) => void;
@@ -78,7 +81,7 @@ interface CompanionFlow {
     starterMessage: string;
 }
 
-const companionFlows: CompanionFlow[] = [
+const COMPANION_FLOWS: CompanionFlow[] = [
     {
         id: 'breathing',
         title: 'Thở chậm 4-4-6',
@@ -116,17 +119,11 @@ const companionFlows: CompanionFlow[] = [
 type RetryAction = CompanionRetryAction;
 type FailedSendAttempt = CompanionFailedSendAttempt;
 
-const maxMessageLength = 2000;
-const maxNicknameLength = 40;
-const defaultCompanionNickname = aiNickname(undefined);
-const companionAboutText =
+const MAX_MESSAGE_LENGTH = 2000;
+const MAX_NICKNAME_LENGTH = 40;
+const DEFAULT_COMPANION_NICKNAME = aiNickname(undefined);
+const COMPANION_ABOUT_TEXT =
     'Đây là AI, không thay thế chuyên gia. Hội thoại tự xóa khi hết phiên. Khi có nguy hiểm, hệ thống ưu tiên kết nối người lớn hoặc gọi 111.';
-
-function capScalars(text: string, maxCount: number): string {
-    if (text.length <= maxCount) return text;
-    const scalars = Array.from(text);
-    return scalars.length > maxCount ? scalars.slice(0, maxCount).join('') : text;
-}
 
 function newConversationId(): string {
     if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -156,6 +153,8 @@ export function CompanionView({
     user,
     sessionState,
     onSessionStateChange,
+    who5Handoff = null,
+    onWHO5HandoffConsumed,
     onUserUpdated,
     onTriggerRedReport,
     onOpenReport,
@@ -193,7 +192,11 @@ export function CompanionView({
         message: CompanionMessage;
         flow: string;
         turnId: string;
+        who5AssessmentId?: string;
     } | null>(null);
+    const consumedWHO5HandoffRef = useRef<string | null>(null);
+    const onWHO5HandoffConsumedRef = useRef(onWHO5HandoffConsumed);
+    onWHO5HandoffConsumedRef.current = onWHO5HandoffConsumed;
     const onSessionStateChangeRef = useRef(onSessionStateChange);
     onSessionStateChangeRef.current = onSessionStateChange;
     const lastSyncedSnapshotRef = useRef<CompanionSessionSnapshot>(initialSession);
@@ -297,20 +300,32 @@ export function CompanionView({
     }, [latestResponse?.flow, messages]);
 
     const send = useCallback(
-        async (message: CompanionMessage, flow: string, turnId: string = newConversationId()) => {
+        async (
+            message: CompanionMessage,
+            flow: string,
+            turnId: string = newConversationId(),
+            who5AssessmentId?: string,
+        ) => {
             if (isConversationClosedRef.current || requestRef.current) return;
             setFailedSendAttempt(null);
             setPendingMessageId(message.id);
 
             const sessionId = sessionIdRef.current ?? newConversationId();
             sessionIdRef.current = sessionId;
-            pendingAttemptRef.current = { message, flow, turnId };
+            pendingAttemptRef.current = { message, flow, turnId, who5AssessmentId };
             const controller = new AbortController();
             requestRef.current = controller;
 
             try {
                 const response = await apiClient.aiTurn(
-                    { session_id: sessionId, turn_id: turnId, message: message.text, flow, ai_nickname: nicknameRef.current },
+                    {
+                        session_id: sessionId,
+                        turn_id: turnId,
+                        message: message.text,
+                        flow,
+                        ai_nickname: nicknameRef.current,
+                        ...(who5AssessmentId ? { who5_assessment_id: who5AssessmentId } : {}),
+                    },
                     controller.signal,
                 );
                 if (requestRef.current !== controller) return;
@@ -327,7 +342,14 @@ export function CompanionView({
                 if (requestRef.current !== controller) return;
                 const retryAction = retryActionFor(error);
                 if (retryAction === 'new_session_and_turn_id') sessionIdRef.current = null;
-                setFailedSendAttempt({ message, flow, turnId, retryAction, error: sendErrorText(error) });
+                setFailedSendAttempt({
+                    message,
+                    flow,
+                    turnId,
+                    who5AssessmentId,
+                    retryAction,
+                    error: sendErrorText(error),
+                });
             } finally {
                 if (requestRef.current === controller) {
                     requestRef.current = null;
@@ -340,8 +362,8 @@ export function CompanionView({
     );
 
     const sendUserMessage = useCallback(
-        (text: string, flow: string) => {
-            if (isConversationClosedRef.current || requestRef.current) return;
+        (text: string, flow: string, who5AssessmentId?: string): boolean => {
+            if (isConversationClosedRef.current || requestRef.current) return false;
             const message: CompanionMessage = {
                 id: newConversationId(),
                 role: 'user',
@@ -352,15 +374,16 @@ export function CompanionView({
             scrollTranscriptToBottom();
             setHasDraft(false);
             composerHandleRef.current?.reset();
-            void send(message, flow);
+            void send(message, flow, newConversationId(), who5AssessmentId);
+            return true;
         },
         [scrollTranscriptToBottom, send],
     );
 
     const startGuidedFlow = useCallback(
-        (flow: CompanionFlow) => {
-            if (!canSendRef.current || requestRef.current) return;
-            sendUserMessage(flow.starterMessage, flow.id);
+        (flow: CompanionFlow): boolean => {
+            if (!canSendRef.current || requestRef.current) return false;
+            return sendUserMessage(flow.starterMessage, flow.id);
         },
         [sendUserMessage],
     );
@@ -371,7 +394,7 @@ export function CompanionView({
             if (attempt.retryAction === 'new_session_and_turn_id') sessionIdRef.current = null;
             const turnId = attempt.retryAction === 'same_turn' ? attempt.turnId : newConversationId();
             scrollTranscriptToBottom();
-            void send(attempt.message, attempt.flow, turnId);
+            void send(attempt.message, attempt.flow, turnId, attempt.who5AssessmentId);
         },
         [scrollTranscriptToBottom, send],
     );
@@ -386,7 +409,7 @@ export function CompanionView({
             if (hasDraftRef.current) return;
             composerHandleRef.current?.loadDraft(
                 attempt.message.text,
-                companionFlows.find((flow) => flow.id === attempt.flow) ?? null,
+                COMPANION_FLOWS.find((flow) => flow.id === attempt.flow) ?? null,
             );
             removeFailedMessage(attempt);
         },
@@ -422,8 +445,25 @@ export function CompanionView({
     useEffect(() => {
         if (previousUserIdRef.current === user.id) return;
         previousUserIdRef.current = user.id;
+        consumedWHO5HandoffRef.current = null;
         startNewSession();
     }, [startNewSession, user.id]);
+
+    useEffect(() => {
+        if (!who5Handoff) return;
+        const handoffKey = `${who5Handoff.assessmentId}:${who5Handoff.openerMessage}`;
+        if (consumedWHO5HandoffRef.current === handoffKey) return;
+        consumedWHO5HandoffRef.current = handoffKey;
+        const opener = who5Handoff.openerMessage.trim();
+        if (!opener) {
+            onWHO5HandoffConsumedRef.current?.();
+            return;
+        }
+        startNewSession();
+        isConversationClosedRef.current = false;
+        sendUserMessage(opener, 'auto', who5Handoff.assessmentId);
+        onWHO5HandoffConsumedRef.current?.();
+    }, [sendUserMessage, startNewSession, who5Handoff]);
 
     const openProfile = useCallback(() => {
         setShowsProfile(true);
@@ -482,7 +522,7 @@ export function CompanionView({
                     <div
                         ref={setTranscript}
                         className="st-ai-transcript"
-                        data-lenis-prevent={embedded ? true : undefined}
+                        data-scroll-contain={embedded ? true : undefined}
                     >
                         {messages.length === 0 && pendingMessageId === null && !isConversationClosed ? (
                             <div className="st-ai-welcome">
@@ -738,8 +778,8 @@ const CompanionComposer = memo(
             initialDraft: string;
             initialDraftFlowId: string | null;
             canSend: boolean;
-            onSendText: (text: string, flow: string) => void;
-            onStartGuidedFlow: (flow: CompanionFlow) => void;
+            onSendText: (text: string, flow: string) => boolean;
+            onStartGuidedFlow: (flow: CompanionFlow) => boolean;
             onHasDraftChange: (hasDraft: boolean) => void;
             onDraftSnapshotChange: (text: string, flowId: string | null) => void;
         }
@@ -757,7 +797,7 @@ const CompanionComposer = memo(
     ) {
         const [draftMessage, setDraftMessage] = useState(initialDraft);
         const [draftFlow, setDraftFlow] = useState<CompanionFlow | null>(
-            () => companionFlows.find((flow) => flow.id === initialDraftFlowId) ?? null,
+            () => COMPANION_FLOWS.find((flow) => flow.id === initialDraftFlowId) ?? null,
         );
         const [showsFlowPicker, setShowsFlowPicker] = useState(false);
         const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -805,12 +845,12 @@ const CompanionComposer = memo(
         const sendDraft = () => {
             if (!canSend || !draftText) return;
             const flow = draftFlow && draftFlow.starterMessage === draftText ? draftFlow.id : 'auto';
+            if (!onSendText(draftText, flow)) return;
             setDraftMessage('');
             setDraftFlow(null);
             setShowsFlowPicker(false);
             syncHasDraft('');
             onDraftSnapshotChange('', null);
-            onSendText(draftText, flow);
         };
 
         const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -839,19 +879,19 @@ const CompanionComposer = memo(
                 <div className="st-ai-composer-inner">
                     {showsFlowPicker ? (
                         <div className="st-ai-flow-chips" role="group" aria-label="Gợi ý nhanh">
-                            {companionFlows.map((flow) => (
+                            {COMPANION_FLOWS.map((flow) => (
                                 <button
                                     key={flow.id}
                                     type="button"
                                     className="st-ai-flow-chip"
                                     disabled={!canSend}
                                     onClick={() => {
+                                        if (!onStartGuidedFlow(flow)) return;
                                         setDraftMessage('');
                                         setDraftFlow(null);
                                         setShowsFlowPicker(false);
                                         syncHasDraft('');
                                         onDraftSnapshotChange('', null);
-                                        onStartGuidedFlow(flow);
                                     }}
                                 >
                                     <flow.icon size={15} aria-hidden="true" />
@@ -879,7 +919,7 @@ const CompanionComposer = memo(
                             placeholder="Nhập tin nhắn…"
                             aria-label="Soạn tin nhắn"
                             onChange={(event) => {
-                                const nextValue = capScalars(event.target.value, maxMessageLength);
+                                const nextValue = capUnicodeScalars(event.target.value, MAX_MESSAGE_LENGTH);
                                 const nextFlow = nextValue.trim() ? draftFlow : null;
                                 setDraftMessage(nextValue);
                                 if (!nextValue.trim()) setDraftFlow(null);
@@ -899,7 +939,7 @@ const CompanionComposer = memo(
                     </div>
                     {draftScalarCount > 1600 ? (
                         <p className="st-hint st-ai-char-count st-mono">
-                            {draftScalarCount}/{maxMessageLength}
+                            {draftScalarCount}/{MAX_MESSAGE_LENGTH}
                         </p>
                     ) : null}
                 </div>
@@ -950,9 +990,9 @@ function CompanionProfileSheet({
     }, []);
 
     const cleanedNickname = nicknameDraft.trim();
-    const previewName = cleanedNickname || defaultCompanionNickname;
+    const previewName = cleanedNickname || DEFAULT_COMPANION_NICKNAME;
     const charCount = Array.from(cleanedNickname).length;
-    const isTooLong = charCount > maxNicknameLength;
+    const isTooLong = charCount > MAX_NICKNAME_LENGTH;
     const canSaveNickname = !isSavingNickname && !isTooLong && cleanedNickname !== savedNickname;
     const canStartNewSession = !isSending && hasConversation;
 
@@ -1025,7 +1065,7 @@ function CompanionProfileSheet({
                                 <input
                                     id="st-ai-rename-input"
                                     className="st-input st-ai-rename-input"
-                                    placeholder={defaultCompanionNickname}
+                                    placeholder={DEFAULT_COMPANION_NICKNAME}
                                     value={nicknameDraft}
                                     disabled={isSavingNickname}
                                     autoFocus
@@ -1052,10 +1092,10 @@ function CompanionProfileSheet({
                             </div>
                             <div className="st-ai-rename-meta">
                                 <p className={`st-hint${isTooLong ? ' st-hint--error' : ''}`} id="st-ai-rename-hint">
-                                    {isTooLong ? `Tối đa ${maxNicknameLength} ký tự.` : 'Để trống sẽ dùng tên mặc định.'}
+                                    {isTooLong ? `Tối đa ${MAX_NICKNAME_LENGTH} ký tự.` : 'Để trống sẽ dùng tên mặc định.'}
                                 </p>
                                 <span className={`st-hint st-mono${isTooLong ? ' st-hint--error' : ''}`}>
-                                    {charCount}/{maxNicknameLength}
+                                    {charCount}/{MAX_NICKNAME_LENGTH}
                                 </span>
                             </div>
                         </div>
@@ -1182,7 +1222,7 @@ function CompanionProfileSheet({
                         <span className="st-ai-profile-badge st-tone-blue" aria-hidden="true">
                             <Info size={17} />
                         </span>
-                        <p>{companionAboutText}</p>
+                        <p>{COMPANION_ABOUT_TEXT}</p>
                     </div>
                 </section>
             </div>
@@ -1214,7 +1254,7 @@ const Bubble = memo(function Bubble({
                     </span>
                 ) : null}
                 <p className="st-ai-bubble">
-                    <span className="st-well-sr-only">{sender}: </span>
+                    <span className="sr-only">{sender}: </span>
                     {text}
                 </p>
             </div>
@@ -1225,7 +1265,7 @@ const Bubble = memo(function Bubble({
 function FlowStarters({ disabled, onSelect }: { disabled: boolean; onSelect: (flow: CompanionFlow) => void }) {
     return (
         <div className="st-ai-starters" role="group" aria-label="Gợi ý nhanh">
-            {companionFlows.map((flow) => (
+            {COMPANION_FLOWS.map((flow) => (
                 <button
                     key={flow.id}
                     type="button"
@@ -1248,59 +1288,14 @@ function FlowStarters({ disabled, onSelect }: { disabled: boolean; onSelect: (fl
 
 function CrisisActions({ hotline, onTriggerRedReport }: { hotline?: string; onTriggerRedReport: () => void }) {
     const { isDesktop } = useDeviceCapabilities();
-    const [copiedAnnouncement, setCopiedAnnouncement] = useState('');
-    const isMountedRef = useRef(true);
-    const copyTimerRef = useRef<number | null>(null);
-    const dialNumber = hotline?.replace(/\D/g, '') || '111';
-
-    useEffect(() => {
-        isMountedRef.current = true;
-        return () => {
-            isMountedRef.current = false;
-            if (copyTimerRef.current !== null) {
-                window.clearTimeout(copyTimerRef.current);
-                copyTimerRef.current = null;
-            }
-        };
-    }, []);
-
-    const handleCopied = () => {
-        if (copyTimerRef.current !== null) {
-            window.clearTimeout(copyTimerRef.current);
-            copyTimerRef.current = null;
-        }
-        setCopiedAnnouncement(`Đã sao chép số ${dialNumber}`);
-        copyTimerRef.current = window.setTimeout(() => {
-            copyTimerRef.current = null;
-            if (isMountedRef.current) {
-                setCopiedAnnouncement('');
-            }
-        }, 2000);
-    };
 
     return (
         <div className="st-ai-crisis-actions">
-            <a className="st-btn st-btn--danger st-btn--lg st-btn--block" href={`tel:${dialNumber}`}>
-                <Phone size={18} aria-hidden="true" />
-                Gọi {dialNumber} (miễn phí 24/7)
-            </a>
-            {isDesktop ? (
-                <CopyButton
-                    value={dialNumber}
-                    label={`Sao chép số ${dialNumber} (gọi từ điện thoại)`}
-                    copiedLabel={`Đã sao chép số ${dialNumber}`}
-                    size="md"
-                    block
-                    onCopied={handleCopied}
-                />
-            ) : null}
+            <Hotline111Actions isDesktop={isDesktop} hotline={hotline} variant="companion-crisis" />
             <button type="button" className="st-btn st-btn--lg st-btn--block st-ai-crisis-report" onClick={onTriggerRedReport}>
                 <ShieldAlert size={18} aria-hidden="true" />
                 Gửi báo khẩn
             </button>
-            <span className="sr-only" aria-live="polite" aria-atomic="true">
-                {copiedAnnouncement}
-            </span>
         </div>
     );
 }
