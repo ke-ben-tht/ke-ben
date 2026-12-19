@@ -95,7 +95,7 @@
     .admin-row-actions,
     .triage-form-actions,
     .mood-daily-toggle,
-    .arc-copy-btn,
+    .copy-btn,
     .st-sidebar,
     .st-topbar,
     .st-tabbar,
@@ -109,14 +109,18 @@
     .st-friends-composer,
     .st-ai-composer,
     .st-friends-jump,
-    .st-friends-react-trigger {
+    .st-friends-react-trigger,
+    .st-friends,
+    .st-friends-chat-pane,
+    .st-case,
+    .st-case-chat,
+    .st-case-details-rail,
+    .st-ai,
+    .st-ai--embedded,
+    .st-sheet,
+    .st-sheet-backdrop,
+    .workspace-tab-pane[hidden] {
         display: none !important;
-    }
-
-    .st-case--mobile-chat .st-case-details-rail,
-    .st-case--mobile-info .st-case-chat,
-    .st-friends-chat-pane {
-        display: flex !important;
     }
 
     body,
