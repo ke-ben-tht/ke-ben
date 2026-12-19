@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -117,44 +116,6 @@ func resolveMaxConns(log *slog.Logger) int {
 	return parsed
 }
 
-func countActiveTrustedProxies(values []string, set bool) int {
-	if !set {
-		return 2
-	}
-	cleaned := make([]string, 0, len(values))
-	for _, rawValue := range values {
-		trimmed := strings.TrimSpace(rawValue)
-		if trimmed != "" {
-			cleaned = append(cleaned, trimmed)
-		}
-	}
-	if len(cleaned) == 0 {
-		return 0
-	}
-	if len(cleaned) == 1 && (strings.EqualFold(cleaned[0], "none") || strings.EqualFold(cleaned[0], "off")) {
-		return 0
-	}
-	for _, item := range cleaned {
-		if strings.EqualFold(item, "none") || strings.EqualFold(item, "off") {
-			return 0
-		}
-		if strings.Contains(item, "/") {
-			prefix, err := netip.ParsePrefix(item)
-			if err != nil {
-				return 0
-			}
-			if prefix.Addr().Is4In6() && prefix.Bits() < 96 {
-				return 0
-			}
-			continue
-		}
-		if _, err := netip.ParseAddr(item); err != nil {
-			return 0
-		}
-	}
-	return len(cleaned)
-}
-
 func resolveDataDir() (string, error) {
 	rawDir, set := os.LookupEnv("DATA_DIR")
 	if !set {
@@ -168,7 +129,6 @@ func resolveDataDir() (string, error) {
 }
 
 func runAdminCommand(args []string, stdout, stderr io.Writer) error {
-
 	dataDir, dataDirErr := resolveDataDir()
 	err := cli.RunAdmin(args, dataDir, stdout, stderr)
 	if errors.Is(err, cli.ErrDataDirRequired) && dataDirErr != nil {
@@ -237,12 +197,12 @@ func main() {
 	if trustedSet {
 		trustedProxies = strings.Split(trustedRaw, ",")
 	}
-	trustedProxyCount := countActiveTrustedProxies(trustedProxies, trustedSet)
 	apiHandler := api.NewWithConfig(st, log, api.Config{
 		RedAlertWebhookURL: strings.TrimSpace(os.Getenv("RED_ALERT_WEBHOOK_URL")),
 		TrustedProxies:     trustedProxies,
 		TrustedProxiesSet:  trustedSet,
 	})
+	trustedProxyCount := apiHandler.TrustedProxyCount()
 
 	rawListener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -295,9 +255,9 @@ func main() {
 		apiHandler.Close()
 	case <-ctx.Done():
 		log.Info("shutting down")
-		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
 		defer cancel()
-		if err := srv.Shutdown(shutCtx); err != nil {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Error("shutdown error", "err", err)
 			if closeErr := srv.Close(); closeErr != nil {
 				log.Error("server force close error", "err", closeErr)

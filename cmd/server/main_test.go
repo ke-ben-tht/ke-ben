@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"keben/internal/api"
 )
 
 func TestResolveDataDir(t *testing.T) {
@@ -374,8 +376,19 @@ func TestCountActiveTrustedProxies(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := countActiveTrustedProxies(tc.values, tc.set); got != tc.want {
-				t.Fatalf("countActiveTrustedProxies(%v, %v) = %d, want %d", tc.values, tc.set, got, tc.want)
+			if !tc.set {
+				t.Setenv("TRUSTED_PROXIES", "placeholder")
+				if err := os.Unsetenv("TRUSTED_PROXIES"); err != nil {
+					t.Fatalf("Unsetenv(TRUSTED_PROXIES) error = %v", err)
+				}
+			}
+			h := api.NewWithConfig(nil, nil, api.Config{
+				TrustedProxies:    tc.values,
+				TrustedProxiesSet: tc.set,
+			})
+			defer h.Close()
+			if got := h.TrustedProxyCount(); got != tc.want {
+				t.Fatalf("TrustedProxyCount(%v, %v) = %d, want %d", tc.values, tc.set, got, tc.want)
 			}
 		})
 	}

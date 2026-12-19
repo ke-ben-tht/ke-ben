@@ -87,7 +87,7 @@ func TestAdminAddStaffWithSchool(t *testing.T) {
 		t.Fatal(err)
 	}
 	if counselor.User.Role != store.RoleCounselor || len(counselor.SchoolIDs) != 1 || counselor.SchoolIDs[0] != school.School.ID {
-		t.Fatalf("unexpected Staff with triage permissions: %+v", counselor)
+		t.Fatalf("unexpected staff with triage permissions: %+v", counselor)
 	}
 
 	schools, err := st.CounselorSchoolIDs(t.Context(), counselor.User.ID)
@@ -113,12 +113,12 @@ func TestCLIAdminCommandsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("school create 1 error = %v (stderr=%s)", err, stderr.String())
 	}
-	var sch1Out schoolCreateOutput
-	if err := json.Unmarshal(stdout.Bytes(), &sch1Out); err != nil {
+	var firstSchoolOut schoolCreateOutput
+	if err := json.Unmarshal(stdout.Bytes(), &firstSchoolOut); err != nil {
 		t.Fatalf("unmarshal school 1 output error = %v", err)
 	}
-	if sch1Out.School.ID == "" || sch1Out.School.SLAOrangeMins != 180 || sch1Out.InviteCode.Code != "CVA2026" {
-		t.Fatalf("unexpected school 1 output = %+v", sch1Out)
+	if firstSchoolOut.School.ID == "" || firstSchoolOut.School.SLAOrangeMins != 180 || firstSchoolOut.InviteCode.Code != "CVA2026" {
+		t.Fatalf("unexpected school 1 output = %+v", firstSchoolOut)
 	}
 
 	stdout.Reset()
@@ -131,12 +131,12 @@ func TestCLIAdminCommandsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("school create 2 error = %v (stderr=%s)", err, stderr.String())
 	}
-	var sch2Out schoolCreateOutput
-	if err := json.Unmarshal(stdout.Bytes(), &sch2Out); err != nil {
+	var secondSchoolOut schoolCreateOutput
+	if err := json.Unmarshal(stdout.Bytes(), &secondSchoolOut); err != nil {
 		t.Fatalf("unmarshal school 2 output error = %v", err)
 	}
-	if sch2Out.School.SLAOrangeMins != 240 || sch2Out.School.SLAYellowMins != 1440 || len(sch2Out.InviteCode.Code) != 8 {
-		t.Fatalf("unexpected school 2 defaults = %+v", sch2Out)
+	if secondSchoolOut.School.SLAOrangeMins != 240 || secondSchoolOut.School.SLAYellowMins != 1440 || len(secondSchoolOut.InviteCode.Code) != 8 {
+		t.Fatalf("unexpected school 2 defaults = %+v", secondSchoolOut)
 	}
 
 	stdout.Reset()
@@ -158,7 +158,7 @@ func TestCLIAdminCommandsAndValidation(t *testing.T) {
 		"--password", "secret123",
 		"--role", "school_staff",
 		"--name", "Co Minh",
-		"--school-id", sch1Out.School.ID,
+		"--school-id", firstSchoolOut.School.ID,
 	}, dataDir, &stdout, &stderr); err != nil {
 		t.Fatalf("user create staff error = %v (stderr=%s)", err, stderr.String())
 	}
@@ -184,8 +184,8 @@ func TestCLIAdminCommandsAndValidation(t *testing.T) {
 	if err := RunAdmin([]string{
 		"counselor", "assign",
 		"--user", counselorOut.User.Username,
-		"--school", sch1Out.School.ID,
-		"--schools", sch1Out.School.ID + "," + sch2Out.School.ID,
+		"--school", firstSchoolOut.School.ID,
+		"--schools", firstSchoolOut.School.ID + "," + secondSchoolOut.School.ID,
 	}, dataDir, &stdout, &stderr); err != nil {
 		t.Fatalf("counselor assign error = %v (stderr=%s)", err, stderr.String())
 	}
@@ -232,9 +232,9 @@ func TestCLILiveConcurrentServerWithoutRestart(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "existing.admin", "Existing", "seedpass123", store.RoleAdmin, ""); err != nil {
 		t.Fatalf("CreateStaffUser(seed) error = %v", err)
 	}
-	_, seedToken, err := st.LoginContext(ctx, "existing.admin", "seedpass123")
+	_, seedToken, err := st.Login(ctx, "existing.admin", "seedpass123")
 	if err != nil {
-		t.Fatalf("LoginContext(seed) error = %v", err)
+		t.Fatalf("Login(seed) error = %v", err)
 	}
 
 	srv := httptest.NewServer(api.New(st, nil).Routes())
@@ -263,7 +263,7 @@ func TestCLILiveConcurrentServerWithoutRestart(t *testing.T) {
 				}
 				healthResp.Body.Close()
 				if healthResp.StatusCode != http.StatusOK {
-					trafficErrs <- errUnexpectedStatus(healthResp.StatusCode)
+					trafficErrs <- unexpectedStatusError(healthResp.StatusCode)
 					return
 				}
 
@@ -280,7 +280,7 @@ func TestCLILiveConcurrentServerWithoutRestart(t *testing.T) {
 				}
 				meResp.Body.Close()
 				if meResp.StatusCode != http.StatusOK {
-					trafficErrs <- errUnexpectedStatus(meResp.StatusCode)
+					trafficErrs <- unexpectedStatusError(meResp.StatusCode)
 					return
 				}
 			}
@@ -298,8 +298,8 @@ func TestCLILiveConcurrentServerWithoutRestart(t *testing.T) {
 		trafficWG.Wait()
 		t.Fatalf("RunAdmin(school create) error = %v (stderr=%s)", err, stderr.String())
 	}
-	var schOut schoolCreateOutput
-	if err := json.Unmarshal(stdout.Bytes(), &schOut); err != nil {
+	var schoolOut schoolCreateOutput
+	if err := json.Unmarshal(stdout.Bytes(), &schoolOut); err != nil {
 		close(stopTraffic)
 		trafficWG.Wait()
 		t.Fatalf("unmarshal school error = %v", err)
@@ -324,7 +324,7 @@ func TestCLILiveConcurrentServerWithoutRestart(t *testing.T) {
 	if err := RunAdmin([]string{
 		"counselor", "assign",
 		"--user", "counselor.live",
-		"--school", schOut.School.ID,
+		"--school", schoolOut.School.ID,
 	}, dataDir, &stdout, &stderr); err != nil {
 		close(stopTraffic)
 		trafficWG.Wait()
@@ -406,7 +406,7 @@ func TestCLILiveConcurrentServerWithoutRestart(t *testing.T) {
 	_ = loginViaHTTP(t, client, srv.URL, "counselor.live", "newlivepass456", http.StatusOK)
 }
 
-func TestCLINewCommandsAndCounselorSchoolIDAssignment(t *testing.T) {
+func TestCLISchoolUserInviteAndCounselorAssignment(t *testing.T) {
 	dataDir := t.TempDir()
 	var stdout, stderr bytes.Buffer
 	run := func(dst any, args ...string) {
@@ -423,9 +423,9 @@ func TestCLINewCommandsAndCounselorSchoolIDAssignment(t *testing.T) {
 		}
 	}
 
-	var sch1, sch2 schoolCreateOutput
-	run(&sch1, "school", "create", "--name", "THCS Alpha", "--level", "thcs", "--invite-code", "ALPHA1")
-	run(&sch2, "school", "create", "--name", "THPT Beta", "--level", "thpt", "--invite-code", "BETA01")
+	var alphaSchool, betaSchool schoolCreateOutput
+	run(&alphaSchool, "school", "create", "--name", "THCS Alpha", "--level", "thcs", "--invite-code", "ALPHA1")
+	run(&betaSchool, "school", "create", "--name", "THPT Beta", "--level", "thpt", "--invite-code", "BETA01")
 
 	var schoolsOut struct {
 		Schools []store.School `json:"schools"`
@@ -435,26 +435,26 @@ func TestCLINewCommandsAndCounselorSchoolIDAssignment(t *testing.T) {
 		t.Fatalf("school list len = %d, want 2: %+v", len(schoolsOut.Schools), schoolsOut.Schools)
 	}
 
-	var counOut userOutput
-	run(&counOut, "user", "create", "--username", "coun.auto", "--password", "secret123", "--role", "counselor", "--school-id", sch1.School.ID)
-	run(nil, "user", "create", "--username", "staff.beta", "--password", "secret123", "--role", "school_staff", "--school-id", sch2.School.ID)
+	var counselorOut userOutput
+	run(&counselorOut, "user", "create", "--username", "coun.auto", "--password", "secret123", "--role", "counselor", "--school-id", alphaSchool.School.ID)
+	run(nil, "user", "create", "--username", "staff.beta", "--password", "secret123", "--role", "school_staff", "--school-id", betaSchool.School.ID)
 
 	st, err := store.New(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	assigned, err := st.CounselorSchoolIDs(context.Background(), counOut.User.ID)
-	if err != nil || len(assigned) != 1 || assigned[0] != sch1.School.ID {
-		t.Fatalf("expected counselor_schools=[%s] from user create --school-id, got %v (err=%v)", sch1.School.ID, assigned, err)
+	assigned, err := st.CounselorSchoolIDs(context.Background(), counselorOut.User.ID)
+	if err != nil || len(assigned) != 1 || assigned[0] != alphaSchool.School.ID {
+		t.Fatalf("expected counselor_schools=[%s] from user create --school-id, got %v (err=%v)", alphaSchool.School.ID, assigned, err)
 	}
 
-	var listCoun struct {
+	var counselorList struct {
 		Users []store.AdminManagedUser `json:"users"`
 	}
-	run(&listCoun, "user", "list", "--school-id", sch1.School.ID, "--role", "counselor")
-	if len(listCoun.Users) != 1 || listCoun.Users[0].Username != "coun.auto" {
-		t.Fatalf("user list filtered = %+v", listCoun.Users)
+	run(&counselorList, "user", "list", "--school-id", alphaSchool.School.ID, "--role", "counselor")
+	if len(counselorList.Users) != 1 || counselorList.Users[0].Username != "coun.auto" {
+		t.Fatalf("user list filtered = %+v", counselorList.Users)
 	}
 
 	for i := range 205 {
@@ -465,44 +465,44 @@ func TestCLINewCommandsAndCounselorSchoolIDAssignment(t *testing.T) {
 			fmt.Sprintf("usr_bulk_%03d", i),
 			fmt.Sprintf("bulk.stu.%03d", i),
 			store.RoleStudent,
-			sch1.School.ID,
+			alphaSchool.School.ID,
 			fmt.Sprintf("KB-BULK%03d", i),
 			store.UserStatusActive,
 		); err != nil {
 			t.Fatalf("insert bulk student %d error = %v", i, err)
 		}
 	}
-	var listCounAfterBulk struct {
+	var counselorListAfterBulk struct {
 		Users []store.AdminManagedUser `json:"users"`
 	}
-	run(&listCounAfterBulk, "user", "list", "--school-id", sch1.School.ID, "--role", "counselor")
-	if len(listCounAfterBulk.Users) != 1 || listCounAfterBulk.Users[0].Username != "coun.auto" {
-		t.Fatalf("user list --role counselor truncated with >200 students: %+v", listCounAfterBulk.Users)
+	run(&counselorListAfterBulk, "user", "list", "--school-id", alphaSchool.School.ID, "--role", "counselor")
+	if len(counselorListAfterBulk.Users) != 1 || counselorListAfterBulk.Users[0].Username != "coun.auto" {
+		t.Fatalf("user list --role counselor truncated with >200 students: %+v", counselorListAfterBulk.Users)
 	}
 
-	run(nil, "counselor", "assign", "--user", "coun.auto", "--schools", sch1.School.ID+","+sch2.School.ID)
+	run(nil, "counselor", "assign", "--user", "coun.auto", "--schools", alphaSchool.School.ID+","+betaSchool.School.ID)
 	var listMultiSchool struct {
 		Users []store.AdminManagedUser `json:"users"`
 	}
-	run(&listMultiSchool, "user", "list", "--school-id", sch1.School.ID, "--role", "counselor")
+	run(&listMultiSchool, "user", "list", "--school-id", alphaSchool.School.ID, "--role", "counselor")
 	if len(listMultiSchool.Users) != 1 || len(listMultiSchool.Users[0].SchoolIDs) != 2 {
 		t.Fatalf("user list --school-id must keep all assigned school_ids for global CLI admin, got %+v", listMultiSchool.Users)
 	}
 
-	var invOut struct {
+	var inviteOut struct {
 		InviteCode store.InviteCode `json:"invite_code"`
 	}
-	run(&invOut, "invite", "create", "--school-id", sch2.School.ID, "--code", "BETA02", "--max-uses", "15", "--expires-days", "30")
-	if invOut.InviteCode.Code != "BETA02" || invOut.InviteCode.SchoolID != sch2.School.ID || invOut.InviteCode.MaxUses != 15 {
-		t.Fatalf("unexpected invite create output: %+v", invOut)
+	run(&inviteOut, "invite", "create", "--school-id", betaSchool.School.ID, "--code", "BETA02", "--max-uses", "15", "--expires-days", "30")
+	if inviteOut.InviteCode.Code != "BETA02" || inviteOut.InviteCode.SchoolID != betaSchool.School.ID || inviteOut.InviteCode.MaxUses != 15 {
+		t.Fatalf("unexpected invite create output: %+v", inviteOut)
 	}
-	stu, _, err := st.RegisterStudent(context.Background(), store.RegisterStudentInput{
+	student, _, err := st.RegisterStudent(context.Background(), store.RegisterStudentInput{
 		InviteCode: "BETA02",
 		Username:   "stu.beta02",
 		Password:   "secret123",
 	})
-	if err != nil || stu.SchoolID != sch2.School.ID {
-		t.Fatalf("RegisterStudent with CLI-created invite failed: stu=%+v err=%v", stu, err)
+	if err != nil || student.SchoolID != betaSchool.School.ID {
+		t.Fatalf("RegisterStudent with CLI-created invite failed: student=%+v err=%v", student, err)
 	}
 
 	if err := RunAdmin([]string{"user", "list", "--role", "invalid"}, dataDir, &stdout, &stderr); err == nil {
@@ -543,17 +543,17 @@ func TestAdminGroupHelpValidationAndPasswordStdin(t *testing.T) {
 	if err := RunAdmin([]string{"school", "create", "--name", "THPT Stdin", "--level", "thpt", "--invite-code", "STDIN01"}, dataDir, &stdout, &stderr); err != nil {
 		t.Fatalf("school create err = %v", err)
 	}
-	var schOut schoolCreateOutput
-	if err := json.Unmarshal(stdout.Bytes(), &schOut); err != nil {
+	var schoolOut schoolCreateOutput
+	if err := json.Unmarshal(stdout.Bytes(), &schoolOut); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := RunAdmin([]string{"invite", "create", "--school-id", schOut.School.ID, "--max-uses", "0"}, dataDir, &stdout, &stderr); !errors.Is(err, store.ErrValidation) {
+	if err := RunAdmin([]string{"invite", "create", "--school-id", schoolOut.School.ID, "--max-uses", "0"}, dataDir, &stdout, &stderr); !errors.Is(err, store.ErrValidation) {
 		t.Fatalf("invite create --max-uses 0 err = %v, want ErrValidation", err)
 	}
 
 	if err := RunAdminWithInput(
-		[]string{"add-staff", "--username", "staff.both", "--school", schOut.School.ID, "--password", "abc123", "--password-stdin"},
+		[]string{"add-staff", "--username", "staff.both", "--school", schoolOut.School.ID, "--password", "abc123", "--password-stdin"},
 		dataDir,
 		strings.NewReader("stdinpass123\n"),
 		&stdout,
@@ -565,7 +565,7 @@ func TestAdminGroupHelpValidationAndPasswordStdin(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	if err := RunAdminWithInput(
-		[]string{"add-staff", "--username", "staff.stdin", "--school", schOut.School.ID, "--name", "Cô Stdin", "--password-stdin"},
+		[]string{"add-staff", "--username", "staff.stdin", "--school", schoolOut.School.ID, "--name", "Cô Stdin", "--password-stdin"},
 		dataDir,
 		strings.NewReader("stdinpass123\r\n"),
 		&stdout,
@@ -591,7 +591,7 @@ func TestAdminGroupHelpValidationAndPasswordStdin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, _, err := st.LoginContext(context.Background(), "staff.stdin", "rotatedstdin99"); err != nil {
+	if _, _, err := st.Login(context.Background(), "staff.stdin", "rotatedstdin99"); err != nil {
 		t.Fatalf("login with stdin-rotated password failed: %v", err)
 	}
 }
@@ -754,7 +754,7 @@ func loginViaHTTP(t *testing.T, client *http.Client, baseURL, username, password
 
 type statusError int
 
-func errUnexpectedStatus(code int) error {
+func unexpectedStatusError(code int) error {
 	return statusError(code)
 }
 

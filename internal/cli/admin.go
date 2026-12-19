@@ -327,12 +327,12 @@ func parseUserList(args []string, stdout, stderr io.Writer) (adminCommand, error
 		return adminCommand{}, err
 	}
 
-	var cleanSchool, cleanRole string
+	var schoolFilter, roleFilter string
 	validate := func() error {
-		cleanSchool = strings.TrimSpace(*schoolID)
-		cleanRole = strings.ToLower(strings.TrimSpace(*role))
-		if cleanRole != "" {
-			switch cleanRole {
+		schoolFilter = strings.TrimSpace(*schoolID)
+		roleFilter = strings.ToLower(strings.TrimSpace(*role))
+		if roleFilter != "" {
+			switch roleFilter {
 			case store.RoleStudent, store.RoleCounselor, store.RoleSchoolStaff, store.RoleAdmin:
 			default:
 				return fmt.Errorf("%w: invalid role %q", store.ErrValidation, *role)
@@ -344,7 +344,7 @@ func parseUserList(args []string, stdout, stderr io.Writer) (adminCommand, error
 	run := func(ctx context.Context, st *store.Store) (any, error) {
 		users, err := st.ListManagedUsersFiltered(ctx, store.User{
 			Role: store.RoleAdmin,
-		}, cleanSchool, cleanRole)
+		}, schoolFilter, roleFilter)
 		if err != nil {
 			return nil, err
 		}
