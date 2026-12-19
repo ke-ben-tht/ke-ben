@@ -1,12 +1,12 @@
 import { memo, useEffect, useLayoutEffect, useRef, type CSSProperties, type HTMLAttributes } from 'react';
-import './GradientASCII.css';
+import './AsciiBackdrop.css';
 
-export type GradientASCIIShape = 'horizon' | 'pinch' | 'rise' | 'eclipse';
-export type GradientASCIIClickEffect = 'wave' | 'burst' | 'none';
+export type AsciiBackdropShape = 'horizon' | 'pinch' | 'rise' | 'eclipse';
+export type AsciiBackdropClickEffect = 'wave' | 'burst' | 'none';
 
-export interface GradientASCIIProps extends HTMLAttributes<HTMLDivElement> {
+export interface AsciiBackdropProps extends HTMLAttributes<HTMLDivElement> {
     colors?: readonly string[];
-    shape?: GradientASCIIShape;
+    shape?: AsciiBackdropShape;
     characters?: string;
     cellSize?: number;
     density?: number;
@@ -23,7 +23,7 @@ export interface GradientASCIIProps extends HTMLAttributes<HTMLDivElement> {
     variation?: number;
     mouseInteraction?: boolean;
     scrambleRadius?: number;
-    clickEffect?: GradientASCIIClickEffect;
+    clickEffect?: AsciiBackdropClickEffect;
     intro?: boolean;
     lightMode?: boolean;
     fontFamily?: string;
@@ -98,7 +98,7 @@ const TRAIL_LIFE = 0.5;
 const TRAIL_STEP = 0.022;
 const TRAIL_STEP_SQ = TRAIL_STEP * TRAIL_STEP;
 const TRAIL_MIN_INTERVAL_MS = 36;
-const INTRO_SECONDS = 1.5;
+const INTRO_SECONDS = 2.2;
 const ATLAS_LAYER_SIZE = 64;
 const ATLAS_CELL_WIDTH = 36;
 const ATLAS_CELL_HEIGHT = 56;
@@ -117,13 +117,13 @@ const ACTIVE_TARGET_FPS = 120;
 const DEFAULT_COLORS: readonly string[] = ['#1e3fd8', '#f6f8ff', '#a5d8ff', '#38bdf8'];
 const DEFAULT_CHARACTERS = ' =+xX0S8#@';
 const DEFAULT_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-const SHAPES: Record<GradientASCIIShape, number> = {
+const SHAPES: Record<AsciiBackdropShape, number> = {
     horizon: 0,
     pinch: 1,
     rise: 2,
     eclipse: 3,
 };
-const CLICK_EFFECTS: Record<GradientASCIIClickEffect, number> = {
+const CLICK_EFFECTS: Record<AsciiBackdropClickEffect, number> = {
     none: 0,
     wave: 1,
     burst: 2,
@@ -199,7 +199,7 @@ vec3 labToRgb(vec3 lab) {
   );
 }
 
-vec3 encode(vec3 c) {
+vec3 linearToSrgb(vec3 c) {
   c = clamp(c, 0.0, 1.0);
   vec3 s1 = sqrt(c);
   vec3 s2 = sqrt(s1);
@@ -230,8 +230,8 @@ vec3 pinch(vec2 p, float time, out float order) {
   float span = 0.5 * max(uAspect, 0.75);
   float x = p.x / span;
   float sway = 0.02 * sin(x * 1.7 + time * 0.55);
-  float breathe = 1.0 + 0.06 * sin(time * 0.8);
-  float width = (0.13 + 0.22 * x * x) * breathe * mix(0.85, 1.2, uSoftness);
+  float widthPulse = 1.0 + 0.06 * sin(time * 0.8);
+  float width = (0.13 + 0.22 * x * x) * widthPulse * mix(0.85, 1.2, uSoftness);
   float y = abs(p.y - sway) / width;
   float t = exp(-pow(y, 2.2)) * (0.42 + 0.58 * exp(-x * x * 1.8));
   order = clamp(abs(p.y - sway) * 2.4 + abs(x) * 0.3, 0.0, 1.0);
@@ -323,7 +323,7 @@ void main() {
   } else {
     mixed = mix(tone(t.x), tone(t.y), shape.z);
   }
-  vec3 color = encode(labToRgb(mixed.rgb));
+  vec3 color = linearToSrgb(labToRgb(mixed.rgb));
   float alpha = mixed.a * reveal;
   float dither = (hash12(gl_FragCoord.xy) - 0.5) / 255.0;
   outColor = clamp(vec4(color * alpha + dither, alpha + dither), 0.0, 1.0);
@@ -366,14 +366,14 @@ void main() {
 
   float pick = hash12(cell + uSeedValue * 7.31);
   float level = hash12(cell * 1.73 + 4.1 + uSeedValue);
-  float wobble = (level - 0.5) * 0.08;
+  float toneJitter = (level - 0.5) * 0.08;
   if (uFlicker > 0.001) {
     float tick = floor(uGlyphTime * 7.0 + level * 7.0);
-    wobble += (hash12(cell * 2.31 + tick * 17.7) - 0.5) * uFlicker * 0.35;
+    toneJitter += (hash12(cell * 2.31 + tick * 17.7) - 0.5) * uFlicker * 0.35;
   }
   float valueSqrt = sqrt(max(value, 0.0));
   float valuePow = valueSqrt * sqrt(valueSqrt);
-  float tone = clamp(valuePow + wobble, 0.0, 1.0);
+  float tone = clamp(valuePow + toneJitter, 0.0, 1.0);
   if (pick > uDensity * mix(1.0, 0.3 + tone * 1.1, 0.55)) return;
 
   float isBinary = (uCount <= 2.5 && uBlankIndex < 0.0) ? 1.0 : 0.0;
@@ -458,13 +458,13 @@ vec4 fetchGlyph(highp vec2 px) {
     vec2 focusFade = smoothstep(vec2(0.0), vec2(0.14, 0.10), edge);
     core *= mix(1.0, focusFade.x * focusFade.y, focus);
   }
-  float aura = 0.0;
+  float glowContribution = 0.0;
   if (uGlow > 0.00036) {
     vec2 glowFade = smoothstep(vec2(0.0), vec2(0.16, 0.12), edge);
     float softCore = sqrt(clamp(core, 0.0, 1.0));
-    aura = softCore * (0.45 + 0.55 * core) * uGlow * glowFade.x * glowFade.y;
+    glowContribution = softCore * (0.45 + 0.55 * core) * uGlow * glowFade.x * glowFade.y;
   }
-  float coverage = clamp(core + aura, 0.0, 1.0);
+  float coverage = clamp(core + glowContribution, 0.0, 1.0);
   if (coverage <= 0.002) return vec4(0.0);
   return texelFetch(uCellColor, cellCoord, 0) * coverage;
 }
@@ -604,11 +604,11 @@ function resolveUniforms(gl: WebGL2RenderingContext, entry: ShaderProgramEntry):
     }
     const uniformCount = gl.getProgramParameter(entry.program, gl.ACTIVE_UNIFORMS) as number;
     for (let index = 0; index < uniformCount; index += 1) {
-        const info = gl.getActiveUniform(entry.program, index);
-        if (!info) {
+        const uniformInfo = gl.getActiveUniform(entry.program, index);
+        if (!uniformInfo) {
             continue;
         }
-        const uniformName = info.name.replace(/\[0\]$/, '');
+        const uniformName = uniformInfo.name.replace(/\[0\]$/, '');
         entry.uniforms[uniformName] = gl.getUniformLocation(entry.program, uniformName);
     }
     return true;
@@ -845,7 +845,7 @@ function advancePointerSamples(
     }
 }
 
-function resolveGradientSettings(props: GradientASCIIProps): ResolvedSettings {
+function resolveGradientSettings(props: AsciiBackdropProps): ResolvedSettings {
     const rawColors = props.colors;
     const palette = (Array.isArray(rawColors) && rawColors.length ? rawColors : DEFAULT_COLORS).slice(0, MAX_COLORS);
     return {
@@ -907,7 +907,7 @@ function serializeSettingsSignature(settings: ResolvedSettings): string {
     ].join('|');
 }
 
-export const GradientASCII = memo(function GradientASCII({
+export const AsciiBackdrop = memo(function AsciiBackdrop({
     colors,
     shape,
     characters,
@@ -936,7 +936,7 @@ export const GradientASCII = memo(function GradientASCII({
     className = '',
     style,
     ...rest
-}: GradientASCIIProps) {
+}: AsciiBackdropProps) {
     const resolvedSettings = resolveGradientSettings({
         colors,
         shape,
@@ -1051,6 +1051,7 @@ export const GradientASCII = memo(function GradientASCII({
         let visible = true;
         let disposed = false;
         let shadersReady = false;
+        let hasDrawnFirstFrame = false;
 
         const initWebGLResources = (): boolean => {
             const nextParallel = gl.getExtension('KHR_parallel_shader_compile') as ParallelShaderCompileExtension | null;
@@ -1189,6 +1190,8 @@ export const GradientASCII = memo(function GradientASCII({
             gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.texture);
         };
 
+        let needsRedraw = false;
+
         const drawFrame = (): void => {
             if (
                 !shadersReady ||
@@ -1203,6 +1206,7 @@ export const GradientASCII = memo(function GradientASCII({
             ) {
                 return;
             }
+            needsRedraw = false;
             const current = settingsRef.current;
             if (staticDirty || !atlas) {
                 syncAtlas();
@@ -1317,6 +1321,11 @@ export const GradientASCII = memo(function GradientASCII({
                 lastUploadedFrameSeed = frameSeed;
             }
             gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+            if (!hasDrawnFirstFrame) {
+                hasDrawnFirstFrame = true;
+                canvas.classList.add('ascii-backdrop-canvas--visible');
+            }
 
             if (typeof gl.invalidateFramebuffer === 'function') {
                 gl.bindFramebuffer(gl.FRAMEBUFFER, fieldTarget.framebuffer);
@@ -1497,12 +1506,7 @@ export const GradientASCII = memo(function GradientASCII({
             staticDirty = true;
             lastActivityAt = performance.now();
             if (isPaused()) {
-                if (!shadersReady && areProgramsLinked()) {
-                    if (programs.every((entry) => resolveUniforms(gl, entry))) {
-                        shadersReady = true;
-                    }
-                }
-                drawFrame();
+                needsRedraw = true;
             } else {
                 wake(true);
             }
@@ -1628,7 +1632,7 @@ export const GradientASCII = memo(function GradientASCII({
             }
             lastFrameTime = 0;
             lastDrawAt = 0;
-            if (visible && shouldAnimate(performance.now())) {
+            if (visible && (needsRedraw || shouldAnimate(performance.now()))) {
                 wake(true);
             }
         };
@@ -1652,7 +1656,7 @@ export const GradientASCII = memo(function GradientASCII({
             windowFocused = true;
             lastFrameTime = 0;
             lastDrawAt = 0;
-            if (visible && !document.hidden && shouldAnimate(performance.now())) {
+            if (visible && !document.hidden && (needsRedraw || shouldAnimate(performance.now()))) {
                 wake(true);
             }
         };
@@ -1664,6 +1668,8 @@ export const GradientASCII = memo(function GradientASCII({
                 cancelAnimationFrame(resizeFrameId);
                 resizeFrameId = 0;
             }
+            hasDrawnFirstFrame = false;
+            canvas.classList.remove('ascii-backdrop-canvas--visible');
             container.dataset.fallback = 'true';
         };
 
@@ -1704,7 +1710,7 @@ export const GradientASCII = memo(function GradientASCII({
                     rectDirty = true;
                     syncPointerListeners();
                     lastFrameTime = 0;
-                    if (shouldAnimate(performance.now())) {
+                    if (needsRedraw || shouldAnimate(performance.now())) {
                         wake(true);
                     }
                 })
@@ -1729,13 +1735,19 @@ export const GradientASCII = memo(function GradientASCII({
                 cancelScheduledFrame();
                 lastFrameTime = 0;
                 lastDrawAt = 0;
-                drawFrame();
+                if (isPaused()) {
+                    needsRedraw = true;
+                } else {
+                    drawFrame();
+                }
                 return;
             }
             lastActivityAt = performance.now();
             lastFrameTime = 0;
             lastDrawAt = 0;
-            if (shouldAnimate(performance.now())) {
+            if (isPaused()) {
+                needsRedraw = true;
+            } else if (shouldAnimate(performance.now())) {
                 wake(true);
             } else {
                 drawFrame();
@@ -1763,7 +1775,7 @@ export const GradientASCII = memo(function GradientASCII({
                 }
             }
             if (isPaused()) {
-                drawFrame();
+                needsRedraw = true;
             } else {
                 wake(true);
             }
@@ -1848,13 +1860,13 @@ export const GradientASCII = memo(function GradientASCII({
     return (
         <div
             ref={containerRef}
-            className={`gradient-ascii-container${className ? ` ${className}` : ''}`}
+            className={`ascii-backdrop-container${className ? ` ${className}` : ''}`}
             style={style}
             {...rest}
         >
-            <canvas ref={canvasRef} className="gradient-ascii-canvas" aria-hidden="true" />
+            <canvas ref={canvasRef} className="ascii-backdrop-canvas" aria-hidden="true" />
         </div>
     );
 });
 
-export default GradientASCII;
+export default AsciiBackdrop;

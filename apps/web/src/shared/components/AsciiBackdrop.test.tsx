@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GradientASCII } from './GradientASCII';
+import { AsciiBackdrop } from './AsciiBackdrop';
 
 interface MockWebGL2Tracker {
     context: WebGL2RenderingContext;
@@ -212,7 +214,7 @@ function createMockWebGL2Context(options: { parallelCompile?: boolean } = {}): M
     return tracker;
 }
 
-describe('GradientASCII', () => {
+describe('AsciiBackdrop', () => {
     const originalWebGL2 = globalThis.WebGL2RenderingContext;
     const originalResizeObserver = globalThis.ResizeObserver;
     const originalIntersectionObserver = globalThis.IntersectionObserver;
@@ -315,7 +317,7 @@ describe('GradientASCII', () => {
     });
 
     it('shares one compiled VERTEX_SHADER across all 3 programs and includes COMPOSITE_SHADER core early-out', () => {
-        const { unmount } = render(<GradientASCII characters="A1" />);
+        const { unmount } = render(<AsciiBackdrop characters="A1" />);
 
         expect(mockGl.vertexShaderCreates).toBe(1);
         expect(mockGl.fragmentShaderCreates).toBe(3);
@@ -331,7 +333,7 @@ describe('GradientASCII', () => {
         mockGl = createMockWebGL2Context({ parallelCompile: true });
         document.hasFocus = () => false;
 
-        const { unmount } = render(<GradientASCII characters="B2" intro />);
+        const { unmount } = render(<AsciiBackdrop characters="B2" intro />);
 
         expect(rafQueue).toHaveLength(1);
         expect(mockGl.drawArraysCount).toBe(0);
@@ -365,7 +367,7 @@ describe('GradientASCII', () => {
         const removeListenerSpy = vi.spyOn(window, 'removeEventListener');
 
         try {
-            const { unmount } = render(<GradientASCII characters="C3" />);
+            const { unmount } = render(<AsciiBackdrop characters="C3" />);
 
             rectSpy.mockClear();
             const queuedBeforeScroll = rafQueue.length;
@@ -430,7 +432,7 @@ describe('GradientASCII', () => {
         });
 
         try {
-            const { unmount } = render(<GradientASCII characters="D4" intro={false} />);
+            const { unmount } = render(<AsciiBackdrop characters="D4" intro={false} />);
             act(() => flushNextFrame(16));
 
             for (let step = 0; step < 20; step += 1) {
@@ -480,7 +482,7 @@ describe('GradientASCII', () => {
 
     it('caches glyph atlas bitmaps, zeros scratch canvases, and caps createColorParser cache size', () => {
         const firstRender = render(
-            <GradientASCII characters="XYZ9" colors={['rgb(10, 20, 30)', '#ffffff']} intro={false} />,
+            <AsciiBackdrop characters="XYZ9" colors={['rgb(10, 20, 30)', '#ffffff']} intro={false} />,
         );
         act(() => flushNextFrame(16));
 
@@ -492,7 +494,7 @@ describe('GradientASCII', () => {
         }
 
         const secondRender = render(
-            <GradientASCII characters="XYZ9" colors={['#112233', '#ffffff']} intro={false} />,
+            <AsciiBackdrop characters="XYZ9" colors={['#112233', '#ffffff']} intro={false} />,
         );
         act(() => flushNextFrame(16));
         expect(context2DCalls).toBe(initial2DCalls);
@@ -501,7 +503,7 @@ describe('GradientASCII', () => {
         const callsBeforeColorSweep = context2DCalls;
         for (let index = 0; index < 70; index += 1) {
             firstRender.rerender(
-                <GradientASCII
+                <AsciiBackdrop
                     characters="XYZ9"
                     colors={[`rgb(${index}, 10, 20)`, '#ffffff']}
                     intro={false}
@@ -513,7 +515,7 @@ describe('GradientASCII', () => {
         expect(callsAfterSweep).toBe(callsBeforeColorSweep + 70);
 
         firstRender.rerender(
-            <GradientASCII characters="XYZ9" colors={['rgb(0, 10, 20)', '#ffffff']} intro={false} />,
+            <AsciiBackdrop characters="XYZ9" colors={['rgb(0, 10, 20)', '#ffffff']} intro={false} />,
         );
         act(() => flushNextFrame(50));
         expect(context2DCalls).toBe(callsAfterSweep + 1);
@@ -524,5 +526,55 @@ describe('GradientASCII', () => {
         }
 
         firstRender.unmount();
+    });
+
+    it('defers WebGL2 draws while hidden and flushes a single redraw on visibility return', () => {
+        const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+        let isHidden = false;
+        Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            get: () => isHidden,
+        });
+
+        try {
+            const view = render(<AsciiBackdrop characters="H1" lightMode={false} intro={false} />);
+            act(() => flushNextFrame(16));
+            expect(mockGl.drawArraysCount).toBe(3);
+
+            isHidden = true;
+            act(() => {
+                document.dispatchEvent(new Event('visibilitychange'));
+            });
+            mockGl.drawArraysCount = 0;
+
+            view.rerender(<AsciiBackdrop characters="H1" lightMode={true} intro={false} />);
+            expect(mockGl.drawArraysCount).toBe(0);
+
+            isHidden = false;
+            act(() => {
+                document.dispatchEvent(new Event('visibilitychange'));
+            });
+            act(() => flushNextFrame(50));
+            expect(mockGl.drawArraysCount).toBe(3);
+
+            view.unmount();
+        } finally {
+            if (originalHidden) {
+                Object.defineProperty(document, 'hidden', originalHidden);
+            } else {
+                Reflect.deleteProperty(document, 'hidden');
+            }
+        }
+    });
+
+    it('removes the parabolic CSS fallback gradient tokens and .intro-backdrop background-image', () => {
+        const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8');
+        const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8');
+
+        expect(tokensCss).not.toContain('--backdrop-base');
+        expect(tokensCss).not.toContain('--backdrop-glow');
+        expect(tokensCss).not.toContain('--backdrop-aurora');
+        expect(baseCss).not.toContain('--backdrop-');
+        expect(baseCss).not.toMatch(/\.intro-backdrop\s*\{[^}]*background-image\s*:/);
     });
 });
