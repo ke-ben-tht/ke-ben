@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
     ArrowDown,
     ArrowLeft,
@@ -13,7 +13,6 @@ import {
     MessagesSquare,
     OctagonAlert,
     Paperclip,
-    Phone,
     RefreshCw,
     RotateCcw,
     Send,
@@ -26,10 +25,9 @@ import {
 } from 'lucide-react';
 import { ApiClient, ApiError, apiClient } from '../../../shared/api/client';
 import { applyPollJitter } from '../../../shared/api/pollJitter';
-import { CopyButton } from '../../../shared/components/arc/CopyButton';
-import { SegmentedControl } from '../../../shared/components/arc/SegmentedControl';
-import { Skeleton } from '../../../shared/components/arc/Skeleton';
-import { Switch } from '../../../shared/components/arc/Switch';
+import { SegmentedControl } from '../../../shared/components/ui/SegmentedControl';
+import { Skeleton } from '../../../shared/components/ui/Skeleton';
+import { Switch } from '../../../shared/components/ui/Switch';
 import { useDeviceCapabilities } from '../../../shared/device';
 import { playNotificationSound } from '../../../shared/notifications/sound';
 import { useStickToBottom } from '../../../shared/useStickToBottom';
@@ -42,18 +40,19 @@ import {
     type CaseMessage,
 } from '../../../shared/types/api';
 import {
-    MAX_SENSITIVE_HASH_BYTES,
-    SAFE_IMAGE_MIME_TYPES,
-    SAFE_MEDIA_ACCEPT,
-    SAFE_VIDEO_MIME_TYPES,
-    SENSITIVE_FILE_TOO_LARGE_MESSAGE,
+    capUnicodeScalars,
     categoryMeta,
     formatShortDateTime,
     laneMeta,
-    resolveSafeMediaMimeType,
-    sha256Hex,
 } from '../shared/meta';
+import {
+    SAFE_MEDIA_ACCEPT,
+    SENSITIVE_PRIVACY_REMINDER,
+    formatByteCount,
+} from '../shared/evidenceHash';
+import { Hotline111Actions } from '../shared/Hotline111Actions';
 import { CaseProgressStrip, Notice, Pill, Sheet, Spinner } from '../shared/ui';
+import { useEvidenceStaging } from '../shared/useEvidenceStaging';
 import '../shared/evidence.css';
 import './StudentCaseView.css';
 
@@ -61,17 +60,6 @@ const DETAIL_POLL_BASE_MS = 10_000;
 const DETAIL_POLL_STEP_MS = 10_000;
 const DETAIL_POLL_MAX_MS = 45_000;
 const VISIBILITY_RESYNC_MIN_AGE_MS = 5_000;
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
-const SENSITIVE_REMINDER =
-    'Không tải ảnh/video nhạy cảm dưới 18 tuổi lên máy chủ. Hệ thống chỉ lưu mô tả và xác thực tệp.';
-
-interface StagedAttachment {
-    file: File | null;
-    mimeType: string;
-    filename: string;
-    sha256Hash: string;
-    byteCount: number;
-}
 
 export interface StudentCaseViewProps {
     caseId: string;
@@ -102,23 +90,12 @@ function roleLabel(role: string): string {
     }
 }
 
-function capScalars(text: string, maxCount: number): string {
-    if (text.length <= maxCount) return text;
-    const scalars = Array.from(text);
-    return scalars.length > maxCount ? scalars.slice(0, maxCount).join('') : text;
-}
-
 function formatAttachmentType(mimeType?: string | null): string {
     const normalized = (mimeType ?? '').trim().toLowerCase();
     if (normalized.startsWith('image/')) return 'Ảnh bằng chứng';
     if (normalized.startsWith('video/')) return 'Video bằng chứng';
     if (normalized === 'application/pdf') return 'Tài liệu PDF';
     return 'Tệp bằng chứng';
-}
-
-function formatBytes(bytes: number): string {
-    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
 }
 
 function errorText(error: unknown, fallback: string): string {
@@ -148,7 +125,6 @@ export function StudentCaseView({
     const sensitiveHintId = useId();
     const [mobilePane, setMobilePane] = useState<'chat' | 'info'>('chat');
     const [hasUnseenReply, setHasUnseenReply] = useState(false);
-    const [hotlineCopiedAnnouncement, setHotlineCopiedAnnouncement] = useState('');
     const [detail, setDetail] = useState<CaseDetail | null>(null);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
@@ -158,13 +134,8 @@ export function StudentCaseView({
     const [messageError, setMessageError] = useState<string | null>(null);
 
     const [sensitiveToggle, setSensitiveToggle] = useState(initialCase?.category === 'sensitive_media');
-    const [staged, setStaged] = useState<StagedAttachment | null>(null);
-    const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-    const [revealPreview, setRevealPreview] = useState(false);
     const [attachmentNote, setAttachmentNote] = useState('');
-    const [loadingFile, setLoadingFile] = useState(false);
     const [uploadingAttachment, setUploadingAttachment] = useState(false);
-    const [attachmentError, setAttachmentError] = useState<string | null>(null);
     const [attachmentSuccess, setAttachmentSuccess] = useState<string | null>(null);
     const [confirmingClose, setConfirmingClose] = useState(false);
     const [closingCase, setClosingCase] = useState(false);
@@ -182,6 +153,9 @@ export function StudentCaseView({
     );
 
     const abortRef = useRef<AbortController | null>(null);
+    const foregroundLoadPendingRef = useRef(false);
+    const deferredPollRef = useRef(false);
+    const lastSyncNonceRef = useRef(caseSyncNonce);
     const mutationEpochRef = useRef(0);
     const sendingRef = useRef(false);
     const uploadingRef = useRef(false);
@@ -212,9 +186,7 @@ export function StudentCaseView({
     onCaseDeletedRef.current = onCaseDeleted;
     const onBackRef = useRef(onBack);
     onBackRef.current = onBack;
-    const filePickTokenRef = useRef(0);
     const isMountedRef = useRef(true);
-    const copyHotlineTimerRef = useRef<number | null>(null);
 
     const activeCase = detail?.case ?? initialCase ?? null;
     const isDetailReady = detail !== null;
@@ -223,68 +195,65 @@ export function StudentCaseView({
     const showComposerReopenAction = Boolean(isClosed && (!isNarrowLayout || mobilePane === 'chat'));
     const isSensitiveCategory = activeCase?.category === 'sensitive_media';
     const effectiveSensitive = isSensitiveCategory || sensitiveToggle;
-    const sensitiveRef = useRef(effectiveSensitive);
-    sensitiveRef.current = effectiveSensitive;
     const messages = detail?.messages ?? EMPTY_CASE_MESSAGES;
     const attachments = detail?.attachments ?? EMPTY_CASE_ATTACHMENTS;
 
-    const clearStaged = useCallback(() => {
-        filePickTokenRef.current += 1;
-        setStaged(null);
-        setRevealPreview(false);
-        setAttachmentNote('');
-        setLoadingFile(false);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-    }, []);
+    const {
+        staged,
+        previewUrl,
+        revealPreview,
+        setRevealPreview,
+        loadingFile,
+        fileError: attachmentError,
+        setFileError: setAttachmentError,
+        clearStaged: clearStagedEvidence,
+        stripFileForSensitivity,
+        applySensitivityChange,
+        handleFileChange,
+    } = useEvidenceStaging({
+        effectiveSensitive,
+        defaultFilename: 'evidence',
+        fallbackReadError: 'Không đọc được tệp.',
+        onPickStart: () => setAttachmentSuccess(null),
+        onPickError: () => {
+            setAttachmentNote('');
+            if (fileInputRef.current) fileInputRef.current.value = '';
+        },
+    });
 
-    const stagedFile = effectiveSensitive ? null : (staged?.file ?? null);
-    const stagedMime = staged?.mimeType ?? '';
-    useEffect(() => {
-        if (
-            !stagedFile ||
-            !SAFE_IMAGE_MIME_TYPES.has(stagedMime) ||
-            typeof URL.createObjectURL !== 'function'
-        ) {
-            setPreviewUrl(null);
-            return;
-        }
-        const objectUrl = URL.createObjectURL(stagedFile);
-        setPreviewUrl(objectUrl);
-        return () => {
-            URL.revokeObjectURL(objectUrl);
-        };
-    }, [stagedFile, stagedMime]);
+    const clearStaged = useCallback(() => {
+        clearStagedEvidence(true);
+        setAttachmentNote('');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+    }, [clearStagedEvidence]);
 
     useEffect(() => {
         isMountedRef.current = true;
-        const hidePreviewWhenAway = () => {
-            if (document.visibilityState !== 'visible') {
-                setRevealPreview(false);
-            }
-        };
-        document.addEventListener('visibilitychange', hidePreviewWhenAway);
         return () => {
             isMountedRef.current = false;
-            document.removeEventListener('visibilitychange', hidePreviewWhenAway);
-            filePickTokenRef.current += 1;
-            if (copyHotlineTimerRef.current !== null) {
-                window.clearTimeout(copyHotlineTimerRef.current);
-                copyHotlineTimerRef.current = null;
-            }
         };
     }, []);
 
     const loadDetail = useCallback(
         async (mode: 'initial' | 'refresh' | 'poll'): Promise<boolean> => {
+            if (mode === 'poll' && foregroundLoadPendingRef.current) {
+                deferredPollRef.current = true;
+                return false;
+            }
             abortRef.current?.abort();
             const controller = new AbortController();
             abortRef.current = controller;
             const epochAtStart = mutationEpochRef.current;
+            let shouldRunDeferredPoll = false;
 
             if (mode === 'initial') {
+                foregroundLoadPendingRef.current = true;
+                deferredPollRef.current = false;
                 setLoading(true);
                 setLoadError(null);
             } else if (mode === 'refresh') {
+                foregroundLoadPendingRef.current = true;
+                deferredPollRef.current = false;
                 setRefreshing(true);
                 setLoadError(null);
                 unchangedPollsRef.current = 0;
@@ -308,13 +277,15 @@ export function StudentCaseView({
                 setLoadError(null);
                 if (loaded.case.category === 'sensitive_media') {
                     setSensitiveToggle(true);
-                    setStaged((prev) => (prev ? { ...prev, file: null } : null));
-                    setRevealPreview(false);
+                    stripFileForSensitivity();
+                }
+                if (mode !== 'poll' && deferredPollRef.current) {
+                    shouldRunDeferredPoll = true;
                 }
                 return !unchanged;
             } catch (error) {
                 if (!isMountedRef.current || controller.signal.aborted) return false;
-                if (mode !== 'poll') {
+                if (mode !== 'poll' || !detailRef.current) {
                     setLoadError(errorText(error, 'Không tải được hồ sơ.'));
                 } else {
                     unchangedPollsRef.current += 1;
@@ -323,14 +294,21 @@ export function StudentCaseView({
             } finally {
                 if (abortRef.current === controller) {
                     abortRef.current = null;
+                    if (mode !== 'poll') {
+                        foregroundLoadPendingRef.current = false;
+                        deferredPollRef.current = false;
+                    }
                     if (isMountedRef.current) {
                         setLoading(false);
                         setRefreshing(false);
+                        if (shouldRunDeferredPoll) {
+                            void loadDetail('poll');
+                        }
                     }
                 }
             }
         },
-        [caseId, client],
+        [caseId, client, stripFileForSensitivity],
     );
 
     useEffect(() => {
@@ -353,7 +331,13 @@ export function StudentCaseView({
         setHasUnseenReply(false);
         scrollTimelineToBottom(true);
         void loadDetail('initial');
-        return () => abortRef.current?.abort();
+        return () => {
+            const active = abortRef.current;
+            abortRef.current = null;
+            foregroundLoadPendingRef.current = false;
+            deferredPollRef.current = false;
+            active?.abort();
+        };
     }, [loadDetail, scrollTimelineToBottom]);
 
     useEffect(() => {
@@ -449,10 +433,10 @@ export function StudentCaseView({
     }, [isTimelinePinned]);
 
     useEffect(() => {
-        if (caseSyncNonce > 0) {
-            unchangedPollsRef.current = 0;
-            void loadDetail('poll');
-        }
+        if (caseSyncNonce === lastSyncNonceRef.current) return;
+        lastSyncNonceRef.current = caseSyncNonce;
+        unchangedPollsRef.current = 0;
+        void loadDetail('poll');
     }, [caseSyncNonce, loadDetail]);
 
     useEffect(() => {
@@ -598,62 +582,11 @@ export function StudentCaseView({
         if (isSensitiveCategory) return;
         setSensitiveToggle(next);
         setAttachmentError(null);
-        if (next) {
-            setRevealPreview(false);
-            setStaged((prev) => (prev ? { ...prev, file: null } : null));
-        } else if (staged && !staged.file) {
-            clearStaged();
-            setAttachmentError('Tệp cũ chỉ lưu xác thực, không có tệp gốc. Chọn lại ảnh nếu cần gửi tệp gốc.');
+        if (!next && staged && !staged.file) {
+            setAttachmentNote('');
+            if (fileInputRef.current) fileInputRef.current.value = '';
         }
-    };
-
-    const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-        const picked = event.target.files?.[0];
-        event.target.value = '';
-        if (!picked) return;
-        const pickToken = ++filePickTokenRef.current;
-        setLoadingFile(true);
-        setAttachmentError(null);
-        setAttachmentSuccess(null);
-        try {
-            const normalizedMime = resolveSafeMediaMimeType(picked);
-            if (
-                picked.size === 0 ||
-                (!SAFE_IMAGE_MIME_TYPES.has(normalizedMime) && !SAFE_VIDEO_MIME_TYPES.has(normalizedMime))
-            ) {
-                throw new Error('Chỉ hỗ trợ tệp ảnh (JPG, PNG, WEBP, GIF, HEIC) hoặc video (MP4, MOV, WEBM).');
-            }
-            if (!sensitiveRef.current && picked.size > MAX_UPLOAD_BYTES) {
-                throw new Error('Tệp vượt quá 5 MB.');
-            }
-            if (picked.size > MAX_SENSITIVE_HASH_BYTES) {
-                throw new Error(SENSITIVE_FILE_TOO_LARGE_MESSAGE);
-            }
-            const hash = await sha256Hex(picked);
-            if (!isMountedRef.current || pickToken !== filePickTokenRef.current) return;
-            if (!sensitiveRef.current && picked.size > MAX_UPLOAD_BYTES) {
-                throw new Error('Tệp vượt quá 5 MB.');
-            }
-            const mimeType = normalizedMime;
-            const isSensitiveNow = sensitiveRef.current;
-            const keepFile = !isSensitiveNow && picked.size <= MAX_UPLOAD_BYTES;
-            setRevealPreview(false);
-            setStaged({
-                file: keepFile ? picked : null,
-                mimeType,
-                filename: picked.name || 'evidence',
-                sha256Hash: hash,
-                byteCount: picked.size,
-            });
-        } catch (error) {
-            if (!isMountedRef.current || pickToken !== filePickTokenRef.current) return;
-            clearStaged();
-            setAttachmentError(errorText(error, 'Không đọc được tệp.'));
-        } finally {
-            if (isMountedRef.current && pickToken === filePickTokenRef.current) {
-                setLoadingFile(false);
-            }
-        }
+        applySensitivityChange(next);
     };
 
     const handleUploadAttachment = async () => {
@@ -670,7 +603,7 @@ export function StudentCaseView({
             if (sensitive || !staged.file) {
                 const finalNote = sensitive
                     ? trimmedNote
-                        ? capScalars(`[Ảnh/video nhạy cảm dưới 18 tuổi] ${trimmedNote}`, 950)
+                        ? capUnicodeScalars(`[Ảnh/video nhạy cảm dưới 18 tuổi] ${trimmedNote}`, 950)
                         : '[Ảnh/video nhạy cảm dưới 18 tuổi, không lưu tệp gốc]'
                     : trimmedNote || '[Chỉ gửi mã SHA-256, không kèm ảnh]';
                 uploaded = await client.addStudentAttachmentMetadata(caseId, {
@@ -682,7 +615,7 @@ export function StudentCaseView({
             } else {
                 uploaded = await client.uploadStudentAttachmentFile(caseId, staged.file, staged.filename, {
                     mime_type: staged.mimeType,
-                    metadata_note: capScalars(trimmedNote, 950),
+                    metadata_note: capUnicodeScalars(trimmedNote, 950),
                     sha256_hash: staged.sha256Hash,
                     sensitive_under_18: false,
                 });
@@ -876,7 +809,7 @@ export function StudentCaseView({
         );
     }
 
-    if (!activeCase && loadError) {
+    if (!activeCase) {
         return (
             <div className="st-case-fallback">
                 <div className="st-case-nav">
@@ -888,7 +821,7 @@ export function StudentCaseView({
                 <section className="st-case-error">
                     <TriangleAlert size={30} className="st-case-error-icon st-tone-yellow" aria-hidden="true" />
                     <h2>Không tải được hồ sơ</h2>
-                    <p className="st-muted">{loadError}</p>
+                    <p className="st-muted">{loadError ?? 'Không tìm thấy dữ liệu hồ sơ.'}</p>
                     <button type="button" className="st-btn st-btn--primary" onClick={() => void loadDetail('initial')}>
                         <RefreshCw size={16} aria-hidden="true" />
                         Thử lại
@@ -898,28 +831,12 @@ export function StudentCaseView({
         );
     }
 
-    if (!activeCase) return null;
-
     const lane = laneMeta(activeCase.lane);
     const category = categoryMeta(activeCase.category);
     const CategoryIcon = category.icon;
     const scrollToLatest = () => {
         setHasUnseenReply(false);
         scrollTimelineToBottom();
-    };
-
-    const handleHotlineCopied = () => {
-        if (copyHotlineTimerRef.current !== null) {
-            window.clearTimeout(copyHotlineTimerRef.current);
-            copyHotlineTimerRef.current = null;
-        }
-        setHotlineCopiedAnnouncement('Đã sao chép số 111');
-        copyHotlineTimerRef.current = window.setTimeout(() => {
-            copyHotlineTimerRef.current = null;
-            if (isMountedRef.current) {
-                setHotlineCopiedAnnouncement('');
-            }
-        }, 2000);
     };
 
     return (
@@ -965,7 +882,7 @@ export function StudentCaseView({
                         aria-label="Làm mới hồ sơ"
                         title="Làm mới"
                     >
-                        <RefreshCw size={17} className={refreshing ? 'st-spin' : ''} aria-hidden="true" />
+                        <RefreshCw size={17} className={refreshing ? 'icon-spin' : ''} aria-hidden="true" />
                     </button>
                 </div>
             </div>
@@ -1009,7 +926,7 @@ export function StudentCaseView({
             </div>
 
             <div className="st-case-split">
-                <div className="st-case-details-rail" data-lenis-prevent>
+                <div className="st-case-details-rail" data-scroll-contain>
                     <div className="st-case-summary-col st-stack">
                     <section
                         className={`st-case-overview st-tone-${lane.tone}`}
@@ -1114,27 +1031,7 @@ export function StudentCaseView({
                                 <h2 id="st-case-red-title">Hỗ trợ khẩn cấp</h2>
                             </div>
                             <p className="st-small">Đang gặp nguy hiểm? Tìm người lớn tin cậy hoặc gọi 111.</p>
-                            {isDesktop ? (
-                                <div className="st-case-hotline-desktop">
-                                    <a href="tel:111" className="st-btn st-btn--danger st-btn--block">
-                                        <Phone size={17} aria-hidden="true" />
-                                        Gọi 111 (24/7)
-                                    </a>
-                                    <CopyButton
-                                        value="111"
-                                        label="Sao chép số 111 (gọi từ điện thoại)"
-                                        copiedLabel="Đã sao chép số 111"
-                                        size="md"
-                                        block
-                                        onCopied={handleHotlineCopied}
-                                    />
-                                </div>
-                            ) : (
-                                <a href="tel:111" className="st-btn st-btn--danger st-btn--block">
-                                    <Phone size={17} aria-hidden="true" />
-                                    Gọi 111 (24/7)
-                                </a>
-                            )}
+                            <Hotline111Actions isDesktop={isDesktop} variant="case-emergency" />
                         </section>
                     ) : null}
                 </div>
@@ -1189,7 +1086,7 @@ export function StudentCaseView({
 
                             {effectiveSensitive ? (
                                 <Notice tone="red" icon={Hand}>
-                                    <p>{SENSITIVE_REMINDER}</p>
+                                    <p>{SENSITIVE_PRIVACY_REMINDER}</p>
                                 </Notice>
                             ) : null}
 
@@ -1260,7 +1157,7 @@ export function StudentCaseView({
                                     <div className="st-report-evidence-meta">
                                         <span className="st-small st-muted">
                                             {staged.mimeType.startsWith('video/') ? 'Video' : 'Ảnh'} ·{' '}
-                                            {formatBytes(staged.byteCount)}
+                                            {formatByteCount(staged.byteCount)}
                                             {effectiveSensitive || !staged.file ? ' · Không gửi tệp gốc' : ''}
                                         </span>
                                         <button
@@ -1281,7 +1178,7 @@ export function StudentCaseView({
                                         value={attachmentNote}
                                         maxLength={950}
                                         disabled={uploadingAttachment}
-                                        onChange={(event) => setAttachmentNote(capScalars(event.target.value, 950))}
+                                        onChange={(event) => setAttachmentNote(capUnicodeScalars(event.target.value, 950))}
                                     />
 
                                     <button
@@ -1336,7 +1233,7 @@ export function StudentCaseView({
                         <div
                             ref={setTimeline}
                             className="st-case-timeline"
-                            data-lenis-prevent
+                            data-scroll-contain
                         >
                             <div
                                 className="st-case-timeline-inner"
@@ -1398,10 +1295,6 @@ export function StudentCaseView({
                     />
                 </section>
             </div>
-
-            <span className="sr-only" role="status" aria-live="polite">
-                {hotlineCopiedAnnouncement}
-            </span>
 
             {confirmingClose && !isClosed ? (
                 <CloseCaseSheet
@@ -1493,7 +1386,7 @@ const CloseCaseSheet = memo(function CloseCaseSheet({
                         value={closeNote}
                         maxLength={500}
                         disabled={closingCase}
-                        onChange={(event) => setCloseNote(capScalars(event.target.value, 500))}
+                        onChange={(event) => setCloseNote(capUnicodeScalars(event.target.value, 500))}
                     />
                 </label>
                 {closeError ? (
@@ -1519,6 +1412,8 @@ const ReopenCaseSheet = memo(function ReopenCaseSheet({
 }) {
     const [reopenNote, setReopenNote] = useState('');
     const [reopenImminentDanger, setReopenImminentDanger] = useState(false);
+    const dangerLabelId = useId();
+    const dangerHintId = useId();
 
     return (
         <Sheet
@@ -1557,22 +1452,24 @@ const ReopenCaseSheet = memo(function ReopenCaseSheet({
                     Hồ sơ sẽ được mở lại ngay để tư vấn viên tiếp tục theo dõi, trò chuyện và nhận thêm bằng
                     chứng.
                 </p>
-                <label className="st-switch-row st-case-reopen-danger-row">
+                <div className="st-switch-row st-case-reopen-danger-row">
                     <span>
-                        <span className="st-switch-title">Đang gặp nguy hiểm ngay bây giờ?</span>
-                        <span className="st-hint">
+                        <span className="st-switch-title" id={dangerLabelId}>
+                            Đang gặp nguy hiểm ngay bây giờ?
+                        </span>
+                        <span className="st-hint" id={dangerHintId}>
                             Ưu tiên khẩn cấp (luồng Đỏ) để tư vấn viên xử lý ngay.
                         </span>
                     </span>
-                    <input
-                        type="checkbox"
-                        role="switch"
-                        className="st-switch"
+                    <Switch
+                        tone="red"
                         checked={reopenImminentDanger}
                         disabled={reopeningCase}
-                        onChange={(event) => setReopenImminentDanger(event.target.checked)}
+                        ariaLabelledBy={dangerLabelId}
+                        ariaDescribedBy={dangerHintId}
+                        onCheckedChange={setReopenImminentDanger}
                     />
-                </label>
+                </div>
                 <label className="st-field">
                     <span className="st-label">Chuyện gì đang tiếp tục xảy ra? (tùy chọn)</span>
                     <textarea
@@ -1582,7 +1479,7 @@ const ReopenCaseSheet = memo(function ReopenCaseSheet({
                         value={reopenNote}
                         maxLength={4000}
                         disabled={reopeningCase}
-                        onChange={(event) => setReopenNote(capScalars(event.target.value, 4000))}
+                        onChange={(event) => setReopenNote(capUnicodeScalars(event.target.value, 4000))}
                     />
                 </label>
                 {reopenError ? (
@@ -1664,7 +1561,7 @@ const DeleteCaseSheet = memo(function DeleteCaseSheet({
                         disabled={deletingCase}
                         onChange={(event) => {
                             onClearError();
-                            setDeleteConfirmCode(capScalars(event.target.value, 64));
+                            setDeleteConfirmCode(capUnicodeScalars(event.target.value, 64));
                         }}
                         onKeyDown={(event) => {
                             if (
@@ -1743,7 +1640,7 @@ const StudentCaseComposer = memo(function StudentCaseComposer({
     }, [draftMessage]);
 
     const updateDraft = (next: string) => {
-        const capped = capScalars(next, 4000);
+        const capped = capUnicodeScalars(next, 4000);
         setDraftMessage(capped);
         onDraftChange?.(caseId, capped);
         onClearError?.();
