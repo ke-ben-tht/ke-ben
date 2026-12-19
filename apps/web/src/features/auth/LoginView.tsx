@@ -13,20 +13,16 @@ import { AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { ApiClient, ApiError, apiClient } from '../../shared/api/client';
 import { isWebPortalRole, type UserProfile } from '../../shared/types/api';
 import { AuthSubmitButton } from '../../shared/components/AuthSubmitButton';
-import { Disclosure } from '../../shared/components/arc/Disclosure';
+import { Disclosure } from '../../shared/components/ui/Disclosure';
+import { KeBenShield } from '../../shared/components/KeBenShield';
 import {
-    KeBenShieldArtwork,
     useShieldLoginIntro,
     useShieldPasswordWatch,
-} from '../../shared/components/KeBenShieldArtwork';
+} from '../../shared/components/useShieldMotion';
+import { cleanUsername } from './username';
 import './auth.css';
 
 let hasPlayedLoginIntro = false;
-
-function cleanUsername(raw: string): string {
-    const trimmed = raw.trim();
-    return trimmed.startsWith('@') ? trimmed.slice(1).trim() : trimmed;
-}
 
 export interface LoginViewProps {
     client?: ApiClient;
@@ -172,7 +168,7 @@ export function LoginView({
             <main className="login-content">
                 <div className="login-surface">
                     <header className="login-header">
-                        <KeBenShieldArtwork
+                        <KeBenShield
                             ref={artworkRef}
                             size={116}
                             className="login-shield-artwork"
@@ -299,7 +295,7 @@ export function LoginView({
                             busyLabel="Đang đăng nhập…"
                             submitting={submitting}
                             className="login-submit"
-                            revealAttr
+                            animateReveal
                         />
                     </form>
 

@@ -11,21 +11,17 @@ import {
 import { AlertCircle, Eye, EyeOff, Info, ShieldCheck } from 'lucide-react';
 import { ApiClient, ApiError, apiClient } from '../../shared/api/client';
 import { AuthSubmitButton } from '../../shared/components/AuthSubmitButton';
+import { KeBenShield } from '../../shared/components/KeBenShield';
 import {
-    KeBenShieldArtwork,
     useShieldIdle,
     useShieldPasswordWatch,
-} from '../../shared/components/KeBenShieldArtwork';
+} from '../../shared/components/useShieldMotion';
 import type { UserProfile } from '../../shared/types/api';
+import { cleanUsername } from './username';
 import './auth.css';
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
 const utf8Encoder = new TextEncoder();
-
-function cleanUsername(raw: string): string {
-    const trimmed = raw.trim();
-    return trimmed.startsWith('@') ? trimmed.slice(1).trim() : trimmed;
-}
 
 function utf8ByteLength(value: string): number {
     return utf8Encoder.encode(value).length;
@@ -197,7 +193,7 @@ export function StudentRegisterView({
             <main className="login-content" data-page-enter>
                 <div className="login-surface">
                     <header className="login-header">
-                        <KeBenShieldArtwork
+                        <KeBenShield
                             ref={artworkRef}
                             size={76}
                             className="login-shield-artwork"
@@ -228,6 +224,7 @@ export function StudentRegisterView({
                                 className="input login-input"
                                 autoCapitalize="characters"
                                 autoComplete="off"
+                                enterKeyHint="next"
                                 spellCheck={false}
                                 placeholder="Mã mời trường cấp"
                                 value={inviteCode}
@@ -252,6 +249,7 @@ export function StudentRegisterView({
                                 className="input login-input"
                                 autoCapitalize="none"
                                 autoComplete="username"
+                                enterKeyHint="next"
                                 spellCheck={false}
                                 placeholder="Tên đăng nhập"
                                 value={username}
@@ -279,6 +277,7 @@ export function StudentRegisterView({
                                 type="text"
                                 className="input login-input"
                                 autoComplete="name"
+                                enterKeyHint="next"
                                 maxLength={120}
                                 placeholder="Tên hiển thị"
                                 value={name}
@@ -307,6 +306,7 @@ export function StudentRegisterView({
                                     type={showPassword ? 'text' : 'password'}
                                     className="input login-input"
                                     autoComplete="new-password"
+                                    enterKeyHint="next"
                                     placeholder="••••••••"
                                     value={password}
                                     aria-invalid={invalidField === 'password' || undefined}
@@ -354,9 +354,11 @@ export function StudentRegisterView({
                                     type={showConfirmPassword ? 'text' : 'password'}
                                     className="input login-input"
                                     autoComplete="new-password"
+                                    enterKeyHint="done"
                                     placeholder="••••••••"
                                     value={confirmPassword}
                                     aria-invalid={invalidField === 'confirm' || showsLiveMismatch || undefined}
+                                    aria-describedby={showsLiveMismatch ? 'register-confirm-mismatch' : undefined}
                                     onFocus={(event) => {
                                         setActivePasswordField('confirm');
                                         syncCaret(event);
@@ -388,7 +390,11 @@ export function StudentRegisterView({
                                 </button>
                             </div>
                             {showsLiveMismatch ? (
-                                <p className="login-field-hint login-field-hint--warn" role="status">
+                                <p
+                                    id="register-confirm-mismatch"
+                                    className="login-field-hint login-field-hint--warn"
+                                    role="status"
+                                >
                                     <Info size={14} aria-hidden="true" />
                                     <span>Mật khẩu nhập lại không khớp.</span>
                                 </p>

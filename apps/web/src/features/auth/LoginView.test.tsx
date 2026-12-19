@@ -1,12 +1,12 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { gsap } from 'gsap';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, type TokenStorage } from '../../shared/api/client';
 import { AppShell } from '../staff/shell/AppShell';
 import { HoldButton } from '../../shared/components/HoldButton';
 import { LaneBadge } from '../../shared/components/LaneBadge';
 import { LoginView } from './LoginView';
+import { StudentRegisterView } from './StudentRegisterView';
 import { ThemeToggle, useTheme } from '../../shared/components/ThemeToggle';
 import { runViewTransition } from '../../shared/motion';
 import type { UserProfile } from '../../shared/types/api';
@@ -75,7 +75,7 @@ describe('LoginView', () => {
             });
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         const onAuthenticated = vi.fn();
         const onRegisterStudent = vi.fn();
 
@@ -107,7 +107,7 @@ describe('LoginView', () => {
 
     it('moves focus from username to password on Enter without submitting', () => {
         const fetchMock = vi.fn<typeof fetch>();
-        const client = new ApiClient({ fetchFn: fetchMock, storage: new MemoryTokenStorage() });
+        const client = new ApiClient({ fetch: fetchMock, storage: new MemoryTokenStorage() });
 
         render(<LoginView client={client} onAuthenticated={vi.fn()} />);
 
@@ -155,7 +155,7 @@ describe('LoginView', () => {
             );
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         const onAuthenticated = vi.fn();
         render(<LoginView client={client} onAuthenticated={onAuthenticated} />);
 
@@ -183,7 +183,7 @@ describe('LoginView', () => {
 
     it('syncs updated initialNotice props when already mounted', () => {
         const client = new ApiClient({
-            fetchFn: vi.fn<typeof fetch>(),
+            fetch: vi.fn<typeof fetch>(),
             storage: new MemoryTokenStorage(),
         });
         const { rerender } = render(
@@ -219,7 +219,7 @@ describe('LoginView', () => {
                 { status: 200, headers: { 'Content-Type': 'application/json' } },
             ),
         );
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         const onAuthenticated = vi.fn();
 
         render(<LoginView client={client} onAuthenticated={onAuthenticated} />);
@@ -255,7 +255,7 @@ describe('LoginView', () => {
 
         vi.useFakeTimers();
         const client = new ApiClient({
-            fetchFn: vi.fn<typeof fetch>(),
+            fetch: vi.fn<typeof fetch>(),
             storage: new MemoryTokenStorage(),
         });
 
@@ -269,12 +269,21 @@ describe('LoginView', () => {
             );
 
             const artwork = container.querySelector('.shield-artwork') as HTMLDivElement;
-            const eyesMove = container.querySelector('[data-shield-eyes-move]') as Element;
-            const eyesBlink = container.querySelector('[data-shield-eyes-blink]') as Element;
-            const eyesClosed = container.querySelector('[data-shield-eyes-closed]') as Element;
-            const smileScale = container.querySelector('[data-shield-smile-scale]') as Element;
+            const eyesMove = container.querySelector('[data-shield-eyes-move]') as SVGGElement;
+            const eyesBlink = container.querySelector('[data-shield-eyes-blink]') as SVGGElement;
+            const eyesClosed = container.querySelector('[data-shield-eyes-closed]') as SVGGElement;
+            const smileScale = container.querySelector('[data-shield-smile-scale]') as SVGGElement;
             expect(artwork).toBeInTheDocument();
             expect(eyesClosed).toBeInTheDocument();
+
+            const parseTranslate = (transform: string) => {
+                const match = /translate3d\(\s*([-\d.]+)px,\s*([-\d.]+)px/.exec(transform);
+                return match ? { x: Number(match[1]), y: Number(match[2]) } : { x: 0, y: 0 };
+            };
+            const parseScaleX = (transform: string) => {
+                const match = /scale\(\s*([-\d.]+)/.exec(transform);
+                return match ? Number(match[1]) : 1;
+            };
 
             vi.spyOn(artwork, 'getBoundingClientRect').mockReturnValue({
                 left: 100,
@@ -291,21 +300,22 @@ describe('LoginView', () => {
             const passwordInput = screen.getByLabelText('Mật khẩu') as HTMLInputElement;
             fireEvent.focus(passwordInput);
             fireEvent.change(passwordInput, { target: { value: 'matkhau' } });
-
-            const peekTween = gsap.getTweensOf(eyesMove).at(-1);
-            expect(peekTween?.vars.y).toBe(36);
+            act(() => {
+                vi.advanceTimersByTime(420);
+            });
+            expect(parseTranslate(eyesMove.style.transform).y).toBeCloseTo(36, 0);
 
             act(() => {
-                vi.advanceTimersByTime(550);
+                vi.advanceTimersByTime(650);
             });
-
-            const pauseDodgeEye = gsap.getTweensOf(eyesMove).at(-1);
-            const pauseDodgeSmile = gsap.getTweensOf(smileScale).at(-1);
-            expect(Number(pauseDodgeEye?.vars.y)).toBeLessThan(0);
-            expect(Number(pauseDodgeSmile?.vars.scaleX)).toBeLessThan(1);
+            expect(parseTranslate(eyesMove.style.transform).y).toBeLessThan(0);
+            expect(parseScaleX(smileScale.style.transform)).toBeLessThan(1);
 
             fireEvent.change(passwordInput, { target: { value: 'matkhau1' } });
-            expect(gsap.getTweensOf(eyesMove).at(-1)?.vars.y).toBe(36);
+            act(() => {
+                vi.advanceTimersByTime(420);
+            });
+            expect(parseTranslate(eyesMove.style.transform).y).toBeCloseTo(36, 0);
 
             const dispatchPointer = (clientX: number, clientY: number) => {
                 const event = new Event('pointermove', { bubbles: true });
@@ -319,47 +329,57 @@ describe('LoginView', () => {
 
             act(() => {
                 dispatchPointer(180, 108);
-                vi.advanceTimersByTime(20);
+                vi.advanceTimersByTime(450);
             });
-            const hoverAwayLeft = gsap.getTweensOf(eyesMove).at(-1);
-            expect(Number(hoverAwayLeft?.vars.x)).toBeLessThan(0);
-            expect(Number(hoverAwayLeft?.vars.y)).toBeLessThan(0);
+            const hoverAwayLeft = parseTranslate(eyesMove.style.transform);
+            expect(hoverAwayLeft.x).toBeLessThan(0);
+            expect(hoverAwayLeft.y).toBeLessThan(0);
 
             act(() => {
                 vi.advanceTimersByTime(450);
                 dispatchPointer(130, 108);
-                vi.advanceTimersByTime(20);
+                vi.advanceTimersByTime(450);
             });
-            const hoverFlipRight = gsap.getTweensOf(eyesMove).at(-1);
-            expect(Number(hoverFlipRight?.vars.x)).toBeGreaterThan(0);
-            expect(Number(hoverFlipRight?.vars.y)).toBeLessThan(0);
+            const hoverFlipRight = parseTranslate(eyesMove.style.transform);
+            expect(hoverFlipRight.x).toBeGreaterThan(0);
+            expect(hoverFlipRight.y).toBeLessThan(0);
 
             fireEvent.click(screen.getByRole('button', { name: 'Hiện mật khẩu' }));
-            const revealedOpenTween = gsap.getTweensOf(eyesBlink).at(-1);
-            const revealedClosedTween = gsap.getTweensOf(eyesClosed).at(-1);
-            const revealedEyeX = gsap.getTweensOf(eyesMove).at(-1)?.vars.x;
-            expect(revealedOpenTween?.vars.scaleY).toBe(0.12);
-            expect(revealedOpenTween?.vars.opacity).toBe(0);
-            expect(revealedClosedTween?.vars.opacity).toBe(1);
-            expect(revealedClosedTween?.vars.scaleY).toBe(1);
+            act(() => {
+                vi.advanceTimersByTime(600);
+            });
+            const revealedEyeX = parseTranslate(eyesMove.style.transform).x;
+            expect(eyesBlink.style.opacity).toBe('0');
+            expect(eyesClosed.style.opacity).toBe('1');
 
             fireEvent.change(passwordInput, { target: { value: 'matkhau1234567890' } });
-            expect(gsap.getTweensOf(eyesMove).at(-1)?.vars.x).toBe(revealedEyeX);
+            act(() => {
+                vi.advanceTimersByTime(300);
+            });
+            expect(parseTranslate(eyesMove.style.transform).x).toBeCloseTo(revealedEyeX, 0);
 
             fireEvent.click(screen.getByRole('button', { name: 'Ẩn mật khẩu' }));
-            expect(gsap.getTweensOf(eyesBlink).at(-1)?.vars.opacity).toBe(1);
-            expect(gsap.getTweensOf(eyesBlink).at(-1)?.vars.scaleY).toBe(1);
-            expect(gsap.getTweensOf(eyesClosed).at(-1)?.vars.opacity).toBe(0);
-            expect(gsap.getTweensOf(eyesMove).at(-1)?.vars.y).toBe(36);
+            act(() => {
+                vi.advanceTimersByTime(420);
+            });
+            expect(eyesBlink.style.opacity).toBe('1');
+            expect(eyesClosed.style.opacity).toBe('0');
+            expect(parseTranslate(eyesMove.style.transform).y).toBeCloseTo(36, 0);
 
             fireEvent.blur(passwordInput);
             fireEvent.click(screen.getByRole('button', { name: 'Hiện mật khẩu' }));
-            expect(gsap.getTweensOf(eyesBlink).at(-1)?.vars.opacity).toBe(0);
-            expect(gsap.getTweensOf(eyesClosed).at(-1)?.vars.opacity).toBe(1);
+            act(() => {
+                vi.advanceTimersByTime(500);
+            });
+            expect(eyesBlink.style.opacity).toBe('0');
+            expect(eyesClosed.style.opacity).toBe('1');
 
             fireEvent.click(screen.getByRole('button', { name: 'Ẩn mật khẩu' }));
-            expect(gsap.getTweensOf(eyesBlink).at(-1)?.vars.opacity).toBe(1);
-            expect(gsap.getTweensOf(eyesClosed).at(-1)?.vars.opacity).toBe(0);
+            act(() => {
+                vi.advanceTimersByTime(500);
+            });
+            expect(eyesBlink.style.opacity).toBe('1');
+            expect(eyesClosed.style.opacity).toBe('0');
         } finally {
             vi.useRealTimers();
             Object.defineProperty(window, 'matchMedia', {
@@ -368,6 +388,34 @@ describe('LoginView', () => {
                 value: originalMatchMedia,
             });
         }
+    });
+});
+
+describe('StudentRegisterView', () => {
+    it('wires aria-describedby on confirm password mismatch and exposes mobile enterKeyHint attributes', () => {
+        render(<StudentRegisterView onAuthenticated={vi.fn()} onBackToLogin={vi.fn()} />);
+
+        expect(screen.getByLabelText('Mã mời của trường')).toHaveAttribute('enterkeyhint', 'next');
+        expect(screen.getByLabelText('Tên đăng nhập')).toHaveAttribute('enterkeyhint', 'next');
+        expect(screen.getByLabelText(/Tên hiển thị/)).toHaveAttribute('enterkeyhint', 'next');
+        expect(screen.getByLabelText(/Mật khẩu \(tối thiểu/)).toHaveAttribute('enterkeyhint', 'next');
+
+        const confirmInput = screen.getByLabelText('Nhập lại mật khẩu');
+        expect(confirmInput).toHaveAttribute('enterkeyhint', 'done');
+        expect(confirmInput).not.toHaveAttribute('aria-describedby');
+
+        fireEvent.change(screen.getByLabelText(/Mật khẩu \(tối thiểu/), {
+            target: { value: 'secret123' },
+        });
+        fireEvent.change(confirmInput, {
+            target: { value: 'secret999' },
+        });
+
+        expect(confirmInput).toHaveAttribute('aria-invalid', 'true');
+        expect(confirmInput).toHaveAttribute('aria-describedby', 'register-confirm-mismatch');
+        expect(document.getElementById('register-confirm-mismatch')).toHaveTextContent(
+            'Mật khẩu nhập lại không khớp.',
+        );
     });
 });
 
@@ -952,25 +1000,25 @@ describe('ThemeToggle favicon & dark-mode asset sync', () => {
                     Báo khẩn
                 </HoldButton>,
             );
-            const btn = screen.getByRole('button', { name: /Báo khẩn/ });
+            const holdButton = screen.getByRole('button', { name: /Báo khẩn/ });
 
-            fireEvent.click(btn);
+            fireEvent.click(holdButton);
             expect(onTap).toHaveBeenCalledTimes(1);
 
-            fireEvent.pointerDown(btn, { button: 0, isPrimary: true, pointerId: 1 });
-            fireEvent.pointerUp(btn, { pointerId: 1 });
-            fireEvent.click(btn);
+            fireEvent.pointerDown(holdButton, { button: 0, isPrimary: true, pointerId: 1 });
+            fireEvent.pointerUp(holdButton, { pointerId: 1 });
+            fireEvent.click(holdButton);
             expect(onTap).toHaveBeenCalledTimes(2);
 
-            fireEvent.keyDown(btn, { key: ' ' });
-            fireEvent.keyUp(btn, { key: 'Enter' });
-            expect(btn).toHaveAttribute('data-phase', 'holding');
+            fireEvent.keyDown(holdButton, { key: ' ' });
+            fireEvent.keyUp(holdButton, { key: 'Enter' });
+            expect(holdButton).toHaveAttribute('data-phase', 'holding');
 
             act(() => {
                 vi.advanceTimersByTime(650);
             });
             expect(onHold).toHaveBeenCalledTimes(1);
-            expect(btn).toHaveAttribute('data-phase', 'idle');
+            expect(holdButton).toHaveAttribute('data-phase', 'idle');
             unmount();
         } finally {
             vi.useRealTimers();
@@ -1034,5 +1082,33 @@ describe('ThemeToggle favicon & dark-mode asset sync', () => {
                 value: originalMatchMedia,
             });
         }
+    });
+});
+
+describe('StudentRegisterView', () => {
+    it('wires aria-describedby on confirm password mismatch and exposes mobile enterKeyHint attributes', () => {
+        render(<StudentRegisterView onAuthenticated={vi.fn()} onBackToLogin={vi.fn()} />);
+
+        expect(screen.getByLabelText('Mã mời của trường')).toHaveAttribute('enterkeyhint', 'next');
+        expect(screen.getByLabelText('Tên đăng nhập')).toHaveAttribute('enterkeyhint', 'next');
+        expect(screen.getByLabelText(/Tên hiển thị/)).toHaveAttribute('enterkeyhint', 'next');
+        expect(screen.getByLabelText(/Mật khẩu \(tối thiểu/)).toHaveAttribute('enterkeyhint', 'next');
+
+        const confirmInput = screen.getByLabelText('Nhập lại mật khẩu');
+        expect(confirmInput).toHaveAttribute('enterkeyhint', 'done');
+        expect(confirmInput).not.toHaveAttribute('aria-describedby');
+
+        fireEvent.change(screen.getByLabelText(/Mật khẩu \(tối thiểu/), {
+            target: { value: 'secret123' },
+        });
+        fireEvent.change(confirmInput, {
+            target: { value: 'secret999' },
+        });
+
+        expect(confirmInput).toHaveAttribute('aria-invalid', 'true');
+        expect(confirmInput).toHaveAttribute('aria-describedby', 'register-confirm-mismatch');
+        expect(document.getElementById('register-confirm-mismatch')).toHaveTextContent(
+            'Mật khẩu nhập lại không khớp.',
+        );
     });
 });
