@@ -42,6 +42,9 @@ struct CaseDetailView: View {
     @State private var attachmentError: String?
     @State private var attachmentSuccessMessage: String?
     @State private var vaultLoadTask: Task<Void, Never>?
+    @State private var detailRefreshTask: Task<Void, Never>?
+    @State private var activeCaseID: String?
+    @State private var isViewVisible = false
 
     @State private var isSendingMessage = false
     @State private var isComposerFocused = false
@@ -111,13 +114,17 @@ struct CaseDetailView: View {
         isSensitiveCategory || sensitiveUnder18
     }
 
+    private var isViewingChat: Bool {
+        isViewVisible && selectedTab == .chat && isTabVisible && scenePhase == .active
+    }
+
     var body: some View {
         Group {
             if let detail {
                 loadedContent(detail)
             } else if isLoading {
                 VStack(spacing: 12) {
-                    RunningShield(size: 96, isVisible: isTabVisible)
+                    RunningShield(size: 96, isVisible: isTabVisible && isViewVisible)
                     Text("Đang tải hồ sơ…")
                         .font(AppTheme.detail)
                         .foregroundStyle(.secondary)
@@ -139,7 +146,7 @@ struct CaseDetailView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button {
-                            Task { await loadDetail(showSpinner: false) }
+                            startDetailRefreshTask(showSpinner: false)
                         } label: {
                             Label("Làm mới", systemImage: "arrow.clockwise")
                         }
@@ -178,6 +185,10 @@ struct CaseDetailView: View {
             }
         }
         .task(id: caseID) {
+            if let previousCaseID = activeCaseID, previousCaseID != caseID {
+                resetStateForCaseSwitch(previousCaseID: previousCaseID)
+            }
+            activeCaseID = caseID
             if let confirmation = app.pendingReportConfirmation, confirmation.caseID == caseID {
                 app.pendingReportConfirmation = nil
                 statusToast = StatusToast(
@@ -186,23 +197,22 @@ struct CaseDetailView: View {
                     reaction: .nod
                 )
             }
-            loadGeneration += 1
             syncActiveNotificationThread()
             await loadDetail(showSpinner: detail == nil)
             await app.notifications.promptPermissionInContextIfNeeded(for: app.session, api: app.api)
         }
         .task(id: DetailPollKey(
             caseID: caseID,
-            isActive: scenePhase == .active && isTabVisible && app.session != nil,
+            isActive: isViewVisible && scenePhase == .active && isTabVisible && app.session != nil,
             isClosed: isClosed
         )) {
-            guard scenePhase == .active, isTabVisible, app.session != nil, !isClosed else { return }
+            guard isViewVisible, scenePhase == .active, isTabVisible, app.session != nil, !isClosed else { return }
             var consecutiveErrors = 0
             while !Task.isCancelled {
                 let baseSeconds = consecutiveErrors == 0 ? 10.0 : min(60.0, 10.0 * Double(1 << min(consecutiveErrors, 3)))
                 let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
                 try? await Task.sleep(for: .seconds(jitteredSeconds))
-                guard !Task.isCancelled, scenePhase == .active, isTabVisible, app.session != nil, !isClosed else { break }
+                guard !Task.isCancelled, isViewVisible, scenePhase == .active, isTabVisible, app.session != nil, !isClosed else { break }
                 if isLoading || isUploadingAttachment || isSendingMessage {
                     continue
                 }
@@ -213,64 +223,41 @@ struct CaseDetailView: View {
         .task(id: selectedPhotoItem) {
             await loadPickedPhoto(selectedPhotoItem)
         }
-        .onChange(of: app.notifications.caseEventNonce) { _, _ in
-            guard scenePhase == .active,
-                  isTabVisible,
-                  app.notifications.lastUpdatedCaseID == nil || app.notifications.lastUpdatedCaseID == caseID else {
+        .onChange(of: app.notifications.caseEventSequence(for: caseID)) { _, _ in
+            guard isViewVisible,
+                  scenePhase == .active,
+                  isTabVisible else {
+                needsRealtimeRefresh = true
                 return
             }
             if isLoading || isUploadingAttachment || isSendingMessage {
                 needsRealtimeRefresh = true
                 return
             }
-            Task {
-                await loadDetail(showSpinner: false, isBackgroundPoll: true)
-            }
+            startDetailRefreshTask(showSpinner: false, isBackgroundPoll: true)
         }
         .onChange(of: selectChatNonce) { _, _ in
             if selectedTab != .chat {
                 selectedTab = .chat
             }
-            if isTabVisible, scenePhase == .active, let current = detail {
+            if isViewingChat, let current = detail {
                 markCurrentCaseSeen(current)
             }
         }
-        .onChange(of: caseID) { oldCaseID, _ in
-            app.notifications.clearActiveThread(ifMatching: .caseThread(oldCaseID))
-            clearStagedEvidence(clearNote: true)
-            clearRateLimitCooldown()
-            setDetail(nil)
-            isLoading = false
-            loadError = nil
-            sensitiveUnder18 = false
-            selectedTab = .chat
-            showsAttachmentUploader = false
-            activeSheet = nil
-            isUploadingAttachment = false
-            attachmentError = nil
-            attachmentSuccessMessage = nil
-            isSendingMessage = false
-            isComposerFocused = false
-            needsRealtimeRefresh = false
-            messageError = nil
-            spamGuard = ChatSpamGuard()
-            isNearLatest = true
-            lastStableNearLatest = true
-            lastAnchorBoundsHeight = 0
-            lastScrolledMessageID = nil
-            hasUnseenReply = false
-            mutationEpoch += 1
-            loadGeneration += 1
-        }
         .onAppear {
+            isViewVisible = true
             syncActiveNotificationThread()
+            if isViewingChat, let current = detail {
+                markCurrentCaseSeen(current)
+            }
+            drainPendingRealtimeRefreshIfPossible()
         }
-        .onChange(of: selectedTab) { _, newTab in
+        .onChange(of: selectedTab) { _, _ in
             isAttachmentNoteFocused = false
             isComposerFocused = false
             AppTheme.dismissKeyboard()
             syncActiveNotificationThread()
-            if newTab == .chat, isTabVisible, scenePhase == .active, let current = detail {
+            if isViewingChat, let current = detail {
                 markCurrentCaseSeen(current)
             }
         }
@@ -282,19 +269,22 @@ struct CaseDetailView: View {
                 AppTheme.dismissKeyboard()
             }
             syncActiveNotificationThread()
-            if visible, selectedTab == .chat, scenePhase == .active, let current = detail {
+            if isViewingChat, let current = detail {
                 markCurrentCaseSeen(current)
+            }
+            if visible {
+                drainPendingRealtimeRefreshIfPossible()
             }
         }
         .onChange(of: sensitiveUnder18) { _, newValue in
             if newValue {
-                stagedEvidence?.uploadData = nil
+                stagedEvidence?.clearUploadPayload()
                 stagedPreviewImage = nil
                 stagedBlurredPreviewImage = nil
                 revealStagedPreview = false
             } else if !isSensitiveCategory,
                       let staged = stagedEvidence,
-                      staged.uploadData == nil,
+                      !staged.hasUploadPayload,
                       staged.byteCount <= CaseEvidenceSupport.maxUploadBytes {
                 stagedEvidence = nil
                 selectedPhotoItem = nil
@@ -307,13 +297,14 @@ struct CaseDetailView: View {
         .onChange(of: scenePhase) { _, newPhase in
             syncActiveNotificationThread()
             if newPhase == .active {
-                if isTabVisible, selectedTab == .chat, let current = detail {
+                if isViewingChat, let current = detail {
                     markCurrentCaseSeen(current)
                 }
+                drainPendingRealtimeRefreshIfPossible()
             } else {
                 revealStagedPreview = false
                 if effectiveSensitiveUnder18 {
-                    stagedEvidence?.uploadData = nil
+                    stagedEvidence?.clearUploadPayload()
                     stagedPreviewImage = nil
                     stagedBlurredPreviewImage = nil
                 }
@@ -325,7 +316,10 @@ struct CaseDetailView: View {
             }
         }
         .onDisappear {
+            isViewVisible = false
             app.notifications.clearActiveThread(ifMatching: .caseThread(caseID))
+            detailRefreshTask?.cancel()
+            detailRefreshTask = nil
             vaultLoadTask?.cancel()
             vaultLoadTask = nil
             revealStagedPreview = false
@@ -381,21 +375,32 @@ struct CaseDetailView: View {
             }
 
             if let loadError, !detail.messages.isEmpty, selectedTab == .chat {
-                HStack(spacing: 10) {
-                    NoticeBanner(
-                        symbol: "exclamationmark.triangle.fill",
-                        tint: AppTheme.statusWarning,
-                        text: loadError.message,
-                        onDismiss: {
-                            self.loadError = nil
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 8) {
+                            NoticeBanner(
+                                symbol: "exclamationmark.triangle.fill",
+                                tint: AppTheme.statusWarning,
+                                text: loadError.message,
+                                onDismiss: {
+                                    self.loadError = nil
+                                }
+                            )
+                            inlineLoadRetryButton(fullWidth: true)
                         }
-                    )
-                    Button("Thử lại") {
-                        Task { await loadDetail(showSpinner: false) }
+                    } else {
+                        HStack(spacing: 10) {
+                            NoticeBanner(
+                                symbol: "exclamationmark.triangle.fill",
+                                tint: AppTheme.statusWarning,
+                                text: loadError.message,
+                                onDismiss: {
+                                    self.loadError = nil
+                                }
+                            )
+                            inlineLoadRetryButton(fullWidth: false)
+                        }
                     }
-                    .font(AppTheme.detailSemibold)
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
                 }
                 .padding(.horizontal, AppLayout.pageHorizontal)
                 .padding(.top, 8)
@@ -534,7 +539,7 @@ struct CaseDetailView: View {
                                     }
                                 )
                                 Button {
-                                    Task { await loadDetail(showSpinner: false) }
+                                    startDetailRefreshTask(showSpinner: false)
                                 } label: {
                                     Text("Thử lại")
                                         .font(AppTheme.detailSemibold)
@@ -710,7 +715,7 @@ struct CaseDetailView: View {
                             }
                         )
                         Button {
-                            Task { await loadDetail(showSpinner: false) }
+                            startDetailRefreshTask(showSpinner: false)
                         } label: {
                             Text("Thử lại")
                                 .font(AppTheme.detailSemibold)
@@ -771,7 +776,7 @@ struct CaseDetailView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 Button {
-                    Task { await loadDetail(showSpinner: true) }
+                    startDetailRefreshTask(showSpinner: true)
                 } label: {
                     Label("Thử lại", systemImage: "arrow.clockwise")
                         .font(AppTheme.action)
@@ -1009,9 +1014,10 @@ struct CaseDetailView: View {
                 .foregroundStyle(.secondary)
             } else if !detail.attachments.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(Array(detail.attachments.enumerated()), id: \.element.id) { index, attachment in
+                    let lastAttachmentID = detail.attachments.last?.id
+                    ForEach(detail.attachments) { attachment in
                         CaseAttachmentRow(attachment: attachment)
-                        if index < detail.attachments.count - 1 {
+                        if attachment.id != lastAttachmentID {
                             Divider()
                         }
                     }
@@ -1151,7 +1157,7 @@ struct CaseDetailView: View {
 
                     let mediaKindLabel = staged.isVideo ? "Video" : "Ảnh"
                     let mediaSymbol = staged.isVideo ? "video.fill" : "photo.fill"
-                    let metadataSuffix = (!effectiveSensitiveUnder18 && staged.uploadData == nil)
+                    let metadataSuffix = (!effectiveSensitiveUnder18 && !staged.hasUploadPayload)
                         ? " · Không gửi tệp gốc"
                         : ""
                     Label(
@@ -1216,6 +1222,57 @@ struct CaseDetailView: View {
                 }
             }
         }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func inlineLoadRetryButton(fullWidth: Bool) -> some View {
+        Button {
+            startDetailRefreshTask(showSpinner: false)
+        } label: {
+            Text("Thử lại")
+                .font(AppTheme.detailSemibold)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: AppLayout.minTouchTarget)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+    }
+
+    private func startDetailRefreshTask(showSpinner: Bool, isBackgroundPoll: Bool = false) {
+        guard isViewVisible else { return }
+        detailRefreshTask?.cancel()
+        detailRefreshTask = Task {
+            _ = await loadDetail(showSpinner: showSpinner, isBackgroundPoll: isBackgroundPoll)
+        }
+    }
+
+    private func resetStateForCaseSwitch(previousCaseID: String) {
+        app.notifications.clearActiveThread(ifMatching: .caseThread(previousCaseID))
+        detailRefreshTask?.cancel()
+        detailRefreshTask = nil
+        clearStagedEvidence(clearNote: true)
+        clearRateLimitCooldown()
+        setDetail(nil)
+        isLoading = false
+        loadError = nil
+        sensitiveUnder18 = false
+        selectedTab = .chat
+        showsAttachmentUploader = false
+        activeSheet = nil
+        isUploadingAttachment = false
+        attachmentError = nil
+        attachmentSuccessMessage = nil
+        isSendingMessage = false
+        isComposerFocused = false
+        needsRealtimeRefresh = false
+        messageError = nil
+        spamGuard = ChatSpamGuard()
+        isNearLatest = true
+        lastStableNearLatest = true
+        lastAnchorBoundsHeight = 0
+        lastScrolledMessageID = nil
+        hasUnseenReply = false
+        mutationEpoch += 1
+        loadGeneration += 1
     }
 
     private func nonEmpty(_ raw: String?) -> String? {
@@ -1245,9 +1302,9 @@ struct CaseDetailView: View {
             if !isBackgroundPoll && loadGeneration == generation && self.caseID == targetCaseID {
                 isLoading = false
             }
-            if needsRealtimeRefresh && self.caseID == targetCaseID && !isLoading && !isUploadingAttachment && !isSendingMessage {
+            if needsRealtimeRefresh && isViewVisible && self.caseID == targetCaseID && !isLoading && !isUploadingAttachment && !isSendingMessage {
                 needsRealtimeRefresh = false
-                Task { await loadDetail(showSpinner: false, isBackgroundPoll: true) }
+                startDetailRefreshTask(showSpinner: false, isBackgroundPoll: true)
             }
         }
 
@@ -1267,7 +1324,6 @@ struct CaseDetailView: View {
                 setDetail(loaded)
                 onCaseUpdated(loaded.caseItem)
             }
-            let isViewingChat = selectedTab == .chat && isTabVisible && scenePhase == .active
             if isViewingChat {
                 markCurrentCaseSeen(loaded)
             }
@@ -1298,7 +1354,7 @@ struct CaseDetailView: View {
             loadError = nil
             if loaded.caseItem.category == .sensitiveMedia {
                 sensitiveUnder18 = true
-                stagedEvidence?.uploadData = nil
+                stagedEvidence?.clearUploadPayload()
                 stagedPreviewImage = nil
                 stagedBlurredPreviewImage = nil
                 revealStagedPreview = false
@@ -1388,7 +1444,7 @@ struct CaseDetailView: View {
 
             var finalized = loaded
             if effectiveSensitiveUnder18 {
-                finalized.uploadData = nil
+                finalized.clearUploadPayload()
             }
             stagedEvidence = finalized
             revealStagedPreview = false
@@ -1405,6 +1461,21 @@ struct CaseDetailView: View {
         }
     }
 
+    private func drainPendingRealtimeRefreshIfPossible() {
+        guard needsRealtimeRefresh,
+              isViewVisible,
+              scenePhase == .active,
+              isTabVisible,
+              app.session != nil,
+              !isLoading,
+              !isUploadingAttachment,
+              !isSendingMessage else {
+            return
+        }
+        needsRealtimeRefresh = false
+        startDetailRefreshTask(showSpinner: false, isBackgroundPoll: true)
+    }
+
     private func wipeVaultStagedEvidence() {
         let hadVaultTask = vaultLoadTask != nil
         if hadVaultTask {
@@ -1415,7 +1486,7 @@ struct CaseDetailView: View {
         }
         guard stagedEvidence?.isFromVault == true else { return }
         mediaLoadGeneration += 1
-        stagedEvidence?.uploadData = nil
+        stagedEvidence?.clearUploadPayload()
         stagedEvidence = nil
         stagedPreviewImage = nil
         stagedBlurredPreviewImage = nil
@@ -1458,18 +1529,18 @@ struct CaseDetailView: View {
         }
 
         do {
-            let data = try await vault.decryptedImageDataAsync(for: item)
-            guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-
             let preparedEvidence: PickedCaseEvidence
+            let imageDataForPreview: Data?
             if item.isVideo {
-                if data.count > CaseEvidenceSupport.maxUploadBytes {
+                let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
+                guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
+                if estimatedBytes > CaseEvidenceSupport.maxUploadBytes {
                     stagedEvidence = PickedCaseEvidence(
                         uploadData: nil,
                         mimeType: item.mimeType,
                         filename: item.filename,
                         sha256Hash: item.sha256Hash,
-                        byteCount: data.count,
+                        byteCount: estimatedBytes,
                         isFromVault: true
                     )
                     stagedPreviewImage = nil
@@ -1478,14 +1549,18 @@ struct CaseDetailView: View {
                     return
                 }
                 preparedEvidence = PickedCaseEvidence(
-                    uploadData: data,
+                    uploadData: nil,
                     mimeType: item.mimeType,
                     filename: item.filename,
                     sha256Hash: item.sha256Hash,
-                    byteCount: data.count,
-                    isFromVault: true
+                    byteCount: estimatedBytes,
+                    isFromVault: true,
+                    vaultSourceItem: item
                 )
+                imageDataForPreview = nil
             } else {
+                let data = try await vault.decryptedImageDataAsync(for: item)
+                guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
                 let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                     CaseEvidenceSupport.prepareVaultImageForUpload(
                         data: data,
@@ -1510,6 +1585,7 @@ struct CaseDetailView: View {
                     return
                 }
                 preparedEvidence = preparedImage
+                imageDataForPreview = data
             }
 
             let cachedBlurred = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
@@ -1518,14 +1594,11 @@ struct CaseDetailView: View {
             if item.isVideo {
                 if let cachedPoster = vault.cachedThumbnail(for: item.id, maxDimension: EvidenceVaultStore.persistedVideoPosterDimension) {
                     preview = cachedPoster
-                } else if let persistedPoster = try? await vault.thumbnailImageAsync(
-                    for: item,
-                    maxDimension: EvidenceVaultStore.persistedVideoPosterDimension
-                ) {
-                    preview = persistedPoster
                 } else {
-                    let ext = URL(fileURLWithPath: item.filename).pathExtension
-                    preview = await EvidenceVaultStore.videoThumbnail(fromData: data, fileExtension: ext, maxDimension: 640)
+                    preview = try? await vault.thumbnailImageAsync(
+                        for: item,
+                        maxDimension: EvidenceVaultStore.persistedVideoPosterDimension
+                    )
                 }
                 if let cachedBlurred {
                     blurred = cachedBlurred
@@ -1536,8 +1609,7 @@ struct CaseDetailView: View {
                 } else {
                     blurred = nil
                 }
-            } else {
-                let previewSource = preparedEvidence.uploadData ?? data
+            } else if let previewSource = preparedEvidence.uploadData ?? imageDataForPreview {
                 let generated: (UIImage?, UIImage?) = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                     let downscaled = CaseEvidenceSupport.downscaledPreview(from: previewSource)
                     let computedBlur = cachedBlurred ?? downscaled.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }
@@ -1545,6 +1617,9 @@ struct CaseDetailView: View {
                 }
                 preview = generated.0
                 blurred = generated.1
+            } else {
+                preview = nil
+                blurred = nil
             }
             guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
 
@@ -1589,9 +1664,9 @@ struct CaseDetailView: View {
         defer {
             if self.caseID == targetCaseID {
                 isUploadingAttachment = false
-                if needsRealtimeRefresh && !isLoading && !isSendingMessage {
+                if needsRealtimeRefresh && isViewVisible && !isLoading && !isSendingMessage {
                     needsRealtimeRefresh = false
-                    Task { await loadDetail(showSpinner: false, isBackgroundPoll: true) }
+                    startDetailRefreshTask(showSpinner: false, isBackgroundPoll: true)
                 }
             }
         }
@@ -1603,7 +1678,8 @@ struct CaseDetailView: View {
                 caseCategory: item.category,
                 sensitiveUnder18Toggle: sensitiveUnder18,
                 metadataNote: attachmentNote,
-                using: app
+                using: app,
+                vault: vault
             )
             guard app.session?.userID == expectedUserID else { return }
             app.invalidateCasesCache()
@@ -1649,7 +1725,7 @@ struct CaseDetailView: View {
             guard self.caseID == targetCaseID, app.session?.userID == expectedUserID else { return }
             attachmentError = apiError.localizedDescription
             if case .server(400, let message) = apiError, message.lowercased().contains("transition") {
-                Task { await loadDetail(showSpinner: false, isBackgroundPoll: true) }
+                startDetailRefreshTask(showSpinner: false, isBackgroundPoll: true)
             }
         } catch {
             guard self.caseID == targetCaseID, app.session?.userID == expectedUserID else { return }
@@ -1833,9 +1909,9 @@ struct CaseDetailView: View {
         defer {
             if self.caseID == targetCaseID {
                 isSendingMessage = false
-                if needsRealtimeRefresh && !isLoading && !isUploadingAttachment {
+                if needsRealtimeRefresh && isViewVisible && !isLoading && !isUploadingAttachment {
                     needsRealtimeRefresh = false
-                    Task { await loadDetail(showSpinner: false, isBackgroundPoll: true) }
+                    startDetailRefreshTask(showSpinner: false, isBackgroundPoll: true)
                 }
             }
         }
@@ -1936,7 +2012,7 @@ struct CaseDetailView: View {
     }
 
     private func syncActiveNotificationThread() {
-        if scenePhase == .active && isTabVisible && selectedTab == .chat && app.session != nil {
+        if isViewingChat && app.session != nil {
             app.notifications.setActiveThread(.caseThread(caseID))
         } else {
             app.notifications.clearActiveThread(ifMatching: .caseThread(caseID))
@@ -2732,6 +2808,7 @@ private struct DeleteCaseSheet: View {
 private struct CaseAttachmentRow: View {
     let attachment: CaseAttachment
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var mediaIconWidth: CGFloat = 22
 
     private var isWithheldFromServer: Bool {
         (attachment.file_path ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2790,6 +2867,7 @@ private struct CaseAttachmentRow: View {
         }
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private var attachmentHeaderLead: some View {
@@ -2798,7 +2876,7 @@ private struct CaseAttachmentRow: View {
                 .font(.body.weight(.semibold))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(mediaTint)
-                .frame(width: 22)
+                .frame(minWidth: mediaIconWidth)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
