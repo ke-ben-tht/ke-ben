@@ -99,6 +99,7 @@ import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.ShieldFacePose
+import com.keben.app.core.design.ShieldMarkPathCache
 import com.keben.app.core.design.drawKeBenShieldMark
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.models.CaseTextFormat
@@ -127,6 +128,7 @@ internal fun CompanionAvatar(
     dotBorderColor: Color = KeBenTheme.colors.canvasBackground,
 ) {
     val colors = KeBenTheme.colors
+    val pathCache = remember { ShieldMarkPathCache() }
     val dotSize = (size * ONLINE_DOT_SCALE).coerceAtLeast(9.dp)
     val dotBorderWidth = (dotSize * ONLINE_DOT_BORDER_SCALE).coerceAtLeast(1.5.dp)
 
@@ -148,6 +150,7 @@ internal fun CompanionAvatar(
                     pose = ShieldFacePose.Neutral,
                     color = colors.accentText,
                     strokeScale = AVATAR_STROKE_SCALE,
+                    cache = pathCache,
                 )
             }
         }
@@ -170,9 +173,9 @@ fun CompanionProfileSheet(
     appState: AppState,
     onStartNewSession: () -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
     isSending: Boolean = false,
     hasConversation: Boolean = true,
-    modifier: Modifier = Modifier,
 ) {
     val session by appState.session.collectAsStateWithLifecycle()
     val view = LocalView.current
@@ -193,15 +196,17 @@ fun CompanionProfileSheet(
     var isSavingNickname by remember { mutableStateOf(false) }
     var nicknameError by remember { mutableStateOf<String?>(null) }
 
-    val defaultName = remember { UserPreferences().effectiveAINickname }
+    val defaultName = remember { UserPreferences().effectiveAiNickname }
     val storedNickname = session?.prefs?.aiNickname.orEmpty()
-    val nickname = session?.prefs?.effectiveAINickname ?: defaultName
+    val nickname = session?.prefs?.effectiveAiNickname ?: defaultName
     val canStartNewSession = !isSending && hasConversation
     val hasUnsavedNicknameChanges = currentPage == CompanionProfilePage.NICKNAME_EDITOR &&
         session != null &&
         nicknameDraft.trim() != storedNickname
     val isBusy = isSavingNickname
     val preventsSheetDismiss = isBusy || hasUnsavedNicknameChanges
+    val isBusyState = rememberUpdatedState(isBusy)
+    val hasUnsavedNicknameChangesState = rememberUpdatedState(hasUnsavedNicknameChanges)
 
     val elevatedColors = keBenColors(
         darkTheme = KeBenTheme.isDark,
@@ -212,7 +217,20 @@ fun CompanionProfileSheet(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !preventsSheetDismiss
+            if (targetValue == SheetValue.Hidden) {
+                when {
+                    isBusyState.value -> false
+                    hasUnsavedNicknameChangesState.value -> {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        showsDiscardNicknameConfirm = true
+                        false
+                    }
+                    else -> true
+                }
+            } else {
+                true
+            }
         },
     )
 
@@ -316,18 +334,18 @@ fun CompanionProfileSheet(
         },
         modifier = modifier,
         sheetState = sheetState,
-        sheetGesturesEnabled = !preventsSheetDismiss,
+        sheetGesturesEnabled = !isBusy,
         containerColor = elevatedColors.canvasBackground,
         contentColor = elevatedColors.textPrimary,
         tonalElevation = 0.dp,
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
-            shouldDismissOnBackPress = !preventsSheetDismiss,
-            shouldDismissOnClickOutside = !preventsSheetDismiss,
+            shouldDismissOnBackPress = !isBusy,
+            shouldDismissOnClickOutside = !isBusy,
         ),
     ) {
         ApplyWindowSecureFlag(enabled = true)

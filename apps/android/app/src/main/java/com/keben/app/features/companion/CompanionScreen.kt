@@ -48,7 +48,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -125,10 +124,11 @@ import com.keben.app.core.design.IconBadge
 import com.keben.app.core.design.KeBenColors
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalReduceMotion
-import com.keben.app.core.design.MessengerTypingBubble
+import com.keben.app.core.design.TypingIndicatorBubble
 import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.RateLimitCountdownBanner
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
 import com.keben.app.core.design.SpamCheckResult
@@ -141,6 +141,7 @@ import com.keben.app.core.models.AiTurnRequest
 import com.keben.app.core.models.AiTurnResponse
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.UserPreferences
+import com.keben.app.core.models.Who5ChatHandoff
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.security.PrivateClipboard
 import java.io.IOException
@@ -316,6 +317,7 @@ data class FailedSendAttempt(
     val turnId: String,
     val retryAction: CompanionRetryAction,
     val error: String,
+    val who5AssessmentId: String? = null,
 )
 
 @Immutable
@@ -541,6 +543,34 @@ class CompanionSessionState(
         )
     }
 
+    fun startWho5Handoff(
+        handoff: Who5ChatHandoff,
+        appState: AppState,
+        nickname: String,
+    ): CompanionRateLimitNotice? {
+        val trimmedOpener = handoff.openerMessage.trim()
+        val trimmedAssessmentId = handoff.assessmentId.trim()
+        if (trimmedOpener.isEmpty() || trimmedAssessmentId.isEmpty()) {
+            return null
+        }
+        reset()
+        val message = CompanionMessage(
+            role = CompanionMessageRole.USER,
+            text = trimmedOpener,
+        )
+        return enqueueAndSend(
+            message = message,
+            flow = FLOW_AUTO,
+            appendMessage = true,
+            clearDraft = true,
+            turnId = UUID.randomUUID().toString(),
+            resetSessionBeforeSend = true,
+            who5AssessmentId = trimmedAssessmentId,
+            appState = appState,
+            nickname = nickname,
+        )
+    }
+
     fun retryFailedAttempt(
         attempt: FailedSendAttempt,
         appState: AppState,
@@ -559,6 +589,7 @@ class CompanionSessionState(
             clearDraft = false,
             turnId = nextTurnId,
             resetSessionBeforeSend = resetSession,
+            who5AssessmentId = attempt.who5AssessmentId,
             appState = appState,
             nickname = nickname,
         )
@@ -603,6 +634,7 @@ class CompanionSessionState(
         resetSessionBeforeSend: Boolean,
         appState: AppState,
         nickname: String,
+        who5AssessmentId: String? = null,
     ): CompanionRateLimitNotice? {
         val activeSession = appState.currentSession
         if (activeSession == null || activeSession.role != AppState.STUDENT_ROLE) {
@@ -659,6 +691,7 @@ class CompanionSessionState(
                 message = message.text,
                 flow = flow,
                 aiNickname = nickname,
+                who5AssessmentId = who5AssessmentId,
             )
         }
 
@@ -690,6 +723,7 @@ class CompanionSessionState(
                     message = message,
                     flow = flow,
                     turnId = turnId,
+                    who5AssessmentId = who5AssessmentId,
                     error = cancellation,
                     appState = appState,
                 )
@@ -701,6 +735,7 @@ class CompanionSessionState(
                     message = message,
                     flow = flow,
                     turnId = turnId,
+                    who5AssessmentId = who5AssessmentId,
                     error = error,
                     appState = appState,
                 )
@@ -798,6 +833,7 @@ class CompanionSessionState(
         message: CompanionMessage,
         flow: String,
         turnId: String,
+        who5AssessmentId: String?,
         error: Throwable,
         appState: AppState,
     ) {
@@ -849,6 +885,7 @@ class CompanionSessionState(
                 turnId = turnId,
                 retryAction = retryAction,
                 error = resolveCompanionErrorMessage(error = error, appState = appState),
+                who5AssessmentId = who5AssessmentId,
             )
 
             _uiState.value = current.copy(
@@ -874,6 +911,8 @@ fun CompanionScreen(
     onOpenCases: () -> Unit,
     modifier: Modifier = Modifier,
     isTabVisible: Boolean = true,
+    pendingWho5Handoff: Who5ChatHandoff? = null,
+    onConsumeWho5Handoff: () -> Unit = {},
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -885,13 +924,14 @@ fun CompanionScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val coroutineScope = rememberCoroutineScope()
     val currentIsTabVisible by rememberUpdatedState(isTabVisible)
+    val currentOnConsumeWho5Handoff by rememberUpdatedState(onConsumeWho5Handoff)
 
     val session by appState.session.collectAsStateWithLifecycle()
     val sessionUiState by sessionState.uiState.collectAsStateWithLifecycle()
 
     val isStudentAccount = session?.role == AppState.STUDENT_ROLE
-    val defaultNickname = remember { UserPreferences().effectiveAINickname }
-    val nickname = session?.prefs?.effectiveAINickname ?: defaultNickname
+    val defaultNickname = remember { UserPreferences().effectiveAiNickname }
+    val nickname = session?.prefs?.effectiveAiNickname ?: defaultNickname
     val isRedCrisisActive = sessionUiState.isRedCrisisActive
     val isConversationClosed = sessionUiState.isConversationClosed
     val isAccessibilityFontScale = density.fontScale >= ACCESSIBILITY_FONT_SCALE_THRESHOLD
@@ -1120,6 +1160,27 @@ fun CompanionScreen(
         }
     }
 
+    LaunchedEffect(pendingWho5Handoff, isTabVisible, isStudentAccount, session?.userId) {
+        val handoff = pendingWho5Handoff ?: return@LaunchedEffect
+        if (!isTabVisible || !isStudentAccount || session == null) {
+            return@LaunchedEffect
+        }
+        currentOnConsumeWho5Handoff()
+        val blocked = sessionState.startWho5Handoff(
+            handoff = handoff,
+            appState = appState,
+            nickname = nickname,
+        )
+        if (blocked != null) {
+            showRateLimitCooldown(blocked)
+        } else {
+            clearRateLimitCooldown()
+            dismissKeyboard()
+            hasUnseenReply = false
+            hasFocusedCrisisCard = false
+        }
+    }
+
     LaunchedEffect(sessionUiState.replyEventNonce) {
         if (sessionUiState.replyEventNonce != lastObservedReplyNonce) {
             lastObservedReplyNonce = sessionUiState.replyEventNonce
@@ -1261,7 +1322,7 @@ fun CompanionScreen(
                             verticalArrangement = Arrangement.Center,
                         ) {
                             Spacer(modifier = Modifier.height(16.dp))
-                            CompanionWelcomeHero(nickname = nickname)
+                            CompanionWelcomeHeader(nickname = nickname)
                             if (isAccessibilityFontScale) {
                                 Spacer(modifier = Modifier.height(16.dp))
                                 CompanionQuickSuggestionStrip(
@@ -1273,9 +1334,12 @@ fun CompanionScreen(
                             Spacer(modifier = Modifier.height(16.dp))
                         }
                     } else {
+                        val stableMessages = remember(sessionUiState.messages) {
+                            StableList(sessionUiState.messages)
+                        }
                         CompanionTranscriptList(
                             listState = listState,
-                            messages = sessionUiState.messages,
+                            messages = stableMessages,
                             nickname = nickname,
                             pendingMessageId = sessionUiState.pendingMessageId,
                             failedSendAttempt = sessionUiState.failedSendAttempt,
@@ -1768,7 +1832,7 @@ private fun CompanionStudentOnlyFallback(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun CompanionWelcomeHero(nickname: String) {
+private fun CompanionWelcomeHeader(nickname: String) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
 
@@ -1921,7 +1985,7 @@ private fun CompanionSuggestionPill(
 @Composable
 private fun CompanionTranscriptList(
     listState: LazyListState,
-    messages: List<CompanionMessage>,
+    messages: StableList<CompanionMessage>,
     nickname: String,
     pendingMessageId: String?,
     failedSendAttempt: FailedSendAttempt?,
@@ -1980,9 +2044,9 @@ private fun CompanionTranscriptList(
                     }
                 },
             ) { index, message ->
-                val prevRole = messages.getOrNull(index - 1)?.role
+                val previousRole = messages.getOrNull(index - 1)?.role
                 val nextRole = messages.getOrNull(index + 1)?.role
-                val isFirstInRun = prevRole != message.role
+                val isFirstInRun = previousRole != message.role
                 val isLastInRun = nextRole != message.role ||
                     (pendingMessageId != null && index == messages.lastIndex && message.role == CompanionMessageRole.USER)
                 val shouldAnimateText = message.role == CompanionMessageRole.ASSISTANT &&
@@ -2215,15 +2279,13 @@ private fun CompanionBubble(
                     shadowElevation = 0.dp,
                     tonalElevation = 0.dp,
                 ) {
-                    SelectionContainer {
-                        CompanionMessageText(
-                            fullText = text,
-                            textColor = bubbleTextColor,
-                            animateReveal = animateReveal,
-                            onRevealComplete = onRevealComplete,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
-                        )
-                    }
+                    CompanionMessageText(
+                        fullText = text,
+                        textColor = bubbleTextColor,
+                        animateReveal = animateReveal,
+                        onRevealComplete = onRevealComplete,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+                    )
                 }
 
                 if (showsContextMenu) {
@@ -2452,7 +2514,7 @@ private fun WaitingForReplyRow(
             pose = ShieldPoseKind.LISTEN,
             size = 32.dp,
         )
-        MessengerTypingBubble(isVisible = isTabVisible)
+        TypingIndicatorBubble(isVisible = isTabVisible)
         IconButton(
             onClick = onCancel,
             modifier = Modifier.size(AppLayout.minTouchTarget),
