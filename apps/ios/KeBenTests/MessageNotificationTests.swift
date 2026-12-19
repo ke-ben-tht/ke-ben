@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import UserNotifications
 import XCTest
 @testable import KeBen
@@ -84,15 +86,15 @@ final class MessageNotificationTests: XCTestCase {
             MessageNotificationRoute.userIDKey: "usr_1"
         ]))
 
-        let messengerPayload = MessageNotificationPayload.make(
+        let friendMessagePayload = MessageNotificationPayload.make(
             for: friendRoute,
             senderName: "Minh Anh",
             messageBody: "Cậu ơi tan học chưa?",
             isRecalled: false,
             isDiscreet: false
         )
-        XCTAssertEqual(messengerPayload.title, "Minh Anh")
-        XCTAssertEqual(messengerPayload.body, "Cậu ơi tan học chưa?")
+        XCTAssertEqual(friendMessagePayload.title, "Minh Anh")
+        XCTAssertEqual(friendMessagePayload.body, "Cậu ơi tan học chưa?")
 
         let recalledPayload = MessageNotificationPayload.make(
             for: friendRoute,
@@ -297,7 +299,7 @@ final class MessageNotificationTests: XCTestCase {
         let changedForStatus = tracker.reconcileCases([statusOnlyUpdate], activeThread: nil)
         XCTAssertEqual(changedForStatus.changedCaseIDs, ["case_1"])
 
-        let oldCounselorMsg = CaseMessage(
+        let olderCounselorMessage = CaseMessage(
             id: "msg_old",
             case_id: "case_1",
             sender_role: "counselor",
@@ -306,14 +308,14 @@ final class MessageNotificationTests: XCTestCase {
         )
         XCTAssertFalse(
             tracker.applyCaseDetail(
-                CaseDetail(caseItem: statusOnlyUpdate, messages: [oldCounselorMsg], attachments: []),
+                CaseDetail(caseItem: statusOnlyUpdate, messages: [olderCounselorMessage], attachments: []),
                 activeThread: nil
             )
         )
         XCTAssertTrue(tracker.unreadCaseIDs.isEmpty)
 
         let repliedCase = makeCase(id: "case_1", updatedAt: "2026-12-08T02:10:00.000000Z")
-        let newCounselorMsg = CaseMessage(
+        let newerCounselorMessage = CaseMessage(
             id: "msg_new",
             case_id: "case_1",
             sender_role: "counselor",
@@ -322,7 +324,7 @@ final class MessageNotificationTests: XCTestCase {
         )
         XCTAssertTrue(
             tracker.applyCaseDetail(
-                CaseDetail(caseItem: repliedCase, messages: [oldCounselorMsg, newCounselorMsg], attachments: []),
+                CaseDetail(caseItem: repliedCase, messages: [olderCounselorMessage, newerCounselorMessage], attachments: []),
                 activeThread: nil
             )
         )
@@ -330,7 +332,7 @@ final class MessageNotificationTests: XCTestCase {
 
         XCTAssertFalse(
             tracker.applyCaseDetail(
-                CaseDetail(caseItem: repliedCase, messages: [oldCounselorMsg, newCounselorMsg], attachments: []),
+                CaseDetail(caseItem: repliedCase, messages: [olderCounselorMessage, newerCounselorMessage], attachments: []),
                 activeThread: nil
             )
         )
@@ -339,7 +341,7 @@ final class MessageNotificationTests: XCTestCase {
             tracker.markCaseSeen(
                 caseID: "case_1",
                 updatedAt: repliedCase.updated_at,
-                latestIncomingMessageID: newCounselorMsg.id
+                latestIncomingMessageID: newerCounselorMessage.id
             )
         )
         XCTAssertTrue(tracker.unreadCaseIDs.isEmpty)
@@ -354,7 +356,11 @@ final class MessageNotificationTests: XCTestCase {
         )
         XCTAssertFalse(
             tracker.applyCaseDetail(
-                CaseDetail(caseItem: secondReplyCase, messages: [oldCounselorMsg, newCounselorMsg, staffReply], attachments: []),
+                CaseDetail(
+                    caseItem: secondReplyCase,
+                    messages: [olderCounselorMessage, newerCounselorMessage, staffReply],
+                    attachments: []
+                ),
                 activeThread: .caseThread("case_1")
             )
         )
@@ -370,7 +376,11 @@ final class MessageNotificationTests: XCTestCase {
         )
         XCTAssertTrue(
             tracker.applyCaseDetail(
-                CaseDetail(caseItem: thirdReplyCase, messages: [oldCounselorMsg, newCounselorMsg, staffReply, thirdReply], attachments: []),
+                CaseDetail(
+                    caseItem: thirdReplyCase,
+                    messages: [olderCounselorMessage, newerCounselorMessage, staffReply, thirdReply],
+                    attachments: []
+                ),
                 activeThread: nil
             )
         )
@@ -534,17 +544,17 @@ final class MessageNotificationTests: XCTestCase {
 
         let suiteName = "keben.notif.test.\(UUID().uuidString)"
         let testDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenNotifLocked-\(UUID().uuidString)", isDirectory: true)
         defer {
             testDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         let capture = NotificationCapture()
         let center = MessageNotificationCenter(
             defaults: testDefaults,
-            snapshotDirectoryURL: tempDir,
+            snapshotDirectoryURL: temporaryDirectory,
             deliverNotificationHandler: { payload, badgeCount, soundEnabled in
                 await capture.recordDelivery(
                     payload: payload,
@@ -644,7 +654,7 @@ final class MessageNotificationTests: XCTestCase {
         let deniedCapture = NotificationCapture()
         let deniedCenter = MessageNotificationCenter(
             defaults: testDefaults,
-            snapshotDirectoryURL: tempDir,
+            snapshotDirectoryURL: temporaryDirectory,
             deliverNotificationHandler: { payload, badgeCount, soundEnabled in
                 await deniedCapture.recordDelivery(
                     payload: payload,
@@ -675,7 +685,7 @@ final class MessageNotificationTests: XCTestCase {
         let coldCapture = NotificationCapture()
         let coldCenter = MessageNotificationCenter(
             defaults: testDefaults,
-            snapshotDirectoryURL: tempDir,
+            snapshotDirectoryURL: temporaryDirectory,
             deliverNotificationHandler: { payload, badgeCount, soundEnabled in
                 await coldCapture.recordDelivery(
                     payload: payload,
@@ -715,11 +725,11 @@ final class MessageNotificationTests: XCTestCase {
     func testSnapshotMigratesFromUserDefaultsToProtectedBackupExcludedFile() async throws {
         let suiteName = "keben.notif.snapshot.\(UUID().uuidString)"
         let testDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenNotifSnapshot-\(UUID().uuidString)", isDirectory: true)
         defer {
             testDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         let userID = "usr_migrate_1"
@@ -730,7 +740,7 @@ final class MessageNotificationTests: XCTestCase {
         let encodedLegacy = try JSONEncoder().encode(legacySnapshot)
         testDefaults.set(encodedLegacy, forKey: legacyKey)
 
-        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: tempDir)
+        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: temporaryDirectory)
         let session = AuthSession(
             userID: userID,
             username: "hs01",
@@ -744,7 +754,7 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertEqual(center.unreadFriendIDs, ["frd_migrated"])
         XCTAssertNil(testDefaults.data(forKey: legacyKey))
 
-        let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: [.isExcludedFromBackupKey])
+        let files = try FileManager.default.contentsOfDirectory(at: temporaryDirectory, includingPropertiesForKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(files.count, 1)
         let resourceValues = try files[0].resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
@@ -758,11 +768,11 @@ final class MessageNotificationTests: XCTestCase {
     func testLegacySnapshotMigrationDefersUntilProtectedDataAvailableAndDrainsOnFlush() async throws {
         let suiteName = "keben.notif.lockedboot.\(UUID().uuidString)"
         let testDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenNotifLockedBoot-\(UUID().uuidString)", isDirectory: true)
         defer {
             testDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         let userID = "usr_locked_boot"
@@ -773,7 +783,7 @@ final class MessageNotificationTests: XCTestCase {
         let encodedLegacy = try JSONEncoder().encode(legacySnapshot)
         testDefaults.set(encodedLegacy, forKey: legacyKey)
 
-        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: tempDir)
+        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: temporaryDirectory)
         center.migrateLegacySnapshotsIfAvailable(isProtectedDataAvailable: false)
         center.flushPendingSnapshot(synchronous: true)
         XCTAssertNotNil(testDefaults.data(forKey: legacyKey))
@@ -783,7 +793,7 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertNil(testDefaults.data(forKey: legacyKey))
 
         let migratedFiles = try FileManager.default.contentsOfDirectory(
-            at: tempDir,
+            at: temporaryDirectory,
             includingPropertiesForKeys: [.isExcludedFromBackupKey]
         )
         XCTAssertEqual(migratedFiles.count, 1)
@@ -804,7 +814,7 @@ final class MessageNotificationTests: XCTestCase {
 
         center.clearForSignOut(userID: userID)
         center.flushPendingSnapshot(synchronous: true)
-        let filesAfterSignOut = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+        let filesAfterSignOut = (try? FileManager.default.contentsOfDirectory(atPath: temporaryDirectory.path)) ?? []
         XCTAssertTrue(filesAfterSignOut.isEmpty)
     }
 
@@ -831,18 +841,18 @@ final class MessageNotificationTests: XCTestCase {
 
         let suiteName = "keben.notif.waiters.\(UUID().uuidString)"
         let testDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenNotifWaiters-\(UUID().uuidString)", isDirectory: true)
         defer {
             testDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [EmptyFriendsURLProtocol.self]
         let stubAPI = APIClient(configuration: config)
 
-        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: tempDir)
+        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: temporaryDirectory)
         let sessionA = AuthSession(
             userID: "usr_sync_a",
             username: "hs_a",
@@ -1082,12 +1092,12 @@ final class MessageNotificationTests: XCTestCase {
     func testSyncNowReportsHasMoreChangedCasesBacksOffPersistent404sAndCleansUpDeletedCase() async throws {
         let suiteName = "keben.notif.casebackoff.\(UUID().uuidString)"
         let testDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenNotifCaseBackoff-\(UUID().uuidString)", isDirectory: true)
         defer {
             NotificationStubURLProtocol.setHandler(nil)
             testDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         let config = URLSessionConfiguration.ephemeral
@@ -1151,7 +1161,7 @@ final class MessageNotificationTests: XCTestCase {
 
         let center = MessageNotificationCenter(
             defaults: testDefaults,
-            snapshotDirectoryURL: tempDir,
+            snapshotDirectoryURL: temporaryDirectory,
             deliverNotificationHandler: { _, _, _ in },
             removeNotificationsHandler: { ids in
                 lock.withLock { removedNotificationBatches.append(ids) }
@@ -1222,11 +1232,11 @@ final class MessageNotificationTests: XCTestCase {
     func testAsyncBindSessionAndNonBlockingSnapshotPersistenceRoundTrip() async throws {
         let suiteName = "keben.notif.asyncsnapshot.\(UUID().uuidString)"
         let testDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenNotifAsyncSnapshot-\(UUID().uuidString)", isDirectory: true)
         defer {
             testDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         var snapshotOne = MessageNotificationSnapshot()
@@ -1239,7 +1249,7 @@ final class MessageNotificationTests: XCTestCase {
         snapshotOther.unreadFriendIDs = ["frd_other"]
         testDefaults.set(try JSONEncoder().encode(snapshotOther), forKey: "keben.msg.snapshot.usr_async_2")
 
-        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: tempDir)
+        let center = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: temporaryDirectory)
         let session = AuthSession(
             userID: "usr_async_1",
             username: "hs_async",
@@ -1266,10 +1276,323 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertNil(testDefaults.data(forKey: "keben.msg.snapshot.usr_async_1"))
         XCTAssertNil(testDefaults.data(forKey: "keben.msg.snapshot.usr_async_2"))
 
-        let reloadedCenter = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: tempDir)
+        let reloadedCenter = MessageNotificationCenter(defaults: testDefaults, snapshotDirectoryURL: temporaryDirectory)
         await reloadedCenter.bindSessionAsync(session)
         XCTAssertTrue(reloadedCenter.unreadFriendIDs.isEmpty)
         XCTAssertTrue(reloadedCenter.hasFriendsBaseline)
+    }
+
+    @MainActor
+    func testClearForSignOutResetsLastUpdatedCaseIDBannerAndPreferences() async throws {
+        let suiteName = "keben.notif.signout.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeBenNotifSignOut-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            testDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [NotificationStubURLProtocol.self]
+        let stubAPI = APIClient(configuration: config)
+        let center = MessageNotificationCenter(
+            defaults: testDefaults,
+            snapshotDirectoryURL: temporaryDirectory,
+            deliverNotificationHandler: { _, _, _ in },
+            removeNotificationsHandler: { _ in },
+            authorizationStatusHandler: { .authorized }
+        )
+        let session = AuthSession(
+            userID: "usr_signout_clean",
+            username: "hs01",
+            name: "HS 01",
+            role: "student",
+            prefs: UserPreferences(notification_sound_off: true, discreet_notifications: true),
+            hasPasscode: false,
+            token: "tok_signout",
+            serverHost: "http://localhost:8080"
+        )
+        await center.bindSessionAsync(session)
+        XCTAssertFalse(center.isSoundEnabled)
+        XCTAssertTrue(center.isDiscreetFriendMode)
+
+        await center.handleRealtimeCaseEvent(
+            CaseSSEEvent(type: "case_updated", case_id: "case_stale_99"),
+            session: session,
+            api: stubAPI
+        )
+        XCTAssertEqual(center.lastUpdatedCaseID, "case_stale_99")
+
+        center.clearForSignOut(userID: session.userID)
+        XCTAssertNil(center.lastUpdatedCaseID)
+        XCTAssertNil(center.activeBanner)
+        XCTAssertTrue(center.isSoundEnabled)
+        XCTAssertFalse(center.isDiscreetFriendMode)
+    }
+
+    @MainActor
+    func testCaseRealtimeReconnectAndResyncInvalidateCacheAndTriggerNotificationSync() async throws {
+        let suiteName = "keben.notif.caseresync.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeBenNotifCaseResync-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            NotificationStubURLProtocol.setHandler(nil)
+            testDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+        }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var casesListRequestCount = 0
+        NotificationStubURLProtocol.setHandler { req in
+            if req.url?.path == "/api/cases" {
+                lock.withLock { casesListRequestCount += 1 }
+                let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data("[]".utf8))
+            }
+            if req.url?.path == "/api/friends" {
+                let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data("{\"friends\":[]}".utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [NotificationStubURLProtocol.self]
+        let stubAPI = APIClient(configuration: config)
+        let center = MessageNotificationCenter(
+            defaults: testDefaults,
+            snapshotDirectoryURL: temporaryDirectory,
+            deliverNotificationHandler: { _, _, _ in },
+            removeNotificationsHandler: { _ in },
+            authorizationStatusHandler: { .denied }
+        )
+        let session = AuthSession(
+            userID: "usr_case_resync",
+            username: "hs01",
+            name: "HS 01",
+            role: "student",
+            hasPasscode: false,
+            token: "tok_resync",
+            serverHost: "http://localhost:8080"
+        )
+        let appState = AppState(
+            api: stubAPI,
+            notifications: center,
+            friendRealtime: FriendRealtimeHub(),
+            initialSession: session
+        )
+        await center.bindSessionAsync(session)
+        appState.recordFetchedCases([makeCase(id: "case_cached", updatedAt: "2026-12-16T01:00:00Z")])
+        XCTAssertNotNil(appState.cachedCasesAge())
+
+        await appState.processCaseRealtimeUpdate(.connected(isReconnect: false), for: session)
+        XCTAssertNotNil(appState.cachedCasesAge())
+
+        await appState.processCaseRealtimeUpdate(.connected(isReconnect: false), for: session)
+        XCTAssertNil(appState.cachedCasesAge())
+        try await Task.sleep(for: .milliseconds(100))
+        let countAfterForegroundReconnect = lock.withLock { casesListRequestCount }
+        XCTAssertGreaterThanOrEqual(countAfterForegroundReconnect, 1)
+
+        appState.recordFetchedCases([makeCase(id: "case_cached_2", updatedAt: "2026-12-16T02:00:00Z")])
+        await appState.processCaseRealtimeUpdate(
+            .event(id: nil, event: CaseSSEEvent(type: "resync")),
+            for: session
+        )
+        XCTAssertNil(appState.cachedCasesAge())
+        try await Task.sleep(for: .milliseconds(100))
+        let countAfterResync = lock.withLock { casesListRequestCount }
+        XCTAssertGreaterThan(countAfterResync, countAfterForegroundReconnect)
+    }
+
+    @MainActor
+    func testWave5PerCaseSSESequencePreventsOverwriteRaceAndScopedTypingUnread() async {
+        let suiteName = "keben.notif.wave5.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeBenNotifWave5-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            testDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+        }
+
+        let center = MessageNotificationCenter(
+            defaults: testDefaults,
+            snapshotDirectoryURL: temporaryDirectory,
+            deliverNotificationHandler: { _, _, _ in },
+            removeNotificationsHandler: { _ in },
+            authorizationStatusHandler: { .authorized }
+        )
+        let session = AuthSession(
+            userID: "usr_wave5_sse",
+            username: "hs05",
+            name: "HS 05",
+            role: "student",
+            prefs: UserPreferences(),
+            hasPasscode: false,
+            token: "tok_wave5",
+            serverHost: "http://localhost:8080"
+        )
+        await center.bindSessionAsync(session)
+        let config = URLSessionConfiguration.ephemeral
+        let api = APIClient(configuration: config)
+
+        let seqABefore = center.caseEventSequence(for: "case_A")
+        let seqBBefore = center.caseEventSequence(for: "case_B")
+        let seqCBefore = center.caseEventSequence(for: "case_C")
+
+        await center.handleRealtimeCaseEvent(
+            CaseSSEEvent(type: "case_updated", case_id: "case_A"),
+            session: session,
+            api: api
+        )
+        await center.handleRealtimeCaseEvent(
+            CaseSSEEvent(type: "case_updated", case_id: "case_B"),
+            session: session,
+            api: api
+        )
+
+        XCTAssertGreaterThan(center.caseEventSequence(for: "case_A"), seqABefore)
+        XCTAssertGreaterThan(center.caseEventSequence(for: "case_B"), seqBBefore)
+        XCTAssertEqual(center.caseEventSequence(for: "case_C"), seqCBefore)
+        XCTAssertGreaterThanOrEqual(center.caseListEventSequence, 2)
+
+        let seqAAfterTargeted = center.caseEventSequence(for: "case_A")
+        await center.handleRealtimeCaseEvent(
+            CaseSSEEvent(type: "resync", case_id: nil),
+            session: session,
+            api: api
+        )
+        XCTAssertGreaterThan(center.caseEventSequence(for: "case_A"), seqAAfterTargeted)
+        XCTAssertGreaterThan(center.caseEventSequence(for: "case_C"), seqCBefore)
+
+        let hub = FriendRealtimeHub()
+        hub.prepareForStream(userID: session.userID)
+        XCTAssertFalse(hub.isPeerTyping("frd_A"))
+        XCTAssertFalse(hub.isPeerTyping("frd_B"))
+        hub.handleIncoming(
+            event: FriendSSEEvent(type: "friend_typing", friendship_id: "frd_A", is_typing: true, expires_in_ms: 4000),
+            eventID: "evt_1",
+            userID: session.userID
+        )
+        XCTAssertTrue(hub.isPeerTyping("frd_A"))
+        XCTAssertFalse(hub.isPeerTyping("frd_B"))
+        hub.handleDisconnected()
+        XCTAssertFalse(hub.isPeerTyping("frd_A"))
+    }
+
+    @MainActor
+    func testWave7RealtimeLeavesSurvivePrepareForStreamAndEvictionWithObservationTracking() async {
+        let hub = FriendRealtimeHub()
+        let preStreamFired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = hub.eventSequence(for: "frd_open")
+            _ = hub.isPeerTyping("frd_open")
+        } onChange: {
+            preStreamFired.withLock { $0 = true }
+        }
+        hub.prepareForStream(userID: "usr_obs_1")
+        hub.handleIncoming(
+            event: FriendSSEEvent(type: "friendship_updated", friendship_id: "frd_open", action: "accepted"),
+            eventID: "evt_obs_1",
+            userID: "usr_obs_1"
+        )
+        XCTAssertTrue(preStreamFired.withLock { $0 })
+        XCTAssertGreaterThan(hub.eventSequence(for: "frd_open"), 0)
+
+        hub.setPinnedFriendship("frd_pinned")
+        let pinnedFired = OSAllocatedUnfairLock(initialState: false)
+        let evictedFired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = hub.eventSequence(for: "frd_pinned")
+        } onChange: {
+            pinnedFired.withLock { $0 = true }
+        }
+        withObservationTracking {
+            _ = hub.eventSequence(for: "frd_evicted")
+        } onChange: {
+            evictedFired.withLock { $0 = true }
+        }
+
+        for index in 0..<300 {
+            _ = hub.eventSequence(for: "frd_bulk_\(index)")
+        }
+        XCTAssertLessThanOrEqual(hub.allocatedFriendshipStateCount, 256)
+
+        hub.handleIncoming(
+            event: FriendSSEEvent(type: "friendship_updated", friendship_id: "frd_pinned", action: "accepted"),
+            eventID: "evt_obs_2",
+            userID: "usr_obs_1"
+        )
+        XCTAssertTrue(pinnedFired.withLock { $0 })
+
+        hub.handleIncoming(
+            event: FriendSSEEvent(type: "friendship_updated", friendship_id: "frd_evicted", action: "accepted"),
+            eventID: "evt_obs_3",
+            userID: "usr_obs_1"
+        )
+        XCTAssertTrue(evictedFired.withLock { $0 })
+        XCTAssertGreaterThan(hub.eventSequence(for: "frd_evicted"), 0)
+
+        let suiteName = "keben.notifications.wave7obs.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        let snapshotDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeBenWave7Obs-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: snapshotDir)
+        }
+        let center = MessageNotificationCenter(
+            defaults: isolatedDefaults,
+            snapshotDirectoryURL: snapshotDir,
+            deliverNotificationHandler: { _, _, _ in },
+            removeNotificationsHandler: { _ in },
+            authorizationStatusHandler: { .authorized }
+        )
+        let caseSeqFired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = center.caseEventSequence(for: "case_prebind")
+        } onChange: {
+            caseSeqFired.withLock { $0 = true }
+        }
+        let session = AuthSession(
+            userID: "usr_obs_1",
+            username: "student_obs",
+            name: "An",
+            role: "student",
+            prefs: UserPreferences(),
+            hasPasscode: false,
+            token: "tok_obs",
+            serverHost: "http://localhost:8080"
+        )
+        await center.bindSessionAsync(session)
+        let api = APIClient(configuration: .ephemeral)
+        await center.handleRealtimeCaseEvent(
+            CaseSSEEvent(type: "case_updated", case_id: "case_prebind"),
+            session: session,
+            api: api
+        )
+        XCTAssertTrue(caseSeqFired.withLock { $0 })
+        XCTAssertGreaterThan(center.caseEventSequence(for: "case_prebind"), 0)
+
+        let evictedCaseFired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = center.caseEventSequence(for: "case_evict_target")
+        } onChange: {
+            evictedCaseFired.withLock { $0 = true }
+        }
+        for index in 0..<300 {
+            _ = center.caseEventSequence(for: "case_bulk_\(index)")
+        }
+        await center.handleRealtimeCaseEvent(
+            CaseSSEEvent(type: "case_updated", case_id: "case_evict_target"),
+            session: session,
+            api: api
+        )
+        XCTAssertTrue(evictedCaseFired.withLock { $0 })
+        XCTAssertGreaterThan(center.caseEventSequence(for: "case_evict_target"), 0)
     }
 
     private func makeFriend(id: String, lastMessageAt: String?) -> FriendEntry {

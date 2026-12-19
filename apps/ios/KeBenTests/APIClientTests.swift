@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import KeBen
 
@@ -80,27 +81,27 @@ final class APIClientTests: XCTestCase {
     }
 
     func testAPIErrLocalizedDescriptions() {
-        let turnUsedMsg = APIErr.server(409, "chat turn ID already used").errorDescription ?? ""
-        XCTAssertTrue(turnUsedMsg.contains("Gửi lại"))
+        let turnUsedMessage = APIErr.server(409, "chat turn ID already used").errorDescription ?? ""
+        XCTAssertTrue(turnUsedMessage.contains("Gửi lại"))
 
-        let interruptedMsg = APIErr.server(409, "chat session interrupted").errorDescription ?? ""
-        XCTAssertTrue(interruptedMsg.contains("phiên mới"))
+        let interruptedMessage = APIErr.server(409, "chat session interrupted").errorDescription ?? ""
+        XCTAssertTrue(interruptedMessage.contains("phiên mới"))
 
-        let disabledMsg = APIErr.server(403, "account disabled").errorDescription ?? ""
-        XCTAssertTrue(disabledMsg.contains("tạm khóa"))
+        let disabledMessage = APIErr.server(403, "account disabled").errorDescription ?? ""
+        XCTAssertTrue(disabledMessage.contains("tạm khóa"))
 
-        let transitionMsg = APIErr.server(400, "invalid case status transition").errorDescription ?? ""
-        XCTAssertTrue(transitionMsg.contains("đã đóng"))
+        let transitionMessage = APIErr.server(400, "invalid case status transition").errorDescription ?? ""
+        XCTAssertTrue(transitionMessage.contains("đã đóng"))
 
-        let aiBusyMsg = APIErr.server(503, "ai companion unavailable").errorDescription ?? ""
-        XCTAssertTrue(aiBusyMsg.contains("Trợ lý"))
+        let aiBusyMessage = APIErr.server(503, "ai companion unavailable").errorDescription ?? ""
+        XCTAssertTrue(aiBusyMessage.contains("Trợ lý"))
 
-        let genericBusyMsg = APIErr.server(503, "service temporarily unavailable").errorDescription ?? ""
-        XCTAssertFalse(genericBusyMsg.contains("Trợ lý"))
-        XCTAssertTrue(genericBusyMsg.contains("Hệ thống"))
+        let genericBusyMessage = APIErr.server(503, "service temporarily unavailable").errorDescription ?? ""
+        XCTAssertFalse(genericBusyMessage.contains("Trợ lý"))
+        XCTAssertTrue(genericBusyMessage.contains("Hệ thống"))
 
-        let passcodeLockedMsg = APIErr.rateLimited("rate limited: passcode temporarily locked", retryAfter: 600).errorDescription ?? ""
-        XCTAssertTrue(passcodeLockedMsg.contains("10 phút"))
+        let passcodeLockedMessage = APIErr.rateLimited("rate limited: passcode temporarily locked", retryAfter: 600).errorDescription ?? ""
+        XCTAssertTrue(passcodeLockedMessage.contains("10 phút"))
         XCTAssertEqual(
             APIErr.rateLimited("rate limited: passcode temporarily locked", retryAfter: 45).errorDescription,
             "Nhập sai mã khóa quá nhiều lần. Vui lòng thử lại sau 45 giây."
@@ -122,15 +123,15 @@ final class APIClientTests: XCTestCase {
             "Nhập sai mã khóa quá nhiều lần. Vui lòng thử lại sau ít phút."
         )
 
-        let fastChatMsg = APIErr.rateLimited("sending too fast", retryAfter: 5).errorDescription ?? ""
-        XCTAssertTrue(fastChatMsg.contains("nhắn hơi nhanh"))
+        let fastChatMessage = APIErr.rateLimited("sending too fast", retryAfter: 5).errorDescription ?? ""
+        XCTAssertTrue(fastChatMessage.contains("nhắn hơi nhanh"))
 
-        let genericRateLimitMsg = APIErr.rateLimited("too many requests", retryAfter: 8).errorDescription ?? ""
-        XCTAssertFalse(genericRateLimitMsg.contains("nhắn hơi nhanh"))
-        XCTAssertTrue(genericRateLimitMsg.contains("thao tác quá nhanh"))
+        let genericRateLimitMessage = APIErr.rateLimited("too many requests", retryAfter: 8).errorDescription ?? ""
+        XCTAssertFalse(genericRateLimitMessage.contains("nhắn hơi nhanh"))
+        XCTAssertTrue(genericRateLimitMessage.contains("thao tác quá nhanh"))
 
-        let maxLenMsg = APIErr.server(400, "invalid input: message must be at most 2000 characters").errorDescription ?? ""
-        XCTAssertEqual(maxLenMsg, "Tin nhắn tối đa 2.000 ký tự.")
+        let maxLengthMessage = APIErr.server(400, "invalid input: message must be at most 2000 characters").errorDescription ?? ""
+        XCTAssertEqual(maxLengthMessage, "Tin nhắn tối đa 2.000 ký tự.")
     }
 
     func testCaseDetailDecodesSensitiveUnder18AndAuthHeader() async throws {
@@ -1560,11 +1561,11 @@ final class APIClientTests: XCTestCase {
     func testInvalidateCasesCacheTransparentlyRestartsActiveWaitersWithCap() async throws {
         let suiteName = "keben.appstate.cases.\(UUID().uuidString)"
         let isolatedDefaults = UserDefaults(suiteName: suiteName)!
-        let tempDir = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KeBenCasesRestart-\(UUID().uuidString)", isDirectory: true)
         defer {
             isolatedDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
 
         let session = AuthSession(
@@ -1577,7 +1578,7 @@ final class APIClientTests: XCTestCase {
         let targetClient = try XCTUnwrap(client)
         let appState = AppState(
             api: targetClient,
-            notifications: MessageNotificationCenter(defaults: isolatedDefaults, snapshotDirectoryURL: tempDir),
+            notifications: MessageNotificationCenter(defaults: isolatedDefaults, snapshotDirectoryURL: temporaryDirectory),
             friendRealtime: FriendRealtimeHub(),
             initialSession: session
         )
@@ -1704,6 +1705,534 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(appState.cachedCasesAge())
         releaseFloodStale.signal()
         releaseFloodStale.signal()
+    }
+
+    func testStaleTokenAfterSignOutCannotDisableNextSessionETagCacheAnd304FallbackRepopulates() async throws {
+        let sessionOne = AuthSession(
+            userID: "usr_stale_1",
+            username: "hs01",
+            name: "HS 01",
+            token: "token-stale-one",
+            serverHost: "http://localhost:8080"
+        )
+        let sessionTwo = AuthSession(
+            userID: "usr_stale_2",
+            username: "hs02",
+            name: "HS 02",
+            token: "token-fresh-two",
+            serverHost: "http://localhost:8080"
+        )
+        let targetClient = try XCTUnwrap(client)
+        let stateLock = NSLock()
+        nonisolated(unsafe) var sessionTwoSecondIfNoneMatch: String?
+        nonisolated(unsafe) var sessionTwoThirdIfNoneMatch: String?
+        nonisolated(unsafe) var sessionTwoRequests = 0
+
+        MockURLProtocol.setHandler { req in
+            let authHeader = req.value(forHTTPHeaderField: "Authorization")
+            if authHeader == "Bearer token-stale-one" {
+                let response = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["ETag": "\"stale-one\""]
+                )!
+                return (response, Data("{\"friends\":[]}".utf8))
+            }
+            let callIndex = stateLock.withLock {
+                sessionTwoRequests += 1
+                if sessionTwoRequests == 2 {
+                    sessionTwoSecondIfNoneMatch = req.value(forHTTPHeaderField: "If-None-Match")
+                } else if sessionTwoRequests == 3 {
+                    sessionTwoThirdIfNoneMatch = req.value(forHTTPHeaderField: "If-None-Match")
+                }
+                return sessionTwoRequests
+            }
+            if callIndex == 1 {
+                let response = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["ETag": "\"two-v1\""]
+                )!
+                return (response, Data("{\"friends\":[]}".utf8))
+            }
+            let response = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 304,
+                httpVersion: nil,
+                headerFields: ["ETag": "\"two-v1\""]
+            )!
+            return (response, Data())
+        }
+
+        _ = try await targetClient.listFriends(for: sessionOne)
+        await targetClient.clearETagCache(matchingToken: sessionOne.token)
+        _ = try await targetClient.listFriends(for: sessionOne)
+        _ = try await targetClient.listFriends(for: sessionTwo)
+        _ = try await targetClient.listFriends(for: sessionTwo)
+
+        XCTAssertEqual(stateLock.withLock { sessionTwoSecondIfNoneMatch }, "\"two-v1\"")
+
+        nonisolated(unsafe) var fallbackPhase = 0
+        nonisolated(unsafe) var observedPostFallbackIfNoneMatch: String?
+        MockURLProtocol.setHandler { req in
+            let current = stateLock.withLock {
+                fallbackPhase += 1
+                if fallbackPhase == 3 {
+                    observedPostFallbackIfNoneMatch = req.value(forHTTPHeaderField: "If-None-Match")
+                }
+                return fallbackPhase
+            }
+            if current == 1 {
+                let response = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 304,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (response, Data())
+            }
+            if current == 2 {
+                let response = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["ETag": "\"cases-recovered\""]
+                )!
+                return (response, Data("[]".utf8))
+            }
+            let response = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 304,
+                httpVersion: nil,
+                headerFields: ["ETag": "\"cases-recovered\""]
+            )!
+            return (response, Data())
+        }
+
+        _ = try await targetClient.listCases(for: sessionTwo)
+        _ = try await targetClient.listCases(for: sessionTwo)
+        XCTAssertEqual(stateLock.withLock { observedPostFallbackIfNoneMatch }, "\"cases-recovered\"")
+        XCTAssertNil(stateLock.withLock { sessionTwoThirdIfNoneMatch })
+    }
+
+    func testUploadCaseAttachmentMultipartStreamsFromFileAndData() async throws {
+        let session = AuthSession(
+            userID: "usr_upload",
+            username: "hs01",
+            name: "HS 01",
+            token: "tok-upload",
+            serverHost: "http://localhost:8080"
+        )
+        let targetClient = try XCTUnwrap(client)
+        let payload = Data("multipart-evidence-bytes-1234567890".utf8)
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test-upload-\(UUID().uuidString).pdf")
+        try payload.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var capturedBodies: [Data] = []
+        MockURLProtocol.setHandler { req in
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.url?.path, "/api/cases/case_up_1/attachments")
+            XCTAssertTrue((req.value(forHTTPHeaderField: "Content-Type") ?? "").hasPrefix("multipart/form-data; boundary="))
+            if let body = Self.readRequestBody(from: req) {
+                lock.withLock { capturedBodies.append(body) }
+            }
+            let responseJSON = """
+            {
+              "id": "att_up_1",
+              "case_id": "case_up_1",
+              "sha256_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "mime_type": "application/pdf",
+              "sensitive_under_18": false,
+              "created_at": "2026-12-16T09:00:00Z"
+            }
+            """
+            let response = HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+            return (response, Data(responseJSON.utf8))
+        }
+
+        let uploadedFromFile = try await targetClient.uploadCaseAttachmentMultipart(
+            caseID: "case_up_1",
+            fileURL: tempFile,
+            filename: "pack.pdf",
+            mimeType: "application/pdf",
+            metadataNote: "Gói bằng chứng",
+            sha256Hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            sensitiveUnder18: false,
+            for: session
+        )
+        XCTAssertEqual(uploadedFromFile.id, "att_up_1")
+
+        let uploadedFromData = try await targetClient.uploadCaseAttachmentMultipart(
+            caseID: "case_up_1",
+            fileData: payload,
+            filename: "pack.pdf",
+            mimeType: "application/pdf",
+            metadataNote: "Gói bằng chứng",
+            sha256Hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            sensitiveUnder18: false,
+            for: session
+        )
+        XCTAssertEqual(uploadedFromData.id, "att_up_1")
+
+        let bodies = lock.withLock { capturedBodies }
+        XCTAssertEqual(bodies.count, 2)
+        for body in bodies {
+            let text = String(decoding: body, as: UTF8.self)
+            XCTAssertTrue(text.contains("multipart-evidence-bytes-1234567890"))
+            XCTAssertTrue(text.contains("filename=\"pack.pdf\""))
+        }
+    }
+
+    func testWave7FuzzSSEParsersFriendCodeParserAndParabolicDomeScissorBounds() {
+        struct SeededPRNG {
+            var state: UInt64
+
+            mutating func nextUInt64() -> UInt64 {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var value = state
+                value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+                return value ^ (value >> 31)
+            }
+
+            mutating func nextInt(_ upperBound: Int) -> Int {
+                Int(nextUInt64() % UInt64(max(1, upperBound)))
+            }
+
+            mutating func nextFloat(min lower: Float, max upper: Float) -> Float {
+                let unit = Float(nextUInt64() & 0x00FF_FFFF) / Float(0x0100_0000)
+                return lower + unit * (upper - lower)
+            }
+        }
+
+        var rng = SeededPRNG(state: 0x5EED_C0DE_2026_0002)
+
+        let canonicalFriendStream = Data(
+            "id: 42\nevent: friend_typing\ndata: {\"type\":\"friend_typing\",\"friendship_id\":\"frd_1\",\"is_typing\":true}\n\nid: 43\r\ndata: {\"type\":\"resync\"}\r\n\r\n".utf8
+        )
+        var byteFriendParser = FriendSSEParser()
+        var byteFriendFrames: [FriendSSEFrame] = []
+        for byte in canonicalFriendStream {
+            if let frame = byteFriendParser.consume(byte: byte) {
+                byteFriendFrames.append(frame)
+            }
+        }
+        if let flushed = byteFriendParser.flush() {
+            byteFriendFrames.append(flushed)
+        }
+        var chunkFriendParser = FriendSSEParser()
+        var chunkFriendFrames = chunkFriendParser.consume(chunk: canonicalFriendStream)
+        if let flushed = chunkFriendParser.flush() {
+            chunkFriendFrames.append(flushed)
+        }
+        XCTAssertEqual(byteFriendFrames.count, 2)
+        XCTAssertEqual(byteFriendFrames.count, chunkFriendFrames.count)
+        XCTAssertEqual(byteFriendParser.lastEventID, chunkFriendParser.lastEventID)
+
+        let sseAlphabet: [UInt8] = Array("id:event:data:{}\":,[]\\0123456789abcdef\r\n \t\0\u{7F}".utf8) + [0xC0, 0xE2, 0x80, 0xFF]
+        for _ in 0..<120 {
+            let count = rng.nextInt(512)
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(count)
+            for _ in 0..<count {
+                bytes.append(sseAlphabet[rng.nextInt(sseAlphabet.count)])
+            }
+            let payload = Data(bytes)
+            var friendByByte = FriendSSEParser()
+            var caseByByte = CaseSSEParser()
+            var friendCountByte = 0
+            var caseCountByte = 0
+            for byte in bytes {
+                if friendByByte.consume(byte: byte) != nil { friendCountByte += 1 }
+                if caseByByte.consume(byte: byte) != nil { caseCountByte += 1 }
+            }
+            if friendByByte.flush() != nil { friendCountByte += 1 }
+            if caseByByte.flush() != nil { caseCountByte += 1 }
+
+            var friendByChunk = FriendSSEParser()
+            var caseByChunk = CaseSSEParser()
+            var friendCountChunk = friendByChunk.consume(chunk: payload).count
+            var caseCountChunk = 0
+            var offset = 0
+            while offset < bytes.count {
+                let sliceLen = min(bytes.count - offset, rng.nextInt(17) + 1)
+                for byte in bytes[offset..<(offset + sliceLen)] {
+                    if caseByChunk.consume(byte: byte) != nil { caseCountChunk += 1 }
+                }
+                offset += sliceLen
+            }
+            if friendByChunk.flush() != nil { friendCountChunk += 1 }
+            if caseByChunk.flush() != nil { caseCountChunk += 1 }
+
+            XCTAssertEqual(friendCountByte, friendCountChunk)
+            XCTAssertEqual(caseCountByte, caseCountChunk)
+            XCTAssertEqual(friendByByte.lastEventID, friendByChunk.lastEventID)
+            XCTAssertEqual(caseByByte.lastEventID, caseByChunk.lastEventID)
+        }
+
+        let codeScalars: [UnicodeScalar] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_/:.? \t\r\n\u{0000}\u{200B}đĐ".unicodeScalars)
+        for index in 0..<200 {
+            let len = rng.nextInt(48)
+            var raw = (index % 3 == 0) ? "keben://friend/" : ((index % 5 == 0) ? "FR-" : "")
+            for _ in 0..<len {
+                raw.unicodeScalars.append(codeScalars[rng.nextInt(codeScalars.count)])
+            }
+            if let parsed = FriendCodeParser.parse(raw) {
+                XCTAssertGreaterThanOrEqual(parsed.unicodeScalars.count, 2)
+                XCTAssertLessThanOrEqual(parsed.unicodeScalars.count, 32)
+                XCTAssertEqual(FriendCodeParser.parse(FriendCodeParser.encodeQRPayload(parsed)), parsed)
+            }
+            if let qrParsed = FriendCodeParser.parseQRPayload(raw) {
+                XCTAssertEqual(FriendCodeParser.parse(qrParsed), qrParsed)
+            }
+        }
+
+        let extremeFloats: [Float] = [-10_000, -1, 0, 0.0005, 0.5, 0.9995, 1, 2, 10_000, .nan, .infinity, -.infinity]
+        let viewports: [(Int, Int, CGFloat)] = [
+            (1, 1, 1.0),
+            (3, 5, 2.0),
+            (390, 844, 3.0),
+            (1179, 2556, 3.0),
+            (2732, 2048, 2.0),
+            (4096, 4096, 3.0)
+        ]
+        for iteration in 0..<250 {
+            let (width, height, scale) = viewports[iteration % viewports.count]
+            let useExtreme = iteration < 60
+            let input = ParabolicDomeInput(
+                enabled: true,
+                progress: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -0.2, max: 1.2),
+                innerGlowIntensity: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: 0, max: 1.5),
+                offsetX: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -600, max: 600),
+                offsetY: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -600, max: 600),
+                apexBounce: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -40, max: 40),
+                rippleOffset: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -40, max: 40),
+                waveCenterNorm: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -2, max: 2)
+            )
+            let logicalSize = CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+            let uniforms = ParabolicDomeShaderUniforms(
+                logicalSize: logicalSize,
+                drawableWidth: width,
+                drawableHeight: height,
+                scale: scale,
+                scheme: (iteration & 1) == 0 ? .light : .dark,
+                increasedContrast: (iteration & 2) != 0,
+                input: input
+            )
+            let domeRect = uniforms.conservativeDomeRect(drawableWidth: width, drawableHeight: height)
+            XCTAssertGreaterThanOrEqual(domeRect.minX, 0)
+            XCTAssertLessThanOrEqual(domeRect.minX, domeRect.maxX)
+            XCTAssertLessThanOrEqual(domeRect.maxX, width)
+            XCTAssertGreaterThanOrEqual(domeRect.minY, 0)
+            XCTAssertLessThanOrEqual(domeRect.minY, domeRect.maxY)
+            XCTAssertLessThanOrEqual(domeRect.maxY, height)
+
+            let blurWidth = max(1, (width + 3) / 4)
+            let blurHeight = max(1, (height + 3) / 4)
+            let blurRects = uniforms.conservativeBlurRects(
+                domeRect: domeRect,
+                drawableWidth: width,
+                drawableHeight: height,
+                blurWidth: blurWidth,
+                blurHeight: blurHeight
+            )
+            XCTAssertGreaterThanOrEqual(blurRects.passA.minX, 0)
+            XCTAssertLessThanOrEqual(blurRects.passA.minX, blurRects.passA.maxX)
+            XCTAssertLessThanOrEqual(blurRects.passA.maxX, blurWidth)
+            XCTAssertGreaterThanOrEqual(blurRects.passA.minY, 0)
+            XCTAssertLessThanOrEqual(blurRects.passA.minY, blurRects.passA.maxY)
+            XCTAssertLessThanOrEqual(blurRects.passA.maxY, blurHeight)
+            XCTAssertGreaterThanOrEqual(blurRects.passB.minX, 0)
+            XCTAssertLessThanOrEqual(blurRects.passB.minX, blurRects.passB.maxX)
+            XCTAssertLessThanOrEqual(blurRects.passB.maxX, blurWidth)
+            XCTAssertGreaterThanOrEqual(blurRects.passB.minY, 0)
+            XCTAssertLessThanOrEqual(blurRects.passB.minY, blurRects.passB.maxY)
+            XCTAssertLessThanOrEqual(blurRects.passB.maxY, blurHeight)
+            XCTAssertTrue(blurRects.passA.contains(blurRects.passB))
+        }
+    }
+
+    func testWHO5CreateDecodesDeltaFieldsAndAnalyzePostsEmptyBody() async throws {
+        let session = AuthSession(
+            userID: "usr_who5",
+            username: "hs05",
+            name: "HS 05",
+            token: "secret-who5-token",
+            serverHost: "http://localhost:8080"
+        )
+
+        MockURLProtocol.setHandler { req in
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer secret-who5-token")
+            if req.url?.path == "/api/assessments/who5" {
+                let payload = """
+                {
+                  "assessment": {
+                    "id": "who5_123",
+                    "user_id": "usr_who5",
+                    "q1": 2,
+                    "q2": 3,
+                    "q3": 2,
+                    "q4": 1,
+                    "q5": 3,
+                    "total_score": 11,
+                    "created_at": "2026-12-19T07:00:00+07:00"
+                  },
+                  "suggest_counselor": true,
+                  "guidance_note": "Bạn nên nghỉ ngơi thêm.",
+                  "previous_total_score": 19,
+                  "previous_created_at": "2026-12-05T07:00:00+07:00",
+                  "score_delta": -8,
+                  "deteriorated": true
+                }
+                """.data(using: .utf8)!
+                let response = HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+                return (response, payload)
+            }
+            if req.url?.path == "/api/assessments/who5/who5_123/analyze" {
+                let body = Self.readRequestBody(from: req)
+                XCTAssertTrue(body == nil || body?.isEmpty == true)
+                let payload = """
+                {
+                  "assessment_id": "who5_123",
+                  "source": "ai",
+                  "tone": "supportive",
+                  "headline": "Mức năng lượng giảm đáng kể so với lần ghi nhận trước",
+                  "summary": "Tổng điểm 11/25 giảm 8 điểm so với lần trước. Bạn có thể trò chuyện thêm với trợ lý AI khi sẵn sàng.",
+                  "chat_opener": "Gần đây mình thấy tinh thần tụt khá nhiều nên muốn tâm sự thêm chút.",
+                  "suggest_counselor": true,
+                  "previous_total_score": 19,
+                  "previous_created_at": "2026-12-05T07:00:00+07:00",
+                  "score_delta": -8
+                }
+                """.data(using: .utf8)!
+                let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, payload)
+            }
+            XCTFail("Unexpected request path: \(req.url?.path ?? "")")
+            let response = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (response, Data())
+        }
+
+        let created = try await client.createWHO5(
+            WHO5Request(q1: 2, q2: 3, q3: 2, q4: 1, q5: 3),
+            for: session
+        )
+        XCTAssertEqual(created.assessment.id, "who5_123")
+        XCTAssertEqual(created.previous_total_score, 19)
+        XCTAssertEqual(created.score_delta, -8)
+        XCTAssertEqual(created.deteriorated, true)
+
+        let analysis = try await client.analyzeWHO5(assessmentID: created.assessment.id, for: session)
+        XCTAssertEqual(analysis.assessment_id, "who5_123")
+        XCTAssertEqual(analysis.source, "ai")
+        XCTAssertEqual(analysis.resolvedTone, .supportive)
+        XCTAssertEqual(analysis.score_delta, -8)
+        XCTAssertTrue(analysis.suggest_counselor)
+    }
+
+    func testWHO5Cooldown429ExposesRetryAfterSecondsAndAITurnSendsWHO5AssessmentID() async throws {
+        let session = AuthSession(
+            userID: "usr_who5",
+            username: "hs05",
+            name: "HS 05",
+            token: "secret-who5-token",
+            serverHost: "http://localhost:8080"
+        )
+
+        MockURLProtocol.setHandler { req in
+            if req.url?.path == "/api/assessments/who5" {
+                let body = #"{"error":"who5 cooldown"}"#.data(using: .utf8)!
+                let response = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 429,
+                    httpVersion: nil,
+                    headerFields: ["Retry-After": "10"]
+                )!
+                return (response, body)
+            }
+            let bodyData = try XCTUnwrap(Self.readRequestBody(from: req))
+            let json = try JSONDecoder().decode([String: String].self, from: bodyData)
+            XCTAssertEqual(json["who5_assessment_id"], "who5_123")
+            XCTAssertEqual(json["message"], "Mình muốn nói chuyện thêm.")
+            let payload = """
+            {
+              "session_id": "sess_1",
+              "reply": "Mình đang lắng nghe bạn đây.",
+              "level": "green",
+              "flow": "auto",
+              "turn": 1,
+              "max_turns": 20,
+              "turn_limit_reached": false,
+              "suggest_counselor": false,
+              "create_red_case": false
+            }
+            """.data(using: .utf8)!
+            let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, payload)
+        }
+
+        do {
+            _ = try await client.createWHO5(WHO5Request(q1: 3, q2: 3, q3: 3, q4: 3, q5: 3), for: session)
+            XCTFail("Expected rate limited error")
+        } catch let error as APIErr {
+            XCTAssertTrue(error.isRateLimited)
+            XCTAssertEqual(error.retryAfterSeconds, 10)
+            XCTAssertTrue(error.localizedDescription.contains("10"))
+        }
+
+        let turn = try await client.aiTurn(
+            AITurnRequest(
+                session_id: "sess_1",
+                turn_id: "turn_0",
+                message: "Mình muốn nói chuyện thêm.",
+                flow: "auto",
+                ai_nickname: "Bạn đồng hành",
+                who5_assessment_id: "who5_123"
+            ),
+            for: session
+        )
+        XCTAssertEqual(turn.session_id, "sess_1")
+    }
+
+    func testWHO5LocalFallbackBuilderProducesFormalNonDiagnosticCopyWithoutHotlines() {
+        let lowAssessment = WHO5Assessment(
+            id: "who5_low",
+            user_id: "usr_1",
+            q1: 1,
+            q2: 2,
+            q3: 1,
+            q4: 1,
+            q5: 2,
+            total_score: 7,
+            created_at: "2026-12-19T07:00:00+07:00"
+        )
+        let lowResult = WHO5Result(
+            assessment: lowAssessment,
+            suggest_counselor: true,
+            guidance_note: "",
+            previous_total_score: 16,
+            previous_created_at: "2026-12-05T07:00:00+07:00",
+            score_delta: -9,
+            deteriorated: true
+        )
+        let fallback = WHO5LocalFallbackBuilder.build(from: lowResult)
+        XCTAssertEqual(fallback.source, "fallback")
+        XCTAssertEqual(fallback.resolvedTone, .supportive)
+        XCTAssertTrue(fallback.suggest_counselor)
+        XCTAssertEqual(fallback.score_delta, -9)
+        XCTAssertFalse(fallback.headline.isEmpty)
+        XCTAssertFalse(fallback.summary.isEmpty)
+        XCTAssertFalse(fallback.chat_opener.isEmpty)
+        XCTAssertFalse(fallback.summary.contains("111"))
+        XCTAssertFalse(fallback.summary.contains("113"))
+        XCTAssertFalse(fallback.headline.contains("111"))
+        XCTAssertFalse(fallback.headline.contains("113"))
     }
 
     private static func waitForSemaphore(

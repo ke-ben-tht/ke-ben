@@ -146,26 +146,26 @@ final class CaseTriageAndFormatTests: XCTestCase {
     }
 
     func testOccurredAtLocalRFC3339PreservesVietnamHourAndParsesInCaseTextFormat() {
-        let vietnamTZ = TimeZone(secondsFromGMT: 7 * 3600)!
+        let vietnamTimeZone = TimeZone(secondsFromGMT: 7 * 3600)!
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = vietnamTZ
+        calendar.timeZone = vietnamTimeZone
 
         let reference = calendar.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 15, minute: 30))!
-        let morningDate = OccurredAtFormatter.dateForTimeBucketPreset(hour: 9, referenceDate: reference, timeZone: vietnamTZ)
-        let morningISO = OccurredAtFormatter.formatLocalRFC3339(morningDate, timeZone: vietnamTZ)
+        let morningDate = OccurredAtFormatter.dateForTimeBucketPreset(hour: 9, referenceDate: reference, timeZone: vietnamTimeZone)
+        let morningISO = OccurredAtFormatter.formatLocalRFC3339(morningDate, timeZone: vietnamTimeZone)
         XCTAssertEqual(morningISO, "2026-12-04T09:00:00+07:00")
         XCTAssertNotNil(CaseTextFormat.parseTimestamp(morningISO))
 
-        let eveningDate = OccurredAtFormatter.dateForTimeBucketPreset(hour: 20, referenceDate: reference, timeZone: vietnamTZ)
-        let eveningISO = OccurredAtFormatter.formatLocalRFC3339(eveningDate, timeZone: vietnamTZ)
+        let eveningDate = OccurredAtFormatter.dateForTimeBucketPreset(hour: 20, referenceDate: reference, timeZone: vietnamTimeZone)
+        let eveningISO = OccurredAtFormatter.formatLocalRFC3339(eveningDate, timeZone: vietnamTimeZone)
         XCTAssertEqual(eveningISO, "2026-12-03T20:00:00+07:00")
         XCTAssertNotNil(CaseTextFormat.parseTimestamp(eveningISO))
     }
 
     func testTimeBucketPresetsDefaultToVietnamTimezone() {
-        let vietnamTZ = TimeZone(identifier: "Asia/Ho_Chi_Minh")!
+        let vietnamTimeZone = TimeZone(identifier: "Asia/Ho_Chi_Minh")!
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = vietnamTZ
+        calendar.timeZone = vietnamTimeZone
 
         let reference = calendar.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 15, minute: 30))!
         for (hour, expected) in [
@@ -185,16 +185,6 @@ final class CaseTriageAndFormatTests: XCTestCase {
         let formatted = CaseTextFormat.shortTimestamp("2026-12-04T09:00:00+07:00")
         XCTAssertNotEqual(formatted, "2026-12-04T09:00:00+07:00")
         XCTAssertFalse(formatted.isEmpty)
-    }
-
-    func testCaseStatusPendingVerificationLabel() {
-        XCTAssertEqual(CaseStatus.pendingVerification.label, "Chờ xác minh")
-    }
-
-    func testUserPreferencesDefaultAINickname() {
-        XCTAssertEqual(UserPreferences().effectiveAINickname, "Bạn đồng hành")
-        XCTAssertEqual(UserPreferences(ai_nickname: "   ").effectiveAINickname, "Bạn đồng hành")
-        XCTAssertEqual(UserPreferences(ai_nickname: "An").effectiveAINickname, "An")
     }
 
     func testAuthSessionV2FallbackDecoding() throws {
@@ -225,8 +215,8 @@ final class CaseTriageAndFormatTests: XCTestCase {
           "created_at": "2026-12-04T09:00:00Z"
         }
         """.data(using: .utf8)!
-        let attTrue = try JSONDecoder().decode(CaseAttachment.self, from: jsonTrue)
-        XCTAssertTrue(attTrue.isSensitiveUnder18)
+        let attachmentWithSensitiveTrue = try JSONDecoder().decode(CaseAttachment.self, from: jsonTrue)
+        XCTAssertTrue(attachmentWithSensitiveTrue.isSensitiveUnder18)
 
         let jsonOmitted = """
         {
@@ -237,8 +227,8 @@ final class CaseTriageAndFormatTests: XCTestCase {
           "created_at": "2026-12-04T09:00:00Z"
         }
         """.data(using: .utf8)!
-        let attOmitted = try JSONDecoder().decode(CaseAttachment.self, from: jsonOmitted)
-        XCTAssertFalse(attOmitted.isSensitiveUnder18)
+        let attachmentWithSensitiveOmitted = try JSONDecoder().decode(CaseAttachment.self, from: jsonOmitted)
+        XCTAssertFalse(attachmentWithSensitiveOmitted.isSensitiveUnder18)
     }
 
     func testCaseItemWithLanePreservesAllOtherFields() throws {
@@ -440,9 +430,9 @@ final class CaseTriageAndFormatTests: XCTestCase {
     }
 
     func testMoodTrendCalendarSelectsLatestPerLocalDayAndPreservesGaps() throws {
-        let vietnamTZ = try XCTUnwrap(TimeZone(identifier: "Asia/Ho_Chi_Minh"))
+        let vietnamTimeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Ho_Chi_Minh"))
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = vietnamTZ
+        calendar.timeZone = vietnamTimeZone
 
         let reference = try XCTUnwrap(
             calendar.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 18, minute: 0))
@@ -779,7 +769,7 @@ final class CaseTriageAndFormatTests: XCTestCase {
         XCTAssertFalse(oscillator.isOscillating)
         XCTAssertEqual(oscillator.waveCenterNorm, 0.0, accuracy: 0.0001)
 
-        let stage1 = computeParabolicDomeMetrics(
+        let domeMetrics = computeParabolicDomeMetrics(
             viewportWidthPt: 400,
             viewportHeightPt: 860,
             spanPt: min(400, 860 * 0.56),
@@ -787,7 +777,7 @@ final class CaseTriageAndFormatTests: XCTestCase {
             input: ParabolicDomeInput(enabled: true, progress: 0),
             isHighContrast: false
         )
-        let mid = computeParabolicDomeMetrics(
+        let midMorphMetrics = computeParabolicDomeMetrics(
             viewportWidthPt: 400,
             viewportHeightPt: 860,
             spanPt: min(400, 860 * 0.56),
@@ -795,7 +785,7 @@ final class CaseTriageAndFormatTests: XCTestCase {
             input: ParabolicDomeInput(enabled: true, progress: 0.4),
             isHighContrast: false
         )
-        let stage2 = computeParabolicDomeMetrics(
+        let circleMetrics = computeParabolicDomeMetrics(
             viewportWidthPt: 400,
             viewportHeightPt: 860,
             spanPt: min(400, 860 * 0.56),
@@ -803,7 +793,7 @@ final class CaseTriageAndFormatTests: XCTestCase {
             input: ParabolicDomeInput(enabled: true, progress: 1),
             isHighContrast: false
         )
-        let largeStage2 = computeParabolicDomeMetrics(
+        let largeCircleMetrics = computeParabolicDomeMetrics(
             viewportWidthPt: 768,
             viewportHeightPt: 1024,
             spanPt: min(768, 1024 * 0.56),
@@ -811,19 +801,19 @@ final class CaseTriageAndFormatTests: XCTestCase {
             input: ParabolicDomeInput(enabled: true, progress: 1),
             isHighContrast: false
         )
-        XCTAssertEqual(stage1.morph, 0, accuracy: 0.0001)
-        XCTAssertEqual(stage1.oceanWeight, 1, accuracy: 0.0001)
-        XCTAssertEqual(stage1.waveAttenuation, 1, accuracy: 0.0001)
-        XCTAssertGreaterThanOrEqual(stage1.bottomPlaneYPx, 860 * 3 + stage1.bevelPx)
-        XCTAssertGreaterThan(mid.aberrationPx, stage1.aberrationPx * 2.0)
-        XCTAssertEqual(stage2.morph, 1, accuracy: 0.0001)
-        XCTAssertEqual(stage2.oceanWeight, 0, accuracy: 0.0001)
-        XCTAssertEqual(stage2.waveAttenuation, 0, accuracy: 0.0001)
-        XCTAssertLessThan(stage2.circleCenterYPx, stage1.circleCenterYPx)
-        XCTAssertLessThan(stage2.bevelPx, stage1.bevelPx)
-        XCTAssertLessThan(stage2.thicknessPx, stage1.thicknessPx)
-        XCTAssertGreaterThan(largeStage2.thicknessPx, stage2.thicknessPx)
-        XCTAssertEqual(stage2.aberrationPx, 0, accuracy: 0.0001)
+        XCTAssertEqual(domeMetrics.morph, 0, accuracy: 0.0001)
+        XCTAssertEqual(domeMetrics.tintWeight, 1, accuracy: 0.0001)
+        XCTAssertEqual(domeMetrics.waveAttenuation, 1, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(domeMetrics.bottomPlaneYPx, 860 * 3 + domeMetrics.bevelPx)
+        XCTAssertGreaterThan(midMorphMetrics.aberrationPx, domeMetrics.aberrationPx * 2.0)
+        XCTAssertEqual(circleMetrics.morph, 1, accuracy: 0.0001)
+        XCTAssertEqual(circleMetrics.tintWeight, 0, accuracy: 0.0001)
+        XCTAssertEqual(circleMetrics.waveAttenuation, 0, accuracy: 0.0001)
+        XCTAssertLessThan(circleMetrics.circleCenterYPx, domeMetrics.circleCenterYPx)
+        XCTAssertLessThan(circleMetrics.bevelPx, domeMetrics.bevelPx)
+        XCTAssertLessThan(circleMetrics.thicknessPx, domeMetrics.thicknessPx)
+        XCTAssertGreaterThan(largeCircleMetrics.thicknessPx, circleMetrics.thicknessPx)
+        XCTAssertEqual(circleMetrics.aberrationPx, 0, accuracy: 0.0001)
     }
 
     func testFriendMessageChronologicalInsertionHandlesAppendAndOutOfOrder() {

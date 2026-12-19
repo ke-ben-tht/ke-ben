@@ -2,7 +2,9 @@ import CryptoKit
 import Foundation
 import ImageIO
 import LocalAuthentication
+import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import KeBen
 
@@ -12,6 +14,8 @@ private final class BarrierVaultKeychainBacking: VaultKeychainBacking, @unchecke
     private var barrierReleased = true
     private var barrierTargetCount = 0
     private var barrierArrivedCount = 0
+    private(set) var masterKeyOverwriteAttempts = 0
+    private(set) var masterKeyInsertCount = 0
 
     func armRendezvousBarrier(count: Int) {
         condition.lock()
@@ -72,8 +76,26 @@ private final class BarrierVaultKeychainBacking: VaultKeychainBacking, @unchecke
 
     func saveItem(data: Data, service: String, account: String) throws {
         condition.lock()
-        storage["\(service)|\(account)"] = data
+        let key = "\(service)|\(account)"
+        if account.hasPrefix("vault.masterkey"), storage[key] != nil {
+            masterKeyOverwriteAttempts += 1
+        }
+        storage[key] = data
         condition.unlock()
+    }
+
+    func addItemIfAbsent(data: Data, service: String, account: String) throws -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        let key = "\(service)|\(account)"
+        if storage[key] != nil {
+            return false
+        }
+        if account.hasPrefix("vault.masterkey") {
+            masterKeyInsertCount += 1
+        }
+        storage[key] = data
+        return true
     }
 
     func deleteItem(service: String, account: String) throws {
@@ -86,10 +108,20 @@ private final class BarrierVaultKeychainBacking: VaultKeychainBacking, @unchecke
 private final class InMemoryVaultKeychainBacking: VaultKeychainBacking, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: Data] = [:]
+    private var nextLoadError: VaultError?
+
+    func setNextLoadError(_ error: VaultError?) {
+        lock.lock()
+        defer { lock.unlock() }
+        nextLoadError = error
+    }
 
     func loadItem(service: String, account: String) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
+        if let error = nextLoadError {
+            throw error
+        }
         return storage["\(service)|\(account)"]
     }
 
@@ -97,6 +129,17 @@ private final class InMemoryVaultKeychainBacking: VaultKeychainBacking, @uncheck
         lock.lock()
         defer { lock.unlock() }
         storage["\(service)|\(account)"] = data
+    }
+
+    func addItemIfAbsent(data: Data, service: String, account: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = "\(service)|\(account)"
+        if storage[key] != nil {
+            return false
+        }
+        storage[key] = data
+        return true
     }
 
     func deleteItem(service: String, account: String) throws {
@@ -239,10 +282,10 @@ final class EvidenceVaultStoreTests: XCTestCase {
             isSensitiveUnder18: true
         )
 
-        guard case .blockedSensitiveUnder18(let sha, let note) = result else {
+        guard case .blockedSensitiveUnder18(let blockedHash, let note) = result else {
             return XCTFail("Expected .blockedSensitiveUnder18")
         }
-        XCTAssertEqual(sha, expectedHash)
+        XCTAssertEqual(blockedHash, expectedHash)
         XCTAssertTrue(note.contains("dưới 18 tuổi"))
         XCTAssertTrue(store.items.isEmpty)
 
@@ -256,16 +299,16 @@ final class EvidenceVaultStoreTests: XCTestCase {
             platform: "Zalo",
             occurredNote: "Không lưu tệp"
         )
-        guard case .blockedSensitiveUnder18(let metaSHA, _) = metaResult else {
+        guard case .blockedSensitiveUnder18(let metadataBlockedHash, _) = metaResult else {
             return XCTFail("Expected .blockedSensitiveUnder18 from metadata-only helper")
         }
-        XCTAssertEqual(metaSHA, expectedHash)
+        XCTAssertEqual(metadataBlockedHash, expectedHash)
         XCTAssertTrue(store.items.isEmpty)
     }
 
     func testExportPackagePDFAsyncProducesValidPDFForImageAndVideo() async throws {
         try store.setupPINAndUnlock("7777")
-        let imgResult = try store.addEvidence(
+        let imageSaveResult = try store.addEvidence(
             imageData: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
             filename: "clip-note.png",
             mimeType: "image/png",
@@ -274,7 +317,7 @@ final class EvidenceVaultStoreTests: XCTestCase {
             occurredNote: "Ảnh chụp",
             isSensitiveUnder18: false
         )
-        let vidResult = try store.addEvidence(
+        let videoSaveResult = try store.addEvidence(
             imageData: Data("synthetic-video-payload".utf8),
             filename: "clip.mp4",
             mimeType: "video/mp4",
@@ -284,16 +327,16 @@ final class EvidenceVaultStoreTests: XCTestCase {
             isSensitiveUnder18: false
         )
 
-        guard case .saved(let imgItem) = imgResult,
-              case .saved(let vidItem) = vidResult else {
+        guard case .saved(let savedImageItem) = imageSaveResult,
+              case .saved(let savedVideoItem) = videoSaveResult else {
             return XCTFail("Expected saved items")
         }
 
-        let pdfDataTuple = try await store.exportPackagePDFDataAsync(items: [imgItem, vidItem])
+        let pdfDataTuple = try await store.exportPackagePDFDataAsync(items: [savedImageItem, savedVideoItem])
         XCTAssertTrue(pdfDataTuple.data.starts(with: Data("%PDF-".utf8)))
         XCTAssertEqual(pdfDataTuple.sha256.count, 64)
 
-        let pdfURL = try await store.exportPackagePDFAsync(items: [imgItem, vidItem])
+        let pdfURL = try await store.exportPackagePDFAsync(items: [savedImageItem, savedVideoItem])
         defer { try? FileManager.default.removeItem(at: pdfURL) }
         let fileData = try Data(contentsOf: pdfURL)
         XCTAssertTrue(fileData.starts(with: Data("%PDF-".utf8)))
@@ -330,27 +373,27 @@ final class EvidenceVaultStoreTests: XCTestCase {
             XCTAssertEqual(error as? VaultError, .biometricAuthenticationRequired)
         }
 
-        let authedBioStore = EvidenceVaultStore(
+        let authenticatedBiometricStore = EvidenceVaultStore(
             rootURL: tempRoot,
             keychain: keychain,
             biometricsAvailable: { true },
             biometricEvaluator: { _ in .unlocked }
         )
-        let unlockedOutcome = await authedBioStore.unlockWithBiometrics()
+        let unlockedOutcome = await authenticatedBiometricStore.unlockWithBiometrics()
         XCTAssertEqual(unlockedOutcome, .unlocked)
-        XCTAssertTrue(authedBioStore.isUnlocked)
+        XCTAssertTrue(authenticatedBiometricStore.isUnlocked)
 
-        XCTAssertThrowsError(try authedBioStore.setupPINAndUnlock("1234")) { error in
+        XCTAssertThrowsError(try authenticatedBiometricStore.setupPINAndUnlock("1234")) { error in
             XCTAssertEqual(error as? VaultError, .biometricAuthenticationRequired)
         }
 
-        try authedBioStore.configurePINFromSettings(currentPIN: nil, newPIN: "1234")
-        XCTAssertTrue(authedBioStore.hasPIN)
+        try authenticatedBiometricStore.configurePINFromSettings(currentPIN: nil, newPIN: "1234")
+        XCTAssertTrue(authenticatedBiometricStore.hasPIN)
 
-        authedBioStore.lock()
-        XCTAssertFalse(authedBioStore.isUnlocked)
-        XCTAssertTrue(authedBioStore.unlockWithPIN("1234"))
-        XCTAssertTrue(authedBioStore.isUnlocked)
+        authenticatedBiometricStore.lock()
+        XCTAssertFalse(authenticatedBiometricStore.isUnlocked)
+        XCTAssertTrue(authenticatedBiometricStore.unlockWithPIN("1234"))
+        XCTAssertTrue(authenticatedBiometricStore.isUnlocked)
     }
 
     func testConfigurePINFromSettingsAndRemovePINRequireCurrentPINWhenSet() throws {
@@ -394,15 +437,15 @@ final class EvidenceVaultStoreTests: XCTestCase {
     }
 
     func testLockSweepsStaleTemporaryMediaAndPDFArtifacts() async throws {
-        let tmp = FileManager.default.temporaryDirectory
+        let temporaryDirectory = FileManager.default.temporaryDirectory
         let token = UUID().uuidString
-        let staleThumb = tmp.appendingPathComponent("keben-vthumb-\(token).jpg")
-        let stalePicked = tmp.appendingPathComponent("keben-picked-\(token).mp4")
-        let stalePDF = tmp.appendingPathComponent("KeBen-BangChung-\(token).pdf")
-        let freshThumb = tmp.appendingPathComponent("keben-vthumb-fresh-\(token).jpg")
-        let freshPicked = tmp.appendingPathComponent("keben-picked-fresh-\(token).mp4")
-        let freshPDF = tmp.appendingPathComponent("KeBen-BangChung-fresh-\(token).pdf")
-        let unrelated = tmp.appendingPathComponent("unrelated-\(token).txt")
+        let staleThumb = temporaryDirectory.appendingPathComponent("keben-vthumb-\(token).jpg")
+        let stalePicked = temporaryDirectory.appendingPathComponent("keben-picked-\(token).mp4")
+        let stalePDF = temporaryDirectory.appendingPathComponent("KeBen-BangChung-\(token).pdf")
+        let freshThumb = temporaryDirectory.appendingPathComponent("keben-vthumb-fresh-\(token).jpg")
+        let freshPicked = temporaryDirectory.appendingPathComponent("keben-picked-fresh-\(token).mp4")
+        let freshPDF = temporaryDirectory.appendingPathComponent("KeBen-BangChung-fresh-\(token).pdf")
+        let unrelated = temporaryDirectory.appendingPathComponent("unrelated-\(token).txt")
 
         let allFiles = [staleThumb, stalePicked, stalePDF, freshThumb, freshPicked, freshPDF, unrelated]
         defer {
@@ -1461,11 +1504,18 @@ final class EvidenceVaultStoreTests: XCTestCase {
         }
 
         raceStore.invalidateCachedMasterKey()
-        barrierKeychain.armRendezvousBarrier(count: 2)
+        barrierKeychain.armManualBarrier()
 
-        async let firstThumb = raceStore.thumbnailImageAsync(for: savedItem, maxDimension: 300)
-        async let secondThumb = raceStore.thumbnailImageAsync(for: savedItem, maxDimension: 300)
-        let (firstImage, secondImage) = try await (firstThumb, secondThumb)
+        let firstThumbTask = Task { try await raceStore.thumbnailImageAsync(for: savedItem, maxDimension: 300) }
+        let secondThumbTask = Task { try await raceStore.thumbnailImageAsync(for: savedItem, maxDimension: 300) }
+        let thumbArrived = await Task.detached(priority: .userInitiated) {
+            barrierKeychain.waitForArrivals(1, timeout: 2.0)
+        }.value
+        XCTAssertTrue(thumbArrived)
+        await Task.yield()
+        barrierKeychain.releaseBarrier()
+        let firstImage = try await firstThumbTask.value
+        let secondImage = try await secondThumbTask.value
 
         let unwrappedFirst = try XCTUnwrap(firstImage)
         let unwrappedSecond = try XCTUnwrap(secondImage)
@@ -1474,11 +1524,18 @@ final class EvidenceVaultStoreTests: XCTestCase {
         XCTAssertTrue(raceStore.cachedThumbnail(for: savedItem.id, maxDimension: 300) === unwrappedFirst)
 
         raceStore.invalidateCachedMasterKey()
-        barrierKeychain.armRendezvousBarrier(count: 2)
+        barrierKeychain.armManualBarrier()
 
-        async let firstBlur = raceStore.blurredThumbnailImageAsync(for: savedItem, maxDimension: 300)
-        async let secondBlur = raceStore.blurredThumbnailImageAsync(for: savedItem, maxDimension: 300)
-        let (firstBlurredImage, secondBlurredImage) = try await (firstBlur, secondBlur)
+        let firstBlurTask = Task { try await raceStore.blurredThumbnailImageAsync(for: savedItem, maxDimension: 300) }
+        let secondBlurTask = Task { try await raceStore.blurredThumbnailImageAsync(for: savedItem, maxDimension: 300) }
+        let blurArrived = await Task.detached(priority: .userInitiated) {
+            barrierKeychain.waitForArrivals(1, timeout: 2.0)
+        }.value
+        XCTAssertTrue(blurArrived)
+        await Task.yield()
+        barrierKeychain.releaseBarrier()
+        let firstBlurredImage = try await firstBlurTask.value
+        let secondBlurredImage = try await secondBlurTask.value
 
         let unwrappedFirstBlur = try XCTUnwrap(firstBlurredImage)
         let unwrappedSecondBlur = try XCTUnwrap(secondBlurredImage)
@@ -1586,5 +1643,899 @@ final class EvidenceVaultStoreTests: XCTestCase {
             hardMaxBytes: max(100, lowestQualityData.count - 1024)
         )
         XCTAssertNil(rejected)
+    }
+
+    func testConcurrentMasterKeyCreationNeverOverwritesExistingKey() async throws {
+        let barrierKeychain = BarrierVaultKeychainBacking()
+        let raceStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("master-key-race", isDirectory: true),
+            keychain: barrierKeychain,
+            biometricsAvailable: { false }
+        )
+        try raceStore.setupPINAndUnlock("2468")
+        try barrierKeychain.deleteItem(service: EvidenceVaultStore.keychainService, account: "vault.masterkey.v1")
+        raceStore.invalidateCachedMasterKey()
+
+        barrierKeychain.armManualBarrier()
+        let payloadOne = Data("first-concurrent-payload".utf8)
+        let payloadTwo = Data("second-concurrent-payload".utf8)
+
+        let firstAdd = Task {
+            try await raceStore.addEvidenceAsync(
+                imageData: payloadOne,
+                filename: "one.jpg",
+                mimeType: "image/jpeg",
+                who: "A",
+                platform: "Zalo",
+                occurredNote: "",
+                isSensitiveUnder18: false
+            )
+        }
+        let secondAdd = Task {
+            try await raceStore.addEvidenceAsync(
+                imageData: payloadTwo,
+                filename: "two.jpg",
+                mimeType: "image/jpeg",
+                who: "B",
+                platform: "Zalo",
+                occurredNote: "",
+                isSensitiveUnder18: false
+            )
+        }
+
+        let arrived = await Task.detached(priority: .userInitiated) {
+            barrierKeychain.waitForArrivals(1, timeout: 2.0)
+        }.value
+        XCTAssertTrue(arrived)
+        await Task.yield()
+        barrierKeychain.releaseBarrier()
+
+        let resultOne = try await firstAdd.value
+        let resultTwo = try await secondAdd.value
+        guard case .saved(let itemOne) = resultOne,
+              case .saved(let itemTwo) = resultTwo else {
+            return XCTFail("Expected both concurrent saves to succeed")
+        }
+
+        XCTAssertEqual(barrierKeychain.masterKeyOverwriteAttempts, 0)
+        XCTAssertEqual(barrierKeychain.masterKeyInsertCount, 2)
+
+        raceStore.invalidateCachedMasterKey()
+        let decryptedOne = try await raceStore.decryptedImageDataAsync(for: itemOne)
+        let decryptedTwo = try await raceStore.decryptedImageDataAsync(for: itemTwo)
+        XCTAssertEqual(decryptedOne, payloadOne)
+        XCTAssertEqual(decryptedTwo, payloadTwo)
+    }
+
+    func testDomainSeparatedKBV3RejectsCrossDomainSwapAndBiometryChangeRequiresPIN() async throws {
+        let key = SymmetricKey(size: .bits256)
+        let itemA = UUID()
+        let itemB = UUID()
+        let payload = Data("domain-bound-payload".utf8)
+
+        let sealedThumbA = try EvidenceVaultStore.encrypt(data: payload, using: key, domain: .thumbnail(itemA))
+        XCTAssertEqual(sealedThumbA.prefix(4), EvidenceVaultStore.sealedBlobMagic)
+        XCTAssertEqual(
+            try EvidenceVaultStore.decrypt(data: sealedThumbA, using: key, domain: .thumbnail(itemA)),
+            payload
+        )
+        XCTAssertThrowsError(
+            try EvidenceVaultStore.decrypt(data: sealedThumbA, using: key, domain: .item(itemA))
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .corruptedData)
+        }
+        XCTAssertThrowsError(
+            try EvidenceVaultStore.decrypt(data: sealedThumbA, using: key, domain: .item(itemB))
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .corruptedData)
+        }
+        XCTAssertThrowsError(
+            try EvidenceVaultStore.decrypt(data: sealedThumbA, using: key, domain: .manifest)
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .corruptedData)
+        }
+
+        let legacyV1 = try EvidenceVaultStore.encrypt(data: payload, using: key)
+        XCTAssertEqual(
+            try EvidenceVaultStore.decrypt(data: legacyV1, using: key, domain: .manifest),
+            payload
+        )
+
+        let domainLock = NSLock()
+        nonisolated(unsafe) var currentDomainState = Data("biometry-enrollment-v1".utf8)
+        let bioStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("bio-domain", isDirectory: true),
+            keychain: InMemoryVaultKeychainBacking(),
+            biometricsAvailable: { true },
+            biometricEvaluator: { _ in .unlocked },
+            biometryDomainStateProvider: {
+                domainLock.withLock { currentDomainState }
+            }
+        )
+        let firstUnlock = await bioStore.unlockWithBiometrics()
+        XCTAssertEqual(firstUnlock, .unlocked)
+        try bioStore.setPIN("2468")
+        bioStore.lock()
+
+        let sameDomainUnlock = await bioStore.unlockWithBiometrics()
+        XCTAssertEqual(sameDomainUnlock, .unlocked)
+        bioStore.lock()
+
+        domainLock.withLock { currentDomainState = Data("biometry-enrollment-v2".utf8) }
+        let changedDomainUnlock = await bioStore.unlockWithBiometrics()
+        guard case .failed = changedDomainUnlock else {
+            return XCTFail("Expected biometric unlock rejection when enrollment domain state changes")
+        }
+        XCTAssertFalse(bioStore.isUnlocked)
+
+        XCTAssertTrue(bioStore.unlockWithPIN("2468"))
+        bioStore.lock()
+        let reauthorizedUnlock = await bioStore.unlockWithBiometrics()
+        XCTAssertEqual(reauthorizedUnlock, .unlocked)
+    }
+
+    func testPurgeOrphanedTemporaryArtifactsSweepsCrashLeftoversAndKeepsActiveFiles() throws {
+        let sweepDir = tempRoot.appendingPathComponent("sweep-tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: sweepDir, withIntermediateDirectories: true)
+
+        let leftoverVideo = sweepDir.appendingPathComponent("keben-vplay-crash.mp4")
+        let leftoverPDF = sweepDir.appendingPathComponent("KeBen-BangChung-crash.pdf")
+        let leftoverUpload = sweepDir.appendingPathComponent("keben-upload-crash.tmp")
+        let activeVideo = sweepDir.appendingPathComponent("keben-vplay-active.mp4")
+        let unrelated = sweepDir.appendingPathComponent("notes.txt")
+
+        for url in [leftoverVideo, leftoverPDF, leftoverUpload, activeVideo, unrelated] {
+            try Data("payload".utf8).write(to: url)
+        }
+        EvidenceVaultStore.registerActiveTemporaryArtifact(activeVideo)
+        defer { EvidenceVaultStore.unregisterActiveTemporaryArtifact(activeVideo) }
+
+        EvidenceVaultStore.purgeOrphanedTemporaryArtifacts(in: sweepDir)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftoverVideo.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftoverPDF.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftoverUpload.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeVideo.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
+    func testHydrateInitialStateRetriesAfterInteractionNotAllowed() async throws {
+        let lockedKeychain = InMemoryVaultKeychainBacking()
+        let seedStore = EvidenceVaultStore(
+            userScope: "usr_hydrate_retry",
+            rootURL: tempRoot.appendingPathComponent("hydrate-retry", isDirectory: true),
+            keychain: lockedKeychain,
+            biometricsAvailable: { false }
+        )
+        try seedStore.setupPINAndUnlock("2468")
+        try await seedStore.syncSharedPasscodeAsync("1357")
+        seedStore.lock()
+
+        lockedKeychain.setNextLoadError(.keychainFailure(errSecInteractionNotAllowed))
+        let deferredStore = EvidenceVaultStore(
+            userScope: "usr_hydrate_retry",
+            rootURL: tempRoot.appendingPathComponent("hydrate-retry", isDirectory: true),
+            keychain: lockedKeychain,
+            biometricsAvailable: { false },
+            deferInitialProbe: true
+        )
+        await deferredStore.hydrateInitialStateIfNeeded()
+        XCTAssertFalse(deferredStore.hasPIN)
+        XCTAssertFalse(deferredStore.hasSharedPasscode)
+
+        lockedKeychain.setNextLoadError(nil)
+        await deferredStore.hydrateInitialStateIfNeeded()
+        XCTAssertTrue(deferredStore.hasPIN)
+        XCTAssertTrue(deferredStore.hasSharedPasscode)
+    }
+
+    func testLockoutResistsClockAdvanceRebootPBKDF2ValidationAndSharedPasscodeUpgrade() async throws {
+        let clockLock = NSLock()
+        nonisolated(unsafe) var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
+        nonisolated(unsafe) var currentUptime: TimeInterval = 10_000
+        let customKeychain = InMemoryVaultKeychainBacking()
+        let hardenedStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("reboot-lockout", isDirectory: true),
+            keychain: customKeychain,
+            biometricsAvailable: { false },
+            nowProvider: { clockLock.withLock { currentDate } },
+            uptimeProvider: { clockLock.withLock { currentUptime } }
+        )
+        try hardenedStore.setupPINAndUnlock("2468")
+        hardenedStore.lock()
+
+        for _ in 0..<EvidenceVaultStore.maxPINFailuresBeforeLockout {
+            XCTAssertFalse(hardenedStore.unlockWithPIN("0000"))
+        }
+        XCTAssertEqual(hardenedStore.pinLockoutRemainingSeconds, 30)
+
+        clockLock.withLock {
+            currentDate = Date(timeIntervalSince1970: 1_700_003_605)
+            currentUptime = 5
+        }
+        XCTAssertGreaterThan(hardenedStore.pinLockoutRemainingSeconds, 0)
+        XCTAssertFalse(hardenedStore.unlockWithPIN("2468"))
+
+        XCTAssertThrowsError(
+            try EvidenceVaultStore.derivePBKDF2SHA256(pin: "1234", salt: Data(), iterations: 210_000)
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .corruptedData)
+        }
+        XCTAssertThrowsError(
+            try EvidenceVaultStore.derivePBKDF2SHA256(pin: "1234", salt: Data(repeating: 1, count: 16), iterations: 0)
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .corruptedData)
+        }
+        XCTAssertThrowsError(
+            try EvidenceVaultStore.derivePBKDF2SHA256(pin: "1234", salt: Data(repeating: 1, count: 16), iterations: Int.max)
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .corruptedData)
+        }
+
+        let legacySalt = Data(repeating: 9, count: 16)
+        let legacyDigest = EvidenceVaultStore.deriveLegacySHA256Loop(
+            pin: "1357",
+            salt: legacySalt,
+            iterations: EvidenceVaultStore.legacyPINHashIterations
+        )
+        let legacyRecord = StoredPINRecord(
+            algorithm: .legacySHA256Loop,
+            salt: legacySalt,
+            iterations: EvidenceVaultStore.legacyPINHashIterations,
+            digest: legacyDigest
+        )
+        try customKeychain.saveItem(
+            data: try JSONEncoder().encode(legacyRecord),
+            service: EvidenceVaultStore.keychainService,
+            account: "vault.sharedpasscode.v1"
+        )
+        let verified = await hardenedStore.verifySharedPasscodeAsync("1357")
+        XCTAssertTrue(verified)
+        let upgradedRaw = try XCTUnwrap(try customKeychain.loadItem(
+            service: EvidenceVaultStore.keychainService,
+            account: "vault.sharedpasscode.v1"
+        ))
+        let upgradedRecord = try JSONDecoder().decode(StoredPINRecord.self, from: upgradedRaw)
+        XCTAssertEqual(upgradedRecord.algorithm, .pbkdf2SHA256)
+        XCTAssertEqual(upgradedRecord.iterations, EvidenceVaultStore.pinHashIterations)
+    }
+
+    func testCancelledExportThrowsCancellationErrorAndEstimatedByteCountMatchesPayload() async throws {
+        try store.setupPINAndUnlock("2468")
+        let videoPayload = Data((0..<120_000).map { UInt8($0 & 0xFF) })
+        let videoSource = tempRoot.appendingPathComponent("size-check.mp4")
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try videoPayload.write(to: videoSource)
+
+        let saved = try await store.addEvidenceFromFileAsync(
+            fileURL: videoSource,
+            filename: "size-check.mp4",
+            mimeType: "video/mp4",
+            who: "",
+            platform: "",
+            occurredNote: "",
+            isSensitiveUnder18: false
+        )
+        guard case .saved(let savedItem) = saved else {
+            return XCTFail("Expected saved item")
+        }
+
+        let estimatedBytes = try await store.estimatedPlaintextByteCountAsync(for: savedItem)
+        XCTAssertEqual(estimatedBytes, videoPayload.count)
+
+        let cancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await self.store.exportPackagePDFDataAsync(items: [savedItem])
+        }
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
+    func testWave5BiometryGuardProtectsSharedPasscodeAndVaultPINThrottle() async throws {
+        let domainLock = NSLock()
+        nonisolated(unsafe) var currentDomainState = Data("bio-v1".utf8)
+        let keychain = InMemoryVaultKeychainBacking()
+        let bioStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("wave5-bio-guard", isDirectory: true),
+            keychain: keychain,
+            biometricsAvailable: { true },
+            biometricEvaluator: { _ in .unlocked },
+            biometryDomainStateProvider: {
+                domainLock.withLock { currentDomainState }
+            }
+        )
+        let initialUnlock = await bioStore.unlockWithBiometrics()
+        XCTAssertEqual(initialUnlock, .unlocked)
+        try bioStore.setPIN("2468")
+        try await bioStore.syncSharedPasscodeAsync("1357")
+        bioStore.lock()
+
+        for _ in 0..<(EvidenceVaultStore.maxPINFailuresBeforeLockout - 1) {
+            XCTAssertFalse(bioStore.unlockWithPIN("0000"))
+        }
+        XCTAssertEqual(bioStore.remainingPINAttemptsBeforeLockout, 1)
+
+        let sharedAuthSameDomain = await bioStore.authenticateBiometrics()
+        XCTAssertEqual(sharedAuthSameDomain, .unlocked)
+        XCTAssertEqual(bioStore.remainingPINAttemptsBeforeLockout, 1)
+        XCTAssertFalse(bioStore.unlockWithPIN("0000"))
+        XCTAssertGreaterThan(bioStore.pinLockoutRemainingSeconds, 0)
+
+        domainLock.withLock { currentDomainState = Data("bio-v2".utf8) }
+        let sharedAuthChangedDomain = await bioStore.authenticateBiometrics()
+        guard case .failed = sharedAuthChangedDomain else {
+            return XCTFail("Expected authenticateBiometrics rejection after biometry enrollment change")
+        }
+
+        let sharedVerified = await bioStore.verifySharedPasscodeAsync("1357")
+        XCTAssertTrue(sharedVerified)
+        let sharedAuthReauthorized = await bioStore.authenticateBiometrics()
+        XCTAssertEqual(sharedAuthReauthorized, .unlocked)
+
+        keychain.setNextLoadError(.keychainFailure(errSecInteractionNotAllowed))
+        let sharedAuthKeychainError = await bioStore.authenticateBiometrics()
+        keychain.setNextLoadError(nil)
+        guard case .failed = sharedAuthKeychainError else {
+            return XCTFail("Expected fail-closed rejection when Keychain throws non-notFound error")
+        }
+    }
+
+    func testWave5ExpiredLockoutDoesNotResurrectAfterReboot() async throws {
+        let clockLock = NSLock()
+        nonisolated(unsafe) var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
+        nonisolated(unsafe) var currentUptime: TimeInterval = 500_000
+        let customKeychain = InMemoryVaultKeychainBacking()
+        let rebootStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("wave5-reboot-expiry", isDirectory: true),
+            keychain: customKeychain,
+            biometricsAvailable: { false },
+            nowProvider: { clockLock.withLock { currentDate } },
+            uptimeProvider: { clockLock.withLock { currentUptime } }
+        )
+        try rebootStore.setupPINAndUnlock("2468")
+        rebootStore.lock()
+
+        for _ in 0..<EvidenceVaultStore.maxPINFailuresBeforeLockout {
+            XCTAssertFalse(rebootStore.unlockWithPIN("0000"))
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 30)
+
+        clockLock.withLock {
+            currentDate = currentDate.addingTimeInterval(40)
+            currentUptime += 40
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 0)
+
+        clockLock.withLock {
+            currentDate = currentDate.addingTimeInterval(86_400)
+            currentUptime = 15
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 0)
+        XCTAssertTrue(rebootStore.unlockWithPIN("2468"))
+    }
+
+    func testWave5TempSweepScrubsDottedPlaintextAndLockPreservesActiveUploads() async throws {
+        try store.setupPINAndUnlock("2468")
+        let sweepDir = tempRoot.appendingPathComponent("wave5-sweep", isDirectory: true)
+        try FileManager.default.createDirectory(at: sweepDir, withIntermediateDirectories: true)
+
+        let dottedUpload = sweepDir.appendingPathComponent(".keben-upload-crash.tmp")
+        let dottedPDFImg = sweepDir.appendingPathComponent(".keben-pdfimg-crash.tmp")
+        try Data("orphan-upload".utf8).write(to: dottedUpload)
+        try Data("orphan-pdfimg".utf8).write(to: dottedPDFImg)
+
+        EvidenceVaultStore.purgeOrphanedTemporaryArtifacts(in: sweepDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dottedUpload.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dottedPDFImg.path))
+
+        let activeUploadURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keben-upload-\(UUID().uuidString).tmp")
+        try Data("in-flight-upload".utf8).write(to: activeUploadURL)
+        EvidenceVaultStore.registerActiveTemporaryArtifact(activeUploadURL)
+        defer {
+            EvidenceVaultStore.unregisterActiveTemporaryArtifact(activeUploadURL)
+            try? FileManager.default.removeItem(at: activeUploadURL)
+        }
+
+        store.lock()
+        await store.waitForPendingCleanup()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeUploadURL.path))
+    }
+
+    func testWave5MasterKeyMissingRefusesDecoyKeyForExistingCiphertext() async throws {
+        let keychain = InMemoryVaultKeychainBacking()
+        let vaultRoot = tempRoot.appendingPathComponent("wave5-missing-key", isDirectory: true)
+        let guardedStore = EvidenceVaultStore(
+            rootURL: vaultRoot,
+            keychain: keychain,
+            biometricsAvailable: { false }
+        )
+        try guardedStore.setupPINAndUnlock("2468")
+        _ = try guardedStore.addEvidence(
+            imageData: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+            filename: "evidence.png",
+            mimeType: "image/png",
+            who: "A",
+            platform: "Chat",
+            occurredNote: "Test",
+            isSensitiveUnder18: false
+        )
+        guardedStore.lock()
+
+        try keychain.deleteItem(service: EvidenceVaultStore.keychainService, account: "vault.masterkey.v1")
+        let result = await guardedStore.unlockWithPINResultAsync("2468")
+        guard case .failed(let message) = result else {
+            return XCTFail("Expected .failed(.masterKeyMissing), got \(result)")
+        }
+        XCTAssertEqual(message, VaultError.masterKeyMissing.localizedDescription)
+        XCTAssertNil(try keychain.loadItem(service: EvidenceVaultStore.keychainService, account: "vault.masterkey.v1"))
+    }
+
+    func testWave5PINScenePhaseAndIntroThermalFrameRatePolicies() {
+        XCTAssertEqual(
+            VaultPINSceneTransitionAction.action(for: .inactive, isAuthenticatingVault: true),
+            .preserveBiometricFlow
+        )
+        XCTAssertEqual(
+            VaultPINSceneTransitionAction.action(for: .inactive, isAuthenticatingVault: false),
+            .dismissKeyboard
+        )
+        XCTAssertEqual(
+            VaultPINSceneTransitionAction.action(for: .background, isAuthenticatingVault: true),
+            .clearAndCancel
+        )
+        XCTAssertEqual(
+            VaultPINSceneTransitionAction.action(for: .active, isAuthenticatingVault: false),
+            .refreshLockout
+        )
+
+        XCTAssertEqual(
+            IntroMotionFrameRatePolicy.preferredRange(
+                gentleDrift: false,
+                isLowPowerModeEnabled: false,
+                thermalState: .nominal
+            ).preferred,
+            120
+        )
+        XCTAssertEqual(
+            IntroMotionFrameRatePolicy.preferredRange(
+                gentleDrift: false,
+                isLowPowerModeEnabled: true,
+                thermalState: .nominal
+            ).preferred,
+            60
+        )
+        XCTAssertEqual(
+            IntroMotionFrameRatePolicy.preferredRange(
+                gentleDrift: false,
+                isLowPowerModeEnabled: false,
+                thermalState: .serious
+            ).preferred,
+            60
+        )
+        XCTAssertEqual(
+            IntroMotionFrameRatePolicy.preferredRange(
+                gentleDrift: false,
+                isLowPowerModeEnabled: false,
+                thermalState: .critical
+            ).preferred,
+            30
+        )
+    }
+
+    func testWave7SeparateBiometryDomainsFailClosedNilAndNoSilentTOFU() async throws {
+        let domainLock = NSLock()
+        nonisolated(unsafe) var currentDomainState: Data? = Data("bio-domain-v1".utf8)
+        let keychain = InMemoryVaultKeychainBacking()
+        let vaultRoot = tempRoot.appendingPathComponent("wave7-bio-split", isDirectory: true)
+        let bioStore = EvidenceVaultStore(
+            rootURL: vaultRoot,
+            keychain: keychain,
+            biometricsAvailable: { true },
+            biometricEvaluator: { _ in .unlocked },
+            biometryDomainStateProvider: {
+                domainLock.withLock { currentDomainState }
+            }
+        )
+
+        let firstUnlock = await bioStore.unlockWithBiometrics()
+        XCTAssertEqual(firstUnlock, .unlocked)
+        try bioStore.setPIN("2468")
+        try await bioStore.syncSharedPasscodeAsync("1357")
+        bioStore.lock()
+
+        domainLock.withLock { currentDomainState = Data("bio-domain-v2".utf8) }
+        guard case .failed = await bioStore.unlockWithBiometrics() else {
+            return XCTFail("Expected vault biometric unlock rejection on domain change")
+        }
+        guard case .failed = await bioStore.authenticateBiometrics() else {
+            return XCTFail("Expected shared passcode biometric rejection on domain change")
+        }
+
+        let sharedVerified = await bioStore.verifySharedPasscodeAsync("1357")
+        XCTAssertTrue(sharedVerified)
+        let sharedReauth = await bioStore.authenticateBiometrics()
+        XCTAssertEqual(sharedReauth, .unlocked)
+
+        guard case .failed = await bioStore.unlockWithBiometrics() else {
+            return XCTFail("Shared 4-digit passcode verification must never re-authorize Evidence Vault Face ID")
+        }
+        XCTAssertFalse(bioStore.isUnlocked)
+
+        XCTAssertTrue(bioStore.unlockWithPIN("2468"))
+        bioStore.lock()
+        let vaultReauth = await bioStore.unlockWithBiometrics()
+        XCTAssertEqual(vaultReauth, .unlocked)
+        bioStore.lock()
+
+        domainLock.withLock { currentDomainState = nil }
+        guard case .failed = await bioStore.unlockWithBiometrics() else {
+            return XCTFail("Expected fail-closed rejection when biometry domain state is nil")
+        }
+        guard case .failed = await bioStore.authenticateBiometrics() else {
+            return XCTFail("Expected fail-closed rejection on authenticateBiometrics when domain state is nil")
+        }
+
+        domainLock.withLock { currentDomainState = Data("bio-domain-v2".utf8) }
+        try keychain.deleteItem(service: EvidenceVaultStore.keychainService, account: "vault.biometry.domain.pin.v1")
+        guard case .failed = await bioStore.unlockWithBiometrics() else {
+            return XCTFail("Expected fail-closed rejection with no silent TOFU when Vault PIN is configured")
+        }
+        try keychain.deleteItem(service: EvidenceVaultStore.keychainService, account: "vault.biometry.domain.shared.v1")
+        guard case .failed = await bioStore.authenticateBiometrics() else {
+            return XCTFail("Expected fail-closed rejection with no silent TOFU when shared passcode is configured")
+        }
+
+        let bioOnlyKeychain = InMemoryVaultKeychainBacking()
+        let bioOnlyStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("wave7-bio-only", isDirectory: true),
+            keychain: bioOnlyKeychain,
+            biometricsAvailable: { true },
+            biometricEvaluator: { _ in .unlocked },
+            biometryDomainStateProvider: {
+                domainLock.withLock { currentDomainState }
+            }
+        )
+        let bioOnlyInitial = await bioOnlyStore.unlockWithBiometrics()
+        XCTAssertEqual(bioOnlyInitial, .unlocked)
+        bioOnlyStore.lock()
+
+        domainLock.withLock { currentDomainState = Data("bio-domain-v3".utf8) }
+        guard case .failed = await bioOnlyStore.unlockWithBiometrics() else {
+            return XCTFail("Expected biometric-only vault to reject changed enrollment domain state")
+        }
+    }
+
+    func testWave7LockoutBootSessionUUIDMultiRebootConvergenceAndTrustedServerExpiry() async throws {
+        let clockLock = NSLock()
+        nonisolated(unsafe) var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
+        nonisolated(unsafe) var currentUptime: TimeInterval = 50_000
+        nonisolated(unsafe) var currentBootUUID = "boot-session-1"
+        let customKeychain = InMemoryVaultKeychainBacking()
+        let rebootStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("wave7-reboot-convergence", isDirectory: true),
+            keychain: customKeychain,
+            biometricsAvailable: { false },
+            nowProvider: { clockLock.withLock { currentDate } },
+            uptimeProvider: { clockLock.withLock { currentUptime } },
+            bootSessionUUIDProvider: { clockLock.withLock { currentBootUUID } }
+        )
+        try rebootStore.setupPINAndUnlock("2468")
+        rebootStore.lock()
+
+        for _ in 0..<(EvidenceVaultStore.maxPINFailuresBeforeLockout + 3) {
+            clockLock.withLock {
+                currentDate = currentDate.addingTimeInterval(1000)
+                currentUptime += 1000
+            }
+            _ = rebootStore.unlockWithPIN("0000")
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 900)
+
+        clockLock.withLock {
+            currentBootUUID = "boot-session-2"
+            currentUptime = 400
+            currentDate = currentDate.addingTimeInterval(400)
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 500)
+
+        clockLock.withLock {
+            currentBootUUID = "boot-session-3"
+            currentUptime = 300
+            currentDate = currentDate.addingTimeInterval(300)
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 200)
+
+        clockLock.withLock {
+            currentBootUUID = "boot-session-4"
+            currentUptime = 205
+            currentDate = currentDate.addingTimeInterval(205)
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 0)
+        XCTAssertTrue(rebootStore.unlockWithPIN("2468"))
+        rebootStore.lock()
+
+        let serverOrigin = Date(timeIntervalSince1970: 1_750_000_000)
+        clockLock.withLock {
+            currentBootUUID = "boot-session-5"
+            currentUptime = 10_000
+            currentDate = Date(timeIntervalSince1970: 1_577_836_800)
+        }
+        rebootStore.reconcileTrustedServerDate(serverOrigin)
+
+        for _ in 0..<EvidenceVaultStore.maxPINFailuresBeforeLockout {
+            XCTAssertFalse(rebootStore.unlockWithPIN("0000"))
+        }
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 30)
+
+        rebootStore.reconcileTrustedServerDate(serverOrigin.addingTimeInterval(10))
+        XCTAssertGreaterThan(rebootStore.pinLockoutRemainingSeconds, 0)
+
+        clockLock.withLock {
+            currentBootUUID = "boot-session-6"
+            currentUptime = 15
+            currentDate = serverOrigin.addingTimeInterval(172_800)
+        }
+        rebootStore.reconcileTrustedServerDate(serverOrigin.addingTimeInterval(172_800))
+        XCTAssertEqual(rebootStore.pinLockoutRemainingSeconds, 0)
+        XCTAssertTrue(rebootStore.unlockWithPIN("2468"))
+    }
+
+    func testWave7EXIFAndGPSStrippedBeforeUploadSHA256AndMasterKeyMissingReset() async throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: 64,
+                height: 48,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            )
+        )
+        context.setFillColor(red: 0.15, green: 0.45, blue: 0.75, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
+        let cgImage = try XCTUnwrap(context.makeImage())
+
+        let dirtyMutable = NSMutableData()
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithData(dirtyMutable, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        let dirtyProps: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 21.0285,
+                kCGImagePropertyGPSLongitude: 105.8542
+            ],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: "2026:12:19 10:00:00",
+                kCGImagePropertyExifUserComment: "student-home-address"
+            ],
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFMake: "Apple",
+                kCGImagePropertyTIFFModel: "iPhone 16 Pro"
+            ]
+        ]
+        CGImageDestinationAddImage(destination, cgImage, dirtyProps as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let dirtyData = dirtyMutable as Data
+        let dirtySHA256 = EvidenceVaultStore.sha256Hex(for: dirtyData)
+
+        let prepared = try XCTUnwrap(
+            CaseEvidenceSupport.prepareVaultImageForUpload(
+                data: dirtyData,
+                mimeType: "image/jpeg",
+                filename: "photo.jpg",
+                sha256Hash: dirtySHA256
+            )
+        )
+        let uploadData = try XCTUnwrap(prepared.uploadData)
+        XCTAssertEqual(prepared.sha256Hash, EvidenceVaultStore.sha256Hex(for: uploadData))
+        XCTAssertNotEqual(prepared.sha256Hash, dirtySHA256)
+
+        let cleanSource = try XCTUnwrap(CGImageSourceCreateWithData(uploadData as CFData, nil))
+        let cleanProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(cleanSource, 0, nil) as? [CFString: Any])
+        XCTAssertNil(cleanProps[kCGImagePropertyGPSDictionary])
+        XCTAssertNil(cleanProps[kCGImagePropertyTIFFDictionary])
+        XCTAssertNil(cleanProps[kCGImagePropertyIPTCDictionary])
+        XCTAssertEqual((cleanProps[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue, 48)
+        XCTAssertEqual((cleanProps[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, 64)
+        let cleanASCII = String(decoding: uploadData, as: UTF8.self)
+        XCTAssertFalse(cleanASCII.contains("iPhone 16 Pro"))
+        XCTAssertFalse(cleanASCII.contains("student-home-address"))
+        XCTAssertFalse(cleanASCII.contains("Exif"))
+
+        let resetKeychain = InMemoryVaultKeychainBacking()
+        let resetRoot = tempRoot.appendingPathComponent("wave7-masterkey-reset", isDirectory: true)
+        let resetStore = EvidenceVaultStore(
+            rootURL: resetRoot,
+            keychain: resetKeychain,
+            biometricsAvailable: { false }
+        )
+        try resetStore.setupPINAndUnlock("2468")
+        _ = try resetStore.addEvidence(
+            imageData: uploadData,
+            filename: "clean.jpg",
+            mimeType: "image/jpeg",
+            who: "A",
+            platform: "Chat",
+            occurredNote: "Note",
+            isSensitiveUnder18: false
+        )
+        resetStore.lock()
+
+        do {
+            try await resetStore.resetOrphanedVaultAfterMissingMasterKeyAsync()
+            XCTFail("Expected reset refusal before missing master key authentication")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .locked)
+        }
+
+        try resetKeychain.deleteItem(service: EvidenceVaultStore.keychainService, account: "vault.masterkey.v1")
+        let unlockResult = await resetStore.unlockWithPINResultAsync("2468")
+        guard case .failed(let message) = unlockResult else {
+            return XCTFail("Expected .failed(masterKeyMissing)")
+        }
+        XCTAssertEqual(message, VaultError.masterKeyMissing.localizedDescription)
+        XCTAssertTrue(resetStore.isMasterKeyMissingRecoveryAvailable)
+
+        try await resetStore.resetOrphanedVaultAfterMissingMasterKeyAsync()
+        XCTAssertTrue(resetStore.isUnlocked)
+        XCTAssertFalse(resetStore.isMasterKeyMissingRecoveryAvailable)
+        XCTAssertTrue(resetStore.items.isEmpty)
+        XCTAssertNotNil(try resetKeychain.loadItem(service: EvidenceVaultStore.keychainService, account: "vault.masterkey.v1"))
+    }
+
+    func testWave7FuzzVaultCryptoFramingEstimatedByteCountAndLockoutStateMachine() throws {
+        struct SeededPRNG {
+            var state: UInt64
+
+            mutating func nextUInt64() -> UInt64 {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var value = state
+                value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+                return value ^ (value >> 31)
+            }
+
+            mutating func nextInt(_ upperBound: Int) -> Int {
+                Int(nextUInt64() % UInt64(max(1, upperBound)))
+            }
+        }
+
+        var rng = SeededPRNG(state: 0x5EED_C0DE_2026_0001)
+        let fuzzDir = tempRoot.appendingPathComponent("wave7-crypto-fuzz", isDirectory: true)
+        try FileManager.default.createDirectory(at: fuzzDir, withIntermediateDirectories: true)
+        let key = SymmetricKey(size: .bits256)
+        let itemID = UUID()
+        let otherItemID = UUID()
+
+        let basePlaintext = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        let validKBV3 = try EvidenceVaultStore.encrypt(data: basePlaintext, using: key, domain: .item(itemID))
+        let sourceURL = fuzzDir.appendingPathComponent("plain.bin")
+        let encryptedURL = fuzzDir.appendingPathComponent("valid.kbv2")
+        try basePlaintext.write(to: sourceURL)
+        try EvidenceVaultStore.encryptFileChunked(
+            from: sourceURL,
+            to: encryptedURL,
+            using: key,
+            itemID: itemID,
+            chunkSize: 1024
+        )
+        let validKBV2 = try Data(contentsOf: encryptedURL)
+        XCTAssertEqual(try EvidenceVaultStore.estimatedPlaintextByteCount(at: encryptedURL), basePlaintext.count)
+
+        let badChunkCounts: [UInt32] = [0, 5, 1000, 0x7FFF_FFFF, UInt32.max]
+        for badCount in badChunkCounts {
+            var corrupted = validKBV2
+            var countBytes = badCount.bigEndian
+            withUnsafeBytes(of: &countBytes) { raw in
+                corrupted.replaceSubrange(20..<24, with: raw)
+            }
+            let corruptedURL = fuzzDir.appendingPathComponent("bad-count-\(badCount).kbv2")
+            try corrupted.write(to: corruptedURL)
+            XCTAssertThrowsError(try EvidenceVaultStore.estimatedPlaintextByteCount(at: corruptedURL)) { error in
+                XCTAssertEqual(error as? VaultError, .corruptedData)
+            }
+        }
+
+        for iteration in 0..<80 {
+            let mutateKBV2 = (iteration & 1) == 0
+            var blob = mutateKBV2 ? validKBV2 : validKBV3
+            let mode = rng.nextInt(5)
+            switch mode {
+            case 0:
+                let cut = rng.nextInt(max(1, blob.count))
+                blob = Data(blob.prefix(cut))
+            case 1:
+                let bitIndex = rng.nextInt(blob.count)
+                blob[bitIndex] ^= UInt8(1 << rng.nextInt(8))
+            case 2:
+                blob.append(UInt8(rng.nextInt(256)))
+            case 3:
+                if blob.count >= 24 {
+                    let offset = rng.nextInt(24)
+                    blob[offset] ^= 0xFF
+                }
+            default:
+                let length = rng.nextInt(96)
+                blob = Data((0..<length).map { _ in UInt8(rng.nextInt(256)) })
+            }
+            let targetDomain: VaultBlobDomain = (iteration % 7 == 0) ? .item(otherItemID) : .item(itemID)
+            XCTAssertThrowsError(try EvidenceVaultStore.decrypt(data: blob, using: key, domain: targetDomain)) { error in
+                XCTAssertEqual(error as? VaultError, .corruptedData)
+            }
+            let candidateURL = fuzzDir.appendingPathComponent("fuzz-\(iteration).enc")
+            let outURL = fuzzDir.appendingPathComponent("fuzz-\(iteration).out")
+            try blob.write(to: candidateURL)
+            XCTAssertThrowsError(
+                try EvidenceVaultStore.decryptFileToFile(from: candidateURL, to: outURL, using: key, itemID: otherItemID)
+            )
+            _ = try? EvidenceVaultStore.estimatedPlaintextByteCount(at: candidateURL)
+        }
+
+        let clockLock = NSLock()
+        nonisolated(unsafe) var fuzzDate = Date(timeIntervalSince1970: 1_700_000_000)
+        nonisolated(unsafe) var fuzzUptime: TimeInterval = 5000
+        nonisolated(unsafe) var fuzzBoot = "fuzz-boot-0"
+        let fuzzStore = EvidenceVaultStore(
+            rootURL: fuzzDir.appendingPathComponent("lockout-fuzz", isDirectory: true),
+            keychain: InMemoryVaultKeychainBacking(),
+            biometricsAvailable: { false },
+            nowProvider: { clockLock.withLock { fuzzDate } },
+            uptimeProvider: { clockLock.withLock { fuzzUptime } },
+            bootSessionUUIDProvider: { clockLock.withLock { fuzzBoot } }
+        )
+        try fuzzStore.setupPINAndUnlock("2468")
+        fuzzStore.lock()
+
+        for _ in 0..<EvidenceVaultStore.maxPINFailuresBeforeLockout {
+            _ = fuzzStore.unlockWithPIN("0000")
+        }
+        var previousRemaining = fuzzStore.pinLockoutRemainingSeconds
+        XCTAssertGreaterThan(previousRemaining, 0)
+        XCTAssertLessThanOrEqual(previousRemaining, Int(EvidenceVaultStore.maxLockoutDuration))
+
+        for step in 0..<60 {
+            let action = rng.nextInt(4)
+            switch action {
+            case 0:
+                let wallJump = TimeInterval(rng.nextInt(100_000) - 50_000)
+                clockLock.withLock {
+                    fuzzDate = fuzzDate.addingTimeInterval(wallJump)
+                }
+            case 1:
+                let delta = TimeInterval(rng.nextInt(5) + 1)
+                clockLock.withLock {
+                    fuzzUptime += delta
+                    fuzzDate = fuzzDate.addingTimeInterval(delta)
+                }
+            case 2:
+                let postBootUptime = TimeInterval(rng.nextInt(4) + 1)
+                clockLock.withLock {
+                    fuzzBoot = "fuzz-boot-\(step + 1)"
+                    fuzzUptime = postBootUptime
+                    fuzzDate = fuzzDate.addingTimeInterval(TimeInterval(rng.nextInt(86_400)))
+                }
+            default:
+                _ = fuzzStore.unlockWithPIN("0000")
+            }
+            let currentRemaining = fuzzStore.pinLockoutRemainingSeconds
+            XCTAssertGreaterThanOrEqual(currentRemaining, 0)
+            XCTAssertLessThanOrEqual(currentRemaining, Int(EvidenceVaultStore.maxLockoutDuration))
+            if action != 3 {
+                XCTAssertLessThanOrEqual(currentRemaining, previousRemaining)
+            }
+            previousRemaining = currentRemaining
+            if currentRemaining == 0 {
+                break
+            }
+        }
     }
 }
