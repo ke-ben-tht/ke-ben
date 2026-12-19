@@ -3,6 +3,7 @@ package safety
 import (
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -57,8 +58,8 @@ func matchesProfanityTokensViewTrackedOverlap(acc accentedView, stripped []strin
 				found = true
 				return false
 			}
-		case profGuarded, profGuarded2, profGuarded3, profGuarded4, profGuarded5, profGuarded6, profGuarded7:
-			guardIdx := (int(p.Kind-profGuarded) << 8) | int(p.Subkind)
+		case profGuardedPage0, profGuardedPage1, profGuardedPage2, profGuardedPage3, profGuardedPage4, profGuardedPage5, profGuardedPage6:
+			guardIdx := (int(p.Kind-profGuardedPage0) << 8) | int(p.Subkind)
 			if matchesProfanityGuardView(acc, startPos, endPos, guardIdx) {
 				found = true
 				return false
@@ -193,6 +194,31 @@ func matchesProfanityTokensViewTrackedOverlap(acc accentedView, stripped []strin
 		case profContextChoiTarget:
 			if matchesProfanityGuardView(acc, startPos, endPos, int(p.Subkind)) {
 				benign, cLo, cHi := isBenignChoiTargetContext(acc, stripped, startPos, endPos)
+				if !benign {
+					found = true
+					return false
+				}
+				lo, hi = cLo, cHi
+			}
+		case profContextThot:
+			profane, cLo, cHi := isProfaneThotContextView(acc, stripped, startPos)
+			if profane {
+				found = true
+				return false
+			}
+			lo, hi = cLo, cHi
+		case profContextLamTinh:
+			if matchesProfanityGuardView(acc, startPos, endPos, int(p.Subkind)) {
+				benign, cLo, cHi := isBenignLamTinhContext(acc, stripped, startPos, endPos)
+				if !benign {
+					found = true
+					return false
+				}
+				lo, hi = cLo, cHi
+			}
+		case profContextChoiTapThe:
+			if matchesProfanityGuardView(acc, startPos, endPos, int(p.Subkind)) {
+				benign, cLo, cHi := isBenignChoiTapTheContext(acc, stripped, startPos, endPos)
 				if !benign {
 					found = true
 					return false
@@ -394,11 +420,16 @@ const maxCensoredProfanityLen = 14
 func buildCensoredProfanityBuckets() [26][maxCensoredProfanityLen + 1][]censoredProfanityTarget {
 	targets := censoredProfanityTargets
 	var buckets [26][maxCensoredProfanityLen + 1][]censoredProfanityTarget
+	seen := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
 		w := target.word
 		if len(w) < 3 || len(w) > maxCensoredProfanityLen || w[0] < 'a' || w[0] > 'z' {
 			continue
 		}
+		if _, dup := seen[w]; dup {
+			continue
+		}
+		seen[w] = struct{}{}
 		first := w[0] - 'a'
 		buckets[first][len(w)] = append(buckets[first][len(w)], target)
 	}
@@ -491,8 +522,12 @@ func matchesCensoredProfanityPhrases(tokens []string) bool {
 			left = left[1:]
 		}
 		if (leftStartedWithStar || openStar) && len(right) > 0 && right[len(right)-1] == '*' {
-			for len(right) > 0 && right[len(right)-1] == '*' {
-				right = right[:len(right)-1]
+			trimmedRight := right
+			for len(trimmedRight) > 0 && trimmedRight[len(trimmedRight)-1] == '*' {
+				trimmedRight = trimmedRight[:len(trimmedRight)-1]
+			}
+			if len(trimmedRight) >= 2 {
+				right = trimmedRight
 			}
 		}
 		if left == "" || right == "" {
@@ -504,7 +539,7 @@ func matchesCensoredProfanityPhrases(tokens []string) bool {
 			continue
 		}
 		if left[0] < 128 {
-			for _, phrase := range censoredProfanityPhraseBucketsLookup(left[0]) {
+			for _, phrase := range lookupCensoredProfanityPhrases(left[0]) {
 				leftRevealed, ok := matchCensoredPhraseToken(left, phrase.first, leftHasWild)
 				if !ok {
 					continue
@@ -716,11 +751,11 @@ func matchesDigitAffixPass(ws *scanWorkspace, normalizedRaw string, views *Token
 	if stripLeading {
 		needFlag = candFlagLeadingDigit | candFlagTrailingDigit
 	}
-	useCandFlags := len(ws.candIdxs) > 0 && len(ws.candFlags) == len(ws.candIdxs)
+	useCandFlags := len(ws.candidateIndices) > 0 && len(ws.candidateFlags) == len(ws.candidateIndices)
 	hasVocabHit := false
 	if useCandFlags {
-		for cPos, idx := range ws.candIdxs {
-			if ws.candFlags[cPos]&needFlag == 0 {
+		for cPos, idx := range ws.candidateIndices {
+			if ws.candidateFlags[cPos]&needFlag == 0 {
 				continue
 			}
 			tok := views.Stripped[idx]
@@ -779,8 +814,8 @@ func matchesDigitAffixPass(ws *scanWorkspace, normalizedRaw string, views *Token
 		}
 	}
 	if useCandFlags {
-		for cPos, idx := range ws.candIdxs {
-			if ws.candFlags[cPos]&needFlag == 0 {
+		for cPos, idx := range ws.candidateIndices {
+			if ws.candidateFlags[cPos]&needFlag == 0 {
 				continue
 			}
 			applyToken(idx)
@@ -807,21 +842,20 @@ func matchesDigitAffixProfanity(ws *scanWorkspace, normalizedRaw string, views *
 	return false
 }
 
-func matchesProfanityExtra(ws *scanWorkspace, normalizedRaw string, views *TokenViews) bool {
+func matchesProfanityExtra(ws *scanWorkspace, normalizedRaw string, lazyAcc accentedView, views *TokenViews) bool {
 	if views.hasTripleSlash && matchesSlashSlur(normalizedRaw) {
 		return true
 	}
 	if views.hasMixedAlnum && matchesDigitAffixProfanity(ws, normalizedRaw, views) {
 		return true
 	}
-	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, *views)
-	if matchesCompoundSubstringProfanityWithMask(lazyAcc, views.Stripped, views.longTokMask, views.hasLongTokOverflow, false) {
+	if (views.longTokenMask != 0 || views.hasLongTokenOverflow) && matchesCompoundSubstringProfanityWithMask(lazyAcc, views.Stripped, views.longTokenMask, views.hasLongTokenOverflow, false) {
 		return true
 	}
 	if matchesSplitWordProfanity(ws, normalizedRaw, lazyAcc, views) {
 		return true
 	}
-	if views.HasObfuscationSep && views.HasLeetCandidate {
+	if views.HasObfuscationSeparator && views.HasLeetCandidate {
 		materializeLazyAccented(ws, normalizedRaw, views)
 		ws.usedCold = true
 		for _, oneMapping := range [...]rune{'i', 'l'} {
@@ -853,14 +887,15 @@ func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
 	if raw == "" {
 		return false
 	}
-	if ws.usedCold && len(ws.deobfTokArena) > 0 {
-		if len(ws.deobfTokArena) > ws.dirtyDeobfToks {
-			ws.dirtyDeobfToks = len(ws.deobfTokArena)
+	if ws.usedCold && (len(ws.deobfTokenArena) > 0 || len(ws.deobfByteArena) > 0) {
+		if len(ws.deobfTokenArena) > ws.dirtyDeobfToks {
+			ws.dirtyDeobfToks = len(ws.deobfTokenArena)
 		}
 		ws.deobfByteArena = ws.deobfByteArena[:0]
-		ws.deobfTokArena = ws.deobfTokArena[:0]
+		ws.deobfTokenArena = ws.deobfTokenArena[:0]
 		ws.deobfHashArena = ws.deobfHashArena[:0]
 		ws.deobfCommaArena = ws.deobfCommaArena[:0]
+		ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
 		ws.deobfLeetArena = ws.deobfLeetArena[:0]
 	}
 
@@ -869,12 +904,12 @@ func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
 		return false
 	}
 
-	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, views)
+	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, &views)
 	foundPrimary, hasRejectedCtx, ctxLo, ctxHi := matchesProfanityTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, nil, nil)
 	if foundPrimary {
 		return true
 	}
-	if matchesProfanityExtra(ws, normalizedRaw, &views) {
+	if matchesProfanityExtra(ws, normalizedRaw, lazyAcc, &views) {
 		return true
 	}
 	if views.HasCensorMask && matchesCensoredProfanity(ws, normalizedRaw) {
@@ -886,8 +921,8 @@ func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
 		}
 	}
 
-	ctxOverlap := hasRejectedCtx && hasCandOverlapInRange(ws.candIdxs, ctxLo, ctxHi)
-	if hasDeobfuscationSignal(views) && !canPruneDeobfuscation(ws, views, profanityAutomaton, ctxOverlap, true) {
+	ctxOverlap := hasRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, ctxLo, ctxHi)
+	if hasDeobfuscationSignal(&views) && !canPruneDeobfuscation(ws, &views, profanityAutomaton, ctxOverlap, true) {
 		found := false
 		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, true, func(cand deobfuscatedCandidate) bool {
 			hasAccented := len(cand.accented) > 0
@@ -897,13 +932,16 @@ func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
 				found = true
 				return false
 			}
+			tokMark, hashMark, byteMark := ws.markDeobfArena()
 			if trimmedAcc, trimmedStr, trimmedHashes, ok := trimTrailingRepeatTokens(ws, cand.accented, cand.stripped, cand.hashes, hasAccented); ok {
 				trimmedAccView := makeEagerAccentedViewWithContext(trimmedAcc, trimmedStr, normalizedRaw, cand.spans, cand.clauseBreaks, hasAccented)
 				if matchesProfanityTokensView(trimmedAccView, trimmedStr, trimmedHashes, cand.leetMask) ||
 					matchesCompoundSubstringProfanity(trimmedAccView, trimmedStr, true) {
+					ws.rewindDeobfArena(tokMark, hashMark, byteMark)
 					found = true
 					return false
 				}
+				ws.rewindDeobfArena(tokMark, hashMark, byteMark)
 			}
 			return true
 		})
@@ -928,10 +966,10 @@ type mergedCompoundDFA struct {
 	next      []uint32
 }
 
-func buildMergedCompoundDFA(asciiPats, strippedAccPats, deobfPats []string) *mergedCompoundDFA {
+func buildMergedCompoundDFA(asciiPatterns, strippedAccentedPatterns, deobfuscatedPatterns []string) *mergedCompoundDFA {
 	var byteToSym [256]uint8
 	symCount := 0
-	collectSyms := func(pats []string) {
+	collectSymbols := func(pats []string) {
 		for _, pat := range pats {
 			for i := 0; i < len(pat); i++ {
 				b := pat[i]
@@ -942,15 +980,15 @@ func buildMergedCompoundDFA(asciiPats, strippedAccPats, deobfPats []string) *mer
 			}
 		}
 	}
-	collectSyms(asciiPats)
-	collectSyms(strippedAccPats)
-	collectSyms(deobfPats)
+	collectSymbols(asciiPatterns)
+	collectSymbols(strippedAccentedPatterns)
+	collectSymbols(deobfuscatedPatterns)
 
 	stride := symCount + 1
 	rawNext := make([]uint32, stride, 512*stride)
 	term := make([]uint8, 1, 512)
 
-	insertPats := func(pats []string, flag uint8) {
+	insertPatterns := func(pats []string, flag uint8) {
 		for _, pat := range pats {
 			if pat == "" {
 				continue
@@ -962,7 +1000,8 @@ func buildMergedCompoundDFA(asciiPats, strippedAccPats, deobfPats []string) *mer
 				if child == 0 {
 					child = uint32(len(term))
 					term = append(term, 0)
-					rawNext = append(rawNext, make([]uint32, stride)...)
+					rawNext = slices.Grow(rawNext, stride)
+					rawNext = rawNext[:len(rawNext)+stride]
 					rawNext[int(state)*stride+sym] = child
 				}
 				state = child
@@ -970,9 +1009,9 @@ func buildMergedCompoundDFA(asciiPats, strippedAccPats, deobfPats []string) *mer
 			term[state] |= flag
 		}
 	}
-	insertPats(asciiPats, compoundTermASCII)
-	insertPats(strippedAccPats, compoundTermStrippedAcc)
-	insertPats(deobfPats, compoundTermDeobf)
+	insertPatterns(asciiPatterns, compoundTermASCII)
+	insertPatterns(strippedAccentedPatterns, compoundTermStrippedAcc)
+	insertPatterns(deobfuscatedPatterns, compoundTermDeobf)
 
 	fail := make([]uint32, len(term))
 	queue := make([]uint32, 0, len(term))
@@ -998,10 +1037,10 @@ func buildMergedCompoundDFA(asciiPats, strippedAccPats, deobfPats []string) *mer
 		}
 	}
 
-	uStride := uint32(stride)
+	strideU32 := uint32(stride)
 	packed := make([]uint32, len(rawNext))
 	for i, child := range rawNext {
-		packed[i] = ((child * uStride) << compoundTermShift) | uint32(term[child])
+		packed[i] = ((child * strideU32) << compoundTermShift) | uint32(term[child])
 	}
 	return &mergedCompoundDFA{
 		byteToSym: byteToSym,
@@ -1061,7 +1100,8 @@ func buildCompoundSubstringAC(patterns []string) *compoundSubstringAC {
 				}
 				child = uint32(len(terminal))
 				terminal = append(terminal, false)
-				rawNext = append(rawNext, make([]uint32, stride)...)
+				rawNext = slices.Grow(rawNext, stride)
+				rawNext = rawNext[:len(rawNext)+stride]
 				rawNext[int(state)*stride+sym] = child
 			}
 			state = child
@@ -1095,14 +1135,14 @@ func buildCompoundSubstringAC(patterns []string) *compoundSubstringAC {
 		}
 	}
 
-	uStride := uint32(stride)
+	strideU32 := uint32(stride)
 	packed := make([]uint32, len(rawNext))
 	for i, child := range rawNext {
 		var t uint32
 		if terminal[child] {
 			t = 1
 		}
-		packed[i] = ((child * uStride) << 1) | t
+		packed[i] = ((child * strideU32) << 1) | t
 	}
 
 	return &compoundSubstringAC{
@@ -1129,7 +1169,7 @@ func (ac *compoundSubstringAC) containsMatch(s string) bool {
 	return false
 }
 
-func matchesDeobfCompoundExceptions(tok string) bool {
+func matchesDeobfuscatedCompoundExceptions(tok string) bool {
 	if (strings.Contains(tok, "backy") || strings.Contains(tok, "bucky")) && !strings.Contains(tok, "backyard") {
 		return true
 	}
@@ -1142,7 +1182,7 @@ func matchesDeobfCompoundExceptions(tok string) bool {
 	return false
 }
 
-func censoredProfanityPhraseBucketsLookup(firstByte byte) []censoredProfanityPhrase {
+func lookupCensoredProfanityPhrases(firstByte byte) []censoredProfanityPhrase {
 	if firstByte >= 128 {
 		return nil
 	}
@@ -1168,20 +1208,20 @@ func checkCompoundTokenMatch(acc accentedView, idx int, tok string, fromDeobf bo
 		if flags&compoundTermASCII != 0 {
 			return true
 		}
-		if fromDeobf && flags&compoundTermDeobf != 0 && matchesDeobfCompoundExceptions(tok) {
+		if fromDeobf && flags&compoundTermDeobf != 0 && matchesDeobfuscatedCompoundExceptions(tok) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchesCompoundSubstringProfanityWithMask(acc accentedView, stripped []string, longTokMask uint64, hasLongTokOverflow, fromDeobf bool) bool {
-	if !hasLongTokOverflow {
-		if longTokMask == 0 {
+func matchesCompoundSubstringProfanityWithMask(acc accentedView, stripped []string, longTokenMask uint64, hasLongTokenOverflow, fromDeobf bool) bool {
+	if !hasLongTokenOverflow {
+		if longTokenMask == 0 {
 			return false
 		}
 		var tokBuf [128]byte
-		for mask := longTokMask; mask != 0; mask &= mask - 1 {
+		for mask := longTokenMask; mask != 0; mask &= mask - 1 {
 			idx := bits.TrailingZeros64(mask)
 			if checkCompoundTokenMatch(acc, idx, stripped[idx], fromDeobf, &tokBuf) {
 				return true
@@ -1233,7 +1273,7 @@ func isSingleSplitASCIIProfanity(tok string) bool {
 		"pussy", "pussies", "slut", "sluts", "whore", "whores", "bastard",
 		"nigger", "nigga", "faggot", "faggots", "retard", "retarded",
 		"asshole", "dumbass", "jackass", "blowjob", "handjob", "hentai", "pornhub",
-		"vcl", "vkl", "dcm", "dkm", "dmm", "cmm", "clm", "kys", "stfu", "gtfo", "wtf", "omfg",
+		"vcl", "vkl", "dcm", "dkm", "dcmm", "dkmm", "dmcs", "dmm", "cmm", "clm", "kys", "stfu", "gtfo", "wtf", "omfg",
 		"loz", "lozl", "noz", "nol", "cak", "kac", "kec", "cec",
 		"djt", "dyt", "fck", "fuk", "fvck", "phuck", "buol", "buoz", "buoj":
 		return true
@@ -1246,21 +1286,7 @@ func hasOnlyWhitespaceGap(raw string, spans []uint64, pos int) bool {
 	if raw == "" || pos+1 >= len(spans) {
 		return true
 	}
-	gapStart := tokenSpanEnd(spans[pos])
-	gapEnd := tokenSpanStart(spans[pos+1])
-	if gapEnd < gapStart || gapEnd > len(raw) {
-		return false
-	}
-	if gapEnd == gapStart+1 && raw[gapStart] == ' ' {
-		return true
-	}
-	for _, r := range raw[gapStart:gapEnd] {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || isIgnoredInvisibleRune(r) {
-			continue
-		}
-		return false
-	}
-	return true
+	return spans[pos]&tokSpanSpaceAfter != 0
 }
 
 func hasTrailingPauseAfterSpan(raw string, spans []uint64, pos int, commaBreaks []int) bool {
@@ -1272,17 +1298,55 @@ func hasTrailingPauseAfterSpan(raw string, spans []uint64, pos int, commaBreaks 
 	return !hasOnlyWhitespaceGap(raw, spans, pos)
 }
 
-func buildJoinedAccentedStack(lazyAcc accentedView, start, end int, accStack *[64]byte) (string, bool) {
+func joinAccentedSpan(lazyAcc accentedView, start, end int, buf *[64]byte) (string, bool) {
 	var tokBuf [128]byte
-	accJoin := accStack[:0]
+	accJoin := buf[:0]
 	for t := start; t <= end; t++ {
 		nextAcc := lazyAcc.tokenAt(t, &tokBuf)
-		if len(accJoin)+len(nextAcc) > len(accStack) {
+		if len(accJoin)+len(nextAcc) > len(buf) {
 			return "", false
 		}
 		accJoin = append(accJoin, nextAcc...)
 	}
 	return unsafeBytesToString(accJoin), true
+}
+
+var (
+	rawTeencodeHashDk = hashAutomatonToken("dk")
+	rawTeencodeHashDc = hashAutomatonToken("dc")
+)
+
+func rawDuocTeencodeToken(raw string, spans []uint64, stripped []string, idx int) (string, uint32, uint64, bool) {
+	if raw == "" || idx >= len(spans) || stripped[idx] != "duoc" {
+		return "", 0, 0, false
+	}
+	start := tokenSpanStart(spans[idx])
+	end := tokenSpanEnd(spans[idx])
+	if end > len(raw) {
+		return "", 0, 0, false
+	}
+	var second byte
+	switch end - start {
+	case 2:
+		if (raw[start] | 0x20) != 'd' {
+			return "", 0, 0, false
+		}
+		second = raw[start+1] | 0x20
+	case 3:
+		if raw[start] != 0xC4 || (raw[start+1] != 0x90 && raw[start+1] != 0x91) {
+			return "", 0, 0, false
+		}
+		second = raw[start+2] | 0x20
+	default:
+		return "", 0, 0, false
+	}
+	if second == 'k' {
+		return "dk", rawTeencodeHashDk, teencodeKeyDk, true
+	}
+	if second == 'c' {
+		return "dc", rawTeencodeHashDc, teencodeKeyDc, true
+	}
+	return "", 0, 0, false
 }
 
 func matchesSplitWordMultiCharOnly(ws *scanWorkspace, normalizedRaw string, lazyAcc accentedView, views *TokenViews) bool {
@@ -1299,22 +1363,38 @@ func matchesSplitWordMultiCharOnly(ws *scanWorkspace, normalizedRaw string, lazy
 
 	commaCursor := 0
 	for i := 0; i+1 < n; i++ {
+		if !hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, i) {
+			continue
+		}
 		for commaCursor < len(commaBreaks) && commaBreaks[commaCursor] <= i {
 			commaCursor++
 		}
 		firstTok := stripped[i]
-		if len(firstTok) >= maxSplitJoinLen {
-			continue
-		}
 		var firstHash uint32
 		var firstKey uint64
-		if haveKeys {
-			firstHash = strHashes[i]
-			firstKey = strKeys[i]
+		if len(firstTok) == 4 && firstTok == "duoc" {
+			if rawTok, rawHash, rawKey, ok := rawDuocTeencodeToken(normalizedRaw, ws.tokSpans, stripped, i); ok {
+				firstTok = rawTok
+				firstHash = rawHash
+				firstKey = rawKey
+			} else if haveKeys {
+				firstHash = strHashes[i]
+				firstKey = strKeys[i]
+			} else {
+				firstHash, firstKey = hashAndKeyToken(firstTok)
+			}
 		} else {
-			firstHash, firstKey = hashAndKeyToken(firstTok)
+			if len(firstTok) >= maxSplitJoinLen {
+				continue
+			}
+			if haveKeys {
+				firstHash = strHashes[i]
+				firstKey = strKeys[i]
+			} else {
+				firstHash, firstKey = hashAndKeyToken(firstTok)
+			}
 		}
-		if splitSinglePrefixSet.lookup(firstTok, firstHash, firstKey) == 0 {
+		if !splitSinglePrefixSet.mayContain(firstHash) || splitSinglePrefixSet.lookupSlow(firstTok, firstHash, firstKey) == 0 {
 			continue
 		}
 		if checkByteStats && !isAllASCIILower(firstTok) {
@@ -1335,7 +1415,7 @@ func matchesSplitWordMultiCharOnly(ws *scanWorkspace, normalizedRaw string, lazy
 					maxK = end - i
 				}
 			}
-			if end-i >= maxK || !hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, end-1) {
+			if end-i >= maxK || (end > i+1 && !hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, end-1)) {
 				break
 			}
 			nextTok := stripped[end]
@@ -1370,9 +1450,12 @@ func matchesSplitWordMultiCharOnly(ws *scanWorkspace, normalizedRaw string, lazy
 			} else {
 				joinedHash, joinedKey = hashAndKeyToken(joinedStr)
 			}
-			targetFlags := splitSingleTargetSet.lookup(joinedStr, joinedHash, joinedKey)
+			var targetFlags uint8
+			if splitSingleTargetSet.mayContain(joinedHash) {
+				targetFlags = splitSingleTargetSet.lookupSlow(joinedStr, joinedHash, joinedKey)
+			}
 			if targetFlags == 0 {
-				if end+1 < i+maxK && splitSinglePrefixSet.lookup(joinedStr, joinedHash, joinedKey) == 0 {
+				if end+1 < i+maxK && (!splitSinglePrefixSet.mayContain(joinedHash) || splitSinglePrefixSet.lookupSlow(joinedStr, joinedHash, joinedKey) == 0) {
 					break
 				}
 				continue
@@ -1381,8 +1464,8 @@ func matchesSplitWordMultiCharOnly(ws *scanWorkspace, normalizedRaw string, lazy
 				return true
 			}
 			if anyAccented && targetFlags&splitTargetAccented != 0 {
-				var accStack [64]byte
-				joinedAcc, okAcc := buildJoinedAccentedStack(lazyAcc, i, end, &accStack)
+				var buf [64]byte
+				joinedAcc, okAcc := joinAccentedSpan(lazyAcc, i, end, &buf)
 				if !okAcc {
 					break
 				}
@@ -1407,18 +1490,162 @@ func isAllASCIILower(tok string) bool {
 func matchesSplitWordProfanity(ws *scanWorkspace, normalizedRaw string, lazyAcc accentedView, views *TokenViews) bool {
 	n := len(views.Stripped)
 	if n < 2 {
-		if n == 0 || !views.hasSpacedSym {
+		if n == 0 || !views.hasSpacedSymbol {
 			return false
 		}
 		return matchesSpacedSymbolRunProfanity(normalizedRaw)
 	}
-	if views.hasSpacedSym && matchesSpacedSymbolRunProfanity(normalizedRaw) {
+	if views.hasSpacedSymbol && matchesSpacedSymbolRunProfanity(normalizedRaw) {
 		return true
 	}
-	if !views.hasSingleCharTok {
+	if !views.hasSingleCharToken {
 		return matchesSplitWordMultiCharOnly(ws, normalizedRaw, lazyAcc, views)
 	}
 	return matchesSplitWordWithSingleChar(ws, normalizedRaw, lazyAcc, views)
+}
+
+func buildJoinedAccentedInto(lazyAcc accentedView, start, end int, accStack *[64]byte) (string, bool) {
+	var tokBuf [128]byte
+	accJoin := accStack[:0]
+	for t := start; t <= end; t++ {
+		nextAcc := lazyAcc.tokenAt(t, &tokBuf)
+		if len(accJoin)+len(nextAcc) > len(accStack) {
+			return "", false
+		}
+		accJoin = append(accJoin, nextAcc...)
+	}
+	return unsafeBytesToString(accJoin), true
+}
+
+func checkSplitLeetProfanityHit(lazyAcc accentedView, i, end int, joinedStr string, anyAccented bool) (bool, bool) {
+	var accStack [64]byte
+	joinedAcc := joinedStr
+	if lazyAcc.checkAccented && anyAccented {
+		if builtAcc, okAcc := buildJoinedAccentedInto(lazyAcc, i, end, &accStack); okAcc {
+			joinedAcc = builtAcc
+		} else {
+			return false, false
+		}
+	}
+	var leetStack [32]byte
+	var accDecStack [128]byte
+	var winStr [1]string
+	var winAcc [1]string
+	var winLeet [1]bool
+	for _, oneMap := range [...]rune{'i', 'l'} {
+		dec, ok, _, _ := decodeMixedLeetBytes(joinedStr, oneMap, leetStack[:0])
+		if ok {
+			decStr := unsafeBytesToString(dec)
+			decAcc := decStr
+			if anyAccented {
+				decAccBuf, accOK, _, _ := decodeMixedLeetBytes(joinedAcc, oneMap, accDecStack[:0])
+				if accOK {
+					decAcc = unsafeBytesToString(decAccBuf)
+				}
+			}
+			winStr[0] = decStr
+			winAcc[0] = decAcc
+			winLeet[0] = true
+			winView := makeEagerAccentedView(winAcc[:], winStr[:], true)
+			if matchesProfanityTokensView(winView, winStr[:], nil, winLeet[:]) {
+				return true, true
+			}
+		}
+	}
+	return false, true
+}
+
+func checkSplitSingleCharProfanityHit(
+	normalizedRaw string,
+	spans []uint64,
+	stripped []string,
+	commaBreaks []int,
+	lazyAcc accentedView,
+	i, end, k int,
+	joinedStr, nextTok string,
+	allLenOne, anyAccented bool,
+) (bool, bool) {
+	n := len(stripped)
+	var accStack [64]byte
+	joinedAcc := joinedStr
+	if lazyAcc.checkAccented && anyAccented {
+		var okAcc bool
+		joinedAcc, okAcc = buildJoinedAccentedInto(lazyAcc, i, end, &accStack)
+		if !okAcc {
+			return false, false
+		}
+	}
+	if anyAccented && isSingleSplitAccentedProfanity(joinedAcc) {
+		return true, true
+	}
+	if !(k == 2 && (joinedStr == "dick" || joinedStr == "cock") && nextTok == "ck") &&
+		isSingleSplitASCIIProfanity(joinedStr) {
+		return true, true
+	}
+	if allLenOne || len(joinedStr) <= 4 || joinedStr == "trung" || joinedStr == "thang" {
+		var prev2Buf, prev1Buf, next1Buf, next2Buf [128]byte
+		var winStr [6]string
+		var winAcc [6]string
+		var winClauseBreaks [2]int
+		winLen := 0
+		joinedPos := 0
+		clauseCount := 0
+		if i >= 2 && hasOnlyWhitespaceGap(normalizedRaw, spans, i-1) && hasOnlyWhitespaceGap(normalizedRaw, spans, i-2) {
+			winStr[winLen] = stripped[i-2]
+			winAcc[winLen] = lazyAcc.tokenAt(i-2, &prev2Buf)
+			winLen++
+		}
+		if i >= 1 && hasOnlyWhitespaceGap(normalizedRaw, spans, i-1) {
+			winStr[winLen] = stripped[i-1]
+			winAcc[winLen] = lazyAcc.tokenAt(i-1, &prev1Buf)
+			winLen++
+		}
+		joinedPos = winLen
+		winStr[winLen] = joinedStr
+		winAcc[winLen] = joinedAcc
+		winLen++
+		if end+1 < n {
+			if hasTrailingPauseAfterSpan(normalizedRaw, spans, end, commaBreaks) {
+				winClauseBreaks[0] = joinedPos + 1
+				clauseCount = 1
+			} else {
+				winStr[winLen] = stripped[end+1]
+				winAcc[winLen] = lazyAcc.tokenAt(end+1, &next1Buf)
+				winLen++
+				if end+2 < n && hasOnlyWhitespaceGap(normalizedRaw, spans, end+1) {
+					winStr[winLen] = stripped[end+2]
+					winAcc[winLen] = lazyAcc.tokenAt(end+2, &next2Buf)
+					winLen++
+				}
+			}
+		}
+		winView := accentedView{
+			tokens:        winAcc[:winLen],
+			stripped:      winStr[:winLen],
+			clauseBreaks:  winClauseBreaks[:clauseCount],
+			checkAccented: lazyAcc.checkAccented,
+		}
+		if matchesProfanityTokensViewOverlapping(winView, winStr[:winLen], nil, nil, joinedPos) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func rangeHasDiacritics(lazyAcc accentedView, start, end int, skipFirst bool) bool {
+	if !lazyAcc.checkAccented {
+		return false
+	}
+	pos := start
+	if skipFirst {
+		pos++
+	}
+	for ; pos <= end; pos++ {
+		if lazyAcc.hasDiacriticsAt(pos) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, lazyAcc accentedView, views *TokenViews) bool {
@@ -1429,84 +1656,177 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 	const maxSplitJoinLen = 13
 
 	var strStack [16]byte
-	var accStack [64]byte
-	var tokBuf [128]byte
-	var winStr [6]string
-	var winAcc [6]string
-	var winLeet [6]bool
-	var winClauseBreaks [2]int
-
+	spans := ws.tokSpans
 	strHashes := ws.strHashes
 	strKeys := ws.strKeys
 	haveKeys := len(strKeys) == n && len(strHashes) == n
 	checkByteStats := views.hasNonLowerInStripped
+	canSplitLeet := checkByteStats && views.hasSingleCharToken
 
-	tokenCharStats := func(tok string) (int, bool, bool) {
-		if !checkByteStats {
-			return len(tok), false, true
-		}
-		letters := 0
-		leet := false
-		for p := 0; p < len(tok); p++ {
-			ch := tok[p]
-			if ch >= 'a' && ch <= 'z' {
-				letters++
-			} else if isLeetDigit(rune(ch)) {
-				leet = true
-			}
-		}
-		return letters, leet, letters == len(tok)
-	}
-
-	buildJoinedAccented := func(start, end int) (string, bool) {
-		accJoin := accStack[:0]
-		for t := start; t <= end; t++ {
-			nextAcc := lazyAcc.tokenAt(t, &tokBuf)
-			if len(accJoin)+len(nextAcc) > len(accStack) {
-				return "", false
-			}
-			accJoin = append(accJoin, nextAcc...)
-		}
-		return unsafeBytesToString(accJoin), true
-	}
+	candIndices := ws.candidateIndices
+	candFlags := ws.candidateFlags
+	useCandLeet := canSplitLeet && len(candFlags) == len(candIndices)
+	candCursor := 0
 
 	commaCursor := 0
+	nextOneCharLetter := n
+	if views.hasSingleCharLetter {
+		nextOneCharLetter = -1
+	}
+	nextOneCharTok := n
+	if canSplitLeet {
+		nextOneCharTok = -1
+	}
+	nextLeetTok := n
+	if canSplitLeet {
+		nextLeetTok = -1
+	}
+
 	for i := 0; i+1 < n; i++ {
+		if !hasOnlyWhitespaceGap(normalizedRaw, spans, i) {
+			continue
+		}
 		for commaCursor < len(commaBreaks) && commaBreaks[commaCursor] <= i {
 			commaCursor++
 		}
+		if nextOneCharLetter < i {
+			p := i
+			for p < n && (len(stripped[p]) != 1 || stripped[p][0] < 'a' || stripped[p][0] > 'z') {
+				p++
+			}
+			nextOneCharLetter = p
+		}
+		if canSplitLeet {
+			if nextOneCharTok < i {
+				p := i
+				for p < n && len(stripped[p]) != 1 {
+					p++
+				}
+				nextOneCharTok = p
+			}
+			if nextLeetTok < i {
+				if useCandLeet {
+					for candCursor < len(candIndices) && (candIndices[candCursor] < i || candFlags[candCursor]&candFlagLeetDigit == 0) {
+						candCursor++
+					}
+					if candCursor < len(candIndices) {
+						nextLeetTok = candIndices[candCursor]
+					} else {
+						nextLeetTok = n
+					}
+				} else {
+					p := i
+					for p < n {
+						tok := stripped[p]
+						hasLeet := false
+						for j := 0; j < len(tok); j++ {
+							ch := tok[j]
+							if ch >= '0' && ch <= '8' && ch != '2' && ch != '6' {
+								hasLeet = true
+								break
+							}
+						}
+						if hasLeet {
+							break
+						}
+						p++
+					}
+					nextLeetTok = p
+				}
+			}
+		}
 		firstTok := stripped[i]
-		if len(firstTok) >= maxSplitJoinLen {
+		var firstHash uint32
+		var firstKey uint64
+		isRawDuoc := false
+		if len(firstTok) == 4 && firstTok == "duoc" {
+			if rawTok, rawHash, rawKey, ok := rawDuocTeencodeToken(normalizedRaw, spans, stripped, i); ok {
+				firstTok = rawTok
+				firstHash = rawHash
+				firstKey = rawKey
+				isRawDuoc = true
+			}
+		} else if len(firstTok) >= maxSplitJoinLen {
 			continue
 		}
 		maxK := min(4, n-i)
-		hasOneCharAhead := len(firstTok) == 1 ||
-			len(stripped[i+1]) == 1 ||
-			(maxK >= 3 && len(stripped[i+2]) == 1) ||
-			(maxK >= 4 && len(stripped[i+3]) == 1)
-		if !hasOneCharAhead {
-			var firstHash uint32
-			var firstKey uint64
-			if haveKeys {
-				firstHash = strHashes[i]
-				firstKey = strKeys[i]
-			} else {
-				firstHash, firstKey = hashAndKeyToken(firstTok)
+		leetLimit := i + min(3, n-i)
+		hasOneCharLetterAhead := nextOneCharLetter < i+maxK
+		hasLeetAhead := canSplitLeet &&
+			nextLeetTok < leetLimit &&
+			nextOneCharTok < leetLimit &&
+			len(firstTok) <= 5 &&
+			(len(firstTok) == 1 ||
+				(firstTok[0] >= 'a' && firstTok[0] <= 'z' &&
+					(stripped[nextLeetTok][len(stripped[nextLeetTok])-1] >= 'a' ||
+						(nextLeetTok < i+2 && hasOnlyWhitespaceGap(normalizedRaw, spans, nextLeetTok)))))
+		if !hasLeetAhead {
+			if !isRawDuoc {
+				if haveKeys {
+					firstHash = strHashes[i]
+					firstKey = strKeys[i]
+				} else {
+					firstHash, firstKey = hashAndKeyToken(firstTok)
+				}
 			}
-			if splitSinglePrefixSet.lookup(firstTok, firstHash, firstKey) == 0 {
+			if !hasOneCharLetterAhead {
+				if !splitSinglePrefixSet.mayContain(firstHash) {
+					continue
+				}
+			} else if !splitAnyPrefixSet.mayContain(firstHash) {
+				continue
+			}
+			if haveKeys && len(firstTok) >= 2 {
+				secondTok := stripped[i+1]
+				pairLen := len(firstTok) + len(secondTok)
+				if pairLen > maxSplitJoinLen {
+					continue
+				}
+				if len(secondTok) >= 2 && pairLen <= 8 {
+					h2 := hashWord64(firstKey|(strKeys[i+1]<<(uint(len(firstTok))*8)), pairLen)
+					if !hasOneCharLetterAhead {
+						if !splitSingleTargetSet.mayContain(h2) && !splitSinglePrefixSet.mayContain(h2) {
+							continue
+						}
+					} else if !splitSingleTargetSet.mayContain(h2) && !splitAnyPrefixSet.mayContain(h2) {
+						continue
+					}
+				}
+			}
+			if !hasOneCharLetterAhead {
+				if splitSinglePrefixSet.lookupSlow(firstTok, firstHash, firstKey) == 0 {
+					continue
+				}
+			} else if splitAnyPrefixSet.lookupSlow(firstTok, firstHash, firstKey) == 0 {
 				continue
 			}
 		}
-		strJoin := strStack[:0]
-		strJoin = append(strJoin, firstTok...)
+		strJoin := append(strStack[:0], firstTok...)
 		allLenOne := len(firstTok) == 1
 		hasOneCharPiece := allLenOne
-		anyAccented := lazyAcc.checkAccented && lazyAcc.hasDiacriticsAt(i)
-		letterCount, hasLeetDigit, allLetters := tokenCharStats(firstTok)
+		letterCount := len(firstTok)
+		hasLeetDigit := false
+		allLetters := true
+		if checkByteStats {
+			letterCount = 0
+			for p := 0; p < len(firstTok); p++ {
+				ch := firstTok[p]
+				if ch >= 'a' && ch <= 'z' {
+					letterCount++
+				} else if ch >= '0' && ch <= '8' && ch != '2' && ch != '6' {
+					hasLeetDigit = true
+				}
+			}
+			allLetters = letterCount == len(firstTok)
+		}
 		var key64Acc uint64
-		keyValid := haveKeys && len(firstTok) <= 8
+		keyValid := (isRawDuoc || haveKeys) && len(firstTok) <= 8
 		if keyValid {
-			key64Acc = strKeys[i]
+			if isRawDuoc {
+				key64Acc = firstKey
+			} else {
+				key64Acc = strKeys[i]
+			}
 		}
 
 		for end := i + 1; end < i+maxK; end++ {
@@ -1515,7 +1835,7 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 					maxK = end - i
 				}
 			}
-			if end-i >= maxK || !hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, end-1) {
+			if end-i >= maxK || (end > i+1 && !hasOnlyWhitespaceGap(normalizedRaw, spans, end-1)) {
 				break
 			}
 			nextTok := stripped[end]
@@ -1529,16 +1849,22 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 			} else {
 				hasOneCharPiece = true
 			}
-			if lazyAcc.checkAccented && !anyAccented && lazyAcc.hasDiacriticsAt(end) {
-				anyAccented = true
-			}
-			nLetters, nLeet, nAllLetters := tokenCharStats(nextTok)
-			letterCount += nLetters
-			if nLeet {
-				hasLeetDigit = true
-			}
-			if !nAllLetters {
-				allLetters = false
+			if checkByteStats {
+				nLetters := 0
+				for p := 0; p < len(nextTok); p++ {
+					ch := nextTok[p]
+					if ch >= 'a' && ch <= 'z' {
+						nLetters++
+					} else if ch >= '0' && ch <= '8' && ch != '2' && ch != '6' {
+						hasLeetDigit = true
+					}
+				}
+				letterCount += nLetters
+				if nLetters != len(nextTok) {
+					allLetters = false
+				}
+			} else {
+				letterCount += len(nextTok)
 			}
 			if keyValid && len(strJoin) <= 8 {
 				key64Acc |= strKeys[end] << (uint(prevLen) * 8)
@@ -1550,42 +1876,24 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 			if k == 2 && nextTok == "ck" && (firstTok == "di" || firstTok == "co") {
 				continue
 			}
-			if allLenOne && k == 2 && !anyAccented {
+			if allLenOne && k == 2 && !rangeHasDiacritics(lazyAcc, i, end, isRawDuoc) {
 				continue
 			}
 
 			joinedStr := unsafeBytesToString(strJoin)
 
-			if allLenOne && k == 3 && hasLeetDigit && letterCount >= 2 {
-				joinedAcc := joinedStr
-				if lazyAcc.checkAccented && anyAccented {
-					if builtAcc, okAcc := buildJoinedAccented(i, end); okAcc {
-						joinedAcc = builtAcc
-					} else {
-						break
-					}
+			allowSplitLeet := (allLenOne && k == 3) ||
+				(hasOneCharPiece && k <= 3 && len(strJoin) <= 6 &&
+					joinedStr[0] >= 'a' && joinedStr[0] <= 'z' &&
+					joinedStr[len(joinedStr)-1] >= 'a' && joinedStr[len(joinedStr)-1] <= 'z')
+			if allowSplitLeet && hasLeetDigit && letterCount >= 2 {
+				anyAccented := rangeHasDiacritics(lazyAcc, i, end, isRawDuoc)
+				hit, ok := checkSplitLeetProfanityHit(lazyAcc, i, end, joinedStr, anyAccented)
+				if hit {
+					return true
 				}
-				var leetStack [32]byte
-				var accDecStack [128]byte
-				for _, oneMap := range [...]rune{'i', 'l'} {
-					dec, ok, _ := decodeMixedLeetBytes(joinedStr, oneMap, leetStack[:0])
-					if ok {
-						decStr := unsafeBytesToString(dec)
-						decAcc := decStr
-						if anyAccented {
-							decAccBuf, accOK, _ := decodeMixedLeetBytes(joinedAcc, oneMap, accDecStack[:0])
-							if accOK {
-								decAcc = unsafeBytesToString(decAccBuf)
-							}
-						}
-						winStr[0] = decStr
-						winAcc[0] = decAcc
-						winLeet[0] = true
-						winView := makeEagerAccentedView(winAcc[:1], winStr[:1], true)
-						if matchesProfanityTokensView(winView, winStr[:1], nil, winLeet[:1]) {
-							return true
-						}
-					}
+				if !ok {
+					break
 				}
 			}
 
@@ -1603,18 +1911,28 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 			}
 
 			if !hasOneCharPiece {
-				targetFlags := splitSingleTargetSet.lookup(joinedStr, joinedHash, joinedKey)
+				var targetFlags uint8
+				if splitSingleTargetSet.mayContain(joinedHash) {
+					targetFlags = splitSingleTargetSet.lookupSlow(joinedStr, joinedHash, joinedKey)
+				}
 				if targetFlags == 0 {
-					if !hasOneCharAhead && end+1 < i+maxK && splitSinglePrefixSet.lookup(joinedStr, joinedHash, joinedKey) == 0 {
-						break
+					if !hasLeetAhead && end+1 < i+maxK {
+						if !hasOneCharLetterAhead {
+							if !splitSinglePrefixSet.mayContain(joinedHash) || splitSinglePrefixSet.lookupSlow(joinedStr, joinedHash, joinedKey) == 0 {
+								break
+							}
+						} else if !splitAnyPrefixSet.mayContain(joinedHash) || splitAnyPrefixSet.lookupSlow(joinedStr, joinedHash, joinedKey) == 0 {
+							break
+						}
 					}
 					continue
 				}
 				if targetFlags&splitTargetASCII != 0 && !(k == 2 && (joinedStr == "dick" || joinedStr == "cock") && nextTok == "ck") {
 					return true
 				}
-				if anyAccented && targetFlags&splitTargetAccented != 0 {
-					joinedAcc, okAcc := buildJoinedAccented(i, end)
+				if targetFlags&splitTargetAccented != 0 && rangeHasDiacritics(lazyAcc, i, end, isRawDuoc) {
+					var accStack [64]byte
+					joinedAcc, okAcc := buildJoinedAccentedInto(lazyAcc, i, end, &accStack)
 					if !okAcc {
 						break
 					}
@@ -1626,9 +1944,13 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 			}
 
 			if !profanityAutomaton.HasTokenHashedKey(joinedStr, joinedHash, joinedKey) {
+				if !hasLeetAhead && end+1 < i+maxK && (!splitAnyPrefixSet.mayContain(joinedHash) || splitAnyPrefixSet.lookupSlow(joinedStr, joinedHash, joinedKey) == 0) {
+					break
+				}
 				continue
 			}
 
+			anyAccented := rangeHasDiacritics(lazyAcc, i, end, isRawDuoc)
 			if allLenOne && k == 3 && !anyAccented && joinedStr == "cac" {
 				if (i > 0 && len(stripped[i-1]) == 1 && isQuizOptionByte(stripped[i-1][0])) ||
 					(end+1 < n && len(stripped[end+1]) == 1 && isQuizOptionByte(stripped[end+1][0])) {
@@ -1636,66 +1958,12 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 				}
 			}
 
-			joinedAcc := joinedStr
-			if lazyAcc.checkAccented && anyAccented {
-				var okAcc bool
-				joinedAcc, okAcc = buildJoinedAccented(i, end)
-				if !okAcc {
-					break
-				}
-			}
-
-			if anyAccented && isSingleSplitAccentedProfanity(joinedAcc) {
+			hit, ok := checkSplitSingleCharProfanityHit(normalizedRaw, spans, stripped, commaBreaks, lazyAcc, i, end, k, joinedStr, nextTok, allLenOne, anyAccented)
+			if hit {
 				return true
 			}
-			if !(k == 2 && (joinedStr == "dick" || joinedStr == "cock") && nextTok == "ck") &&
-				isSingleSplitASCIIProfanity(joinedStr) {
-				return true
-			}
-
-			if allLenOne || len(joinedStr) <= 4 || joinedStr == "trung" || joinedStr == "thang" {
-				var prev2Buf, prev1Buf, next1Buf, next2Buf [128]byte
-				winLen := 0
-				joinedPos := 0
-				clauseCount := 0
-				if i >= 2 && hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, i-1) && hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, i-2) {
-					winStr[winLen] = stripped[i-2]
-					winAcc[winLen] = lazyAcc.tokenAt(i-2, &prev2Buf)
-					winLen++
-				}
-				if i >= 1 && hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, i-1) {
-					winStr[winLen] = stripped[i-1]
-					winAcc[winLen] = lazyAcc.tokenAt(i-1, &prev1Buf)
-					winLen++
-				}
-				joinedPos = winLen
-				winStr[winLen] = joinedStr
-				winAcc[winLen] = joinedAcc
-				winLen++
-				if end+1 < n {
-					if hasTrailingPauseAfterSpan(normalizedRaw, ws.tokSpans, end, commaBreaks) {
-						winClauseBreaks[0] = joinedPos + 1
-						clauseCount = 1
-					} else {
-						winStr[winLen] = stripped[end+1]
-						winAcc[winLen] = lazyAcc.tokenAt(end+1, &next1Buf)
-						winLen++
-						if end+2 < n && hasOnlyWhitespaceGap(normalizedRaw, ws.tokSpans, end+1) {
-							winStr[winLen] = stripped[end+2]
-							winAcc[winLen] = lazyAcc.tokenAt(end+2, &next2Buf)
-							winLen++
-						}
-					}
-				}
-				winView := accentedView{
-					tokens:        winAcc[:winLen],
-					stripped:      winStr[:winLen],
-					clauseBreaks:  winClauseBreaks[:clauseCount],
-					checkAccented: lazyAcc.checkAccented,
-				}
-				if matchesProfanityTokensViewOverlapping(winView, winStr[:winLen], nil, nil, joinedPos) {
-					return true
-				}
+			if !ok {
+				break
 			}
 		}
 	}
@@ -1723,6 +1991,157 @@ func hasInteriorSpacedSym(cand string) bool {
 	return false
 }
 
+func hashSpacedCand64(cand string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(cand); i++ {
+		h ^= uint64(cand[i])
+		h *= 1099511628211
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
+func probeASCIIFastSpacedSymbolCandidate(ws *scanWorkspace, cand string) (bool, bool) {
+	hasCensor := false
+	hasBang := false
+	var strippedBuf [48]byte
+	var leetIBuf [48]byte
+	var leetLBuf [48]byte
+	sLen := 0
+	liLen := 0
+	llLen := 0
+	for i := 0; i < len(cand); i++ {
+		b := cand[i]
+		if b >= utf8.RuneSelf || (b >= '0' && b <= '9') {
+			return false, false
+		}
+		lower := b | 0x20
+		if lower >= 'a' && lower <= 'z' {
+			strippedBuf[sLen] = lower
+			sLen++
+			leetIBuf[liLen] = lower
+			liLen++
+			leetLBuf[llLen] = lower
+			llLen++
+			continue
+		}
+		switch b {
+		case '*', '?':
+			hasCensor = true
+		case '@':
+			leetIBuf[liLen] = 'a'
+			liLen++
+			leetLBuf[llLen] = 'a'
+			llLen++
+		case '$':
+			leetIBuf[liLen] = 's'
+			liLen++
+			leetLBuf[llLen] = 's'
+			llLen++
+		case '!':
+			hasBang = true
+			leetIBuf[liLen] = 'i'
+			liLen++
+			leetLBuf[llLen] = 'l'
+			llLen++
+		default:
+			return false, false
+		}
+	}
+	if hasCensor && matchesCensoredProfanity(ws, cand) {
+		return true, true
+	}
+	checkWord := func(w string) bool {
+		if len(w) == 0 {
+			return false
+		}
+		if profanityAutomaton.HasToken(w) {
+			return true
+		}
+		if len(w) >= 5 && mergedCompoundAC.scanFlags(w) != 0 {
+			return true
+		}
+		if hasAdjacentDuplicateByte(w) || tokenMayBeTelex(w) {
+			return true
+		}
+		return false
+	}
+	if checkWord(unsafeBytesToString(strippedBuf[:sLen])) ||
+		checkWord(unsafeBytesToString(leetIBuf[:liLen])) ||
+		(hasBang && checkWord(unsafeBytesToString(leetLBuf[:llLen]))) {
+		return false, false
+	}
+	return false, true
+}
+
+func matchesGluedSymbolCandidate(ws *scanWorkspace, cand string) bool {
+	if hit, resolved := probeASCIIFastSpacedSymbolCandidate(ws, cand); resolved {
+		return hit
+	}
+	if ws.usedCold && (len(ws.deobfTokenArena) > 0 || len(ws.deobfByteArena) > 0) {
+		if len(ws.deobfTokenArena) > ws.dirtyDeobfToks {
+			ws.dirtyDeobfToks = len(ws.deobfTokenArena)
+		}
+		ws.deobfByteArena = ws.deobfByteArena[:0]
+		ws.deobfTokenArena = ws.deobfTokenArena[:0]
+		ws.deobfHashArena = ws.deobfHashArena[:0]
+		ws.deobfCommaArena = ws.deobfCommaArena[:0]
+		ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
+		ws.deobfLeetArena = ws.deobfLeetArena[:0]
+	}
+	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, cand, false, false)
+	if len(views.Stripped) == 0 {
+		return false
+	}
+	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, &views)
+	foundPrimary, hasRejectedCtx, ctxLo, ctxHi := matchesProfanityTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, nil, nil)
+	if foundPrimary {
+		return true
+	}
+	if views.hasLongTokenOverflow || views.longTokenMask != 0 {
+		if matchesCompoundSubstringProfanity(lazyAcc, views.Stripped, false) {
+			return true
+		}
+	}
+	if views.HasCensorMask && matchesCensoredProfanity(ws, normalizedRaw) {
+		return true
+	}
+	if views.hasTrailingRepeat && matchesTrimmedProfanityViews(ws, normalizedRaw, &views) {
+		return true
+	}
+	ctxOverlap := hasRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, ctxLo, ctxHi)
+	if hasDeobfuscationSignal(&views) && !canPruneDeobfuscation(ws, &views, profanityAutomaton, ctxOverlap, true) {
+		found := false
+		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, true, func(candView deobfuscatedCandidate) bool {
+			hasAccented := len(candView.accented) > 0
+			candAcc := makeEagerAccentedViewWithContext(candView.accented, candView.stripped, normalizedRaw, candView.spans, candView.clauseBreaks, hasAccented)
+			if matchesProfanityTokensView(candAcc, candView.stripped, candView.hashes, candView.leetMask) ||
+				matchesCompoundSubstringProfanity(candAcc, candView.stripped, true) {
+				found = true
+				return false
+			}
+			tokMark, hashMark, byteMark := ws.markDeobfArena()
+			if trimmedAcc, trimmedStr, trimmedHashes, ok := trimTrailingRepeatTokens(ws, candView.accented, candView.stripped, candView.hashes, hasAccented); ok {
+				trimmedAccView := makeEagerAccentedViewWithContext(trimmedAcc, trimmedStr, normalizedRaw, candView.spans, candView.clauseBreaks, hasAccented)
+				if matchesProfanityTokensView(trimmedAccView, trimmedStr, trimmedHashes, candView.leetMask) ||
+					matchesCompoundSubstringProfanity(trimmedAccView, trimmedStr, true) {
+					ws.rewindDeobfArena(tokMark, hashMark, byteMark)
+					found = true
+					return false
+				}
+				ws.rewindDeobfArena(tokMark, hashMark, byteMark)
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesSpacedSymbolRunProfanity(raw string) bool {
 	if !strings.ContainsAny(raw, "*?@$!") {
 		return false
@@ -1731,23 +2150,44 @@ func matchesSpacedSymbolRunProfanity(raw string) bool {
 	var runLetters [8]uint8
 	var runSyms [8]uint8
 	var runSingleLetter [8]bool
+	var seen [128]uint64
+	var probeWS *scanWorkspace
+	defer func() {
+		if probeWS != nil {
+			releaseWorkspace(probeWS)
+		}
+	}()
 	runLen := 0
 	inTok := false
 	tokStart := 0
-	for i := 0; i <= len(raw); i++ {
-		isSpace := i == len(raw) || raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r'
+	for i := 0; i <= len(raw); {
+		isSpace := false
+		step := 1
+		if i == len(raw) {
+			isSpace = true
+		} else if raw[i] < utf8.RuneSelf {
+			b := raw[i]
+			isSpace = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+		} else {
+			r, size := utf8.DecodeRuneInString(raw[i:])
+			step = size
+			isSpace = unicode.IsSpace(r)
+		}
 		if !isSpace {
 			if !inTok {
 				inTok = true
 				tokStart = i
 			}
+			i += step
 			continue
 		}
 		if !inTok {
+			i += step
 			continue
 		}
 		inTok = false
 		f := raw[tokStart:i]
+		i += step
 		rc := 0
 		var fSyms, fLetters uint8
 		for _, r := range f {
@@ -1816,7 +2256,19 @@ func matchesSpacedSymbolRunProfanity(raw string) bool {
 			if !hasSingleLetter && !hasInteriorSpacedSym(cand) {
 				continue
 			}
-			if cand != "c**" && cand != "f***" && ContainsProfanity(cand) {
+			if cand == "c**" || cand == "f***" {
+				continue
+			}
+			h := hashSpacedCand64(cand)
+			slot := h & uint64(len(seen)-1)
+			if seen[slot] == h {
+				continue
+			}
+			seen[slot] = h
+			if probeWS == nil {
+				probeWS = acquireWorkspace()
+			}
+			if matchesGluedSymbolCandidate(probeWS, cand) {
 				return true
 			}
 		}

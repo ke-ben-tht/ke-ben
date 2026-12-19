@@ -13,13 +13,13 @@ const (
 	profUnconditionalNoLeet
 	profAccentedWord
 	profAccentedWordOrLeet
-	profGuarded
-	profGuarded2
-	profGuarded3
-	profGuarded4
-	profGuarded5
-	profGuarded6
-	profGuarded7
+	profGuardedPage0
+	profGuardedPage1
+	profGuardedPage2
+	profGuardedPage3
+	profGuardedPage4
+	profGuardedPage5
+	profGuardedPage6
 	profContextDM
 	profContextVL
 	profContextConDi
@@ -36,6 +36,9 @@ const (
 	profContextNgu
 	profContextTinhDuc
 	profContextChoiTarget
+	profContextThot
+	profContextLamTinh
+	profContextChoiTapThe
 )
 
 const (
@@ -51,7 +54,7 @@ type splitSetSlot struct {
 }
 
 type splitStringSet struct {
-	bloom     [32]uint64
+	bloom     [64]uint64
 	tableMask uint32
 	arena     string
 	table     []splitSetSlot
@@ -64,7 +67,7 @@ func buildSplitStringSet(entries map[string]uint8) splitStringSet {
 	}
 	tableMask := uint32(tableSize - 1)
 	table := make([]splitSetSlot, tableSize)
-	var bloom [32]uint64
+	var bloom [64]uint64
 	var arena strings.Builder
 	for tok, flags := range entries {
 		tokLen := len(tok)
@@ -73,7 +76,7 @@ func buildSplitStringSet(entries map[string]uint8) splitStringSet {
 			key64 = uint64(arena.Len())
 			arena.WriteString(tok)
 		}
-		wordIdx := (hash >> 12) & 31
+		wordIdx := (hash >> 12) & 63
 		bitMask := (uint64(1) << (hash & 63)) | (uint64(1) << ((hash >> 6) & 63))
 		bloom[wordIdx] |= bitMask
 		idx := hash & tableMask
@@ -94,9 +97,13 @@ func buildSplitStringSet(entries map[string]uint8) splitStringSet {
 	}
 }
 
-func (s *splitStringSet) lookup(tok string, hash uint32, key64 uint64) uint8 {
+func (s *splitStringSet) mayContain(hash uint32) bool {
 	bitMask := (uint64(1) << (hash & 63)) | (uint64(1) << ((hash >> 6) & 63))
-	if s.bloom[(hash>>12)&31]&bitMask != bitMask {
+	return s.bloom[(hash>>12)&63]&bitMask == bitMask
+}
+
+func (s *splitStringSet) lookup(tok string, hash uint32, key64 uint64) uint8 {
+	if !s.mayContain(hash) {
 		return 0
 	}
 	return s.lookupSlow(tok, hash, key64)
@@ -142,13 +149,15 @@ var (
 	censoredProfanityPhraseTable = buildCensoredProfanityPhraseBuckets()
 	splitSinglePrefixSet         splitStringSet
 	splitSingleTargetSet         splitStringSet
+	splitAnyPrefixSet            splitStringSet
 	mergedCompoundAC             *mergedCompoundDFA
 	accentedCompoundAC           *compoundSubstringAC
 )
 
 func init() {
-	profanityAutomaton = buildProfanityAutomaton()
-	splitSinglePrefixSet, splitSingleTargetSet = buildSplitWordSets()
+	var profVocab []string
+	profanityAutomaton, profVocab = buildProfanityAutomaton()
+	splitSinglePrefixSet, splitSingleTargetSet, splitAnyPrefixSet = buildSplitWordSets(profVocab)
 	expandedAccented := expandVietnameseTonePlacementAlts(unambiguousAccentedSubstrings)
 	strippedAccented := make([]string, 0, len(expandedAccented))
 	for _, s := range expandedAccented {
@@ -172,16 +181,20 @@ func buildCensoredProfanityPhraseBuckets() [128][]censoredProfanityPhrase {
 	return buckets
 }
 
-func buildSplitWordSets() (splitStringSet, splitStringSet) {
+func buildSplitWordSets(profVocab []string) (splitStringSet, splitStringSet, splitStringSet) {
 	prefixes := make(map[string]uint8, 256)
 	targets := make(map[string]uint8, 128)
+	anyPrefixes := make(map[string]uint8, 512)
 	register := func(w string, flag uint8) {
 		if !profanityAutomaton.HasToken(w) {
 			return
 		}
 		targets[w] |= flag
-		for p := 2; p < len(w); p++ {
-			prefixes[w[:p]] = 1
+		for p := 1; p < len(w); p++ {
+			anyPrefixes[w[:p]] = 1
+			if p >= 2 {
+				prefixes[w[:p]] = 1
+			}
 		}
 	}
 	accentedSingleWords := []string{
@@ -201,7 +214,7 @@ func buildSplitWordSets() (splitStringSet, splitStringSet) {
 		"pussy", "pussies", "slut", "sluts", "whore", "whores", "bastard",
 		"nigger", "nigga", "faggot", "faggots", "retard", "retarded",
 		"asshole", "dumbass", "jackass", "blowjob", "handjob", "hentai", "pornhub",
-		"vcl", "vkl", "dcm", "dkm", "dmm", "cmm", "clm", "kys", "stfu", "gtfo", "wtf", "omfg",
+		"vcl", "vkl", "dcm", "dkm", "dcmm", "dkmm", "dmcs", "dmm", "cmm", "clm", "kys", "stfu", "gtfo", "wtf", "omfg",
 		"loz", "lozl", "noz", "nol", "cak", "kac", "kec", "cec",
 		"djt", "dyt", "fck", "fuk", "fvck", "phuck", "buol", "buoz", "buoj",
 	}
@@ -211,7 +224,15 @@ func buildSplitWordSets() (splitStringSet, splitStringSet) {
 	for _, w := range asciiSingleWords {
 		register(w, splitTargetASCII)
 	}
-	return buildSplitStringSet(prefixes), buildSplitStringSet(targets)
+	for _, w := range profVocab {
+		if len(w) < 2 || (len(w) > 4 && w != "trung" && w != "thang") || !isAllASCIILower(w) {
+			continue
+		}
+		for p := 1; p < len(w); p++ {
+			anyPrefixes[w[:p]] = 1
+		}
+	}
+	return buildSplitStringSet(prefixes), buildSplitStringSet(targets), buildSplitStringSet(anyPrefixes)
 }
 
 func stripProfanitySpecToken(tok string) string {
@@ -278,7 +299,7 @@ func parseProfanityPhraseSpec(spec string, requireAnyDiacritics bool) ([]string,
 	}
 }
 
-func buildProfanityAutomaton() *TokenAutomaton {
+func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 	b := NewAutomatonBuilder()
 	guards := make([]homographGuard, 1, 256)
 	accentedGroups := make([][]string, 1, 64)
@@ -329,7 +350,7 @@ func buildProfanityAutomaton() *TokenAutomaton {
 		}
 		guards = append(guards, guard)
 		for _, pattern := range patterns {
-			b.Add(pattern, profGuarded+uint8(guardIdx>>8), uint8(guardIdx&0xff), 1)
+			b.Add(pattern, profGuardedPage0+uint8(guardIdx>>8), uint8(guardIdx&0xff), 1)
 		}
 	}
 	addPhrases := func(specs []string) {
@@ -354,6 +375,17 @@ func buildProfanityAutomaton() *TokenAutomaton {
 			b.Add(pattern, kind, guardID, 1)
 		}
 	}
+	addStrictContextPhrase := func(spec string, kind uint8) {
+		patterns, guard := parseProfanityPhraseSpec(spec, true)
+		if len(guards) > math.MaxUint8 {
+			panic("safety: context profanity guards exceed uint8 limit")
+		}
+		guardID := uint8(len(guards))
+		guards = append(guards, guard)
+		for _, pattern := range patterns {
+			b.Add(pattern, kind, guardID, 1)
+		}
+	}
 
 	addContextPhrase("con đĩ", profContextConDi)
 	addContextPhrase("bắc|băc|bấc kỳ|kỷ", profContextBacKy)
@@ -369,6 +401,8 @@ func buildProfanityAutomaton() *TokenAutomaton {
 	}
 	addContextPhrase("ngu", profContextNgu)
 	addContextPhrase("tình dục", profContextTinhDuc)
+	addStrictContextPhrase("làm !tình", profContextLamTinh)
+	addStrictContextPhrase("chơi !tập !thể", profContextChoiTapThe)
 
 	for _, target := range profanityChoiTargets {
 		addContextPhrase("chơi "+target, profContextChoiTarget)
@@ -388,10 +422,11 @@ func buildProfanityAutomaton() *TokenAutomaton {
 	b.Add("chit", profContextChit, 0, 1)
 	b.Add("dai", profContextDai, 0, 1)
 	b.Add("lon", profContextLon, 0, 1)
+	b.Add("thot", profContextThot, 0, 1)
 
 	profGuards = guards
 	profAccentedWordGroups = accentedGroups
-	return b.Build()
+	return b.Build(), b.vocabList
 }
 
 func matchesProfanityGuardView(acc accentedView, startPos, endPos, guardIdx int) bool {
@@ -786,6 +821,68 @@ func isBenignChoiTargetContext(acc accentedView, tokens []string, startPos, endP
 	return false, startPos, endPos
 }
 
+func isProfaneThotContextView(acc accentedView, tokens []string, pos int) (bool, int, int) {
+	if acc.checkAccented && acc.hasDiacriticsAt(pos) {
+		return false, pos, pos
+	}
+	lo := max(0, pos-1)
+	hi := min(len(tokens)-1, pos+1)
+	if pos > 0 && !isInsultClauseFinal(acc, tokens, pos-1) {
+		switch tokens[pos-1] {
+		case "chu", "cai", "con", "mat", "bam", "chat", "cat", "goc", "len", "tren", "chiec":
+			return false, pos - 1, pos
+		}
+	}
+	if pos+1 < len(tokens) && !isInsultClauseFinal(acc, tokens, pos) {
+		switch tokens[pos+1] {
+		case "len", "not", "ra", "loi", "nho", "moi", "go", "nhua", "tre", "da":
+			return false, lo, pos + 1
+		}
+	}
+	return true, lo, hi
+}
+
+func isBenignLamTinhContext(acc accentedView, tokens []string, startPos, endPos int) (bool, int, int) {
+	if endPos+1 < len(tokens) && !isInsultClauseFinal(acc, tokens, endPos) {
+		switch tokens[endPos+1] {
+		case "nguyen", "huong", "bao", "cam", "ban", "than", "yeu", "tiet", "hinh", "trang", "nghia", "co", "tinh":
+			return true, startPos, endPos + 1
+		}
+	}
+	return false, startPos, endPos
+}
+
+func isBenignChoiTapTheContext(acc accentedView, tokens []string, startPos, endPos int) (bool, int, int) {
+	for pos := startPos; pos < endPos; pos++ {
+		if isInsultClauseFinal(acc, tokens, pos) {
+			return true, startPos, endPos
+		}
+	}
+	if startPos > 0 && !isInsultClauseFinal(acc, tokens, startPos-1) {
+		switch tokens[startPos-1] {
+		case "tro", "vui", "thich", "game", "san", "khu":
+			return true, startPos - 1, endPos
+		case "dong":
+			if startPos >= 2 && !isInsultClauseFinal(acc, tokens, startPos-2) && tokens[startPos-2] == "hoat" {
+				return true, startPos - 2, endPos
+			}
+		case "chuc":
+			if startPos >= 2 && !isInsultClauseFinal(acc, tokens, startPos-2) && tokens[startPos-2] == "to" {
+				return true, startPos - 2, endPos
+			}
+		case "gia":
+			if startPos >= 2 && !isInsultClauseFinal(acc, tokens, startPos-2) && tokens[startPos-2] == "tham" {
+				return true, startPos - 2, endPos
+			}
+		case "hoat":
+			if startPos >= 2 && !isInsultClauseFinal(acc, tokens, startPos-2) && tokens[startPos-2] == "sinh" {
+				return true, startPos - 2, endPos
+			}
+		}
+	}
+	return false, startPos, endPos
+}
+
 func isProfaneNguContext(acc accentedView, tokens []string, pos int) (bool, int, int) {
 	if len(tokens) == 1 {
 		return true, pos, pos
@@ -794,8 +891,22 @@ func isProfaneNguContext(acc accentedView, tokens []string, pos int) (bool, int,
 	lo := max(0, pos-1)
 	clauseFinal := isInsultClauseFinal(acc, tokens, pos)
 	if pos > 0 && !isInsultClauseFinal(acc, tokens, pos-1) {
-		switch acc.tokenAt(pos-1, &tokBuf) {
-		case "đồ", "do", "thằng", "thang", "con", "bọn", "bon", "lũ", "lu", "tụi", "tui", "đám", "dam", "đứa", "dua", "mặt", "mat", "nó", "no":
+		prevAcc := acc.tokenAt(pos-1, &tokBuf)
+		switch prevAcc {
+		case "tui", "no":
+			if acc.tokenAt(pos, &tokBuf) != "ngu" {
+				return false, pos - 1, pos
+			}
+			if !clauseFinal && pos+1 < len(tokens) {
+				switch tokens[pos+1] {
+				case "roi", "chua", "day", "truoc", "ngon", "say", "di", "som", "muon", "tre",
+					"khong", "ko", "k", "nha", "nhe", "a", "thoi", "xong", "trua", "toi",
+					"dem", "khuya", "tu", "den", "luc", "ti", "chut", "mot", "het":
+					return false, pos - 1, pos + 1
+				}
+			}
+			return true, pos - 1, pos
+		case "đồ", "do", "thằng", "thang", "con", "bọn", "bon", "lũ", "lu", "tụi", "đám", "dam", "đứa", "dua", "mặt", "mat", "nó":
 			return acc.tokenAt(pos, &tokBuf) == "ngu", pos - 1, pos
 		case "đi", "di", "buồn", "buon", "giấc", "giac":
 			return false, pos - 1, pos
