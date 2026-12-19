@@ -95,14 +95,6 @@
     overflow-wrap: anywhere;
 }
 
-.st-profile-note {
-    margin: 0;
-    color: var(--ink-muted);
-    font-size: var(--text-xs);
-    line-height: 1.5;
-    text-wrap: pretty;
-}
-
 .st-profile-qr-section {
     display: flex;
     flex-direction: column;
@@ -171,7 +163,7 @@
     align-items: center;
     gap: var(--space-3);
     padding: var(--space-3) 0;
-    animation: gentle-fade-up 180ms var(--st-ease-out, ease-out) both;
+    animation: fade-up 180ms var(--st-ease-out, ease-out) both;
 }
 
 .st-profile-qr-frame {
