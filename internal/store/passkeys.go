@@ -91,7 +91,7 @@ func (s *Store) DeleteUserPasskeys(ctx context.Context, userID string) error {
 	if trimmedUserID == "" {
 		return ErrNotFound
 	}
-	return s.withWriteConnDomains(ctx, domPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
+	return s.withWriteConnDomains(ctx, cacheDomainPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
 		var status string
 		scanErr := s.stmts.userStatusByIDTx.QueryRowContext(ctx, trimmedUserID).Scan(&status)
 		if errors.Is(scanErr, sql.ErrNoRows) {

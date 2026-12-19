@@ -127,7 +127,7 @@ func (s *Store) Logout(ctx context.Context, rawToken string) error {
 
 	var revokedUserID string
 	var deletedPushSubs int64
-	return s.withWriteConnDomains(ctx, domAuth|domPush, 0, func(ctx context.Context, _ *sql.Conn) error {
+	return s.withWriteConnDomains(ctx, cacheDomainAuth|cacheDomainPush, 0, func(ctx context.Context, _ *sql.Conn) error {
 		revokedUserID = ""
 		deletedPushSubs = 0
 		now := FormatTime(time.Now())
@@ -160,7 +160,7 @@ func (s *Store) Logout(ctx context.Context, rawToken string) error {
 		s.authMutationSeq.Add(1)
 		s.readCache.evictAuthToken(tokenDigest)
 		if deletedPushSubs > 0 && revokedUserID != "" {
-			s.decUserPushSubCount(revokedUserID, deletedPushSubs)
+			s.decrementUserPushSubCount(revokedUserID, deletedPushSubs)
 		}
 	})
 }
@@ -212,7 +212,7 @@ func (s *Store) RegisterStudent(ctx context.Context, in RegisterStudentInput) (U
 	var createdUser User
 	var sessionCreatedAt time.Time
 
-	err = s.withWriteConnPostCommit(ctx, domAdminUsers|domInvites, func(ctx context.Context, _ *sql.Conn) error {
+	err = s.withWriteConnPostCommit(ctx, cacheDomainAdminUsers|cacheDomainInvites, func(ctx context.Context, _ *sql.Conn) error {
 		now := time.Now().UTC()
 		sessionCreatedAt = now
 		matchedCode, schoolID, schoolName, err := s.lookupValidInviteCodeConn(ctx, inviteCode, now)
@@ -220,11 +220,11 @@ func (s *Store) RegisterStudent(ctx context.Context, in RegisterStudentInput) (U
 			return err
 		}
 
-		res, err := s.stmts.incrementInviteCodeUsedTx.ExecContext(ctx, matchedCode)
+		execResult, err := s.stmts.incrementInviteCodeUsedTx.ExecContext(ctx, matchedCode)
 		if err != nil {
 			return err
 		}
-		affected, err := res.RowsAffected()
+		affected, err := execResult.RowsAffected()
 		if err != nil {
 			return err
 		}
@@ -336,7 +336,7 @@ func (s *Store) PatchPreferences(ctx context.Context, userID string, patch UserP
 
 	if patch.QuickReportLabel == nil && patch.AINickname == nil && patch.SilentVibrate == nil &&
 		patch.NotificationSoundOff == nil && patch.DiscreetNotifications == nil {
-		user, err := scanUserRow(s.stmts.userByID.QueryRowContext(ctx, trimmedUserID))
+		user, err := s.scanUserRow(s.stmts.userByID.QueryRowContext(ctx, trimmedUserID))
 		if err != nil {
 			return User{}, err
 		}
@@ -366,8 +366,8 @@ func (s *Store) PatchPreferences(ctx context.Context, userID string, patch UserP
 	}
 
 	var updated User
-	err := s.withWriteConnDomains(ctx, domAuth, 0, func(ctx context.Context, _ *sql.Conn) error {
-		user, err := scanUserRow(s.stmts.userByIDTx.QueryRowContext(ctx, trimmedUserID))
+	err := s.withWriteConnDomains(ctx, cacheDomainAuth, 0, func(ctx context.Context, _ *sql.Conn) error {
+		user, err := s.scanUserRow(s.stmts.userByIDTx.QueryRowContext(ctx, trimmedUserID))
 		if err != nil {
 			return err
 		}
@@ -504,7 +504,7 @@ func (s *Store) lockUserPasscode(ctx context.Context, userID string) (func(), er
 
 func (s *Store) recordPasscodeFailure(ctx context.Context, userID string) (int, error) {
 	var retryAfterSeconds int
-	err := s.withWriteConnDomains(ctx, domPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
+	err := s.withWriteConnDomains(ctx, cacheDomainPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
 		var existingHash string
 		var role string
 		var status string
@@ -629,7 +629,7 @@ func (s *Store) SetPasscode(ctx context.Context, userID string, in SetPasscodeIn
 	}
 
 	var updated User
-	err = s.withWriteConnDomains(ctx, domAuth|domPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
+	err = s.withWriteConnDomains(ctx, cacheDomainAuth|cacheDomainPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
 		var user User
 		var schoolID sql.NullString
 		var schoolName sql.NullString
@@ -670,14 +670,14 @@ func (s *Store) SetPasscode(ctx context.Context, userID string, in SetPasscodeIn
 				return PasscodeLockedError{RetryAfterSeconds: remainingSecs}
 			}
 		}
-		if err := hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
+		if err := s.hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
 			return err
 		}
-		res, execErr := s.stmts.setPasscodeUpdateTx.ExecContext(ctx, string(newHash), user.ID, existingHash)
+		execResult, execErr := s.stmts.setPasscodeUpdateTx.ExecContext(ctx, string(newHash), user.ID, existingHash)
 		if execErr != nil {
 			return execErr
 		}
-		rowsAffected, err := res.RowsAffected()
+		rowsAffected, err := execResult.RowsAffected()
 		if err != nil {
 			return err
 		}
@@ -725,7 +725,7 @@ func (s *Store) VerifyPasscode(ctx context.Context, userID, rawPasscode string) 
 	}
 	defer unlockPasscode()
 
-	snapExt, snapOK := s.syncExternalStamp(domAuth | domPasscode)
+	snapExt, snapOK := s.syncExternalStamp(cacheDomainAuth | cacheDomainPasscode)
 	snapAuth := s.authGen.Load()
 	snapAuthMut := s.authMutationSeq.Load()
 	snapPasscode := s.passcodeGen.Load()
@@ -782,7 +782,7 @@ func (s *Store) VerifyPasscode(ctx context.Context, userID, rawPasscode string) 
 	needClear := failedAttempts > 0 || lockedUntilRaw != ""
 	if !needClear {
 		unchanged := snapOK &&
-			(s.localWritingMask.Load()&uint32(domAuth|domPasscode)) == 0 &&
+			(s.localWritingMask.Load()&uint32(cacheDomainAuth|cacheDomainPasscode)) == 0 &&
 			s.passcodeGen.Load() == snapPasscode &&
 			s.authGen.Load() == snapAuth &&
 			s.authMutationSeq.Load() == snapAuthMut &&
@@ -824,7 +824,7 @@ func (s *Store) VerifyPasscode(ctx context.Context, userID, rawPasscode string) 
 
 	if needClear {
 		valid := false
-		if err := s.withWriteConnDomains(ctx, domPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
+		if err := s.withWriteConnDomains(ctx, cacheDomainPasscode, 0, func(ctx context.Context, _ *sql.Conn) error {
 			var txHash string
 			var txLockedUntil string
 			var txStatus string
@@ -955,7 +955,7 @@ func (s *Store) UpdateManagedSchool(ctx context.Context, actor User, schoolID st
 	}
 
 	var updated School
-	err := s.withWriteTx(ctx, domAuth|domSchool, func(tx *sql.Tx) error {
+	err := s.withWriteTx(ctx, cacheDomainAuth|cacheDomainSchool, func(tx *sql.Tx) error {
 		var school School
 		err := tx.QueryRowContext(
 			ctx,
@@ -1102,7 +1102,7 @@ func (s *Store) createSchoolWithActor(
 	createdAt := FormatTime(now)
 	expiresAtStr := FormatTime(expiresAt)
 
-	err = s.withWriteTx(ctx, domSchool, func(tx *sql.Tx) error {
+	err = s.withWriteTx(ctx, cacheDomainSchool, func(tx *sql.Tx) error {
 		allocatedCode, err := reserveInviteCodeTx(ctx, tx, explicitInviteCode)
 		if err != nil {
 			return err
@@ -1252,7 +1252,7 @@ func (s *Store) listSchoolInviteCodes(ctx context.Context, actor User, schoolIDF
 	}
 	if cacheAllowed {
 		s.readCache.adminInvitesCache.put(cleanFilter, extGen, snapInvitesGen, snapSchoolGen, 0, invites, func() bool {
-			return s.canCommitCacheWrite2(domInvites|domSchool, extGen, snapInvitesGen, &s.invitesGen, snapSchoolGen, &s.schoolGen)
+			return s.canCommitCacheWritePair(cacheDomainInvites|cacheDomainSchool, extGen, snapInvitesGen, &s.invitesGen, snapSchoolGen, &s.schoolGen)
 		})
 	}
 	return invites, nil
@@ -1317,7 +1317,7 @@ func (s *Store) createInviteCodeWithActor(
 	expiresAtStr := FormatTime(expiresAt)
 	var inviteCode string
 
-	err = s.withWriteTx(ctx, domInvites, func(tx *sql.Tx) error {
+	err = s.withWriteTx(ctx, cacheDomainInvites, func(tx *sql.Tx) error {
 		var schoolExists int
 		err := tx.QueryRowContext(ctx, "SELECT 1 FROM schools WHERE id = ?", schoolID).Scan(&schoolExists)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1445,7 +1445,7 @@ func (s *Store) listSchools(ctx context.Context, actor User, readOnlyView bool) 
 	}
 
 	actorSchool := strings.TrimSpace(actor.SchoolID)
-	snapExt, cacheable := s.syncExternalStamp(domSchool)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainSchool)
 	snapSchool := s.schoolGen.Load()
 	if cacheable {
 		var cached []School
@@ -1492,7 +1492,7 @@ func (s *Store) listSchools(ctx context.Context, actor User, readOnlyView bool) 
 	}
 	if cacheable {
 		s.readCache.putSchoolsList(actorSchool, snapExt, snapSchool, schools, func() bool {
-			return s.canCommitCacheWrite(domSchool, snapExt, snapSchool, &s.schoolGen)
+			return s.canCommitCacheWrite(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen)
 		})
 	}
 	return schools, nil
@@ -1504,10 +1504,6 @@ func (s *Store) ListManagedUsers(ctx context.Context, actor User) ([]AdminManage
 
 func (s *Store) ListManagedUsersView(ctx context.Context, actor User) ([]AdminManagedUser, error) {
 	return s.ListManagedUsersFilteredView(ctx, actor, "", "")
-}
-
-func (s *Store) ListManagedUsersByRole(ctx context.Context, actor User, roleFilter string) ([]AdminManagedUser, error) {
-	return s.ListManagedUsersFiltered(ctx, actor, "", roleFilter)
 }
 
 func cloneAdminManagedUsers(src []AdminManagedUser) []AdminManagedUser {
@@ -1658,7 +1654,7 @@ func (s *Store) listManagedUsersFiltered(ctx context.Context, actor User, school
 			cachedCopy = cloneAdminManagedUsers(users)
 		}
 		s.readCache.adminUsersCache.putOwned(cacheKey, extGen, snapUsersGen, snapAssignGen, snapSchoolGen, cachedCopy, func() bool {
-			return s.canCommitCacheWrite3(domAdminUsers|domCounselorAssign|domSchool, extGen, snapUsersGen, &s.adminUsersGen, snapAssignGen, &s.counselorAssignGen, snapSchoolGen, &s.schoolGen)
+			return s.canCommitCacheWriteTriple(cacheDomainAdminUsers|cacheDomainCounselorAssign|cacheDomainSchool, extGen, snapUsersGen, &s.adminUsersGen, snapAssignGen, &s.counselorAssignGen, snapSchoolGen, &s.schoolGen)
 		})
 	}
 	return users, nil
@@ -1744,10 +1740,10 @@ func (s *Store) CreateManagedUser(ctx context.Context, actor User, in CreateMana
 	}
 
 	var created AdminManagedUser
-	writeDomains := domAdminUsers
+	writeDomains := cacheDomainAdminUsers
 	bumpCounselorAssign := role == RoleCounselor && len(counselorSchools) > 0
 	if bumpCounselorAssign {
-		writeDomains |= domCounselorAssign
+		writeDomains |= cacheDomainCounselorAssign
 	}
 	err = s.withWriteTxPostCommit(ctx, writeDomains, func(tx *sql.Tx) error {
 		if err := checkManagedUserTargets(ctx, tx, normalizedUsername, counselorSchools); err != nil {
@@ -1864,14 +1860,14 @@ func (s *Store) SetManagedUserStatus(ctx context.Context, actor User, userID, st
 		statusAuditDetail = staticAuditUserStatusDisabled
 	}
 
-	inFlightDomains := domAuth | domFriend | domAdminUsers
+	inFlightDomains := cacheDomainAuth | cacheDomainFriend | cacheDomainAdminUsers
 	if cleanStatus == UserStatusDisabled {
-		inFlightDomains |= domPush
+		inFlightDomains |= cacheDomainPush
 	}
 
 	var updated AdminManagedUser
 	err := s.withWriteTxPostCommit(ctx, inFlightDomains, func(tx *sql.Tx) error {
-		target, err := getUserByID(ctx, tx, trimmedID)
+		target, err := s.getUserByID(ctx, tx, trimmedID)
 		if err != nil {
 			return err
 		}
@@ -1934,7 +1930,7 @@ func (s *Store) ResetManagedUserPassword(ctx context.Context, actor User, userID
 		return AdminManagedUser{}, err
 	}
 
-	preTarget, err := getUserByID(ctx, s.readerDB(), trimmedID)
+	preTarget, err := s.getUserByID(ctx, s.readerDB(), trimmedID)
 	if err != nil {
 		return AdminManagedUser{}, err
 	}
@@ -1948,8 +1944,8 @@ func (s *Store) ResetManagedUserPassword(ctx context.Context, actor User, userID
 	}
 
 	var updated AdminManagedUser
-	err = s.withWriteTxDomains(ctx, domAuth|domPush, 0, func(tx *sql.Tx) error {
-		target, err := getUserByID(ctx, tx, trimmedID)
+	err = s.withWriteTxDomains(ctx, cacheDomainAuth|cacheDomainPush, 0, func(tx *sql.Tx) error {
+		target, err := s.getUserByID(ctx, tx, trimmedID)
 		if err != nil {
 			return err
 		}
@@ -2019,8 +2015,8 @@ func (s *Store) SetManagedCounselorSchools(ctx context.Context, actor User, user
 	slices.Sort(cleanSchools)
 
 	var updated AdminManagedUser
-	err = s.withWriteTxPostCommit(ctx, domCounselorAssign|domAdminUsers, func(tx *sql.Tx) error {
-		target, err := getUserByID(ctx, tx, trimmedID)
+	err = s.withWriteTxPostCommit(ctx, cacheDomainCounselorAssign|cacheDomainAdminUsers, func(tx *sql.Tx) error {
+		target, err := s.getUserByID(ctx, tx, trimmedID)
 		if err != nil {
 			return err
 		}
@@ -2199,9 +2195,9 @@ func (s *Store) createStaffUser(ctx context.Context, username, name, password, r
 	}
 
 	var created User
-	writeDomains := domAdminUsers
+	writeDomains := cacheDomainAdminUsers
 	if initialAssignment != "" {
-		writeDomains |= domCounselorAssign
+		writeDomains |= cacheDomainCounselorAssign
 	}
 	err = s.withWriteTxPostCommit(ctx, writeDomains, func(tx *sql.Tx) error {
 		if err := checkStaffTarget(ctx, tx, normalizedUsername, targetSchool); err != nil {
@@ -2308,8 +2304,8 @@ func (s *Store) AssignCounselorSchools(ctx context.Context, usernameOrID string,
 	var counselor User
 	var allAssigned []string
 
-	err := s.withWriteTxPostCommit(ctx, domCounselorAssign|domAdminUsers, func(tx *sql.Tx) error {
-		user, err := resolveUser(ctx, tx, usernameOrID)
+	err := s.withWriteTxPostCommit(ctx, cacheDomainCounselorAssign|cacheDomainAdminUsers, func(tx *sql.Tx) error {
+		user, err := s.resolveUser(ctx, tx, usernameOrID)
 		if err != nil {
 			return err
 		}
@@ -2379,12 +2375,6 @@ func (s *Store) insertCounselorSchoolsBatchTx(ctx context.Context, tx *sql.Tx, u
 	}
 	var stack [512]byte
 	schoolsJSON := string(appendJSONStringArray(stack[:0], schoolIDs))
-	if s.stmts != nil && s.stmts.insertCounselorSchoolsBatch != nil {
-		stmt := tx.StmtContext(ctx, s.stmts.insertCounselorSchoolsBatch)
-		_, err := stmt.ExecContext(ctx, userID, createdAt, schoolsJSON)
-		_ = stmt.Close()
-		return err
-	}
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO counselor_schools (user_id, school_id, created_at)
 		 SELECT ?, j.value, ?
@@ -2423,14 +2413,14 @@ func (s *Store) SetUserDisabled(ctx context.Context, usernameOrID string, disabl
 		statusAuditDetail = staticAuditUserStatusDisabled
 	}
 
-	inFlightDomains := domAuth | domFriend | domAdminUsers
+	inFlightDomains := cacheDomainAuth | cacheDomainFriend | cacheDomainAdminUsers
 	if disabled {
-		inFlightDomains |= domPush
+		inFlightDomains |= cacheDomainPush
 	}
 
 	var updated User
 	err := s.withWriteTxPostCommit(ctx, inFlightDomains, func(tx *sql.Tx) error {
-		user, err := resolveUser(ctx, tx, usernameOrID)
+		user, err := s.resolveUser(ctx, tx, usernameOrID)
 		if err != nil {
 			return err
 		}
@@ -2483,7 +2473,7 @@ func (s *Store) ResetUserPassword(ctx context.Context, usernameOrID, newPassword
 		return User{}, err
 	}
 
-	if _, err := resolveUser(ctx, s.readerDB(), usernameOrID); err != nil {
+	if _, err := s.resolveUser(ctx, s.readerDB(), usernameOrID); err != nil {
 		return User{}, err
 	}
 
@@ -2493,8 +2483,8 @@ func (s *Store) ResetUserPassword(ctx context.Context, usernameOrID, newPassword
 	}
 
 	var updated User
-	err = s.withWriteTxDomains(ctx, domAuth|domPush, 0, func(tx *sql.Tx) error {
-		user, err := resolveUser(ctx, tx, usernameOrID)
+	err = s.withWriteTxDomains(ctx, cacheDomainAuth|cacheDomainPush, 0, func(tx *sql.Tx) error {
+		user, err := s.resolveUser(ctx, tx, usernameOrID)
 		if err != nil {
 			return err
 		}
@@ -2600,11 +2590,11 @@ func scanValidInviteCodeRow(row *sql.Row, now time.Time) (string, string, string
 }
 
 func (s *Store) lookupValidInviteCodeRead(ctx context.Context, inviteCode string, now time.Time) (string, string, string, error) {
-	return scanValidInviteCodeRow(s.stmts.lookupValidInviteCode.QueryRowContext(ctx, inviteCode, inviteCode), now)
+	return scanValidInviteCodeRow(s.stmts.lookupValidInviteCode.QueryRowContext(ctx, inviteCode), now)
 }
 
 func (s *Store) lookupValidInviteCodeConn(ctx context.Context, inviteCode string, now time.Time) (string, string, string, error) {
-	return scanValidInviteCodeRow(s.stmts.lookupValidInviteCodeTx.QueryRowContext(ctx, inviteCode, inviteCode), now)
+	return scanValidInviteCodeRow(s.stmts.lookupValidInviteCodeTx.QueryRowContext(ctx, inviteCode), now)
 }
 
 func (s *Store) ensureUsernameAvailableRead(ctx context.Context, normalizedUsername string) error {
@@ -2896,11 +2886,6 @@ func revokeUserSessionsTx(ctx context.Context, tx *sql.Tx, userID string) error 
 	return err
 }
 
-func (s *Store) maybePruneExpiredSessionsConn(ctx context.Context, now time.Time) (bool, error) {
-	pruned, _, err := s.pruneExpiredSessionsAndPushConn(ctx, now)
-	return pruned, err
-}
-
 func (s *Store) pruneExpiredSessionsAndPushConn(ctx context.Context, now time.Time) (bool, map[string]int64, error) {
 	if s.txPrunedSessions {
 		return false, nil, nil
@@ -2911,30 +2896,32 @@ func (s *Store) pruneExpiredSessionsAndPushConn(ctx context.Context, now time.Ti
 		return false, nil, nil
 	}
 	nowStr := FormatTime(now)
-	rows, err := s.stmts.pruneOrphanedSessionWebPushSubsTx.QueryContext(ctx, nowStr, nowStr)
-	if err != nil {
-		return false, nil, err
-	}
 	var deletedPushByUser map[string]int64
-	for rows.Next() {
-		var prunedUserID string
-		if scanErr := rows.Scan(&prunedUserID); scanErr != nil {
-			_ = rows.Close()
-			return false, nil, scanErr
+	if s.pushSubHydratedExt.Load() != s.externalGen.Load() || s.totalPushSubs.Load() > 0 {
+		rows, err := s.stmts.pruneOrphanedSessionWebPushSubsTx.QueryContext(ctx, nowStr)
+		if err != nil {
+			return false, nil, err
 		}
-		if prunedUserID != "" {
-			if deletedPushByUser == nil {
-				deletedPushByUser = make(map[string]int64)
+		for rows.Next() {
+			var prunedUserID string
+			if scanErr := rows.Scan(&prunedUserID); scanErr != nil {
+				_ = rows.Close()
+				return false, nil, scanErr
 			}
-			deletedPushByUser[prunedUserID]++
+			if prunedUserID != "" {
+				if deletedPushByUser == nil {
+					deletedPushByUser = make(map[string]int64)
+				}
+				deletedPushByUser[prunedUserID]++
+			}
 		}
-	}
-	rowsErr := rows.Err()
-	if closeErr := rows.Close(); closeErr != nil && rowsErr == nil {
-		rowsErr = closeErr
-	}
-	if rowsErr != nil {
-		return false, nil, rowsErr
+		rowsErr := rows.Err()
+		if closeErr := rows.Close(); closeErr != nil && rowsErr == nil {
+			rowsErr = closeErr
+		}
+		if rowsErr != nil {
+			return false, nil, rowsErr
+		}
 	}
 	cutoff := FormatTime(now.Add(-sessionPruneGrace))
 	if _, err := s.stmts.pruneExpiredSessionsTx.ExecContext(ctx, cutoff); err != nil {
@@ -2947,7 +2934,7 @@ func (s *Store) pruneExpiredSessionsAndPushConn(ctx context.Context, now time.Ti
 	return true, deletedPushByUser, nil
 }
 
-func getUserByID(ctx context.Context, runner queryRunner, userID string) (User, error) {
+func (s *Store) getUserByID(ctx context.Context, runner queryRunner, userID string) (User, error) {
 	row := runner.QueryRowContext(
 		ctx,
 		`SELECT u.id, u.username, u.name, u.role, u.school_id, sch.name, u.anon_code, u.friend_code, u.prefs_json, u.passcode_hash != '', u.status, u.created_at
@@ -2956,15 +2943,15 @@ func getUserByID(ctx context.Context, runner queryRunner, userID string) (User, 
 		 WHERE u.id = ?`,
 		userID,
 	)
-	return scanUserRow(row)
+	return s.scanUserRow(row)
 }
 
-func resolveUser(ctx context.Context, runner queryRunner, usernameOrID string) (User, error) {
+func (s *Store) resolveUser(ctx context.Context, runner queryRunner, usernameOrID string) (User, error) {
 	trimmed := strings.TrimSpace(usernameOrID)
 	if trimmed == "" {
 		return User{}, ErrNotFound
 	}
-	user, err := getUserByID(ctx, runner, trimmed)
+	user, err := s.getUserByID(ctx, runner, trimmed)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return user, err
 	}
@@ -2978,10 +2965,10 @@ func resolveUser(ctx context.Context, runner queryRunner, usernameOrID string) (
 		 LIMIT 1`,
 		normalized,
 	)
-	return scanUserRow(row)
+	return s.scanUserRow(row)
 }
 
-func scanUserRow(row *sql.Row) (User, error) {
+func (s *Store) scanUserRow(row *sql.Row) (User, error) {
 	var user User
 	var schoolID sql.NullString
 	var schoolName sql.NullString
@@ -3009,7 +2996,7 @@ func scanUserRow(row *sql.Row) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
-	if err := hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
+	if err := s.hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
 		return User{}, err
 	}
 	return user, nil

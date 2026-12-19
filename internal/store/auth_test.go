@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func newAuthTestStore(t *testing.T) *Store {
@@ -25,6 +27,7 @@ func newAuthTestStore(t *testing.T) *Store {
 }
 
 func TestSchoolCreateAndDefaults(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -86,6 +89,7 @@ func TestSchoolCreateAndDefaults(t *testing.T) {
 }
 
 func TestRegisterStudentSuccessAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -172,6 +176,7 @@ func TestRegisterStudentSuccessAndValidation(t *testing.T) {
 }
 
 func TestRegisterStudentExpiryAndMaxUsesConcurrency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -232,6 +237,7 @@ func TestRegisterStudentExpiryAndMaxUsesConcurrency(t *testing.T) {
 }
 
 func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -248,9 +254,9 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 		t.Fatalf("RegisterStudent() error = %v", err)
 	}
 
-	_, token2, err := st.LoginContext(ctx, user.Username, "password123")
+	_, token2, err := st.Login(ctx, user.Username, "password123")
 	if err != nil {
-		t.Fatalf("LoginContext() error = %v", err)
+		t.Fatalf("Login() error = %v", err)
 	}
 
 	if err := st.Logout(ctx, token1); err != nil {
@@ -271,6 +277,7 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 }
 
 func TestPreferencesUpdateAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -335,6 +342,7 @@ func TestPreferencesUpdateAndValidation(t *testing.T) {
 }
 
 func TestCounselorAndStaffManagement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -396,6 +404,7 @@ func TestCounselorAndStaffManagement(t *testing.T) {
 }
 
 func TestDisabledAndPasswordResetRevokeSessions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -404,9 +413,9 @@ func TestDisabledAndPasswordResetRevokeSessions(t *testing.T) {
 		t.Fatalf("CreateStaffUser() error = %v", err)
 	}
 
-	_, token1, err := st.LoginContext(ctx, counselor.Username, "oldpass123")
+	_, token1, err := st.Login(ctx, counselor.Username, "oldpass123")
 	if err != nil {
-		t.Fatalf("LoginContext(1) error = %v", err)
+		t.Fatalf("Login(1) error = %v", err)
 	}
 
 	disabledUser, err := st.SetUserDisabled(ctx, counselor.Username, true)
@@ -420,7 +429,7 @@ func TestDisabledAndPasswordResetRevokeSessions(t *testing.T) {
 	if _, err := st.AuthenticateToken(ctx, token1); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("token after disable err = %v, want ErrInvalidCredentials", err)
 	}
-	if _, _, err := st.LoginContext(ctx, counselor.Username, "oldpass123"); !errors.Is(err, ErrAccountDisabled) {
+	if _, _, err := st.Login(ctx, counselor.Username, "oldpass123"); !errors.Is(err, ErrAccountDisabled) {
 		t.Fatalf("login while disabled err = %v, want ErrAccountDisabled", err)
 	}
 
@@ -428,9 +437,9 @@ func TestDisabledAndPasswordResetRevokeSessions(t *testing.T) {
 	if err != nil || enabledUser.Status != UserStatusActive {
 		t.Fatalf("SetUserDisabled(false) user=%+v err=%v", enabledUser, err)
 	}
-	_, token2, err := st.LoginContext(ctx, counselor.Username, "oldpass123")
+	_, token2, err := st.Login(ctx, counselor.Username, "oldpass123")
 	if err != nil {
-		t.Fatalf("LoginContext after re-enable error = %v", err)
+		t.Fatalf("Login after re-enable error = %v", err)
 	}
 
 	if _, err := st.ResetUserPassword(ctx, counselor.Username, "short"); !errors.Is(err, ErrValidation) {
@@ -442,15 +451,16 @@ func TestDisabledAndPasswordResetRevokeSessions(t *testing.T) {
 	if _, err := st.AuthenticateToken(ctx, token2); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("token2 after password reset err = %v, want ErrInvalidCredentials", err)
 	}
-	if _, _, err := st.LoginContext(ctx, counselor.Username, "oldpass123"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, _, err := st.Login(ctx, counselor.Username, "oldpass123"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("old password login err = %v, want ErrInvalidCredentials", err)
 	}
-	if _, _, err := st.LoginContext(ctx, counselor.Username, "newpass456"); err != nil {
+	if _, _, err := st.Login(ctx, counselor.Username, "newpass456"); err != nil {
 		t.Fatalf("new password login error = %v", err)
 	}
 }
 
 func TestAdminCreateManagedUserAndListing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -521,9 +531,9 @@ func TestAdminCreateManagedUserAndListing(t *testing.T) {
 		t.Fatalf("CreateManagedUser(student) = %+v, err = %v", createdStudent, err)
 	}
 
-	loggedStudent, _, err := st.LoginContext(ctx, "hs.minh", "secret123")
+	loggedStudent, _, err := st.Login(ctx, "hs.minh", "secret123")
 	if err != nil || !strings.HasPrefix(loggedStudent.AnonCode, "KB-") {
-		t.Fatalf("student LoginContext() user=%+v err=%v", loggedStudent, err)
+		t.Fatalf("student Login() user=%+v err=%v", loggedStudent, err)
 	}
 	rawStudentJSON, err := json.Marshal(createdStudent)
 	if err != nil {
@@ -573,6 +583,7 @@ func TestAdminCreateManagedUserAndListing(t *testing.T) {
 }
 
 func TestUserSchoolNameHydratedOnLoginAndTokenAuth(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -587,12 +598,12 @@ func TestUserSchoolNameHydratedOnLoginAndTokenAuth(t *testing.T) {
 		t.Fatalf("CreateStaffUser(counselor) error = %v", err)
 	}
 
-	loggedStaff, staffToken, err := st.LoginContext(ctx, "staff.cva", "secret123")
+	loggedStaff, staffToken, err := st.Login(ctx, "staff.cva", "secret123")
 	if err != nil {
-		t.Fatalf("LoginContext(staff.cva) error = %v", err)
+		t.Fatalf("Login(staff.cva) error = %v", err)
 	}
 	if loggedStaff.SchoolName != "THPT Chu Văn An" {
-		t.Fatalf("LoginContext(staff).SchoolName = %q, want %q", loggedStaff.SchoolName, "THPT Chu Văn An")
+		t.Fatalf("Login(staff).SchoolName = %q, want %q", loggedStaff.SchoolName, "THPT Chu Văn An")
 	}
 
 	authedStaff, err := st.AuthenticateToken(ctx, staffToken)
@@ -603,12 +614,12 @@ func TestUserSchoolNameHydratedOnLoginAndTokenAuth(t *testing.T) {
 		t.Fatalf("AuthenticateToken(staff).SchoolName = %q, want %q", authedStaff.SchoolName, "THPT Chu Văn An")
 	}
 
-	loggedCounselor, counselorToken, err := st.LoginContext(ctx, "cou.global", "secret123")
+	loggedCounselor, counselorToken, err := st.Login(ctx, "cou.global", "secret123")
 	if err != nil {
-		t.Fatalf("LoginContext(cou.global) error = %v", err)
+		t.Fatalf("Login(cou.global) error = %v", err)
 	}
 	if loggedCounselor.SchoolName != "" {
-		t.Fatalf("LoginContext(counselor).SchoolName = %q, want empty", loggedCounselor.SchoolName)
+		t.Fatalf("Login(counselor).SchoolName = %q, want empty", loggedCounselor.SchoolName)
 	}
 
 	authedCounselor, err := st.AuthenticateToken(ctx, counselorToken)
@@ -621,6 +632,7 @@ func TestUserSchoolNameHydratedOnLoginAndTokenAuth(t *testing.T) {
 }
 
 func TestCreateStaffUserCounselorWithSchoolAndCreateInviteCode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -676,6 +688,7 @@ func TestCreateStaffUserCounselorWithSchoolAndCreateInviteCode(t *testing.T) {
 }
 
 func TestWebAdminSchoolsInvitesAndUserLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -798,7 +811,7 @@ func TestWebAdminSchoolsInvitesAndUserLifecycle(t *testing.T) {
 		t.Fatalf("scopedAdmin reassign counselor schools err = %v, want ErrForbidden", err)
 	}
 
-	_, staffTok, err := st.LoginContext(ctx, staff1.Username, "password123")
+	_, staffTok, err := st.Login(ctx, staff1.Username, "password123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -814,7 +827,7 @@ func TestWebAdminSchoolsInvitesAndUserLifecycle(t *testing.T) {
 		t.Fatalf("SetManagedUserStatus(active) = %+v, err=%v", enabledStaff, err)
 	}
 
-	_, stuTok, err := st.LoginContext(ctx, student.Username, "password123")
+	_, stuTok, err := st.Login(ctx, student.Username, "password123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -825,7 +838,7 @@ func TestWebAdminSchoolsInvitesAndUserLifecycle(t *testing.T) {
 	if _, err := st.AuthenticateToken(ctx, stuTok); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("student session after password reset err = %v, want ErrInvalidCredentials", err)
 	}
-	if _, _, err := st.LoginContext(ctx, student.Username, "newstudentpass"); err != nil {
+	if _, _, err := st.Login(ctx, student.Username, "newstudentpass"); err != nil {
 		t.Fatalf("student login with new password failed: %v", err)
 	}
 
@@ -843,6 +856,7 @@ func TestWebAdminSchoolsInvitesAndUserLifecycle(t *testing.T) {
 }
 
 func TestRegisterStudentSchoolNameNameLimitAndRevokedSessionPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -878,12 +892,12 @@ func TestRegisterStudentSchoolNameNameLimitAndRevokedSessionPrune(t *testing.T) 
 	}
 
 	oldRevoked := FormatTime(time.Now().UTC().Add(-2 * time.Hour))
-	if err := st.withWriteConn(ctx, domAll, func(ctx context.Context, conn *sql.Conn) error {
+	if err := st.withWriteConn(ctx, cacheDomainAll, func(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `UPDATE sessions SET revoked_at = ? WHERE token_hash = ?`, oldRevoked, HashToken(tok)); err != nil {
 			return err
 		}
 		st.lastSessionPrune.Store(0)
-		_, err := st.maybePruneExpiredSessionsConn(ctx, time.Now().UTC())
+		_, _, err := st.pruneExpiredSessionsAndPushConn(ctx, time.Now().UTC())
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -898,7 +912,8 @@ func TestRegisterStudentSchoolNameNameLimitAndRevokedSessionPrune(t *testing.T) 
 	}
 }
 
-func TestLoginContextTOCTOURevalidatesPasswordAndStatus(t *testing.T) {
+func TestLoginTOCTOURevalidatesPasswordAndStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -929,7 +944,7 @@ func TestLoginContextTOCTOURevalidatesPasswordAndStatus(t *testing.T) {
 	st.writeSem <- struct{}{}
 	pwDone := make(chan error, 1)
 	go func() {
-		_, _, loginErr := st.LoginContext(ctx, stu1.Username, "initialpass")
+		_, _, loginErr := st.Login(ctx, stu1.Username, "initialpass")
 		pwDone <- loginErr
 	}()
 	time.Sleep(150 * time.Millisecond)
@@ -939,13 +954,13 @@ func TestLoginContextTOCTOURevalidatesPasswordAndStatus(t *testing.T) {
 	}
 	<-st.writeSem
 	if err := <-pwDone; !errors.Is(err, ErrInvalidCredentials) {
-		t.Fatalf("LoginContext after concurrent pass_hash change err = %v, want ErrInvalidCredentials", err)
+		t.Fatalf("Login after concurrent pass_hash change err = %v, want ErrInvalidCredentials", err)
 	}
 
 	st.writeSem <- struct{}{}
 	disDone := make(chan error, 1)
 	go func() {
-		_, _, loginErr := st.LoginContext(ctx, stu2.Username, "initialpass")
+		_, _, loginErr := st.Login(ctx, stu2.Username, "initialpass")
 		disDone <- loginErr
 	}()
 	time.Sleep(150 * time.Millisecond)
@@ -955,11 +970,12 @@ func TestLoginContextTOCTOURevalidatesPasswordAndStatus(t *testing.T) {
 	}
 	<-st.writeSem
 	if err := <-disDone; !errors.Is(err, ErrAccountDisabled) {
-		t.Fatalf("LoginContext after concurrent disable err = %v, want ErrAccountDisabled", err)
+		t.Fatalf("Login after concurrent disable err = %v, want ErrAccountDisabled", err)
 	}
 }
 
-func TestHardeningPasscodeLockoutDisplayNamesSLAsAndFiltering(t *testing.T) {
+func TestPasscodeLockoutDisplayNamesSLAsAndFiltering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -1076,14 +1092,14 @@ func TestHardeningPasscodeLockoutDisplayNamesSLAsAndFiltering(t *testing.T) {
 		t.Fatalf("passcode_failed_attempts = %d after success, want 0", failedAttempts)
 	}
 
-	st.localWritingMask.Store(uint32(domPasscode))
-	if _, ok := st.syncExternalStamp(domAuth | domPasscode); ok {
+	st.localWritingMask.Store(uint32(cacheDomainPasscode))
+	if _, ok := st.syncExternalStamp(cacheDomainAuth | cacheDomainPasscode); ok {
 		st.localWritingMask.Store(0)
-		t.Fatal("syncExternalStamp(domAuth|domPasscode) should be false while domPasscode write is in flight")
+		t.Fatal("syncExternalStamp(cacheDomainAuth|cacheDomainPasscode) should be false while cacheDomainPasscode write is in flight")
 	}
-	if _, ok := st.syncExternalStamp(domAuth); !ok {
+	if _, ok := st.syncExternalStamp(cacheDomainAuth); !ok {
 		st.localWritingMask.Store(0)
-		t.Fatal("domPasscode write should not block unrelated domAuth cache reads")
+		t.Fatal("cacheDomainPasscode write should not block unrelated cacheDomainAuth cache reads")
 	}
 	st.localWritingMask.Store(0)
 
@@ -1142,6 +1158,7 @@ func TestHardeningPasscodeLockoutDisplayNamesSLAsAndFiltering(t *testing.T) {
 }
 
 func TestConcurrentPasscodeLockoutDisabledUsersAndPruneRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -1265,13 +1282,13 @@ func TestConcurrentPasscodeLockoutDisabledUsersAndPruneRollback(t *testing.T) {
 
 	st.lastSessionPrune.Store(0)
 	rollbackSentinel := errors.New("rollback")
-	err = st.withWriteConn(ctx, domAll, func(ctx context.Context, _ *sql.Conn) error {
-		pruned, pruneErr := st.maybePruneExpiredSessionsConn(ctx, time.Now().UTC())
+	err = st.withWriteConn(ctx, cacheDomainAll, func(ctx context.Context, _ *sql.Conn) error {
+		pruned, _, pruneErr := st.pruneExpiredSessionsAndPushConn(ctx, time.Now().UTC())
 		if pruneErr != nil {
 			return pruneErr
 		}
 		if !pruned {
-			t.Fatal("expected maybePruneExpiredSessionsConn to report pruned=true")
+			t.Fatal("expected pruneExpiredSessionsAndPushConn to report pruned=true")
 		}
 		return rollbackSentinel
 	})
@@ -1286,6 +1303,7 @@ func TestConcurrentPasscodeLockoutDisabledUsersAndPruneRollback(t *testing.T) {
 func TestConcurrentPasscodeSerializationBlocksBypassAtLockoutBoundary(t *testing.T) {
 	ctx := context.Background()
 	st := newAuthTestStore(t)
+	st.bcryptCostOverride = bcrypt.DefaultCost
 
 	_, invite, err := st.CreateSchool(ctx, "THPT LockBoundary", SchoolLevelTHPT, 240, 1440, "LOCKB01", 20, time.Time{})
 	if err != nil {
@@ -1354,6 +1372,7 @@ func TestConcurrentPasscodeSerializationBlocksBypassAtLockoutBoundary(t *testing
 }
 
 func TestPasskeyRevokedOnPasswordResetAndAccountDisable(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -1408,6 +1427,7 @@ func TestPasskeyRevokedOnPasswordResetAndAccountDisable(t *testing.T) {
 }
 
 func TestPasswordValidationRunesAndBytes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
@@ -1448,6 +1468,7 @@ func TestPasswordValidationRunesAndBytes(t *testing.T) {
 }
 
 func TestPasscodeLockRespectsContextCancellation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newAuthTestStore(t)
 
