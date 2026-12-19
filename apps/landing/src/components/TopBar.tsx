@@ -2,17 +2,18 @@ import { memo, useLayoutEffect, useRef } from 'react';
 import { MoonIcon, SunIcon } from './Icons';
 import { KeBenBrandIcon } from './KeBenBrandIcon';
 import { subscribeScroll } from '../hooks/useSmoothScroll';
-import type { LandingMessages, Locale } from '../i18n/messages';
+import type { HeroMessages, Locale } from '../i18n/types';
 import './TopBar.css';
 
-const FROST_START_PX = 56;
-const FROST_RANGE_PX = 200;
+const BACKDROP_START_SCROLL_PX = 56;
+const BACKDROP_RANGE_SCROLL_PX = 200;
 
 interface TopBarProps {
     locale: Locale;
-    messages: LandingMessages['nav'];
+    messages: HeroMessages['nav'];
     isDark: boolean;
-    onLocaleChange: (next: Locale) => void;
+    isIntroPlaying?: boolean;
+    onLocaleChange: (nextLocale: Locale) => void;
     onToggleTheme: () => void;
     onBackToTop: () => void;
 }
@@ -21,6 +22,7 @@ export const TopBar = memo(function TopBar({
     locale,
     messages,
     isDark,
+    isIntroPlaying = false,
     onLocaleChange,
     onToggleTheme,
     onBackToTop,
@@ -33,17 +35,20 @@ export const TopBar = memo(function TopBar({
         if (!header || typeof window === 'undefined') {
             return;
         }
-        let lastFrost = '';
+        let lastBackdropProgress = '';
         let lastActive = false;
 
         const applyScroll = (scrollY: number) => {
-            const linear = Math.min(1, Math.max(0, (scrollY - FROST_START_PX) / FROST_RANGE_PX));
-            const smooth = linear * linear * (3 - 2 * linear);
-            const active = smooth > 0.001;
-            const nextFrost = active ? String(+smooth.toFixed(3)) : '0';
-            if (nextFrost !== lastFrost) {
-                header.style.setProperty('--topbar-frost', nextFrost);
-                lastFrost = nextFrost;
+            const scrollProgress = Math.min(
+                1,
+                Math.max(0, (scrollY - BACKDROP_START_SCROLL_PX) / BACKDROP_RANGE_SCROLL_PX),
+            );
+            const easedProgress = scrollProgress * scrollProgress * (3 - 2 * scrollProgress);
+            const active = easedProgress > 0.001;
+            const nextBackdropProgress = active ? String(+easedProgress.toFixed(3)) : '0';
+            if (nextBackdropProgress !== lastBackdropProgress) {
+                header.style.setProperty('--topbar-backdrop-progress', nextBackdropProgress);
+                lastBackdropProgress = nextBackdropProgress;
             }
             if (active !== lastActive) {
                 header.classList.toggle('topbar--scrolled', active);
@@ -56,12 +61,12 @@ export const TopBar = memo(function TopBar({
     }, []);
 
     return (
-        <header ref={headerRef} className="topbar">
+        <header ref={headerRef} className="topbar" inert={isIntroPlaying || undefined}>
             <div className="topbar-inner">
                 <a
                     href="#top"
                     className="topbar-brand"
-                    aria-label={messages.homeAria}
+                    aria-label={messages.homeAriaLabel}
                     onClick={(event) => {
                         event.preventDefault();
                         onBackToTop();
@@ -72,21 +77,21 @@ export const TopBar = memo(function TopBar({
                 </a>
 
                 <div className="topbar-controls">
-                    <div className="lang-switch" role="group" aria-label={messages.languageLabel}>
+                    <div className="language-switch" role="group" aria-label={messages.languageLabel}>
                         <button
                             type="button"
-                            className={locale === 'vi' ? 'lang-btn lang-btn--active' : 'lang-btn'}
+                            className={locale === 'vi' ? 'language-button language-button--active' : 'language-button'}
                             aria-pressed={locale === 'vi'}
                             onClick={() => onLocaleChange('vi')}
                         >
                             VI
                         </button>
-                        <span className="lang-divider" aria-hidden="true">
+                        <span className="language-divider" aria-hidden="true">
                             |
                         </span>
                         <button
                             type="button"
-                            className={locale === 'en' ? 'lang-btn lang-btn--active' : 'lang-btn'}
+                            className={locale === 'en' ? 'language-button language-button--active' : 'language-button'}
                             aria-pressed={locale === 'en'}
                             onClick={() => onLocaleChange('en')}
                         >
@@ -96,9 +101,8 @@ export const TopBar = memo(function TopBar({
 
                     <button
                         type="button"
-                        className="theme-btn"
+                        className="theme-button"
                         aria-label={themeLabel}
-                        title={themeLabel}
                         onClick={onToggleTheme}
                     >
                         {isDark ? <SunIcon size={16} /> : <MoonIcon size={16} />}
