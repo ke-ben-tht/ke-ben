@@ -1,4 +1,4 @@
-package keben_e2e
+package e2e
 
 import (
 	"bufio"
@@ -127,13 +127,13 @@ func (e *e2eEnv) openFriendSSE(t *testing.T, token, lastEventID string) *friendS
 		cancel()
 		t.Fatalf("friend SSE expected 200, got %d: %s", resp.StatusCode, string(raw))
 	}
-	if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+	if contentEncoding := resp.Header.Get("Content-Encoding"); contentEncoding != "" {
 		_ = resp.Body.Close()
 		cancel()
-		t.Fatalf("friend SSE must bypass gzip, got Content-Encoding=%q", ce)
+		t.Fatalf("friend SSE must bypass gzip, got Content-Encoding=%q", contentEncoding)
 	}
 
-	sc := &friendSSEClient{
+	streamClient := &friendSSEClient{
 		cancel: cancel,
 		resp:   resp,
 		events: make(chan apiFriendSSEEvent, 64),
@@ -143,7 +143,7 @@ func (e *e2eEnv) openFriendSSE(t *testing.T, token, lastEventID string) *friendS
 	connectedCh := make(chan struct{}, 1)
 
 	go func() {
-		defer close(sc.closed)
+		defer close(streamClient.closed)
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 		var eventID, eventType, dataLine string
@@ -152,13 +152,17 @@ func (e *e2eEnv) openFriendSSE(t *testing.T, token, lastEventID string) *friendS
 			line := scanner.Text()
 			if line == "" {
 				if dataLine != "" {
-					var ev apiFriendSSEEvent
-					if err := json.Unmarshal([]byte(dataLine), &ev); err == nil {
-						if ev.Type == "" {
-							ev.Type = eventType
+					var event apiFriendSSEEvent
+					if err := json.Unmarshal([]byte(dataLine), &event); err == nil {
+						if event.Type == "" {
+							event.Type = eventType
 						}
-						ev.ID = eventID
-						sc.events <- ev
+						event.ID = eventID
+						select {
+						case streamClient.events <- event:
+						case <-ctx.Done():
+							return
+						}
 					}
 				}
 				eventID = ""
@@ -173,31 +177,31 @@ func (e *e2eEnv) openFriendSSE(t *testing.T, token, lastEventID string) *friendS
 				}
 				continue
 			}
-			if v, ok := strings.CutPrefix(line, "id:"); ok {
-				eventID = strings.TrimSpace(v)
-			} else if v, ok := strings.CutPrefix(line, "event:"); ok {
-				eventType = strings.TrimSpace(v)
-			} else if v, ok := strings.CutPrefix(line, "data:"); ok {
-				dataLine = strings.TrimSpace(v)
+			if value, ok := strings.CutPrefix(line, "id:"); ok {
+				eventID = strings.TrimSpace(value)
+			} else if value, ok := strings.CutPrefix(line, "event:"); ok {
+				eventType = strings.TrimSpace(value)
+			} else if value, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLine = strings.TrimSpace(value)
 			}
 		}
 		if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
-			sc.errCh <- err
+			streamClient.errCh <- err
 		}
 	}()
 
 	select {
 	case <-connectedCh:
-	case err := <-sc.errCh:
-		sc.Close()
+	case err := <-streamClient.errCh:
+		streamClient.Close()
 		t.Fatalf("friend SSE read error before connected: %v", err)
 	case <-time.After(5 * time.Second):
-		sc.Close()
+		streamClient.Close()
 		t.Fatalf("timed out waiting for friend SSE ': connected'")
 	}
 
-	t.Cleanup(sc.Close)
-	return sc
+	t.Cleanup(streamClient.Close)
+	return streamClient
 }
 
 func (s *friendSSEClient) Close() {
@@ -211,6 +215,16 @@ func (s *friendSSEClient) Close() {
 	})
 }
 
+func (s *friendSSEClient) WaitClosed(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-s.closed:
+		return
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for friend SSE stream to close", timeout)
+	}
+}
+
 func (s *friendSSEClient) WaitEvent(t *testing.T, timeout time.Duration, pred func(apiFriendSSEEvent) bool) apiFriendSSEEvent {
 	t.Helper()
 	deadline := time.After(timeout)
@@ -222,25 +236,63 @@ func (s *friendSSEClient) WaitEvent(t *testing.T, timeout time.Duration, pred fu
 			}
 		case err := <-s.errCh:
 			t.Fatalf("friend SSE stream error: %v", err)
+		case <-s.closed:
+			for {
+				select {
+				case ev := <-s.events:
+					if pred == nil || pred(ev) {
+						return ev
+					}
+				default:
+					t.Fatalf("friend SSE stream closed before receiving matching event")
+				}
+			}
 		case <-deadline:
 			t.Fatalf("timed out after %v waiting for friend SSE event", timeout)
 		}
 	}
 }
 
-func TestT1_FriendsAndDirectChatE2E(t *testing.T) {
+func (s *friendSSEClient) AssertNoEvent(t *testing.T, wait time.Duration, pred func(apiFriendSSEEvent) bool) {
+	t.Helper()
+	deadline := time.After(wait)
+	for {
+		select {
+		case ev := <-s.events:
+			if pred == nil || pred(ev) {
+				t.Fatalf("unexpected friend SSE event received: %+v", ev)
+			}
+		case <-s.closed:
+			for {
+				select {
+				case ev := <-s.events:
+					if pred == nil || pred(ev) {
+						t.Fatalf("unexpected friend SSE event received before close: %+v", ev)
+					}
+				default:
+					return
+				}
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+func TestFriendsAndDirectChat(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Ban Be", "thpt", "BANBE111", 0, 0)
 	counselor := env.CLIAddStaff(t, "c_banbe", "pass1234", school.School.ID, "TVV", true)
-	cAuth := env.login(t, counselor.User.Username, "pass1234")
+	counselorAuth := env.login(t, counselor.User.Username, "pass1234")
 
 	alice := env.registerStudent(t, school.InviteCode.Code, "e2e_alice", "pass1234", "An")
 	bob := env.registerStudent(t, school.InviteCode.Code, "e2e_bob", "pass1234", "Binh")
 	charlie := env.registerStudent(t, school.InviteCode.Code, "e2e_charlie", "pass1234", "Chi")
 
 	var meAlice apiUser
-	st, raw := env.doJSON(t, http.MethodGet, "/api/me", alice.Token, "", nil, &meAlice)
-	assertStatus(t, st, http.StatusOK, raw, "GET /api/me alice")
+	status, raw := env.doJSON(t, http.MethodGet, "/api/me", alice.Token, "", nil, &meAlice)
+	assertStatus(t, status, http.StatusOK, raw, "GET /api/me alice")
 	if !strings.HasPrefix(meAlice.FriendCode, "FR-") || meAlice.FriendCode == meAlice.AnonCode || meAlice.FriendCode == bob.User.FriendCode {
 		t.Fatalf("unexpected friend_code on /api/me: alice=%+v bob=%+v", meAlice, bob.User)
 	}
@@ -249,87 +301,88 @@ func TestT1_FriendsAndDirectChatE2E(t *testing.T) {
 		Category:    "other",
 		Description: "Verify anonymous case does not expose friend_code",
 	})
-	_, caseDetailRaw := env.doJSON(t, http.MethodGet, "/api/counselor/cases/"+reported.ID, cAuth.Token, "", nil, nil)
+	_, caseDetailRaw := env.doJSON(t, http.MethodGet, "/api/counselor/cases/"+reported.ID, counselorAuth.Token, "", nil, nil)
 	if strings.Contains(string(caseDetailRaw), meAlice.FriendCode) {
 		t.Fatalf("counselor case detail leaked student friend_code: %s", string(caseDetailRaw))
 	}
 
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends", cAuth.Token, "", nil, nil)
-	assertStatus(t, st, http.StatusForbidden, raw, "counselor GET /api/friends")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends", counselorAuth.Token, "", nil, nil)
+	assertStatus(t, status, http.StatusForbidden, raw, "counselor GET /api/friends")
 
 	var lookup apiFriendLookup
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends/lookup?code=keben://friend/"+strings.ToLower(bob.User.FriendCode), alice.Token, "", nil, &lookup)
-	assertStatus(t, st, http.StatusOK, raw, "alice lookup bob")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends/lookup?code=keben://friend/"+strings.ToLower(bob.User.FriendCode), alice.Token, "", nil, &lookup)
+	assertStatus(t, status, http.StatusOK, raw, "alice lookup bob")
 	if lookup.Relation != "none" || lookup.DisplayName != "Binh" || lookup.FriendCode != bob.User.FriendCode {
 		t.Fatalf("unexpected lookup result: %+v", lookup)
 	}
 	assertNoIdentityLeak(t, raw, "friend lookup", bob.User.ID, bob.User.AnonCode, bob.User.Username)
 
 	var pending apiFriendEntry
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/requests", alice.Token, "", map[string]string{"friend_code": bob.User.FriendCode}, &pending)
-	assertStatus(t, st, http.StatusCreated, raw, "alice request bob")
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/requests", alice.Token, "", map[string]string{"friend_code": bob.User.FriendCode}, &pending)
+	assertStatus(t, status, http.StatusCreated, raw, "alice request bob")
 	if pending.Status != "pending" || pending.Direction != "outgoing" {
 		t.Fatalf("unexpected pending friendship: %+v", pending)
 	}
 
 	var bobFriends apiFriendList
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends", bob.Token, "", nil, &bobFriends)
-	assertStatus(t, st, http.StatusOK, raw, "bob list friends")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends", bob.Token, "", nil, &bobFriends)
+	assertStatus(t, status, http.StatusOK, raw, "bob list friends")
 	if len(bobFriends.Friends) != 1 || bobFriends.Friends[0].Direction != "incoming" {
 		t.Fatalf("expected 1 incoming request for bob, got %+v", bobFriends.Friends)
 	}
 
 	var accepted apiFriendEntry
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+pending.FriendshipID+"/accept", bob.Token, "", nil, &accepted)
-	assertStatus(t, st, http.StatusOK, raw, "bob accept alice")
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+pending.FriendshipID+"/accept", bob.Token, "", nil, &accepted)
+	assertStatus(t, status, http.StatusOK, raw, "bob accept alice")
 	if accepted.Status != "accepted" || accepted.Direction != "" {
 		t.Fatalf("unexpected accepted friendship: %+v", accepted)
 	}
 
-	var msgA apiFriendMessage
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "Chào Bình!"}, &msgA)
-	assertStatus(t, st, http.StatusCreated, raw, "alice send message")
-	if !msgA.IsMine || msgA.SenderName != "An" {
-		t.Fatalf("unexpected alice message: %+v", msgA)
+	var aliceMessage apiFriendMessage
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "Chào Bình!"}, &aliceMessage)
+	assertStatus(t, status, http.StatusCreated, raw, "alice send message")
+	if !aliceMessage.IsMine || aliceMessage.SenderName != "An" {
+		t.Fatalf("unexpected alice message: %+v", aliceMessage)
 	}
 
-	var msgB apiFriendMessage
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": "Chào An nha"}, &msgB)
-	assertStatus(t, st, http.StatusCreated, raw, "bob send message")
+	var bobMessage apiFriendMessage
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": "Chào An nha"}, &bobMessage)
+	assertStatus(t, status, http.StatusCreated, raw, "bob send message")
 
 	var thread apiFriendMessagesResult
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", nil, &thread)
-	assertStatus(t, st, http.StatusOK, raw, "bob read messages")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", nil, &thread)
+	assertStatus(t, status, http.StatusOK, raw, "bob read messages")
 	if len(thread.Messages) != 2 || thread.Messages[0].Body != "Chào Bình!" || thread.Messages[0].IsMine || !thread.Messages[1].IsMine {
 		t.Fatalf("unexpected thread for bob: %+v", thread)
 	}
 
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages", charlie.Token, "", nil, nil)
-	assertStatus(t, st, http.StatusNotFound, raw, "charlie read alice-bob messages")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages", charlie.Token, "", nil, nil)
+	assertStatus(t, status, http.StatusNotFound, raw, "charlie read alice-bob messages")
 
-	st, raw = env.doJSON(t, http.MethodDelete, "/api/friends/"+accepted.FriendshipID, bob.Token, "", nil, nil)
-	assertStatus(t, st, http.StatusOK, raw, "bob delete friendship")
+	status, raw = env.doJSON(t, http.MethodDelete, "/api/friends/"+accepted.FriendshipID, bob.Token, "", nil, nil)
+	assertStatus(t, status, http.StatusOK, raw, "bob delete friendship")
 
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", nil, nil)
-	assertStatus(t, st, http.StatusNotFound, raw, "alice read deleted friendship messages")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", nil, nil)
+	assertStatus(t, status, http.StatusNotFound, raw, "alice read deleted friendship messages")
 }
 
-func TestT1_FriendsReactionsProfanityTypingAndSSEE2E(t *testing.T) {
+func TestFriendsReactionsProfanityTypingAndSSE(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Ban Be SSE", "thpt", "BANBESSE", 0, 0)
 	alice := env.registerStudent(t, school.InviteCode.Code, "e2e_sse_alice", "pass1234", "An")
 	bob := env.registerStudent(t, school.InviteCode.Code, "e2e_sse_bob", "pass1234", "Binh")
 
 	var pending apiFriendEntry
-	st, raw := env.doJSON(t, http.MethodPost, "/api/friends/requests", alice.Token, "", map[string]string{"friend_code": bob.User.FriendCode}, &pending)
-	assertStatus(t, st, http.StatusCreated, raw, "alice request bob")
+	status, raw := env.doJSON(t, http.MethodPost, "/api/friends/requests", alice.Token, "", map[string]string{"friend_code": bob.User.FriendCode}, &pending)
+	assertStatus(t, status, http.StatusCreated, raw, "alice request bob")
 
 	var accepted apiFriendEntry
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+pending.FriendshipID+"/accept", bob.Token, "", nil, &accepted)
-	assertStatus(t, st, http.StatusOK, raw, "bob accept alice")
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+pending.FriendshipID+"/accept", bob.Token, "", nil, &accepted)
+	assertStatus(t, status, http.StatusOK, raw, "bob accept alice")
 
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "địt mẹ mày"}, nil)
-	assertStatus(t, st, http.StatusUnprocessableEntity, raw, "profanity blocked")
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "địt mẹ mày"}, nil)
+	assertStatus(t, status, http.StatusUnprocessableEntity, raw, "profanity blocked")
 	var profanityErr struct {
 		Error string `json:"error"`
 		Code  string `json:"code"`
@@ -344,30 +397,30 @@ func TestT1_FriendsReactionsProfanityTypingAndSSEE2E(t *testing.T) {
 	bobStream := env.openFriendSSE(t, bob.Token, "")
 	defer bobStream.Close()
 
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/typing", alice.Token, "", map[string]bool{"is_typing": true}, nil)
-	assertStatus(t, st, http.StatusNoContent, raw, "alice typing true")
-	typingEv := bobStream.WaitEvent(t, 5*time.Second, func(ev apiFriendSSEEvent) bool {
-		return ev.Type == "friend_typing" && ev.FriendshipID == accepted.FriendshipID
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/typing", alice.Token, "", map[string]bool{"is_typing": true}, nil)
+	assertStatus(t, status, http.StatusNoContent, raw, "alice typing true")
+	typingEvent := bobStream.WaitEvent(t, 5*time.Second, func(event apiFriendSSEEvent) bool {
+		return event.Type == "friend_typing" && event.FriendshipID == accepted.FriendshipID
 	})
-	if typingEv.IsTyping == nil || !*typingEv.IsTyping || typingEv.ExpiresInMS <= 0 {
-		t.Fatalf("unexpected friend_typing SSE event: %+v", typingEv)
+	if typingEvent.IsTyping == nil || !*typingEvent.IsTyping || typingEvent.ExpiresInMS <= 0 {
+		t.Fatalf("unexpected friend_typing SSE event: %+v", typingEvent)
 	}
 
-	var msg1 apiFriendMessage
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "Chào Bình SSE"}, &msg1)
-	assertStatus(t, st, http.StatusCreated, raw, "alice send clean message")
-	msgEv := bobStream.WaitEvent(t, 5*time.Second, func(ev apiFriendSSEEvent) bool {
-		return ev.Type == "friend_message" && ev.Message != nil && ev.Message.ID == msg1.ID
+	var firstMessage apiFriendMessage
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "Chào Bình SSE"}, &firstMessage)
+	assertStatus(t, status, http.StatusCreated, raw, "alice send clean message")
+	messageEvent := bobStream.WaitEvent(t, 5*time.Second, func(event apiFriendSSEEvent) bool {
+		return event.Type == "friend_message" && event.Message != nil && event.Message.ID == firstMessage.ID
 	})
-	if msgEv.Message.IsMine || msgEv.Message.Body != "Chào Bình SSE" {
-		t.Fatalf("unexpected friend_message SSE event: %+v", msgEv)
+	if messageEvent.Message.IsMine || messageEvent.Message.Body != "Chào Bình SSE" {
+		t.Fatalf("unexpected friend_message SSE event: %+v", messageEvent)
 	}
 
-	var reactRes apiFriendReactionResult
-	st, raw = env.doJSON(t, http.MethodPut, "/api/friends/"+accepted.FriendshipID+"/messages/"+msg1.ID+"/reaction", bob.Token, "", map[string]string{"emoji": "👍"}, &reactRes)
-	assertStatus(t, st, http.StatusOK, raw, "bob toggle reaction")
-	if reactRes.MyReaction != "👍" || len(reactRes.Reactions) != 1 || reactRes.Reactions[0].Count != 1 || !reactRes.Reactions[0].ReactedByMe {
-		t.Fatalf("unexpected reaction result: %+v", reactRes)
+	var reactionResult apiFriendReactionResult
+	status, raw = env.doJSON(t, http.MethodPut, "/api/friends/"+accepted.FriendshipID+"/messages/"+firstMessage.ID+"/reaction", bob.Token, "", map[string]string{"emoji": "👍"}, &reactionResult)
+	assertStatus(t, status, http.StatusOK, raw, "bob toggle reaction")
+	if reactionResult.MyReaction != "👍" || len(reactionResult.Reactions) != 1 || reactionResult.Reactions[0].Count != 1 || !reactionResult.Reactions[0].ReactedByMe {
+		t.Fatalf("unexpected reaction result: %+v", reactionResult)
 	}
 
 	doConditionalGET := func(path, token, ifNoneMatch string) (*http.Response, []byte) {
@@ -419,54 +472,55 @@ func TestT1_FriendsReactionsProfanityTypingAndSSEE2E(t *testing.T) {
 		t.Fatalf("conditional GET messages status=%d len=%d, want 304/0", msgs304Resp.StatusCode, len(msgs304Body))
 	}
 
-	var msg2 apiFriendMessage
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "Tin delta mới"}, &msg2)
-	assertStatus(t, st, http.StatusCreated, raw, "alice send second message")
+	var secondMessage apiFriendMessage
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", alice.Token, "", map[string]string{"body": "Tin delta mới"}, &secondMessage)
+	assertStatus(t, status, http.StatusCreated, raw, "alice send second message")
 
 	var delta apiFriendMessagesResult
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages?after_id="+msg1.ID, bob.Token, "", nil, &delta)
-	assertStatus(t, st, http.StatusOK, raw, "bob delta sync after_id")
-	if len(delta.Messages) != 1 || delta.Messages[0].ID != msg2.ID || delta.HasMore {
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends/"+accepted.FriendshipID+"/messages?after_id="+firstMessage.ID, bob.Token, "", nil, &delta)
+	assertStatus(t, status, http.StatusOK, raw, "bob delta sync after_id")
+	if len(delta.Messages) != 1 || delta.Messages[0].ID != secondMessage.ID || delta.HasMore {
 		t.Fatalf("unexpected delta sync result: %+v", delta)
 	}
 
-	st, raw = env.doJSON(t, http.MethodDelete, "/api/friends/"+accepted.FriendshipID+"/messages/"+msg2.ID, bob.Token, "", nil, nil)
-	assertStatus(t, st, http.StatusForbidden, raw, "bob recall alice message forbidden")
+	status, raw = env.doJSON(t, http.MethodDelete, "/api/friends/"+accepted.FriendshipID+"/messages/"+secondMessage.ID, bob.Token, "", nil, nil)
+	assertStatus(t, status, http.StatusForbidden, raw, "bob recall alice message forbidden")
 
 	var recalledMsg apiFriendMessage
-	st, raw = env.doJSON(t, http.MethodDelete, "/api/friends/"+accepted.FriendshipID+"/messages/"+msg2.ID, alice.Token, "", nil, &recalledMsg)
-	assertStatus(t, st, http.StatusOK, raw, "alice recall msg2")
+	status, raw = env.doJSON(t, http.MethodDelete, "/api/friends/"+accepted.FriendshipID+"/messages/"+secondMessage.ID, alice.Token, "", nil, &recalledMsg)
+	assertStatus(t, status, http.StatusOK, raw, "alice recall msg2")
 	if !recalledMsg.Recalled || recalledMsg.Body != "" || recalledMsg.RecalledAt == "" {
 		t.Fatalf("unexpected recalled message: %+v", recalledMsg)
 	}
-	recallEv := bobStream.WaitEvent(t, 5*time.Second, func(ev apiFriendSSEEvent) bool {
-		return ev.Type == "friend_message_recalled" && ev.MessageID == msg2.ID
+	recallEvent := bobStream.WaitEvent(t, 5*time.Second, func(event apiFriendSSEEvent) bool {
+		return event.Type == "friend_message_recalled" && event.MessageID == secondMessage.ID
 	})
-	if !recallEv.IsLatestMessage || recallEv.Message == nil || !recallEv.Message.Recalled || recallEv.Message.Body != "" {
-		t.Fatalf("unexpected friend_message_recalled SSE event: %+v", recallEv)
+	if !recallEvent.IsLatestMessage || recallEvent.Message == nil || !recallEvent.Message.Recalled || recallEvent.Message.Body != "" {
+		t.Fatalf("unexpected friend_message_recalled SSE event: %+v", recallEvent)
 	}
 
-	st, raw = env.doJSON(t, http.MethodPut, "/api/friends/"+accepted.FriendshipID+"/messages/"+msg2.ID+"/reaction", bob.Token, "", map[string]string{"emoji": "👍"}, nil)
-	assertStatus(t, st, http.StatusConflict, raw, "react to recalled message conflict")
+	status, raw = env.doJSON(t, http.MethodPut, "/api/friends/"+accepted.FriendshipID+"/messages/"+secondMessage.ID+"/reaction", bob.Token, "", map[string]string{"emoji": "👍"}, nil)
+	assertStatus(t, status, http.StatusConflict, raw, "react to recalled message conflict")
 
 	var bobListAfterRecall apiFriendList
-	st, raw = env.doJSON(t, http.MethodGet, "/api/friends", bob.Token, "", nil, &bobListAfterRecall)
-	assertStatus(t, st, http.StatusOK, raw, "bob list friends after recall")
+	status, raw = env.doJSON(t, http.MethodGet, "/api/friends", bob.Token, "", nil, &bobListAfterRecall)
+	assertStatus(t, status, http.StatusOK, raw, "bob list friends after recall")
 	if len(bobListAfterRecall.Friends) != 1 || !bobListAfterRecall.Friends[0].LastMessageRecalled || bobListAfterRecall.Friends[0].LastMessageBody != "" {
 		t.Fatalf("unexpected friends list after recall: %+v", bobListAfterRecall.Friends)
 	}
 
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": "l🤡ồ🤡n"}, nil)
-	assertStatus(t, st, http.StatusUnprocessableEntity, raw, "emoji obfuscated profanity blocked")
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": "l🤡ồ🤡n"}, nil)
+	assertStatus(t, status, http.StatusUnprocessableEntity, raw, "emoji obfuscated profanity blocked")
 	for _, piece := range []string{"l", "ồ"} {
-		st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": piece}, nil)
-		assertStatus(t, st, http.StatusCreated, raw, "split fragment setup")
+		status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": piece}, nil)
+		assertStatus(t, status, http.StatusCreated, raw, "split fragment setup")
 	}
-	st, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": "n"}, nil)
-	assertStatus(t, st, http.StatusUnprocessableEntity, raw, "cross-message split profanity blocked")
+	status, raw = env.doJSON(t, http.MethodPost, "/api/friends/"+accepted.FriendshipID+"/messages", bob.Token, "", map[string]string{"body": "n"}, nil)
+	assertStatus(t, status, http.StatusUnprocessableEntity, raw, "cross-message split profanity blocked")
 }
 
-func TestT1_FriendsMessageRepliesAndLastEventIDReplayE2E(t *testing.T) {
+func TestFriendsMessageRepliesAndLastEventIDReplay(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	school := env.CLIAddSchool(t, "THPT Reply SSE", "thpt", "REPLY111", 0, 0)
 	alice := env.registerStudent(t, school.InviteCode.Code, "e2e_reply_alice", "pass1234", "An")
