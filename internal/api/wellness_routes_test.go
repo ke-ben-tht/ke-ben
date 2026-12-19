@@ -22,18 +22,37 @@ type routeMockGemini struct {
 	reply      string
 	err        error
 	lastPrompt string
+	blockCh    <-chan struct{}
+	enteredCh  chan struct{}
 }
 
-func (m *routeMockGemini) Generate(_ context.Context, systemPrompt string, _ []ai.Message, _ string) (string, error) {
+func (m *routeMockGemini) Generate(ctx context.Context, systemPrompt string, _ []ai.Message, _ string) (string, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.calls++
 	m.lastPrompt = systemPrompt
-	if m.err != nil {
-		return "", m.err
+	blockCh := m.blockCh
+	enteredCh := m.enteredCh
+	reply := m.reply
+	err := m.err
+	m.mu.Unlock()
+	if enteredCh != nil {
+		select {
+		case enteredCh <- struct{}{}:
+		default:
+		}
 	}
-	if m.reply != "" {
-		return m.reply, nil
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if reply != "" {
+		return reply, nil
 	}
 	return "Mình ở đây lắng nghe bạn. Bạn có muốn thử bài tập hít thở 4-4-6 không?", nil
 }
@@ -122,6 +141,7 @@ func doRouteReq(t *testing.T, handler http.Handler, method, target, token, body 
 }
 
 func TestWellnessCheckinRoutes(t *testing.T) {
+	t.Parallel()
 	st, mux := setupWellnessTestServer(t, nil)
 	seedRouteSchool(t, st, "sch_1")
 	seedRouteUserWithToken(t, st, "stu_a", "stu_a", store.RoleStudent, "sch_1", "", "tok_a")
@@ -167,6 +187,7 @@ func TestWellnessCheckinRoutes(t *testing.T) {
 }
 
 func TestWellnessWHO5Routes(t *testing.T) {
+	t.Parallel()
 	st, mux := setupWellnessTestServer(t, nil)
 	seedRouteUserWithToken(t, st, "stu_a", "stu_a", store.RoleStudent, "", "", "tok_a")
 	seedRouteUserWithToken(t, st, "stu_b", "stu_b", store.RoleStudent, "", "", "tok_b")
@@ -207,6 +228,7 @@ func TestWellnessWHO5Routes(t *testing.T) {
 }
 
 func TestSchoolMoodSummaryRoute(t *testing.T) {
+	t.Parallel()
 	st, mux := setupWellnessTestServer(t, nil)
 	seedRouteSchool(t, st, "sch_1")
 	seedRouteSchool(t, st, "sch_2")
@@ -263,6 +285,7 @@ func TestSchoolMoodSummaryRoute(t *testing.T) {
 }
 
 func TestAIRoutesSafetyAndZeroSQLitePersistence(t *testing.T) {
+	t.Parallel()
 	t.Run("unconfigured gemini returns 503 for normal turns but still intercepts red and jailbreak", func(t *testing.T) {
 		st, mux := setupWellnessTestServer(t, ai.NewProxy(ai.NewHTTPGeminiClient("", "")))
 		seedRouteUserWithToken(t, st, "stu_1", "stu_1", store.RoleStudent, "", `{"ai_nickname":"Mây"}`, "tok_stu")
@@ -363,6 +386,7 @@ func TestAIRoutesSafetyAndZeroSQLitePersistence(t *testing.T) {
 }
 
 func TestWellnessRateLimitsNicknameFallbackAndMoodDaysValidation(t *testing.T) {
+	t.Parallel()
 	mock := &routeMockGemini{}
 	st, err := store.New("")
 	if err != nil {
@@ -433,17 +457,100 @@ func TestWellnessRateLimitsNicknameFallbackAndMoodDaysValidation(t *testing.T) {
 	}
 	doRouteReq(t, mux, "POST", "/api/checkins", "tok_b", `{"mood_level":4}`, http.StatusCreated)
 
-	for range who5UserAttemptsPerMinute {
+	for i := range who5UserAttemptsPerMinute {
+		if i > 0 {
+			now = now.Add(who5UserCooldownWindow + time.Millisecond)
+		}
 		doRouteReq(t, mux, "POST", "/api/assessments/who5", "tok_a", `{"q1":3,"q2":3,"q3":3,"q4":3,"q5":3}`, http.StatusCreated)
+		if i == 0 {
+			cooldown429 := doRouteReq(t, mux, "POST", "/api/assessments/who5", "tok_a", `{"q1":3,"q2":3,"q3":3,"q4":3,"q5":3}`, http.StatusTooManyRequests)
+			if cooldown429.Header().Get("Retry-After") != "10" || !strings.Contains(cooldown429.Body.String(), "who5 cooldown") {
+				t.Fatalf("expected 10s cooldown 429 on immediate who5 resubmit, got Retry-After=%q body=%s", cooldown429.Header().Get("Retry-After"), cooldown429.Body.String())
+			}
+		}
 	}
+	now = now.Add(who5UserCooldownWindow + time.Millisecond)
 	who429 := doRouteReq(t, mux, "POST", "/api/assessments/who5", "tok_a", `{"q1":3,"q2":3,"q3":3,"q4":3,"q5":3}`, http.StatusTooManyRequests)
-	if who429.Header().Get("Retry-After") != "60" {
-		t.Fatalf("expected Retry-After=60 on who5 429, got %q", who429.Header().Get("Retry-After"))
+	if who429.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After on who5 per-minute 429")
 	}
 	doRouteReq(t, mux, "POST", "/api/assessments/who5", "tok_b", `{"q1":3,"q2":3,"q3":3,"q4":3,"q5":3}`, http.StatusCreated)
 }
 
+func TestWellnessWHO5AnalyzeOwnershipCooldownAndChatHandoff(t *testing.T) {
+	t.Parallel()
+	st, err := store.New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	mock := &routeMockGemini{
+		reply: `{"tone":"supportive","headline":"Mức năng lượng hai tuần qua đang ở ngưỡng thấp","summary":"Kết quả 10/25 phản ánh năng lượng hằng ngày và cảm giác thư giãn đều giảm rõ rệt. Bạn có thể chia sẻ thêm cùng trợ lý AI hoặc trao đổi với chuyên viên tham vấn khi thấy sẵn sàng.","chat_opener":"Hai tuần vừa rồi mình thấy khá đuối, mình muốn tâm sự thêm một chút."}`,
+	}
+	base := New(st, nil)
+	base.now = func() time.Time { return now }
+	t.Cleanup(base.Close)
+	proxy := ai.NewProxy(mock, ai.WithClock(func() time.Time { return now }))
+	wh := newWellnessHandler(st, nil, proxy)
+	mux := http.NewServeMux()
+	wh.registerRoutes(mux, base)
+
+	seedRouteUserWithToken(t, st, "stu_a", "stu_a", store.RoleStudent, "", "", "tok_a")
+	seedRouteUserWithToken(t, st, "stu_b", "stu_b", store.RoleStudent, "", "", "tok_b")
+
+	res1 := doRouteReq(t, mux, "POST", "/api/assessments/who5", "tok_a", `{"q1":2,"q2":2,"q3":2,"q4":2,"q5":2}`, http.StatusCreated)
+	var who1 store.WHO5Result
+	if err := json.NewDecoder(res1.Body).Decode(&who1); err != nil {
+		t.Fatal(err)
+	}
+
+	doRouteReq(t, mux, "POST", "/api/assessments/who5/"+who1.Assessment.ID+"/analyze", "tok_b", "", http.StatusNotFound)
+
+	an1 := doRouteReq(t, mux, "POST", "/api/assessments/who5/"+who1.Assessment.ID+"/analyze", "tok_a", "", http.StatusOK)
+	var analysis1 ai.WHO5AnalysisResult
+	if err := json.NewDecoder(an1.Body).Decode(&analysis1); err != nil {
+		t.Fatal(err)
+	}
+	if analysis1.Source != ai.WHO5SourceAI || analysis1.Tone != ai.WHO5ToneSupportive || !analysis1.SuggestCounselor {
+		t.Fatalf("unexpected WHO-5 analysis response: %+v", analysis1)
+	}
+
+	doRouteReq(t, mux, "POST", "/api/assessments/who5/"+who1.Assessment.ID+"/analyze", "tok_a", "", http.StatusOK)
+
+	now = now.Add(who5UserCooldownWindow + time.Millisecond)
+	res2 := doRouteReq(t, mux, "POST", "/api/assessments/who5", "tok_a", `{"q1":4,"q2":4,"q3":4,"q4":4,"q5":4}`, http.StatusCreated)
+	var who2 store.WHO5Result
+	if err := json.NewDecoder(res2.Body).Decode(&who2); err != nil {
+		t.Fatal(err)
+	}
+	if who2.PreviousTotalScore == nil || *who2.PreviousTotalScore != 10 || who2.ScoreDelta == nil || *who2.ScoreDelta != 10 {
+		t.Fatalf("expected delta=+10 vs previous=10, got %+v", who2)
+	}
+
+	now = now.Add(who5AnalyzeUserCooldownWindow + time.Millisecond)
+	doRouteReq(t, mux, "POST", "/api/assessments/who5/"+who2.Assessment.ID+"/analyze", "tok_a", "", http.StatusOK)
+
+	mock.reply = "Nghe bạn hơi đuối mấy tuần rồi ha, chuyện gì làm bạn mệt nhất?"
+	turnRec := doRouteReq(t, mux, "POST", "/api/ai/turn", "tok_a", fmt.Sprintf(`{"message":"Mình muốn tâm sự thêm","who5_assessment_id":%q}`, who1.Assessment.ID), http.StatusOK)
+	var turnOut ai.TurnResponse
+	if err := json.NewDecoder(turnRec.Body).Decode(&turnOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mock.lastPrompt, "10/25") {
+		t.Fatalf("expected AI turn to receive owned WHO-5 context, got systemPrompt=%q", mock.lastPrompt)
+	}
+
+	mock.lastPrompt = ""
+	doRouteReq(t, mux, "POST", "/api/ai/turn", "tok_b", fmt.Sprintf(`{"message":"Chào bạn","who5_assessment_id":%q}`, who1.Assessment.ID), http.StatusOK)
+	if strings.Contains(mock.lastPrompt, "10/25") {
+		t.Fatalf("foreign WHO-5 assessment ID must never inject context into another user's AI turn")
+	}
+}
+
 func TestAITurnRedCrisisIPExemptionAndGeminiBulkhead(t *testing.T) {
+	t.Parallel()
 	mock := &routeMockGemini{}
 	st, err := store.New("")
 	if err != nil {
@@ -454,13 +561,26 @@ func TestAITurnRedCrisisIPExemptionAndGeminiBulkhead(t *testing.T) {
 	base := New(st, nil)
 	base.aiTurnIPLimit = 4
 	t.Cleanup(base.Close)
-	wh := newWellnessHandler(st, nil, ai.NewProxy(mock))
+	proxy := ai.NewProxy(mock, ai.WithUpstreamBulkhead(1, 30*time.Millisecond))
+	wh := newWellnessHandler(st, nil, proxy)
 	mux := http.NewServeMux()
 	wh.registerRoutes(mux, base)
 
 	seedRouteSchool(t, st, "sch_ai_res")
 	seedRouteUserWithToken(t, st, "stu_ai_1", "stu_ai_1", store.RoleStudent, "sch_ai_res", "", "tok_ai_1")
 	seedRouteUserWithToken(t, st, "stu_ai_2", "stu_ai_2", store.RoleStudent, "sch_ai_res", "", "tok_ai_2")
+	seedRouteUserWithToken(t, st, "stu_ai_3", "stu_ai_3", store.RoleStudent, "sch_ai_res", "", "tok_ai_3")
+	seedRouteUserWithToken(t, st, "stu_ai_4", "stu_ai_4", store.RoleStudent, "sch_ai_res", "", "tok_ai_4")
+
+	seedCrossTurnReq := httptest.NewRequest(http.MethodPost, "/api/ai/turn", strings.NewReader(`{"session_id":"sess_ct_bh","message":"Em đang đứng trên sân thượng trường"}`))
+	seedCrossTurnReq.RemoteAddr = "198.51.100.99:51000"
+	seedCrossTurnReq.Header.Set("Authorization", "Bearer tok_ai_3")
+	seedCrossTurnReq.Header.Set("Content-Type", "application/json")
+	seedCrossTurnRec := httptest.NewRecorder()
+	mux.ServeHTTP(seedCrossTurnRec, seedCrossTurnReq)
+	if seedCrossTurnRec.Code != http.StatusOK {
+		t.Fatalf("seed cross-turn status = %d, want 200 body=%s", seedCrossTurnRec.Code, seedCrossTurnRec.Body.String())
+	}
 
 	sharedIP := "198.51.100.77:51000"
 	for i := 0; i < 4; i++ {
@@ -495,14 +615,32 @@ func TestAITurnRedCrisisIPExemptionAndGeminiBulkhead(t *testing.T) {
 		t.Fatalf("red crisis AI turn must bypass IP limit: status = %d body = %s", redRec.Code, redRec.Body.String())
 	}
 
-	for range maxConcurrentGeminiTurns {
-		wh.aiSem <- struct{}{}
-	}
-	defer func() {
-		for range maxConcurrentGeminiTurns {
-			<-wh.aiSem
-		}
+	blockCh := make(chan struct{})
+	enteredCh := make(chan struct{}, 2)
+	mock.mu.Lock()
+	mock.blockCh = blockCh
+	mock.enteredCh = enteredCh
+	mock.mu.Unlock()
+
+	holderDone := make(chan int, 1)
+	go func() {
+		holderReq := httptest.NewRequest(http.MethodPost, "/api/ai/turn", strings.NewReader(`{"session_id":"sess_hold","turn_id":"turn_hold","message":"Mình đang hơi mệt"}`))
+		holderReq.RemoteAddr = "198.51.100.87:51000"
+		holderReq.Header.Set("Authorization", "Bearer tok_ai_4")
+		holderReq.Header.Set("Content-Type", "application/json")
+		holderRec := httptest.NewRecorder()
+		mux.ServeHTTP(holderRec, holderReq)
+		holderDone <- holderRec.Code
 	}()
+	select {
+	case <-enteredCh:
+	case status := <-holderDone:
+		close(blockCh)
+		t.Fatalf("holder turn exited early before upstream bulkhead with status %d", status)
+	case <-time.After(2 * time.Second):
+		close(blockCh)
+		t.Fatal("timed out waiting for holder turn to occupy upstream bulkhead")
+	}
 
 	bulkheadNormalReq := httptest.NewRequest(http.MethodPost, "/api/ai/turn", strings.NewReader(`{"message":"Tin nhắn khi đầy bulkhead"}`))
 	bulkheadNormalReq.RemoteAddr = "198.51.100.88:51000"
@@ -510,8 +648,13 @@ func TestAITurnRedCrisisIPExemptionAndGeminiBulkhead(t *testing.T) {
 	bulkheadNormalReq.Header.Set("Content-Type", "application/json")
 	bulkheadNormalRec := httptest.NewRecorder()
 	mux.ServeHTTP(bulkheadNormalRec, bulkheadNormalReq)
-	if bulkheadNormalRec.Code != http.StatusServiceUnavailable || bulkheadNormalRec.Header().Get("Retry-After") != "5" {
-		t.Fatalf("saturated Gemini bulkhead status=%d retry=%q, want 503/5", bulkheadNormalRec.Code, bulkheadNormalRec.Header().Get("Retry-After"))
+	if bulkheadNormalRec.Code != http.StatusServiceUnavailable ||
+		bulkheadNormalRec.Header().Get("Retry-After") != "5" ||
+		!strings.Contains(bulkheadNormalRec.Body.String(), "ai companion busy") {
+		close(blockCh)
+		<-holderDone
+		t.Fatalf("saturated Gemini bulkhead status=%d retry=%q body=%s, want 503/5 ai companion busy",
+			bulkheadNormalRec.Code, bulkheadNormalRec.Header().Get("Retry-After"), bulkheadNormalRec.Body.String())
 	}
 
 	bulkheadRedReq := httptest.NewRequest(http.MethodPost, "/api/ai/turn", strings.NewReader(`{"message":"Em muốn tự hại ngay lúc này"}`))
@@ -521,6 +664,28 @@ func TestAITurnRedCrisisIPExemptionAndGeminiBulkhead(t *testing.T) {
 	bulkheadRedRec := httptest.NewRecorder()
 	mux.ServeHTTP(bulkheadRedRec, bulkheadRedReq)
 	if bulkheadRedRec.Code != http.StatusOK {
+		close(blockCh)
+		<-holderDone
 		t.Fatalf("red crisis AI turn must bypass Gemini bulkhead: status = %d body = %s", bulkheadRedRec.Code, bulkheadRedRec.Body.String())
+	}
+
+	crossTurnRedReq := httptest.NewRequest(http.MethodPost, "/api/ai/turn", strings.NewReader(`{"session_id":"sess_ct_bh","message":"Em muốn nhảy xuống"}`))
+	crossTurnRedReq.RemoteAddr = sharedIP
+	crossTurnRedReq.Header.Set("Authorization", "Bearer tok_ai_3")
+	crossTurnRedReq.Header.Set("Content-Type", "application/json")
+	crossTurnRedRec := httptest.NewRecorder()
+	mux.ServeHTTP(crossTurnRedRec, crossTurnRedReq)
+	close(blockCh)
+	<-holderDone
+	if crossTurnRedRec.Code != http.StatusOK {
+		t.Fatalf("cross-turn red crisis AI turn must bypass IP limit and Gemini bulkhead: status = %d body = %s",
+			crossTurnRedRec.Code, crossTurnRedRec.Body.String())
+	}
+	var ctResp ai.TurnResponse
+	if err := json.NewDecoder(crossTurnRedRec.Body).Decode(&ctResp); err != nil {
+		t.Fatal(err)
+	}
+	if ctResp.Level != ai.LevelRed || !ctResp.CreateRedCase || ctResp.Hotline != "111" || ctResp.BlockedBy != ai.BlockedByPrecheck {
+		t.Fatalf("unexpected cross-turn red response: %+v", ctResp)
 	}
 }
