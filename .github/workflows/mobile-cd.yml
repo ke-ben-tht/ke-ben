@@ -57,24 +57,45 @@ jobs:
                       } > apps/android/local.properties
                   fi
 
-            - name: Build Android debug and release APKs
+            - name: Run unit tests, lint, and build Android release APK
               working-directory: apps/android
               run: |
                   chmod +x gradlew
-                  ./gradlew assembleDebug assembleRelease --no-daemon
+                  ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
 
-            - name: Stage Android APKs
+            - name: Stage Android release APK
               run: |
-                  mkdir -p build/android
-                  cp apps/android/app/build/outputs/apk/debug/app-debug.apk build/android/KeBen-android-debug.apk
-                  cp apps/android/app/build/outputs/apk/release/app-release-unsigned.apk build/android/KeBen-android-release-unsigned.apk
+                  mkdir -p build/android-release
+                  cp apps/android/app/build/outputs/apk/release/app-release-unsigned.apk build/android-release/KeBen-android-release-unsigned.apk
 
-            - name: Upload Android APKs
+            - name: Upload Android release APK
               uses: actions/upload-artifact@v7
               with:
-                  name: android-apks
-                  path: build/android/*.apk
+                  name: android-release-apk
+                  path: build/android-release/KeBen-android-release-unsigned.apk
                   retention-days: 14
+                  if-no-files-found: error
+
+            - name: Build Android debug APK for branch verification
+              if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+              working-directory: apps/android
+              run: |
+                  chmod +x gradlew
+                  ./gradlew assembleDebug --no-daemon
+
+            - name: Stage Android debug APK
+              if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+              run: |
+                  mkdir -p build/android-debug
+                  cp apps/android/app/build/outputs/apk/debug/app-debug.apk build/android-debug/KeBen-android-debug.apk
+
+            - name: Upload Android debug APK
+              if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+              uses: actions/upload-artifact@v7
+              with:
+                  name: android-debug-apk
+                  path: build/android-debug/KeBen-android-debug.apk
+                  retention-days: 7
                   if-no-files-found: error
 
     build-ios:
@@ -103,6 +124,45 @@ jobs:
                           fi
                       } > apps/ios/Deployment.local.xcconfig
                   fi
+
+            - name: Typecheck Swift app and test sources for iphoneos
+              run: |
+                  ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+                  ios_platform=$(xcrun --sdk iphoneos --show-sdk-platform-path)
+                  swift_files=()
+                  while IFS= read -r -d '' swift_file; do
+                      swift_files+=("${swift_file}")
+                  done < <(find apps/ios/KeBen -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
+                  test_files=()
+                  while IFS= read -r -d '' test_file; do
+                      test_files+=("${test_file}")
+                  done < <(find apps/ios/KeBenTests -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
+                  if [ "${#swift_files[@]}" -eq 0 ] || [ "${#test_files[@]}" -eq 0 ]; then
+                      echo "error: missing Swift app or test sources" >&2
+                      exit 1
+                  fi
+                  module_dir=$(mktemp -d)
+                  trap 'rm -rf "${module_dir}"' EXIT
+                  xcrun swiftc \
+                      -emit-module \
+                      -enable-testing \
+                      -parse-as-library \
+                      -module-name KeBen \
+                      -sdk "${ios_sdk}" \
+                      -target arm64-apple-ios17.0 \
+                      -swift-version 6 \
+                      -emit-module-path "${module_dir}/KeBen.swiftmodule" \
+                      "${swift_files[@]}"
+                  xcrun swiftc \
+                      -typecheck \
+                      -parse-as-library \
+                      -sdk "${ios_sdk}" \
+                      -target arm64-apple-ios17.0 \
+                      -swift-version 6 \
+                      -I "${module_dir}" \
+                      -I "${ios_platform}/Developer/usr/lib" \
+                      -F "${ios_platform}/Developer/Library/Frameworks" \
+                      "${test_files[@]}"
 
             - name: Build unsigned iOS Release app
               run: |
@@ -143,15 +203,30 @@ jobs:
         permissions:
             contents: write
         steps:
-            - name: Download build artifacts
+            - name: Download Android release APK
               uses: actions/download-artifact@v8
               with:
+                  name: android-release-apk
                   path: release-assets
-                  merge-multiple: true
+
+            - name: Download unsigned iOS IPA
+              uses: actions/download-artifact@v8
+              with:
+                  name: ios-unsigned-ipa
+                  path: release-assets
+
+            - name: Verify release assets exclude debug builds
+              run: |
+                  if find release-assets -iname '*debug*' | grep -q .; then
+                      echo "error: debug APK must not be published in GitHub Releases" >&2
+                      exit 1
+                  fi
+                  test -f release-assets/KeBen-android-release-unsigned.apk
+                  test -f release-assets/KeBen-ios-unsigned.ipa
 
             - name: Generate SHA-256 checksums
               run: |
-                  (cd release-assets && sha256sum KeBen-*.apk KeBen-*.ipa > SHA256SUMS.txt)
+                  (cd release-assets && sha256sum KeBen-android-release-unsigned.apk KeBen-ios-unsigned.ipa > SHA256SUMS.txt)
 
             - name: Create or update GitHub Release
               env:
