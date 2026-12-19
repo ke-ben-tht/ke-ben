@@ -75,25 +75,25 @@ func (s *Store) reconcilePushSubCounts(ctx context.Context, extGen uint64) bool 
 	var perShard [pushSubShardCount]map[string]uint16
 	var total int64
 	for rows.Next() {
-		var uid string
-		var cnt int64
-		if scanErr := rows.Scan(&uid, &cnt); scanErr != nil {
+		var userID string
+		var count int64
+		if scanErr := rows.Scan(&userID, &count); scanErr != nil {
 			_ = rows.Close()
 			return false
 		}
-		if uid == "" || cnt <= 0 {
+		if userID == "" || count <= 0 {
 			continue
 		}
-		idx := stringShardIndex(uid, pushSubShardCount-1)
+		idx := stringShardIndex(userID, pushSubShardCount-1)
 		if perShard[idx] == nil {
 			perShard[idx] = make(map[string]uint16, 4)
 		}
-		if cnt > 65535 {
-			perShard[idx][uid] = 65535
+		if count > 65535 {
+			perShard[idx][userID] = 65535
 		} else {
-			perShard[idx][uid] = uint16(cnt)
+			perShard[idx][userID] = uint16(count)
 		}
-		total += cnt
+		total += count
 	}
 	rowsErr := rows.Err()
 	_ = rows.Close()
@@ -159,7 +159,7 @@ func (s *Store) setUserPushSubCount(userID string, newCount int64) {
 	shard.mu.Unlock()
 }
 
-func (s *Store) decUserPushSubCount(userID string, delta int64) {
+func (s *Store) decrementUserPushSubCount(userID string, delta int64) {
 	if s == nil || userID == "" || delta <= 0 {
 		return
 	}
@@ -190,7 +190,7 @@ func (s *Store) HasAnyWebPushSubscriptions(ctx context.Context) bool {
 	if s == nil {
 		return false
 	}
-	extGen, ok := s.syncExternalStamp(domPush)
+	extGen, ok := s.syncExternalStamp(cacheDomainPush)
 	if !ok {
 		return true
 	}
@@ -210,7 +210,7 @@ func (s *Store) HasWebPushSubscriptionForUser(ctx context.Context, userID string
 	if cleanUserID == "" {
 		return false
 	}
-	extGen, ok := s.syncExternalStamp(domPush)
+	extGen, ok := s.syncExternalStamp(cacheDomainPush)
 	if !ok {
 		return true
 	}
@@ -323,7 +323,7 @@ func (s *Store) UpsertWebPushSubscriptionWithSession(
 	var prevUserID string
 	var newUserCount int64
 	var prevUserCount int64
-	err = s.withWriteConnPostCommit(ctx, domPush, func(ctx context.Context, _ *sql.Conn) error {
+	err = s.withWriteConnPostCommit(ctx, cacheDomainPush, func(ctx context.Context, _ *sql.Conn) error {
 		var status string
 		scanErr := s.stmts.userStatusByIDTx.QueryRowContext(ctx, cleanUserID).Scan(&status)
 		if errors.Is(scanErr, sql.ErrNoRows) {
@@ -381,6 +381,10 @@ func (s *Store) UpsertWebPushSubscriptionWithSession(
 			return scanErr
 		}
 
+		if _, pruneErr := s.stmts.pruneOrphanedUserWebPushSubsTx.ExecContext(ctx, cleanUserID, nowStr); pruneErr != nil {
+			return pruneErr
+		}
+
 		if err := s.stmts.countUserWebPushSubsTx.QueryRowContext(ctx, cleanUserID).Scan(&newUserCount); err != nil {
 			return err
 		}
@@ -427,7 +431,7 @@ func (s *Store) DeleteWebPushSubscription(ctx context.Context, userID, endpoint 
 		return ErrValidation
 	}
 	var deletedCount int64
-	return s.withWriteConnPostCommit(ctx, domPush, func(ctx context.Context, _ *sql.Conn) error {
+	return s.withWriteConnPostCommit(ctx, cacheDomainPush, func(ctx context.Context, _ *sql.Conn) error {
 		deletedCount = 0
 		res, err := s.stmts.deleteWebPushSubTx.ExecContext(ctx, cleanUserID, cleanEndpoint)
 		if err != nil {
@@ -444,7 +448,7 @@ func (s *Store) DeleteWebPushSubscription(ctx context.Context, userID, endpoint 
 		return nil
 	}, func() {
 		if deletedCount > 0 {
-			s.decUserPushSubCount(cleanUserID, deletedCount)
+			s.decrementUserPushSubCount(cleanUserID, deletedCount)
 		}
 	})
 }
@@ -455,7 +459,7 @@ func (s *Store) DeleteWebPushEndpoint(ctx context.Context, endpoint string) erro
 		return nil
 	}
 	var deletedUserID string
-	return s.withWriteConnPostCommit(ctx, domPush, func(ctx context.Context, _ *sql.Conn) error {
+	return s.withWriteConnPostCommit(ctx, cacheDomainPush, func(ctx context.Context, _ *sql.Conn) error {
 		deletedUserID = ""
 		err := s.stmts.deleteWebPushEndpointReturningTx.QueryRowContext(ctx, cleanEndpoint).Scan(&deletedUserID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -464,54 +468,33 @@ func (s *Store) DeleteWebPushEndpoint(ctx context.Context, endpoint string) erro
 		return err
 	}, func() {
 		if deletedUserID != "" {
-			s.decUserPushSubCount(deletedUserID, 1)
+			s.decrementUserPushSubCount(deletedUserID, 1)
 		}
 	})
 }
 
-func (s *Store) GetUserPrefsRead(ctx context.Context, userID string) (UserPreferences, bool, error) {
-	cleanUserID := strings.TrimSpace(userID)
-	if cleanUserID == "" {
-		return UserPreferences{}, false, nil
-	}
-	var rawPrefs string
-	var status string
-	err := s.stmts.getUserPrefsRead.QueryRowContext(ctx, cleanUserID).Scan(&rawPrefs, &status)
-	if errors.Is(err, sql.ErrNoRows) || status != UserStatusActive {
-		return UserPreferences{}, false, nil
-	}
-	if err != nil {
-		return UserPreferences{}, false, err
-	}
-	prefs, parseErr := parseCachedUserPreferences(rawPrefs)
-	if parseErr != nil {
-		return UserPreferences{}, true, nil
-	}
-	return prefs, true, nil
-}
-
-func scanWebPushSubRows(rows *sql.Rows) ([]WebPushSubscription, error) {
+func (s *Store) scanWebPushSubRows(rows *sql.Rows) ([]WebPushSubscription, error) {
 	var subs []WebPushSubscription
 	var rawPrefs string
 	for rows.Next() {
-		var sub WebPushSubscription
+		var subscription WebPushSubscription
 		if scanErr := rows.Scan(
-			&sub.ID,
-			&sub.UserID,
-			&sub.Endpoint,
-			&sub.P256DH,
-			&sub.Auth,
-			&sub.UpdatedAt,
+			&subscription.ID,
+			&subscription.UserID,
+			&subscription.Endpoint,
+			&subscription.P256DH,
+			&subscription.Auth,
+			&subscription.UpdatedAt,
 			&rawPrefs,
 		); scanErr != nil {
 			return nil, scanErr
 		}
-		prefs, parseErr := parseCachedUserPreferences(rawPrefs)
+		prefs, parseErr := s.parseCachedUserPreferences(rawPrefs)
 		if parseErr != nil {
 			prefs = UserPreferences{DiscreetNotifications: true}
 		}
-		sub.Prefs = prefs
-		subs = append(subs, sub)
+		subscription.Prefs = prefs
+		subs = append(subs, subscription)
 	}
 	return subs, rows.Err()
 }
@@ -532,7 +515,7 @@ func (s *Store) ListWebPushSubscriptionsForUserIDs(ctx context.Context, userIDs 
 			return nil, err
 		}
 		defer rows.Close()
-		return scanWebPushSubRows(rows)
+		return s.scanWebPushSubRows(rows)
 	}
 
 	seen := make(map[string]struct{}, len(userIDs))
@@ -567,7 +550,7 @@ func (s *Store) ListWebPushSubscriptionsForUserIDs(ctx context.Context, userIDs 
 		return nil, err
 	}
 	defer rows.Close()
-	return scanWebPushSubRows(rows)
+	return s.scanWebPushSubRows(rows)
 }
 
 func (s *Store) ListCaseStaffWebPushSubscriptions(
@@ -599,107 +582,5 @@ func (s *Store) ListCaseStaffWebPushSubscriptions(
 		return nil, err
 	}
 	defer rows.Close()
-	return scanWebPushSubRows(rows)
-}
-
-func (s *Store) ListCaseStaffRecipientUserIDs(
-	ctx context.Context,
-	schoolID, assignedTo string,
-	includeSchoolStaff bool,
-) ([]string, error) {
-	cleanSchool := strings.TrimSpace(schoolID)
-	cleanAssigned := strings.TrimSpace(assignedTo)
-	if cleanSchool == "" {
-		return nil, nil
-	}
-	seen := make(map[string]struct{})
-	recipients := make([]string, 0, 8)
-	addID := func(id string) {
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
-			return
-		}
-		if _, ok := seen[trimmed]; ok {
-			return
-		}
-		seen[trimmed] = struct{}{}
-		recipients = append(recipients, trimmed)
-	}
-
-	if cleanAssigned != "" {
-		var verifiedID string
-		err := s.readerDB().QueryRowContext(
-			ctx,
-			`SELECT u.id
-			 FROM users u
-			 JOIN counselor_schools cs ON cs.user_id = u.id
-			 WHERE u.id = ? AND u.role = ? AND u.status = ? AND cs.school_id = ?`,
-			cleanAssigned,
-			RoleCounselor,
-			UserStatusActive,
-			cleanSchool,
-		).Scan(&verifiedID)
-		if err == nil {
-			addID(verifiedID)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-	}
-
-	if len(recipients) == 0 {
-		rows, err := s.readerDB().QueryContext(
-			ctx,
-			`SELECT u.id
-			 FROM users u
-			 JOIN counselor_schools cs ON cs.user_id = u.id
-			 WHERE u.role = ? AND u.status = ? AND cs.school_id = ?`,
-			RoleCounselor,
-			UserStatusActive,
-			cleanSchool,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var counselorID string
-			if scanErr := rows.Scan(&counselorID); scanErr != nil {
-				rows.Close()
-				return nil, scanErr
-			}
-			addID(counselorID)
-		}
-		if rowsErr := rows.Err(); rowsErr != nil {
-			rows.Close()
-			return nil, rowsErr
-		}
-		rows.Close()
-	}
-
-	if includeSchoolStaff {
-		rows, err := s.readerDB().QueryContext(
-			ctx,
-			`SELECT id FROM users WHERE role = ? AND status = ? AND school_id = ?`,
-			RoleSchoolStaff,
-			UserStatusActive,
-			cleanSchool,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var staffID string
-			if scanErr := rows.Scan(&staffID); scanErr != nil {
-				rows.Close()
-				return nil, scanErr
-			}
-			addID(staffID)
-		}
-		if rowsErr := rows.Err(); rowsErr != nil {
-			rows.Close()
-			return nil, rowsErr
-		}
-		rows.Close()
-	}
-
-	return recipients, nil
+	return s.scanWebPushSubRows(rows)
 }
