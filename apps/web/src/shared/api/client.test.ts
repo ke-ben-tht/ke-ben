@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiError, shapeCounselorCasePatch, type TokenStorage } from './client';
+import { passkeyErrorMessage } from './passkeys';
 import {
     areCaseDetailsEqual,
     areCaseListsEqual,
-    compareCasesByPriority,
     formatShortDateVI,
     formatSLARemaining,
     formatSLARemainingFromMs,
+    sortCasesByPriority,
     type CaseDetail,
     type CaseItem,
 } from '../types/api';
@@ -86,7 +87,7 @@ describe('ApiClient', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         const auth = await client.login('tvv.linh', 'secret123');
         expect(auth.token).toBe('tok_abc');
         expect(client.getToken()).toBe('tok_abc');
@@ -119,7 +120,7 @@ describe('ApiClient', () => {
         const storage = new FakeStorage();
         const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({ error: 'internal error' }, 500));
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stale_token');
 
         await client.logout();
@@ -131,7 +132,7 @@ describe('ApiClient', () => {
         const storage = new FakeStorage();
         const onUnauthorized = vi.fn();
         const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({}));
-        const client = new ApiClient({ fetchFn: fetchMock, storage, onUnauthorized });
+        const client = new ApiClient({ fetch: fetchMock, storage, onUnauthorized });
 
         client.setToken('new_tok');
         client.expireSession('old_tok');
@@ -155,7 +156,7 @@ describe('ApiClient', () => {
         let nextResponse: Response = jsonResponse({ error: 'invalid username or password' }, 401);
         const fetchMock = vi.fn<typeof fetch>(async () => nextResponse);
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage, onUnauthorized });
+        const client = new ApiClient({ fetch: fetchMock, storage, onUnauthorized });
 
         await expect(client.login('wrong', 'bad')).rejects.toMatchObject({
             name: 'ApiError',
@@ -230,7 +231,7 @@ describe('ApiClient', () => {
             return jsonResponse({});
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_123');
 
         await client.listCounselorCases({ school_id: 'sch_1', lane: 'red', status: 'new' });
@@ -302,7 +303,7 @@ describe('ApiClient', () => {
             return jsonResponse({});
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_123');
 
         const controller = new AbortController();
@@ -386,7 +387,7 @@ describe('ApiClient', () => {
             return jsonResponse([]);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('admin_tok');
 
         await client.listAdminSchools();
@@ -475,7 +476,7 @@ describe('case priority & SLA helpers', () => {
             { ...base, id: 'orange-soon', lane: 'orange', sla_due_at: '2026-12-03T10:00:00Z', created_at: '2026-12-03T08:00:00Z' },
         ];
 
-        const sortedIds = [...items].sort(compareCasesByPriority).map((item) => item.id);
+        const sortedIds = sortCasesByPriority(items).map((item) => item.id);
         expect(sortedIds).toEqual(['red', 'orange-soon', 'orange-late', 'green']);
     });
 
@@ -502,7 +503,7 @@ describe('case priority & SLA helpers', () => {
             { ...base, id: 'cas_a', lane: 'orange', sla_due_at: '2026-12-03T10:00:00Z', created_at: '2026-12-03T08:00:00Z' },
         ];
 
-        const sortedIds = [...items].sort(compareCasesByPriority).map((item) => item.id);
+        const sortedIds = sortCasesByPriority(items).map((item) => item.id);
         expect(sortedIds).toEqual(['cas_a', 'cas_b', 'cas_frac', 'cas_invalid']);
     });
 
@@ -673,7 +674,7 @@ describe('case priority & SLA helpers', () => {
                     headers,
                 });
             });
-            const client = new ApiClient({ fetchFn: fetchMock, storage: new FakeStorage() });
+            const client = new ApiClient({ fetch: fetchMock, storage: new FakeStorage() });
             client.setToken('tok_test');
             let caught: unknown = null;
             try {
@@ -709,7 +710,7 @@ describe('case priority & SLA helpers', () => {
             return jsonResponse({ status: 'deleted', case_id: 'cas_1', case_code: 'KB-001' });
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_test');
 
         const controller = new AbortController();
@@ -855,7 +856,7 @@ describe('case priority & SLA helpers', () => {
             return jsonResponse({ error: 'not found' }, 404);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_user_1');
 
         const friendsFirst = await client.listFriends();
@@ -942,7 +943,7 @@ describe('case priority & SLA helpers', () => {
             return jsonResponse([]);
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('stu_tok');
 
         const ctrlA = new AbortController();
@@ -982,7 +983,7 @@ describe('case priority & SLA helpers', () => {
             },
         };
         const fallbackClient = new ApiClient({
-            fetchFn: vi.fn<typeof fetch>(async () => jsonResponse({})),
+            fetch: vi.fn<typeof fetch>(async () => jsonResponse({})),
             storage: throwingStorage,
         });
         expect(fallbackClient.getToken()).toBeNull();
@@ -1032,7 +1033,7 @@ describe('case priority & SLA helpers', () => {
         });
 
         const client = new ApiClient({
-            fetchFn: fetchMock,
+            fetch: fetchMock,
             storage: new FakeStorage(),
             onUnauthorized,
         });
@@ -1137,7 +1138,7 @@ describe('case priority & SLA helpers', () => {
 
         for (const tc of errorCases) {
             const errClient = new ApiClient({
-                fetchFn: vi.fn<typeof fetch>(async () =>
+                fetch: vi.fn<typeof fetch>(async () =>
                     new Response(JSON.stringify({ error: tc.error }), {
                         status: tc.status,
                         headers: {
@@ -1170,7 +1171,7 @@ describe('case priority & SLA helpers', () => {
                     }),
             );
             const timeoutClient = new ApiClient({
-                fetchFn: hangingFetch,
+                fetch: hangingFetch,
                 storage: new FakeStorage(),
             });
             timeoutClient.setToken('tok_timeout');
@@ -1271,7 +1272,7 @@ describe('case priority & SLA helpers', () => {
             return jsonResponse({});
         });
 
-        const client = new ApiClient({ fetchFn: scopedFetch, storage: new FakeStorage() });
+        const client = new ApiClient({ fetch: scopedFetch, storage: new FakeStorage() });
         client.setToken('tok_scoped');
 
         const casesGetA = client.listStudentCases();
@@ -1353,7 +1354,7 @@ describe('case priority & SLA helpers', () => {
                 return jsonResponse({}, 404);
             });
 
-            const client = new ApiClient({ fetchFn: fetchMock, storage: new FakeStorage() });
+            const client = new ApiClient({ fetch: fetchMock, storage: new FakeStorage() });
             client.setToken('tok_stu_1');
 
             const first = await client.lookupFriend(' fr-qr01 ');
@@ -1424,7 +1425,7 @@ describe('case priority & SLA helpers', () => {
             });
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_recall');
 
         const recalled = await client.recallFriendMessage('fr_1', 'fmsg_1');
@@ -1500,7 +1501,7 @@ describe('case priority & SLA helpers', () => {
                 return jsonResponse({ error: 'unauthorized' }, 401);
             });
 
-            const client = new ApiClient({ fetchFn: fetch401Mock, storage, onUnauthorized });
+            const client = new ApiClient({ fetch: fetch401Mock, storage, onUnauthorized });
             client.setToken('expired_tok');
             const logoutInFlight = client.logout();
             expect(client.getToken()).toBeNull();
@@ -1533,7 +1534,7 @@ describe('case priority & SLA helpers', () => {
                         );
                     });
                 });
-                const slowClient = new ApiClient({ fetchFn: hangingFetch, storage, onUnauthorized });
+                const slowClient = new ApiClient({ fetch: hangingFetch, storage, onUnauthorized });
                 slowClient.setToken('stalled_tok');
 
                 let settled = false;
@@ -1560,7 +1561,7 @@ describe('case priority & SLA helpers', () => {
                     return jsonResponse({ status: 'logged_out' });
                 });
                 const stalledSwClient = new ApiClient({
-                    fetchFn: stalledSwFetch,
+                    fetch: stalledSwFetch,
                     storage,
                     onUnauthorized,
                 });
@@ -1593,7 +1594,7 @@ describe('case priority & SLA helpers', () => {
         let nextStatus = 422;
         let nextBody: Record<string, unknown> = { error: 'invalid passcode' };
         const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse(nextBody, nextStatus));
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_err_map');
 
         await expect(client.sendFriendMessage('fr_1', 'hello')).rejects.toMatchObject({
@@ -1672,7 +1673,7 @@ describe('case priority & SLA helpers', () => {
                 return jsonResponse({ status: 'ok' });
             });
 
-            const client = new ApiClient({ fetchFn: fetchMock, storage });
+            const client = new ApiClient({ fetch: fetchMock, storage });
             client.setToken('tok_user_a');
 
             const logoutPromise = client.logout();
@@ -1719,7 +1720,7 @@ describe('case priority & SLA helpers', () => {
                 }
                 return jsonResponse({ status: 'ok' });
             });
-            const secondClient = new ApiClient({ fetchFn: slowDeleteFetch, storage: new FakeStorage() });
+            const secondClient = new ApiClient({ fetch: slowDeleteFetch, storage: new FakeStorage() });
             secondClient.setToken('tok_user_a2');
 
             const secondLogout = secondClient.logout();
@@ -1775,7 +1776,7 @@ describe('case priority & SLA helpers', () => {
             });
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage: new FakeStorage() });
+        const client = new ApiClient({ fetch: fetchMock, storage: new FakeStorage() });
         client.setToken('tok_passcode');
 
         const firstRequest = client.listFriends();
@@ -1851,7 +1852,7 @@ describe('case priority & SLA helpers', () => {
             return jsonResponse({});
         });
 
-        const client = new ApiClient({ fetchFn: fetchMock, storage: new FakeStorage() });
+        const client = new ApiClient({ fetch: fetchMock, storage: new FakeStorage() });
         client.setToken('tok_race');
 
         const preMutationGet = client.listFriends();
@@ -1885,5 +1886,178 @@ describe('case priority & SLA helpers', () => {
 
         expect(await client.listFriends()).toEqual([{ friendship_id: 'fr_v3' }]);
         expect(seenIfNoneMatch[5]).toBe('"v3"');
+    });
+
+    it('invalidates in-flight admin invites on school creation and counselor cases on admin user school update', async () => {
+        let resolveStaleInvites!: (response: Response) => void;
+        let resolveStaleCases!: (response: Response) => void;
+        let inviteGetCount = 0;
+        let caseGetCount = 0;
+        const inviteIfNoneMatch: Array<string | null> = [];
+        const caseIfNoneMatch: Array<string | null> = [];
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = (init?.method ?? 'GET').toUpperCase();
+            const headers = new Headers(init?.headers);
+
+            if (url === '/api/admin/invites' && method === 'GET') {
+                inviteGetCount += 1;
+                inviteIfNoneMatch.push(headers.get('If-None-Match'));
+                if (inviteGetCount === 1) {
+                    return new Promise<Response>((resolve) => {
+                        resolveStaleInvites = resolve;
+                    });
+                }
+                return new Response(JSON.stringify([{ code: 'NEW-INV' }]), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json', ETag: '"inv-v2"' },
+                });
+            }
+            if (url === '/api/admin/schools' && method === 'POST') {
+                return jsonResponse(
+                    {
+                        school: {
+                            id: 'sch_new',
+                            name: 'THPT Mới',
+                            level: 'thpt',
+                            sla_orange_mins: 240,
+                            sla_yellow_mins: 1440,
+                            created_at: '2026-12-04T00:00:00Z',
+                        },
+                        invite_code: {
+                            code: 'NEW-INV',
+                            school_id: 'sch_new',
+                            max_uses: 100,
+                            used_count: 0,
+                            expires_at: '2027-01-01T00:00:00Z',
+                            created_at: '2026-12-04T00:00:00Z',
+                        },
+                    },
+                    201,
+                );
+            }
+            if (url === '/api/counselor/cases' && method === 'GET') {
+                caseGetCount += 1;
+                caseIfNoneMatch.push(headers.get('If-None-Match'));
+                if (caseGetCount === 1) {
+                    return new Promise<Response>((resolve) => {
+                        resolveStaleCases = resolve;
+                    });
+                }
+                return new Response(JSON.stringify([{ id: 'cas_v2' }]), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json', ETag: '"cas-v2"' },
+                });
+            }
+            if (url === '/api/admin/users/usr_1/schools' && method === 'PUT') {
+                return jsonResponse({ status: 'updated' });
+            }
+            return jsonResponse({});
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage: new FakeStorage() });
+        client.setToken('tok_admin');
+
+        const staleInvitesPromise = client.listAdminInvites();
+        await client.createAdminSchool({ name: 'THPT Mới', level: 'thpt' });
+        const freshInvites = await client.listAdminInvites();
+        expect(freshInvites).toEqual([{ code: 'NEW-INV' }]);
+
+        resolveStaleInvites(
+            new Response(JSON.stringify([{ code: 'STALE-INV' }]), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json', ETag: '"inv-stale"' },
+            }),
+        );
+        await staleInvitesPromise;
+        await client.listAdminInvites();
+        expect(inviteIfNoneMatch).toEqual([null, null, '"inv-v2"']);
+
+        const staleCasesPromise = client.listCounselorCases();
+        await client.setAdminCounselorSchools('usr_1', ['sch_new']);
+        const freshCases = await client.listCounselorCases();
+        expect(freshCases).toEqual([{ id: 'cas_v2' }]);
+
+        resolveStaleCases(
+            new Response(JSON.stringify([{ id: 'cas_stale' }]), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json', ETag: '"cas-stale"' },
+            }),
+        );
+        await staleCasesPromise;
+        await client.listCounselorCases();
+        expect(caseIfNoneMatch).toEqual([null, null, '"cas-v2"']);
+    });
+
+    it('deletes passkeys via DELETE /api/me/passkeys and maps 409 limit & 422 revocation errors', async () => {
+        const requests: Array<{ url: string; method: string; body: string | null }> = [];
+        let callIndex = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const method = init?.method ?? 'GET';
+            const body = typeof init?.body === 'string' ? init.body : null;
+            requests.push({ url, method, body });
+            callIndex += 1;
+
+            if (url === '/api/me/passkeys' && method === 'DELETE') {
+                if (callIndex === 1) {
+                    return jsonResponse({ status: 'deleted' }, 200);
+                }
+                if (callIndex === 2) {
+                    return jsonResponse({ error: 'invalid passcode for passkey revocation' }, 422);
+                }
+                return jsonResponse({ status: 'deleted' }, 200);
+            }
+            if (url === '/api/me/passkey/register/options' && method === 'POST') {
+                return jsonResponse({ error: 'passkey limit reached' }, 409);
+            }
+            return jsonResponse({});
+        });
+
+        const client = new ApiClient({ fetch: fetchMock, storage: new FakeStorage() });
+        client.setToken('stu_tok');
+
+        await expect(client.deletePasskeys('1234')).resolves.toEqual({ status: 'deleted' });
+        expect(requests[0]).toEqual({
+            url: '/api/me/passkeys',
+            method: 'DELETE',
+            body: JSON.stringify({ passcode: '1234' }),
+        });
+
+        await expect(client.deletePasskeys('0000')).rejects.toMatchObject({
+            name: 'ApiError',
+            status: 422,
+            code: 'validation',
+            message: 'Mã khóa không đúng. Không thể xóa passkey.',
+        });
+
+        await expect(client.deletePasskeys()).resolves.toEqual({ status: 'deleted' });
+        expect(requests[2]).toEqual({
+            url: '/api/me/passkeys',
+            method: 'DELETE',
+            body: null,
+        });
+
+        let limitError: unknown;
+        try {
+            await client.beginPasskey('register', new AbortController().signal, '1234');
+        } catch (error) {
+            limitError = error;
+        }
+        expect(limitError).toMatchObject({
+            name: 'ApiError',
+            status: 409,
+            code: 'conflict',
+            message:
+                'Bạn đã đạt giới hạn tối đa passkey. Hãy xóa các passkey cũ trong Cài đặt trước khi thêm mới.',
+        });
+        expect(passkeyErrorMessage(limitError)).toBe(
+            'Bạn đã đạt giới hạn tối đa passkey. Hãy xóa các passkey cũ trong Cài đặt trước khi thêm mới.',
+        );
+        expect(
+            passkeyErrorMessage(new ApiError(409, 'conflict', 'Dữ liệu vừa thay đổi.', 'passkey state changed')),
+        ).toBe('Không hoàn tất được thao tác với passkey. Hãy thử lại.');
     });
 });

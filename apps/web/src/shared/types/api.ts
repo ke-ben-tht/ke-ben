@@ -209,12 +209,6 @@ export type CaseSSEEventType =
     | 'case_deleted'
     | 'resync';
 
-export interface DeleteCaseResponse {
-    status: string;
-    case_id: string;
-    case_code: string;
-}
-
 export interface CaseSSEEvent {
     type: CaseSSEEventType | string;
     case_id: string;
@@ -392,29 +386,8 @@ export function getUserRoleLabel(role: string): string {
     return role;
 }
 
-export function isWebResponderRole(role: UserRole): role is 'counselor' | 'school_staff' {
-    return role === 'counselor' || role === 'school_staff';
-}
-
 export function isWebPortalRole(role: UserRole): role is 'counselor' | 'school_staff' | 'admin' {
     return role === 'counselor' || role === 'school_staff' || role === 'admin';
-}
-
-function compareTimestampsAsc(left?: string, right?: string): number {
-    const leftTrimmed = left?.trim() ?? '';
-    const rightTrimmed = right?.trim() ?? '';
-    const leftMs = leftTrimmed ? Date.parse(leftTrimmed) : Number.NaN;
-    const rightMs = rightTrimmed ? Date.parse(rightTrimmed) : Number.NaN;
-    const leftValid = !Number.isNaN(leftMs);
-    const rightValid = !Number.isNaN(rightMs);
-
-    if (leftValid && rightValid) {
-        return leftMs - rightMs;
-    }
-    if (leftValid !== rightValid) {
-        return leftValid ? -1 : 1;
-    }
-    return leftTrimmed.localeCompare(rightTrimmed);
 }
 
 interface CaseSortKey {
@@ -502,52 +475,19 @@ export function sortCasesByPriority(items: readonly CaseItem[]): CaseItem[] {
     return keyed.map((entry) => entry.item);
 }
 
-export function compareCasesByPriority(left: CaseItem, right: CaseItem): number {
-    const leftClosed = left.status === 'closed' ? 1 : 0;
-    const rightClosed = right.status === 'closed' ? 1 : 0;
-    if (leftClosed !== rightClosed) {
-        return leftClosed - rightClosed;
-    }
-
-    const rankDiff = (LANE_RANK[left.lane] ?? 99) - (LANE_RANK[right.lane] ?? 99);
-    if (rankDiff !== 0) {
-        return rankDiff;
-    }
-
-    const leftHasSLA = Boolean(left.sla_due_at && left.sla_due_at.trim() !== '');
-    const rightHasSLA = Boolean(right.sla_due_at && right.sla_due_at.trim() !== '');
-    if (leftHasSLA !== rightHasSLA) {
-        return leftHasSLA ? -1 : 1;
-    }
-
-    if (leftHasSLA && rightHasSLA) {
-        const slaDiff = compareTimestampsAsc(left.sla_due_at, right.sla_due_at);
-        if (slaDiff !== 0) {
-            return slaDiff;
-        }
-    }
-
-    const createdDiff = compareTimestampsAsc(left.created_at, right.created_at);
-    if (createdDiff !== 0) {
-        return createdDiff;
-    }
-
-    return left.id.localeCompare(right.id);
-}
-
 function formatDurationMinutesVI(totalMinutes: number): string {
-    const absMins = Math.max(1, Math.round(Math.abs(totalMinutes)));
-    if (absMins < 60) {
-        return `${absMins} phút`;
+    const absoluteMinutes = Math.max(1, Math.round(Math.abs(totalMinutes)));
+    if (absoluteMinutes < 60) {
+        return `${absoluteMinutes} phút`;
     }
-    const hours = Math.floor(absMins / 60);
-    const mins = absMins % 60;
+    const hours = Math.floor(absoluteMinutes / 60);
+    const remainingMinutes = absoluteMinutes % 60;
     if (hours >= 24) {
         const days = Math.floor(hours / 24);
-        const remHours = hours % 24;
-        return remHours > 0 ? `${days} ngày ${remHours} giờ` : `${days} ngày`;
+        const remainingHours = hours % 24;
+        return remainingHours > 0 ? `${days} ngày ${remainingHours} giờ` : `${days} ngày`;
     }
-    return mins > 0 ? `${hours} giờ ${mins} phút` : `${hours} giờ`;
+    return remainingMinutes > 0 ? `${hours} giờ ${remainingMinutes} phút` : `${hours} giờ`;
 }
 
 export function formatSLARemainingFromMs(
@@ -817,10 +757,31 @@ export interface WHO5Assessment extends WHO5Request {
     created_at: string;
 }
 
+export type WHO5AnalysisTone = 'positive' | 'balanced' | 'supportive';
+
+export type WHO5AnalysisSource = 'ai' | 'fallback';
+
 export interface WHO5Result {
     assessment: WHO5Assessment;
     suggest_counselor: boolean;
     guidance_note: string;
+    previous_total_score?: number;
+    previous_created_at?: string;
+    score_delta?: number;
+    deteriorated?: boolean;
+}
+
+export interface WHO5AnalysisResult {
+    assessment_id: string;
+    source: WHO5AnalysisSource;
+    tone: WHO5AnalysisTone;
+    headline: string;
+    summary: string;
+    chat_opener: string;
+    suggest_counselor: boolean;
+    previous_total_score?: number;
+    previous_created_at?: string;
+    score_delta?: number;
 }
 
 export interface AITurnRequest {
@@ -829,6 +790,7 @@ export interface AITurnRequest {
     message: string;
     flow?: string;
     ai_nickname?: string;
+    who5_assessment_id?: string;
 }
 
 export interface AITurnResponse {

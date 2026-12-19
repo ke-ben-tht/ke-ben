@@ -158,7 +158,7 @@ describe('connectCounselorEvents', () => {
             'secret-token',
             (event) => events.push(event),
             (status) => statuses.push(status),
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -197,7 +197,7 @@ describe('connectCounselorEvents', () => {
             'expired-token',
             () => {},
             (status) => statuses401.push(status),
-            { fetchFn: fetchMock401, baseDelayMs: 5, jitterRatio: 0 },
+            { fetch: fetchMock401, baseDelayMs: 5, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -223,7 +223,7 @@ describe('connectCounselorEvents', () => {
             'forbidden-token',
             () => {},
             (status) => statuses403.push(status),
-            { fetchFn: fetchMock403, baseDelayMs: 5, jitterRatio: 0 },
+            { fetch: fetchMock403, baseDelayMs: 5, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -256,9 +256,9 @@ describe('connectCounselorEvents', () => {
         const statuses: SSEConnectionStatus[] = [];
         const disconnect = connectCounselorEvents(
             'counselor-token',
-            (ev) => events.push(ev),
+            (event) => events.push(event),
             (status) => statuses.push(status),
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -310,9 +310,9 @@ describe('connectCounselorEvents', () => {
         const statuses: SSEConnectionStatus[] = [];
         const disconnect = connectCounselorEvents(
             'counselor-token',
-            (ev) => events.push(ev),
+            (event) => events.push(event),
             (status) => statuses.push(status),
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -352,7 +352,7 @@ describe('connectCounselorEvents', () => {
                 'counselor-token',
                 () => {},
                 (status) => statuses.push(status),
-                { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0, offlineAfterAttempts: 2 },
+                { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0, offlineAfterAttempts: 2 },
             );
 
             await vi.waitFor(() => {
@@ -392,7 +392,7 @@ describe('connectCounselorEvents', () => {
         }
     });
 
-    it('reconnects immediately without backoff delay on rapid offline -> online flap during pending fetch (PROBE-2A)', async () => {
+    it('reconnects immediately without backoff delay on rapid offline -> online flap during pending fetch', async () => {
         const originalOnLine = Object.getOwnPropertyDescriptor(Navigator.prototype, 'onLine');
         let onlineValue = true;
         Object.defineProperty(navigator, 'onLine', {
@@ -426,7 +426,7 @@ describe('connectCounselorEvents', () => {
                 'counselor-token',
                 () => {},
                 (status) => statuses.push(status),
-                { fetchFn: fetchMock, baseDelayMs: 5000, maxDelayMs: 10000, jitterRatio: 0 },
+                { fetch: fetchMock, baseDelayMs: 5000, maxDelayMs: 10000, jitterRatio: 0 },
             );
 
             await vi.waitFor(() => {
@@ -458,7 +458,7 @@ describe('connectCounselorEvents', () => {
         }
     });
 
-    it('ignores empty or malformed SSE frames with missing type/case_id or non-string fields (PROBE-2B)', async () => {
+    it('ignores empty or malformed SSE frames with missing type/case_id or non-string fields', async () => {
         expect(parseCaseEvent({ event: 'message', data: '{}' })).toBeNull();
         expect(parseCaseEvent({ event: 'case_updated', data: '{}' })).toBeNull();
         expect(
@@ -506,9 +506,9 @@ describe('connectCounselorEvents', () => {
         const events: CaseSSEEvent[] = [];
         const disconnect = connectCounselorEvents(
             'counselor-token',
-            (ev) => events.push(ev),
+            (event) => events.push(event),
             () => {},
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -557,7 +557,7 @@ describe('connectCounselorEvents', () => {
             'counselor-token',
             () => {},
             () => {},
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -581,7 +581,7 @@ describe('connectCounselorEvents', () => {
             'disabled-token',
             () => {},
             (status) => statuses.push(status),
-            { fetchFn: fetchMock, baseDelayMs: 5, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -659,9 +659,9 @@ describe('connectCounselorEvents', () => {
             const statuses: SSEConnectionStatus[] = [];
             disconnect = connectCounselorEvents(
                 'counselor-token',
-                (ev) => events.push(ev),
+                (event) => events.push(event),
                 (status) => statuses.push(status),
-                { fetchFn: fetchMock, baseDelayMs: 50, maxDelayMs: 100, jitterRatio: 0 },
+                { fetch: fetchMock, baseDelayMs: 50, maxDelayMs: 100, jitterRatio: 0 },
             );
 
             await vi.advanceTimersByTimeAsync(0);
@@ -685,8 +685,99 @@ describe('connectCounselorEvents', () => {
             ]);
 
             await vi.advanceTimersByTimeAsync(50);
+            expect(calls).toBe(2);
+            await vi.advanceTimersByTimeAsync(50);
             expect(calls).toBe(3);
             expect(seenLastIds).toEqual([null, null, 'boot1-9']);
+        } finally {
+            disconnect();
+            vi.useRealTimers();
+        }
+    });
+
+    it('isolates onEvent throws, keeps backoff on instant single-event drops, and skips invalid-frame or unterminated ids', async () => {
+        vi.useFakeTimers();
+        const encoder = new TextEncoder();
+        const seenLastIds: Array<string | null> = [];
+        let calls = 0;
+
+        const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+            calls += 1;
+            const headers = new Headers(init?.headers);
+            seenLastIds.push(headers.get('Last-Event-ID'));
+            if (calls === 1) {
+                const payload =
+                    'id: 40\n' +
+                    'event: resync\n' +
+                    'data: {"type":"resync","created_at":"2026-12-09T07:00:00Z"}\n\n' +
+                    'id: 41\n' +
+                    'event: case_updated\n' +
+                    'data: {broken-json\n\n' +
+                    'id: 42\n' +
+                    'event: case_updated\n' +
+                    'data: {"case_id":"cas_ok","case_code":"KB-OK","school_id":"sch_1","lane":"orange","created_at":"2026-12-09T07:01:00Z"}\n\n' +
+                    'id: 43\n' +
+                    'event: case_updated\n' +
+                    'data: {"case_id":"cas_truncated","lane":"orange"}';
+                return new Response(streamFromChunks([encoder.encode(payload)]), {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/event-stream' },
+                });
+            }
+            if (calls === 2) {
+                const payload =
+                    'id: 44\n' +
+                    'event: case_updated\n' +
+                    'data: {still-broken\n\n';
+                return new Response(streamFromChunks([encoder.encode(payload)]), {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/event-stream' },
+                });
+            }
+            return new Response(controlledStream(init?.signal).stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        });
+
+        const received: CaseSSEEvent[] = [];
+        let threwOnce = false;
+        const disconnect = connectCounselorEvents(
+            'counselor-token',
+            (event) => {
+                received.push(event);
+                if (!threwOnce) {
+                    threwOnce = true;
+                    throw new Error('consumer failure');
+                }
+            },
+            () => {},
+            {
+                fetch: fetchMock,
+                baseDelayMs: 100,
+                maxDelayMs: 1000,
+                jitterRatio: 0,
+                healthyConnectionMs: 5000,
+            },
+        );
+
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(calls).toBe(1);
+            expect(received.map((item) => item.type)).toEqual(['resync', 'case_updated']);
+            expect(received[1].case_id).toBe('cas_ok');
+
+            await vi.advanceTimersByTimeAsync(99);
+            expect(calls).toBe(1);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(calls).toBe(2);
+            expect(seenLastIds[1]).toBe('42');
+
+            await vi.advanceTimersByTimeAsync(199);
+            expect(calls).toBe(2);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(calls).toBe(3);
+            expect(seenLastIds[2]).toBe('42');
         } finally {
             disconnect();
             vi.useRealTimers();
@@ -761,9 +852,9 @@ describe('connectFriendEvents', () => {
         const statuses: SSEConnectionStatus[] = [];
         const disconnect = connectFriendEvents(
             'friend-token',
-            (ev) => events.push(ev),
+            (event) => events.push(event),
             (status) => statuses.push(status),
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -826,7 +917,7 @@ describe('connectFriendEvents', () => {
                 () => {},
                 (status) => statuses.push(status),
                 {
-                    fetchFn: fetchMock,
+                    fetch: fetchMock,
                     baseDelayMs: 5,
                     maxDelayMs: 10,
                     jitterRatio: 0,
@@ -882,7 +973,7 @@ describe('connectFriendEvents', () => {
             () => {},
             (status) => statuses.push(status),
             {
-                fetchFn: fetchMock,
+                fetch: fetchMock,
                 baseDelayMs: 5,
                 maxDelayMs: 10,
                 jitterRatio: 0,
@@ -945,14 +1036,14 @@ describe('connectFriendEvents', () => {
         let disconnect = () => {};
         disconnect = connectCounselorEvents(
             'counselor-token',
-            (ev) => {
-                events.push(ev);
-                if (ev.case_id === 'cas_stop') {
+            (event) => {
+                events.push(event);
+                if (event.case_id === 'cas_stop') {
                     disconnect();
                 }
             },
             (status) => statuses.push(status),
-            { fetchFn: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+            { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
         await vi.waitFor(() => {
@@ -988,7 +1079,7 @@ describe('connectFriendEvents', () => {
             'disabled-tok',
             () => {},
             (_status, reason) => disabledReasons.push(reason),
-            { fetchFn: disabledFetch, baseDelayMs: 5, jitterRatio: 0 },
+            { fetch: disabledFetch, baseDelayMs: 5, jitterRatio: 0 },
         );
         await vi.waitFor(() => {
             expect(disabledReasons).toContain('account_disabled');
@@ -1027,7 +1118,7 @@ describe('connectFriendEvents', () => {
                 () => {},
                 (status) => statuses.push(status),
                 {
-                    fetchFn: fetchMock,
+                    fetch: fetchMock,
                     baseDelayMs: 5,
                     maxDelayMs: 10,
                     jitterRatio: 0,
@@ -1107,7 +1198,7 @@ describe('connectFriendEvents', () => {
                 'tok-a',
                 () => {},
                 (status) => statusesA.push(status),
-                { fetchFn: fetchA, baseDelayMs: 5, jitterRatio: 0 },
+                { fetch: fetchA, baseDelayMs: 5, jitterRatio: 0 },
             );
             await vi.waitFor(() => {
                 expect(callsA).toBe(1);
@@ -1132,7 +1223,7 @@ describe('connectFriendEvents', () => {
                 'tok-b',
                 () => {},
                 (status) => statusesB.push(status),
-                { fetchFn: fetchB, baseDelayMs: 5, jitterRatio: 0 },
+                { fetch: fetchB, baseDelayMs: 5, jitterRatio: 0 },
             );
             await vi.waitFor(() => {
                 expect(callsB).toBe(1);
@@ -1193,7 +1284,7 @@ describe('connectFriendEvents', () => {
             () => {},
             (status) => statuses.push(status),
             {
-                fetchFn: connectFetch,
+                fetch: connectFetch,
                 baseDelayMs: 5,
                 maxDelayMs: 10,
                 jitterRatio: 0,
@@ -1234,7 +1325,7 @@ describe('connectFriendEvents', () => {
                 () => {},
                 () => {},
                 {
-                    fetchFn: jitterFetch,
+                    fetch: jitterFetch,
                     baseDelayMs: 5,
                     maxDelayMs: 10,
                     jitterRatio: 0.2,
@@ -1292,7 +1383,7 @@ describe('connectFriendEvents', () => {
             () => {},
             (status) => statuses.push(status),
             {
-                fetchFn: fetchMock,
+                fetch: fetchMock,
                 baseDelayMs: 100,
                 maxDelayMs: 1000,
                 jitterRatio: 0,
@@ -1369,7 +1460,7 @@ describe('connectFriendEvents', () => {
             () => {},
             (status) => statuses.push(status),
             {
-                fetchFn: fetchMock,
+                fetch: fetchMock,
                 baseDelayMs: 100,
                 maxDelayMs: 1000,
                 jitterRatio: 0,

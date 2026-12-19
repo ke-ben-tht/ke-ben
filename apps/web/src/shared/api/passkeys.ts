@@ -90,6 +90,18 @@ export async function unlockWithPasskey(signal: AbortSignal): Promise<boolean> {
     return (await apiClient.finishPasskey('unlock', id, credential, signal)).valid;
 }
 
+export async function revokePasskeys(passcode: string, signal: AbortSignal): Promise<boolean> {
+    try {
+        await apiClient.deletePasskeys(passcode, signal);
+        return true;
+    } catch (error) {
+        if (error instanceof ApiError && error.status === 422) {
+            return false;
+        }
+        throw error;
+    }
+}
+
 export function passkeyErrorMessage(error: unknown): string {
     if (error instanceof DOMException) {
         if (error.name === 'NotAllowedError' || error.name === 'AbortError') {
@@ -100,7 +112,13 @@ export function passkeyErrorMessage(error: unknown): string {
     if (error instanceof ApiError) {
         if (error.status === 404) return 'Chưa có passkey. Bạn có thể thiết lập trong Cài đặt → Bảo mật.';
         if (error.status === 403) return 'Passkey chưa khả dụng trên trang này.';
-        if (error.status === 409) return 'Không hoàn tất được thao tác với passkey. Hãy thử lại.';
+        if (error.status === 409) {
+            if (error.serverMessage.toLowerCase().includes('passkey limit reached')) {
+                return error.message;
+            }
+            return 'Không hoàn tất được thao tác với passkey. Hãy thử lại.';
+        }
+        if (error.status === 422) return error.message;
         if (error.status === 429) return error.message;
     }
     return 'Không xác thực được bằng passkey. Hãy thử lại hoặc dùng mã 4 số.';

@@ -26,7 +26,7 @@ export interface ParsedSSEFrame {
 
 export interface ConnectSSEOptions {
     baseUrl?: string;
-    fetchFn?: typeof fetch;
+    fetch?: typeof fetch;
     baseDelayMs?: number;
     maxDelayMs?: number;
     jitterRatio?: number;
@@ -214,7 +214,7 @@ export function computeReconnectDelayMs(
     return Math.max(100, Math.round(exponential + offset));
 }
 
-function sleepAbortable(ms: number, ...signals: AbortSignal[]): Promise<void> {
+function sleepAbortable(delayMs: number, ...signals: AbortSignal[]): Promise<void> {
     if (signals.some((signal) => signal.aborted)) {
         return Promise.resolve();
     }
@@ -234,7 +234,7 @@ function sleepAbortable(ms: number, ...signals: AbortSignal[]): Promise<void> {
         const timer = setTimeout(() => {
             cleanup();
             resolve();
-        }, ms);
+        }, delayMs);
 
         for (const signal of signals) {
             signal.addEventListener('abort', onAbort, { once: true });
@@ -415,11 +415,11 @@ function parseFriendMessagePayload(
         typeof reply.message_id === 'string' && reply.message_id.trim() !== '' &&
         typeof reply.sender_name === 'string' && typeof reply.body === 'string'
         ? {
-              message_id: reply.message_id.trim(),
-              sender_name: reply.sender_name,
-              body: reply.recalled === true ? '' : reply.body,
-              ...(reply.recalled === true ? { recalled: true } : {}),
-          }
+            message_id: reply.message_id.trim(),
+            sender_name: reply.sender_name,
+            body: reply.recalled === true ? '' : reply.body,
+            ...(reply.recalled === true ? { recalled: true } : {}),
+        }
         : undefined;
     return {
         id: value.id.trim(),
@@ -679,8 +679,8 @@ function connectAuthenticatedEventStream<TEvent>(
     }
 
     const baseUrl = (options.baseUrl ?? '').replace(/\/+$/, '');
-    const fetchFn =
-        options.fetchFn ??
+    const fetchClient =
+        options.fetch ??
         ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
     const baseDelayMs = options.baseDelayMs ?? 1000;
     const maxDelayMs = options.maxDelayMs ?? 30000;
@@ -1022,8 +1022,9 @@ function connectAuthenticatedEventStream<TEvent>(
             let receivedValidEvent = false;
             let lastChunkAt = 0;
             const isHealthyConnection = () =>
-                receivedValidEvent ||
-                (lastChunkAt > 0 && lastChunkAt - connectedAt >= healthyConnectionMs);
+                connectedAt > 0 &&
+                (receivedValidEvent || lastChunkAt > 0) &&
+                Date.now() - connectedAt >= healthyConnectionMs;
 
             try {
                 const headers: Record<string, string> = {
@@ -1040,7 +1041,7 @@ function connectAuthenticatedEventStream<TEvent>(
                         requestController.abort();
                     }, connectTimeoutMs);
                 }
-                const response = await fetchFn(`${baseUrl}${endpointPath}`, {
+                const response = await fetchClient(`${baseUrl}${endpointPath}`, {
                     method: 'GET',
                     headers,
                     signal: requestController.signal,
@@ -1163,6 +1164,29 @@ function connectAuthenticatedEventStream<TEvent>(
                     }
                 };
 
+                const dispatchFrames = (frames: ParsedSSEFrame[]) => {
+                    for (const frame of frames) {
+                        if (stopped || lifecycleController.signal.aborted) {
+                            break;
+                        }
+                        const event = parseFrame(frame);
+                        if (!event) {
+                            continue;
+                        }
+                        if (frame.id && frame.id.trim() !== '') {
+                            lastEventId = frame.id.trim();
+                        }
+                        receivedValidEvent = true;
+                        try {
+                            onEvent(event);
+                        } catch {
+                        }
+                        if (stopped || lifecycleController.signal.aborted) {
+                            break;
+                        }
+                    }
+                };
+
                 try {
                     while (!stopped && !lifecycleController.signal.aborted) {
                         armInactivityTimer();
@@ -1175,41 +1199,13 @@ function connectAuthenticatedEventStream<TEvent>(
                             lastChunkAt = Date.now();
                         }
                         const decoded = decoder.decode(value, { stream: true });
-                        for (const frame of parser.push(decoded)) {
-                            if (stopped || lifecycleController.signal.aborted) {
-                                break;
-                            }
-                            if (frame.id && frame.id.trim() !== '') {
-                                lastEventId = frame.id.trim();
-                            }
-                            const event = parseFrame(frame);
-                            if (event) {
-                                receivedValidEvent = true;
-                                onEvent(event);
-                                if (stopped || lifecycleController.signal.aborted) {
-                                    break;
-                                }
-                            }
-                        }
+                        dispatchFrames(parser.push(decoded));
                     }
 
                     if (!timedOutByInactivity && !stopped && !lifecycleController.signal.aborted) {
                         const remaining = decoder.decode();
-                        for (const frame of parser.push(remaining)) {
-                            if (stopped || lifecycleController.signal.aborted) {
-                                break;
-                            }
-                            if (frame.id && frame.id.trim() !== '') {
-                                lastEventId = frame.id.trim();
-                            }
-                            const event = parseFrame(frame);
-                            if (event) {
-                                receivedValidEvent = true;
-                                onEvent(event);
-                                if (stopped || lifecycleController.signal.aborted) {
-                                    break;
-                                }
-                            }
+                        if (remaining !== '') {
+                            dispatchFrames(parser.push(remaining));
                         }
                     }
                 } finally {

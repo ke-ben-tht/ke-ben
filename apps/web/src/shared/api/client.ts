@@ -1,4 +1,3 @@
-import { unsubscribeWebPush } from '../notifications/webPush';
 import type {
     AdminManagedUser,
     AITurnRequest,
@@ -37,6 +36,7 @@ import type {
     UserProfile,
     UserStatus,
     VerifyPasscodeResponse,
+    WHO5AnalysisResult,
     WHO5Assessment,
     WHO5Request,
     WHO5Result,
@@ -69,16 +69,19 @@ function getInvalidationPrefixesForMutation(path: string): readonly string[] {
         return ['/api/checkins', '/api/school/mood-summary'];
     }
     if (pathname.startsWith('/api/assessments/who5')) {
+        if (pathname.endsWith('/analyze')) {
+            return [];
+        }
         return ['/api/assessments/who5'];
     }
     if (pathname.startsWith('/api/admin/schools/') && pathname.endsWith('/invites')) {
         return ['/api/admin/invites'];
     }
     if (pathname.startsWith('/api/admin/schools')) {
-        return ['/api/admin/schools', '/api/counselor/schools'];
+        return ['/api/admin/schools', '/api/admin/invites', '/api/counselor/schools'];
     }
     if (pathname.startsWith('/api/admin/users')) {
-        return ['/api/admin/users', '/api/counselor/schools'];
+        return ['/api/admin/users', '/api/counselor/schools', '/api/counselor/cases'];
     }
     if (pathname.startsWith('/api/me')) {
         return ['/api/me'];
@@ -428,6 +431,12 @@ function mapServerError(
                     message: 'Tên đăng nhập đã tồn tại. Chọn tên khác.',
                 };
             }
+            if (normalized.includes('passkey limit reached')) {
+                return {
+                    code: 'conflict',
+                    message: 'Bạn đã đạt giới hạn tối đa passkey. Hãy xóa các passkey cũ trong Cài đặt trước khi thêm mới.',
+                };
+            }
             if (normalized.includes('invite code')) {
                 return {
                     code: 'conflict',
@@ -453,6 +462,14 @@ function mapServerError(
                     message: retryAfterSeconds
                         ? `Bạn vừa gửi nội dung giống hệt. Chờ ${retryAfterSeconds} giây rồi thử lại.`
                         : 'Bạn vừa gửi nội dung giống hệt. Chờ vài giây rồi thử lại.',
+                };
+            }
+            if (normalized.includes('who5 cooldown') || normalized.includes('who5 analyze cooldown')) {
+                return {
+                    code: 'rate_limited',
+                    message: retryAfterSeconds
+                        ? `Vui lòng chờ ${retryAfterSeconds} giây trước khi đánh giá lại.`
+                        : 'Vui lòng chờ ít nhất 10 giây trước khi đánh giá lại.',
                 };
             }
             if (normalized.includes('sending too fast')) {
@@ -510,6 +527,12 @@ function mapServerError(
                 return {
                     code: 'validation',
                     message: 'Mã mời không đúng hoặc đã hết hạn.',
+                };
+            }
+            if (normalized.includes('passkey limit reached')) {
+                return {
+                    code: 'conflict',
+                    message: 'Bạn đã đạt giới hạn tối đa passkey. Hãy xóa các passkey cũ trong Cài đặt trước khi thêm mới.',
                 };
             }
             if (normalized.includes('invite code')) {
@@ -695,6 +718,12 @@ function mapServerError(
                 message: 'Tệp vượt quá 5 MB.',
             };
         case 422:
+            if (normalized.includes('invalid passcode for passkey revocation')) {
+                return {
+                    code: 'validation',
+                    message: 'Mã khóa không đúng. Không thể xóa passkey.',
+                };
+            }
             return {
                 code: 'validation',
                 message: 'Dữ liệu không hợp lệ.',
@@ -754,7 +783,7 @@ export function shapeCounselorCasePatch(patch: CounselorCasePatch): CounselorCas
 
 export interface ApiClientOptions {
     baseUrl?: string;
-    fetchFn?: typeof fetch;
+    fetch?: typeof fetch;
     storage?: TokenStorage;
     onUnauthorized?: (reason?: string) => void;
     requestTimeoutMs?: number;
@@ -766,7 +795,7 @@ export class ApiClient {
     private static readonly FRIEND_LOOKUP_CACHE_TTL_MS = 2000;
     private static readonly FRIEND_LOOKUP_CACHE_LIMIT = 16;
     private readonly baseUrl: string;
-    private readonly fetchFn: typeof fetch;
+    private readonly fetchClient: typeof fetch;
     private readonly storage: TokenStorage;
     private readonly requestTimeoutMs: number;
     private readonly extendedRequestTimeoutMs: number;
@@ -779,8 +808,8 @@ export class ApiClient {
     private friendLookupEpoch = 0;
     private sessionEpoch = 0;
     private responseCacheEpoch = 0;
-    private requestSeq = 0;
-    private readonly mutationSeqByPrefix = new Map<string, number>();
+    private requestSequence = 0;
+    private readonly mutationSequenceByPrefix = new Map<string, number>();
     private readonly inFlightGets = new Map<
         string,
         { path: string; promise: Promise<unknown>; signal?: AbortSignal }
@@ -789,7 +818,7 @@ export class ApiClient {
 
     constructor(options: ApiClientOptions = {}) {
         this.baseUrl = (options.baseUrl ?? '').replace(/\/+$/, '');
-        this.fetchFn = options.fetchFn ?? resolveDefaultFetch();
+        this.fetchClient = options.fetch ?? resolveDefaultFetch();
         this.storage = options.storage ?? getDefaultStorage();
         this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
         this.extendedRequestTimeoutMs =
@@ -833,7 +862,7 @@ export class ApiClient {
         }
         if (this.getToken() !== token) {
             this.responseCacheEpoch += 1;
-            this.mutationSeqByPrefix.clear();
+            this.mutationSequenceByPrefix.clear();
             this.etagCache.clear();
             this.inFlightGets.clear();
             this.clearFriendLookupCache();
@@ -854,7 +883,7 @@ export class ApiClient {
     clearToken(): void {
         this.sessionEpoch += 1;
         this.responseCacheEpoch += 1;
-        this.mutationSeqByPrefix.clear();
+        this.mutationSequenceByPrefix.clear();
         this.etagCache.clear();
         this.inFlightGets.clear();
         this.clearFriendLookupCache();
@@ -932,12 +961,16 @@ export class ApiClient {
         }
         let unsubscribeTimerId: ReturnType<typeof setTimeout> | null = null;
         try {
-            const unsubscribePromise = unsubscribeWebPush(this, {
-                suppressUnauthorizedCallback: true,
-                timeoutMs: LOGOUT_STEP_TIMEOUT_MS,
-                authToken: capturedToken,
-                shouldContinue: () => this.sessionEpoch === logoutEpoch,
-            }).catch(() => {});
+            const unsubscribePromise = import('../notifications/webPush')
+                .then(({ unsubscribeWebPush }) =>
+                    unsubscribeWebPush(this, {
+                        suppressUnauthorizedCallback: true,
+                        timeoutMs: LOGOUT_STEP_TIMEOUT_MS,
+                        authToken: capturedToken,
+                        shouldContinue: () => this.sessionEpoch === logoutEpoch,
+                    }),
+                )
+                .catch(() => {});
             const unsubscribeTimeoutPromise = new Promise<void>((resolve) => {
                 unsubscribeTimerId = setTimeout(resolve, LOGOUT_STEP_TIMEOUT_MS);
             });
@@ -989,6 +1022,14 @@ export class ApiClient {
         return this.request<VerifyPasscodeResponse>(`/api/me/passkey/${action}/verify`, {
             method: 'POST',
             body: { id, credential },
+            signal,
+        });
+    }
+
+    async deletePasskeys(passcode?: string, signal?: AbortSignal): Promise<{ status: string }> {
+        return this.request<{ status: string }>('/api/me/passkeys', {
+            method: 'DELETE',
+            body: passcode !== undefined ? { passcode } : undefined,
             signal,
         });
     }
@@ -1230,8 +1271,8 @@ export class ApiClient {
         return auth;
     }
 
-    async updatePreferences(prefs: UserPreferences): Promise<UserProfile> {
-        return this.request<UserProfile>('/api/me/preferences', { method: 'PATCH', body: prefs });
+    async updatePreferences(preferences: UserPreferences): Promise<UserProfile> {
+        return this.request<UserProfile>('/api/me/preferences', { method: 'PATCH', body: preferences });
     }
 
     async getVAPIDPublicKey(): Promise<string> {
@@ -1372,6 +1413,13 @@ export class ApiClient {
             { signal, useEtagCache: true },
         );
         return res.assessments ?? [];
+    }
+
+    async analyzeWHO5(assessmentId: string, signal?: AbortSignal): Promise<WHO5AnalysisResult> {
+        return this.request<WHO5AnalysisResult>(
+            `/api/assessments/who5/${encodeURIComponent(assessmentId)}/analyze`,
+            { method: 'POST', signal },
+        );
     }
 
     async aiTurn(payload: AITurnRequest, signal?: AbortSignal): Promise<AITurnResponse> {
@@ -1547,9 +1595,9 @@ export class ApiClient {
         if (prefixes.length === 0) {
             return;
         }
-        const seq = ++this.requestSeq;
+        const mutationSequence = ++this.requestSequence;
         for (const prefix of prefixes) {
-            this.mutationSeqByPrefix.set(prefix, seq);
+            this.mutationSequenceByPrefix.set(prefix, mutationSequence);
         }
         if (prefixes.includes('/api/friends')) {
             this.clearFriendLookupCache();
@@ -1570,9 +1618,9 @@ export class ApiClient {
     }
 
     private canCommitEtagCache(
-        reqPath: string,
+        requestPath: string,
         clearEpochAtStart: number,
-        reqSeq: number,
+        requestSequence: number,
         requiresAuth: boolean,
         authToken: string | null,
     ): boolean {
@@ -1582,13 +1630,13 @@ export class ApiClient {
         if (requiresAuth && this.getToken() !== authToken) {
             return false;
         }
-        if (this.mutationSeqByPrefix.size === 0) {
+        if (this.mutationSequenceByPrefix.size === 0) {
             return true;
         }
-        const pathname = reqPath.split('?')[0];
-        for (const [prefix, mutationSeq] of this.mutationSeqByPrefix) {
+        const pathname = requestPath.split('?')[0];
+        for (const [prefix, mutationSequence] of this.mutationSequenceByPrefix) {
             if (
-                mutationSeq > reqSeq &&
+                mutationSequence > requestSequence &&
                 (pathname === prefix || pathname.startsWith(`${prefix}/`))
             ) {
                 return false;
@@ -1602,7 +1650,11 @@ export class ApiClient {
             return overrideMs;
         }
         const pathname = path.split('?')[0];
-        if (formData || pathname === '/api/ai/turn') {
+        if (
+            formData ||
+            pathname === '/api/ai/turn' ||
+            (pathname.startsWith('/api/assessments/who5/') && pathname.endsWith('/analyze'))
+        ) {
             return this.extendedRequestTimeoutMs;
         }
         return this.requestTimeoutMs;
@@ -1705,7 +1757,7 @@ export class ApiClient {
         const requiresAuth = options.requiresAuth ?? true;
         const canUseEtagCache = Boolean(options.useEtagCache && method === 'GET');
         const clearEpochAtStart = this.responseCacheEpoch;
-        const reqSeq = ++this.requestSeq;
+        const requestSequence = ++this.requestSequence;
         const etagKey = canUseEtagCache
             ? `${requiresAuth ? authToken ?? '' : 'anon'}:${path}`
             : null;
@@ -1733,7 +1785,7 @@ export class ApiClient {
         try {
             let response: Response;
             try {
-                response = await this.fetchFn(`${this.baseUrl}${path}`, {
+                response = await this.fetchClient(`${this.baseUrl}${path}`, {
                     method,
                     headers,
                     body:
@@ -1767,7 +1819,7 @@ export class ApiClient {
                     this.canCommitEtagCache(
                         path,
                         clearEpochAtStart,
-                        reqSeq,
+                        requestSequence,
                         requiresAuth,
                         authToken,
                     )
@@ -1840,7 +1892,7 @@ export class ApiClient {
                     this.canCommitEtagCache(
                         path,
                         clearEpochAtStart,
-                        reqSeq,
+                        requestSequence,
                         requiresAuth,
                         authToken,
                     )
