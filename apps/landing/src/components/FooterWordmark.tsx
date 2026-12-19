@@ -1,25 +1,25 @@
 import { memo, useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
-import { KeBenShieldStatic } from './KeBenShieldStatic';
+import { readPrefersReducedMotion, subscribeReducedMotion } from '../hooks/usePrefersReducedMotion';
+import { subscribeScroll } from '../hooks/useSmoothScroll';
 import './FooterWordmark.css';
 
 const GLYPHS = ['K', 'ề', ' ', 'B', 'ê', 'n'] as const;
 const BINARY_DIGITS = ['0', '1'] as const;
-const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 const SPRING_STIFFNESS = 230;
 const SPRING_DAMPING = 19;
-const SPRING_GAMMA = SPRING_DAMPING / 2;
-const SPRING_OMEGA_D = Math.sqrt(SPRING_STIFFNESS - SPRING_GAMMA * SPRING_GAMMA);
-const SPRING_INV_OMEGA_D = 1 / SPRING_OMEGA_D;
+const SPRING_DECAY_RATE = SPRING_DAMPING / 2;
+const SPRING_DAMPED_FREQUENCY = Math.sqrt(SPRING_STIFFNESS - SPRING_DECAY_RATE * SPRING_DECAY_RATE);
+const SPRING_INVERSE_FREQUENCY = 1 / SPRING_DAMPED_FREQUENCY;
 
 interface GlyphSpring {
-    y: number;
-    vy: number;
+    offsetY: number;
+    velocityY: number;
     targetY: number;
-    rot: number;
-    vRot: number;
-    targetRot: number;
+    rotationDeg: number;
+    rotationVelocity: number;
+    targetRotationDeg: number;
     scale: number;
-    vScale: number;
+    scaleVelocity: number;
     targetScale: number;
     lastTransform: string;
 }
@@ -34,20 +34,19 @@ interface GlyphScrambleSlot {
 
 interface FooterWordmarkProps {
     ariaLabel: string;
-    peekMessage: string;
     binaryCaption: string;
 }
 
 function createSprings(): GlyphSpring[] {
     return GLYPHS.map(() => ({
-        y: 0,
-        vy: 0,
+        offsetY: 0,
+        velocityY: 0,
         targetY: 0,
-        rot: 0,
-        vRot: 0,
-        targetRot: 0,
+        rotationDeg: 0,
+        rotationVelocity: 0,
+        targetRotationDeg: 0,
         scale: 1,
-        vScale: 0,
+        scaleVelocity: 0,
         targetScale: 1,
         lastTransform: '',
     }));
@@ -85,122 +84,48 @@ function stepSpring(
     cosTerm: number,
     sinTerm: number,
 ): void {
-    const dispY = spring.y - spring.targetY;
-    const coeffBY = (spring.vy + SPRING_GAMMA * dispY) * SPRING_INV_OMEGA_D;
-    spring.y = spring.targetY + decay * (dispY * cosTerm + coeffBY * sinTerm);
-    spring.vy =
+    const displacementY = spring.offsetY - spring.targetY;
+    const velocityCoefficientY = (spring.velocityY + SPRING_DECAY_RATE * displacementY) * SPRING_INVERSE_FREQUENCY;
+    spring.offsetY = spring.targetY + decay * (displacementY * cosTerm + velocityCoefficientY * sinTerm);
+    spring.velocityY =
         decay *
-        ((coeffBY * SPRING_OMEGA_D - dispY * SPRING_GAMMA) * cosTerm -
-            (dispY * SPRING_OMEGA_D + coeffBY * SPRING_GAMMA) * sinTerm);
+        ((velocityCoefficientY * SPRING_DAMPED_FREQUENCY - displacementY * SPRING_DECAY_RATE) * cosTerm -
+            (displacementY * SPRING_DAMPED_FREQUENCY + velocityCoefficientY * SPRING_DECAY_RATE) * sinTerm);
 
-    const dispRot = spring.rot - spring.targetRot;
-    const coeffBRot = (spring.vRot + SPRING_GAMMA * dispRot) * SPRING_INV_OMEGA_D;
-    spring.rot = spring.targetRot + decay * (dispRot * cosTerm + coeffBRot * sinTerm);
-    spring.vRot =
+    const displacementRotation = spring.rotationDeg - spring.targetRotationDeg;
+    const velocityCoefficientRotation =
+        (spring.rotationVelocity + SPRING_DECAY_RATE * displacementRotation) * SPRING_INVERSE_FREQUENCY;
+    spring.rotationDeg =
+        spring.targetRotationDeg + decay * (displacementRotation * cosTerm + velocityCoefficientRotation * sinTerm);
+    spring.rotationVelocity =
         decay *
-        ((coeffBRot * SPRING_OMEGA_D - dispRot * SPRING_GAMMA) * cosTerm -
-            (dispRot * SPRING_OMEGA_D + coeffBRot * SPRING_GAMMA) * sinTerm);
+        ((velocityCoefficientRotation * SPRING_DAMPED_FREQUENCY - displacementRotation * SPRING_DECAY_RATE) * cosTerm -
+            (displacementRotation * SPRING_DAMPED_FREQUENCY + velocityCoefficientRotation * SPRING_DECAY_RATE) * sinTerm);
 
-    const dispScale = spring.scale - spring.targetScale;
-    const coeffBScale = (spring.vScale + SPRING_GAMMA * dispScale) * SPRING_INV_OMEGA_D;
-    spring.scale = spring.targetScale + decay * (dispScale * cosTerm + coeffBScale * sinTerm);
-    spring.vScale =
+    const displacementScale = spring.scale - spring.targetScale;
+    const velocityCoefficientScale =
+        (spring.scaleVelocity + SPRING_DECAY_RATE * displacementScale) * SPRING_INVERSE_FREQUENCY;
+    spring.scale = spring.targetScale + decay * (displacementScale * cosTerm + velocityCoefficientScale * sinTerm);
+    spring.scaleVelocity =
         decay *
-        ((coeffBScale * SPRING_OMEGA_D - dispScale * SPRING_GAMMA) * cosTerm -
-            (dispScale * SPRING_OMEGA_D + coeffBScale * SPRING_GAMMA) * sinTerm);
-}
-
-function isReducedMotion(): boolean {
-    return (
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        Boolean(window.matchMedia(REDUCED_MOTION_QUERY)?.matches)
-    );
-}
-
-function playShieldPeekBlink(artwork: HTMLDivElement | null) {
-    if (!artwork || isReducedMotion()) {
-        return;
-    }
-    const body = artwork.querySelector<SVGGElement>('[data-shield-body]');
-    const eyesBlink = artwork.querySelector<SVGGElement>('[data-shield-eyes-blink]');
-    const eyesClosed = artwork.querySelector<SVGGElement>('[data-shield-eyes-closed]');
-    const eyesMove = artwork.querySelector<SVGGElement>('[data-shield-eyes-move]');
-    if (!body || !eyesBlink || !eyesClosed || !eyesMove) {
-        return;
-    }
-    for (const element of [body, eyesBlink, eyesClosed, eyesMove]) {
-        if (typeof element.getAnimations === 'function') {
-            for (const animation of element.getAnimations()) {
-                animation.cancel();
-            }
-        }
-    }
-
-    body.animate?.(
-        [
-            { transform: 'rotate(0deg)', offset: 0 },
-            { transform: 'rotate(-6deg)', offset: 0.2 },
-            { transform: 'rotate(5deg)', offset: 0.66 },
-            { transform: 'rotate(0deg)', offset: 1 },
-        ],
-        { duration: 1120, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
-    );
-
-    eyesMove.animate?.(
-        [
-            { transform: 'translate(0px, 0px)', offset: 0 },
-            { transform: 'translate(-24px, -6px)', offset: 0.18 },
-            { transform: 'translate(-24px, -6px)', offset: 0.45 },
-            { transform: 'translate(24px, -4px)', offset: 0.66 },
-            { transform: 'translate(0px, 0px)', offset: 1 },
-        ],
-        { duration: 1120, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
-    );
-
-    eyesBlink.animate?.(
-        [
-            { transform: 'scaleY(1)', opacity: 1, offset: 0 },
-            { transform: 'scaleY(1)', opacity: 1, offset: 0.25 },
-            { transform: 'scaleY(0.12)', opacity: 0, offset: 0.31 },
-            { transform: 'scaleY(0.12)', opacity: 0, offset: 0.39 },
-            { transform: 'scaleY(1)', opacity: 1, offset: 0.48 },
-            { transform: 'scaleY(1)', opacity: 1, offset: 1 },
-        ],
-        { duration: 1120, easing: 'ease-in-out' },
-    );
-
-    eyesClosed.animate?.(
-        [
-            { opacity: 0, offset: 0 },
-            { opacity: 0, offset: 0.27 },
-            { opacity: 1, offset: 0.31 },
-            { opacity: 1, offset: 0.38 },
-            { opacity: 0, offset: 0.44 },
-            { opacity: 0, offset: 1 },
-        ],
-        { duration: 1120, easing: 'ease-in-out' },
-    );
+        ((velocityCoefficientScale * SPRING_DAMPED_FREQUENCY - displacementScale * SPRING_DECAY_RATE) * cosTerm -
+            (displacementScale * SPRING_DAMPED_FREQUENCY + velocityCoefficientScale * SPRING_DECAY_RATE) * sinTerm);
 }
 
 export const FooterWordmark = memo(function FooterWordmark({
     ariaLabel,
-    peekMessage,
     binaryCaption,
 }: FooterWordmarkProps) {
-    const triggerRef = useRef<HTMLButtonElement | null>(null);
+    const wordmarkWrapRef = useRef<HTMLDivElement | null>(null);
     const glyphRefs = useRef<(HTMLSpanElement | null)[]>([]);
-    const shieldRef = useRef<HTMLDivElement | null>(null);
     const springsRef = useRef<GlyphSpring[]>(createSprings());
     const scrambleSlotsRef = useRef<GlyphScrambleSlot[]>(createScrambleSlots());
     const widthsLockedRef = useRef<boolean>(false);
     const rectRef = useRef<{ left: number; width: number } | null>(null);
-    const rafIdRef = useRef<number>(0);
+    const animationFrameIdRef = useRef<number>(0);
     const lastTimeRef = useRef<number>(0);
     const clickCountRef = useRef<number>(0);
-    const peekTimerRef = useRef<number | null>(null);
 
-    const [peekVisible, setPeekVisible] = useState(false);
     const [binaryMode, setBinaryMode] = useState(false);
 
     const unlockGlyphWidths = useCallback(() => {
@@ -234,26 +159,52 @@ export const FooterWordmark = memo(function FooterWordmark({
     }, [unlockGlyphWidths]);
 
     const stopSpringLoop = useCallback(() => {
-        if (rafIdRef.current) {
-            window.cancelAnimationFrame(rafIdRef.current);
-            rafIdRef.current = 0;
+        if (animationFrameIdRef.current) {
+            window.cancelAnimationFrame(animationFrameIdRef.current);
+            animationFrameIdRef.current = 0;
         }
         lastTimeRef.current = 0;
     }, []);
 
+    const resetGlyphSpringsToRest = useCallback(() => {
+        const springs = springsRef.current;
+        for (let index = 0; index < springs.length; index += 1) {
+            const spring = springs[index];
+            spring.offsetY = 0;
+            spring.velocityY = 0;
+            spring.targetY = 0;
+            spring.rotationDeg = 0;
+            spring.rotationVelocity = 0;
+            spring.targetRotationDeg = 0;
+            spring.scale = 1;
+            spring.scaleVelocity = 0;
+            spring.targetScale = 1;
+            spring.lastTransform = '';
+            const node = glyphRefs.current[index];
+            if (node) {
+                node.style.transform = '';
+            }
+        }
+    }, []);
+
     const startSpringLoop = useCallback(() => {
-        if (rafIdRef.current || isReducedMotion()) {
+        if (animationFrameIdRef.current || readPrefersReducedMotion() || document.hidden) {
             return;
         }
 
         const step = (now: number) => {
-            const dt = lastTimeRef.current
+            if (document.hidden || readPrefersReducedMotion()) {
+                animationFrameIdRef.current = 0;
+                lastTimeRef.current = 0;
+                return;
+            }
+            const deltaSeconds = lastTimeRef.current
                 ? Math.min(0.05, Math.max(0.001, (now - lastTimeRef.current) / 1000))
                 : 1 / 60;
             lastTimeRef.current = now;
 
-            const decay = Math.exp(-SPRING_GAMMA * dt);
-            const angle = SPRING_OMEGA_D * dt;
+            const decay = Math.exp(-SPRING_DECAY_RATE * deltaSeconds);
+            const angle = SPRING_DAMPED_FREQUENCY * deltaSeconds;
             const cosTerm = Math.cos(angle);
             const sinTerm = Math.sin(angle);
 
@@ -271,8 +222,8 @@ export const FooterWordmark = memo(function FooterWordmark({
                 if (slot.active) {
                     const elapsedMs = now - slot.startMs;
                     if (slot.phase === 0 && elapsedMs >= 0) {
-                        springs[index].vy = -380;
-                        springs[index].vRot = index % 2 === 0 ? -95 : 95;
+                        springs[index].velocityY = -380;
+                        springs[index].rotationVelocity = index % 2 === 0 ? -95 : 95;
                         setGlyphText(node, slot.firstDigit);
                         slot.phase = 1;
                     }
@@ -294,27 +245,27 @@ export const FooterWordmark = memo(function FooterWordmark({
                 stepSpring(spring, decay, cosTerm, sinTerm);
 
                 const settled =
-                    Math.abs(spring.targetY - spring.y) < 0.06 &&
-                    Math.abs(spring.vy) < 0.08 &&
-                    Math.abs(spring.targetRot - spring.rot) < 0.03 &&
-                    Math.abs(spring.vRot) < 0.05 &&
+                    Math.abs(spring.targetY - spring.offsetY) < 0.06 &&
+                    Math.abs(spring.velocityY) < 0.08 &&
+                    Math.abs(spring.targetRotationDeg - spring.rotationDeg) < 0.03 &&
+                    Math.abs(spring.rotationVelocity) < 0.05 &&
                     Math.abs(spring.targetScale - spring.scale) < 0.002 &&
-                    Math.abs(spring.vScale) < 0.005;
+                    Math.abs(spring.scaleVelocity) < 0.005;
 
                 let nextTransform = '';
                 if (settled) {
-                    spring.y = spring.targetY;
-                    spring.vy = 0;
-                    spring.rot = spring.targetRot;
-                    spring.vRot = 0;
+                    spring.offsetY = spring.targetY;
+                    spring.velocityY = 0;
+                    spring.rotationDeg = spring.targetRotationDeg;
+                    spring.rotationVelocity = 0;
                     spring.scale = spring.targetScale;
-                    spring.vScale = 0;
-                    if (spring.y !== 0 || spring.rot !== 0 || spring.scale !== 1) {
-                        nextTransform = `translateY(${spring.y.toFixed(2)}px) rotate(${spring.rot.toFixed(2)}deg) scale(${spring.scale.toFixed(3)})`;
+                    spring.scaleVelocity = 0;
+                    if (spring.offsetY !== 0 || spring.rotationDeg !== 0 || spring.scale !== 1) {
+                        nextTransform = `translateY(${spring.offsetY.toFixed(2)}px) rotate(${spring.rotationDeg.toFixed(2)}deg) scale(${spring.scale.toFixed(3)})`;
                     }
                 } else {
                     moving = true;
-                    nextTransform = `translateY(${spring.y.toFixed(2)}px) rotate(${spring.rot.toFixed(2)}deg) scale(${spring.scale.toFixed(3)})`;
+                    nextTransform = `translateY(${spring.offsetY.toFixed(2)}px) rotate(${spring.rotationDeg.toFixed(2)}deg) scale(${spring.scale.toFixed(3)})`;
                 }
 
                 if (node && nextTransform !== spring.lastTransform) {
@@ -328,31 +279,183 @@ export const FooterWordmark = memo(function FooterWordmark({
             }
 
             if (moving) {
-                rafIdRef.current = window.requestAnimationFrame(step);
+                animationFrameIdRef.current = window.requestAnimationFrame(step);
             } else {
-                rafIdRef.current = 0;
+                animationFrameIdRef.current = 0;
                 lastTimeRef.current = 0;
             }
         };
 
-        rafIdRef.current = window.requestAnimationFrame(step);
+        animationFrameIdRef.current = window.requestAnimationFrame(step);
     }, [unlockGlyphWidths]);
 
     useEffect(() => {
-        const handleResize = () => {
-            rectRef.current = null;
-            resetScrambleGlyphs();
+        if (typeof window === 'undefined') {
+            return;
+        }
+        const wordmark = wordmarkWrapRef.current;
+        let reducedMotion = readPrefersReducedMotion();
+
+        let wordmarkVisible = false;
+        let wordmarkBaseTop = 0;
+        let wordmarkBaseHeight = 0;
+        let wordmarkAppliedYPercent = 0;
+        let wordmarkAppliedScale = 1;
+        let wordmarkLastTransform = '';
+        let wordmarkLastOpacity = '';
+        let wordmarkHasRect = false;
+        let viewportHeight = window.innerHeight || 1;
+        let unsubscribeScroll: (() => void) | null = null;
+        let wordmarkObserver: IntersectionObserver | null = null;
+
+        const clearWordmarkStyle = () => {
+            if (!wordmark) {
+                return;
+            }
+            if (wordmarkLastTransform !== '') {
+                wordmark.style.transform = '';
+                wordmarkLastTransform = '';
+            }
+            if (wordmarkLastOpacity !== '') {
+                wordmark.style.opacity = '';
+                wordmarkLastOpacity = '';
+            }
+            wordmarkAppliedYPercent = 0;
+            wordmarkAppliedScale = 1;
         };
-        window.addEventListener('resize', handleResize, { passive: true });
-        return () => {
-            window.removeEventListener('resize', handleResize);
-            stopSpringLoop();
-            resetScrambleGlyphs();
-            if (peekTimerRef.current !== null) {
-                window.clearTimeout(peekTimerRef.current);
+
+        const readWordmarkReveal = () => {
+            if (!wordmark || !wordmarkVisible) {
+                return;
+            }
+            const rect = wordmark.getBoundingClientRect();
+            const baseHeight = wordmarkAppliedScale > 0 ? rect.height / wordmarkAppliedScale : rect.height;
+            const centerY = rect.top + rect.height * 0.5;
+            const baseCenterY = centerY - (wordmarkAppliedYPercent / 100) * baseHeight;
+            wordmarkBaseTop = baseCenterY - baseHeight * 0.5;
+            wordmarkBaseHeight = baseHeight;
+            wordmarkHasRect = true;
+        };
+
+        const writeWordmarkReveal = () => {
+            if (!wordmark || !wordmarkVisible || !wordmarkHasRect) {
+                return;
+            }
+            const revealDistance = Math.max(1, Math.min(wordmarkBaseHeight * 0.85, viewportHeight * 0.45));
+            const progress = Math.min(1, Math.max(0, (viewportHeight - wordmarkBaseTop) / revealDistance));
+            if (progress >= 0.995) {
+                clearWordmarkStyle();
+                return;
+            }
+            const easedProgress = 1 - (1 - progress) * (1 - progress);
+            const translateYPercent = (1 - easedProgress) * 22;
+            const scale = 0.96 + easedProgress * 0.04;
+            const opacity = 0.22 + easedProgress * 0.78;
+            const nextTransform = `translateY(${translateYPercent.toFixed(2)}%) scale(${scale.toFixed(4)})`;
+            const nextOpacity = opacity.toFixed(3);
+            if (nextTransform !== wordmarkLastTransform) {
+                wordmark.style.transform = nextTransform;
+                wordmarkLastTransform = nextTransform;
+                wordmarkAppliedYPercent = translateYPercent;
+                wordmarkAppliedScale = scale;
+            }
+            if (nextOpacity !== wordmarkLastOpacity) {
+                wordmark.style.opacity = nextOpacity;
+                wordmarkLastOpacity = nextOpacity;
             }
         };
-    }, [resetScrambleGlyphs, stopSpringLoop]);
+
+        const scrollSubscriber = {
+            read: readWordmarkReveal,
+            write: writeWordmarkReveal,
+        };
+
+        const syncScrollSubscription = () => {
+            if (wordmarkVisible && !unsubscribeScroll) {
+                unsubscribeScroll = subscribeScroll(scrollSubscriber);
+                readWordmarkReveal();
+                writeWordmarkReveal();
+            } else if (!wordmarkVisible && unsubscribeScroll) {
+                unsubscribeScroll();
+                unsubscribeScroll = null;
+            }
+        };
+
+        const disableScrollReveal = () => {
+            wordmarkObserver?.disconnect();
+            wordmarkObserver = null;
+            wordmarkVisible = false;
+            wordmarkHasRect = false;
+            if (unsubscribeScroll) {
+                unsubscribeScroll();
+                unsubscribeScroll = null;
+            }
+            clearWordmarkStyle();
+        };
+
+        const enableScrollReveal = () => {
+            if (!wordmark || wordmarkObserver || reducedMotion || typeof IntersectionObserver === 'undefined') {
+                return;
+            }
+            wordmarkObserver = new IntersectionObserver(
+                (entries) => {
+                    wordmarkVisible = entries.some((entry) => entry.isIntersecting);
+                    if (!wordmarkVisible) {
+                        clearWordmarkStyle();
+                        wordmarkHasRect = false;
+                    }
+                    syncScrollSubscription();
+                },
+                { rootMargin: '80px 0px' },
+            );
+            wordmarkObserver.observe(wordmark);
+        };
+
+        const handleResize = () => {
+            rectRef.current = null;
+            viewportHeight = window.innerHeight || 1;
+            resetScrambleGlyphs();
+            if (wordmarkVisible) {
+                readWordmarkReveal();
+                writeWordmarkReveal();
+            }
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.hidden) {
+                stopSpringLoop();
+                resetScrambleGlyphs();
+                resetGlyphSpringsToRest();
+            }
+        };
+
+        const handleMotionChange = (nextReduced: boolean) => {
+            reducedMotion = nextReduced;
+            if (reducedMotion) {
+                stopSpringLoop();
+                resetScrambleGlyphs();
+                resetGlyphSpringsToRest();
+                disableScrollReveal();
+                return;
+            }
+            enableScrollReveal();
+        };
+
+        enableScrollReveal();
+        window.addEventListener('resize', handleResize, { passive: true });
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        const unsubscribeReducedMotion = subscribeReducedMotion(handleMotionChange);
+
+        return () => {
+            window.removeEventListener('resize', handleResize);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            unsubscribeReducedMotion();
+            disableScrollReveal();
+            stopSpringLoop();
+            resetScrambleGlyphs();
+            resetGlyphSpringsToRest();
+        };
+    }, [resetGlyphSpringsToRest, resetScrambleGlyphs, stopSpringLoop]);
 
     const applyWaveAt = useCallback(
         (normalizedX: number) => {
@@ -367,7 +470,7 @@ export const FooterWordmark = memo(function FooterWordmark({
                 const influence = Math.exp(-(delta * delta) / 0.09);
                 springs[index].targetY = -20 * influence;
                 springs[index].targetScale = 1 + 0.055 * influence;
-                springs[index].targetRot = delta * 14 * influence;
+                springs[index].targetRotationDeg = delta * 14 * influence;
             }
             startSpringLoop();
         },
@@ -376,7 +479,7 @@ export const FooterWordmark = memo(function FooterWordmark({
 
     const handlePointerEnter = useCallback(
         (event: PointerEvent<HTMLButtonElement>) => {
-            if (event.pointerType === 'touch' || isReducedMotion()) {
+            if (event.pointerType === 'touch' || readPrefersReducedMotion()) {
                 return;
             }
             const rect = event.currentTarget.getBoundingClientRect();
@@ -391,7 +494,7 @@ export const FooterWordmark = memo(function FooterWordmark({
 
     const handlePointerMove = useCallback(
         (event: PointerEvent<HTMLButtonElement>) => {
-            if (event.pointerType === 'touch' || isReducedMotion()) {
+            if (event.pointerType === 'touch' || readPrefersReducedMotion()) {
                 return;
             }
             let cached = rectRef.current;
@@ -414,15 +517,15 @@ export const FooterWordmark = memo(function FooterWordmark({
         const springs = springsRef.current;
         for (let index = 0; index < springs.length; index += 1) {
             springs[index].targetY = 0;
-            springs[index].targetRot = 0;
+            springs[index].targetRotationDeg = 0;
             springs[index].targetScale = 1;
         }
         startSpringLoop();
     }, [startSpringLoop]);
 
-    const triggerBinaryRipple = useCallback(
+    const triggerBinaryScramble = useCallback(
         (originIndex: number) => {
-            if (isReducedMotion()) {
+            if (readPrefersReducedMotion()) {
                 return;
             }
             if (!widthsLockedRef.current) {
@@ -464,24 +567,9 @@ export const FooterWordmark = memo(function FooterWordmark({
         [startSpringLoop],
     );
 
-    const showShieldPeek = useCallback(() => {
-        setPeekVisible(true);
-        window.requestAnimationFrame(() => {
-            playShieldPeekBlink(shieldRef.current);
-        });
-        if (peekTimerRef.current !== null) {
-            window.clearTimeout(peekTimerRef.current);
-        }
-        peekTimerRef.current = window.setTimeout(() => {
-            peekTimerRef.current = null;
-            setPeekVisible(false);
-        }, 2800);
-    }, []);
-
     const handleWordmarkClick = useCallback(
         (event: React.MouseEvent<HTMLButtonElement>) => {
             clickCountRef.current += 1;
-            const count = clickCountRef.current;
 
             const rect = event.currentTarget.getBoundingClientRect();
             const ratio =
@@ -490,33 +578,22 @@ export const FooterWordmark = memo(function FooterWordmark({
                     : 0.5;
             const originIndex = Math.round(ratio * (GLYPHS.length - 1));
 
-            triggerBinaryRipple(originIndex);
-
-            if (count === 3 || (count > 5 && count % 3 === 0)) {
-                showShieldPeek();
-            }
-            if (count === 5 || (count > 5 && count % 5 === 0)) {
-                setBinaryMode((prev) => !prev);
-            }
+            triggerBinaryScramble(originIndex);
+            setBinaryMode((wasBinary) => !wasBinary);
         },
-        [showShieldPeek, triggerBinaryRipple],
+        [triggerBinaryScramble],
     );
 
     return (
-        <div className={binaryMode ? 'footer-wordmark-stage footer-wordmark-stage--binary' : 'footer-wordmark-stage'}>
-            <div
-                className={peekVisible ? 'footer-peek footer-peek--visible' : 'footer-peek'}
-                aria-live="polite"
-            >
-                {peekVisible ? (
-                    <KeBenShieldStatic ref={shieldRef} size={52} mood="happy" className="footer-peek-shield" />
-                ) : null}
-                <span className="footer-peek-note font-tabular">{peekMessage}</span>
-            </div>
-
-            <div className="footer-wordmark-wrap" data-footer-wordmark>
+        <div
+            className={
+                binaryMode
+                    ? 'footer-wordmark-container footer-wordmark-container--binary'
+                    : 'footer-wordmark-container'
+            }
+        >
+            <div ref={wordmarkWrapRef} className="footer-wordmark-wrap" data-footer-wordmark>
                 <button
-                    ref={triggerRef}
                     type="button"
                     className="footer-wordmark-trigger"
                     aria-label={ariaLabel}
@@ -527,19 +604,19 @@ export const FooterWordmark = memo(function FooterWordmark({
                     onClick={handleWordmarkClick}
                 >
                     <span className="footer-wordmark" aria-hidden="true">
-                        {GLYPHS.map((char, index) => (
+                        {GLYPHS.map((glyph, index) => (
                             <span
                                 key={index}
                                 ref={(node) => {
                                     glyphRefs.current[index] = node;
                                 }}
                                 className={
-                                    char === ' '
+                                    glyph === ' '
                                         ? 'footer-glyph footer-glyph--space'
                                         : 'footer-glyph'
                                 }
                             >
-                                {char === ' ' ? '\u00A0' : char}
+                                {glyph === ' ' ? '\u00A0' : glyph}
                             </span>
                         ))}
                     </span>
@@ -549,8 +626,8 @@ export const FooterWordmark = memo(function FooterWordmark({
             <p
                 className={
                     binaryMode
-                        ? 'footer-binary-echo footer-binary-echo--visible font-tabular'
-                        : 'footer-binary-echo font-tabular'
+                        ? 'footer-binary-caption footer-binary-caption--visible font-tabular'
+                        : 'footer-binary-caption font-tabular'
                 }
                 aria-hidden={!binaryMode}
             >
