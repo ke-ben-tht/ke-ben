@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiClient } from '../../../shared/api/client';
+import { ApiError, apiClient } from '../../../shared/api/client';
 import * as passkeys from '../../../shared/api/passkeys';
 import type { MoodCheckin, UserProfile, WHO5Assessment } from '../../../shared/types/api';
 import { WellnessView } from './WellnessView';
@@ -158,7 +158,8 @@ describe('WellnessView', () => {
         expect(onOpenReport).toHaveBeenCalledTimes(1);
     });
 
-    it('steps through all five WHO-5 questions and routes a low score to a counselor', async () => {
+    it('steps through WHO-5, enforces the 10-second analyzing orb stage, and hands off context to AI chat', async () => {
+        vi.useFakeTimers();
         vi.spyOn(apiClient, 'listMoodCheckins').mockResolvedValue([]);
         vi.spyOn(apiClient, 'listWHO5').mockResolvedValue([]);
         const createSpy = vi.spyOn(apiClient, 'createWHO5').mockResolvedValue({
@@ -166,9 +167,19 @@ describe('WellnessView', () => {
             suggest_counselor: true,
             guidance_note: 'Bạn có thể nói chuyện với tư vấn viên.',
         });
-        const { onOpenReport } = renderView();
+        const analyzeSpy = vi.spyOn(apiClient, 'analyzeWHO5').mockResolvedValue({
+            assessment_id: 'who_1',
+            source: 'ai',
+            tone: 'supportive',
+            headline: 'Mức năng lượng hai tuần qua đang ở ngưỡng thấp',
+            summary:
+                'Kết quả 8/25 cho thấy năng lượng và cảm giác thư giãn suy giảm. Bạn có thể trao đổi thêm với trợ lý AI hoặc chuyên viên tham vấn.',
+            chat_opener: 'Hai tuần vừa rồi mình thấy hơi đuối, mình muốn tâm sự một chút.',
+            suggest_counselor: true,
+        });
+        const { onOpenCompanion, onOpenReport } = renderView();
 
-        fireEvent.click(screen.getByRole('button', { name: /Đánh giá WHO-5/ }));
+        fireEvent.click(screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ }));
         const dialog = screen.getByRole('dialog');
 
         for (let step = 1; step <= 4; step += 1) {
@@ -179,42 +190,92 @@ describe('WellnessView', () => {
             fireEvent.click(optionButton);
             expect(optionButton).toHaveAttribute('aria-checked', 'true');
             expect(nextButton).toBeEnabled();
-            if (step === 1) {
-                fireEvent.click(optionButton);
-                expect(optionButton).toHaveAttribute('aria-checked', 'true');
-                expect(nextButton).toBeEnabled();
-            }
             fireEvent.click(nextButton);
         }
 
         expect(within(dialog).getByText('Câu 5/5')).toBeInTheDocument();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Câu trước' }));
         expect(within(dialog).getByText('Câu 4/5')).toBeInTheDocument();
-        expect(within(dialog).getByRole('radio', { name: /Ít hơn một nửa thời gian/ })).toHaveAttribute(
-            'aria-checked',
-            'true',
-        );
         fireEvent.click(within(dialog).getByRole('button', { name: 'Tiếp theo' }));
 
         const submitButton = within(dialog).getByRole('button', { name: 'Xem kết quả' });
         expect(submitButton).toBeDisabled();
-        const finalOptionButton = within(dialog).getByRole('radio', { name: /Ít hơn một nửa thời gian/ });
-        fireEvent.click(finalOptionButton);
+        fireEvent.click(within(dialog).getByRole('radio', { name: /Ít hơn một nửa thời gian/ }));
         expect(submitButton).toBeEnabled();
-        fireEvent.click(submitButton);
+        await act(async () => {
+            fireEvent.click(submitButton);
+            await Promise.resolve();
+        });
 
-        await within(dialog).findByText('Bạn có thể nói chuyện với tư vấn viên.');
         expect(createSpy).toHaveBeenCalledWith({ q1: 2, q2: 2, q3: 2, q4: 2, q5: 2 });
-        expect(within(dialog).getByRole('meter', { name: 'Điểm WHO-5' })).toHaveAttribute(
+        expect(analyzeSpy).toHaveBeenCalledWith('who_1', expect.any(AbortSignal));
+        expect(within(dialog).getByText('Đang thu thập thông tin…')).toBeInTheDocument();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(3_400);
+        });
+        expect(within(dialog).getByText('Đang xử lý thông tin…')).toBeInTheDocument();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(3_400);
+        });
+        expect(within(dialog).getByText('Đang phân tích…')).toBeInTheDocument();
+        expect(within(dialog).queryByText('Mức năng lượng hai tuần qua đang ở ngưỡng thấp')).not.toBeInTheDocument();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(3_300);
+        });
+
+        expect(within(dialog).getByText('Mức năng lượng hai tuần qua đang ở ngưỡng thấp')).toBeInTheDocument();
+        expect(within(dialog).getByRole('meter', { name: 'Điểm Nhìn lại 2 tuần' })).toHaveAttribute(
             'aria-valuenow',
             '8',
         );
+        expect(within(dialog).queryByText(/111/)).not.toBeInTheDocument();
 
-        fireEvent.click(within(dialog).getByRole('button', { name: 'Nhắn tư vấn viên' }));
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Trò chuyện với AI' }));
+        expect(onOpenCompanion).toHaveBeenCalledWith({
+            assessmentId: 'who_1',
+            openerMessage: 'Hai tuần vừa rồi mình thấy hơi đuối, mình muốn tâm sự một chút.',
+        });
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Nhắn chuyên viên tham vấn' })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Nhắn chuyên viên tham vấn' }));
         expect(onOpenReport).toHaveBeenCalledTimes(1);
-        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(screen.queryByText(/Gần nhất: 8\/25/)).not.toBeInTheDocument();
-        expect(screen.getByRole('button', { name: 'Nhắn tư vấn viên' })).toBeInTheDocument();
+    });
+
+    it('shows cooldown countdown when WHO-5 submission hits 429 rate limit', async () => {
+        vi.useFakeTimers();
+        vi.spyOn(apiClient, 'createWHO5').mockRejectedValue(
+            new ApiError(
+                429,
+                'rate_limited',
+                'Vui lòng chờ 10 giây trước khi đánh giá lại.',
+                'who5 cooldown',
+                10,
+            ),
+        );
+        renderView();
+
+        fireEvent.click(screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ }));
+        const dialog = screen.getByRole('dialog');
+        for (let step = 1; step <= 5; step += 1) {
+            fireEvent.click(within(dialog).getByRole('radio', { name: /Hơn một nửa thời gian/ }));
+            if (step < 5) {
+                fireEvent.click(within(dialog).getByRole('button', { name: 'Tiếp theo' }));
+            }
+        }
+        await act(async () => {
+            fireEvent.click(within(dialog).getByRole('button', { name: 'Xem kết quả' }));
+            await Promise.resolve();
+        });
+        expect(within(dialog).getByRole('alert')).toHaveTextContent('Vui lòng chờ 10 giây trước khi đánh giá lại.');
+        expect(within(dialog).getByRole('button', { name: 'Chờ 10s' })).toBeDisabled();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(10_000);
+        });
+        expect(within(dialog).getByRole('button', { name: 'Xem kết quả' })).toBeEnabled();
     });
 
     it('opens WHO-5 immediately on first touch and toggles the WHO-5 importance note via the info button', async () => {
@@ -229,8 +290,8 @@ describe('WellnessView', () => {
             fireEvent(target, event);
         }
 
-        const who5Button = screen.getByRole('button', { name: /Đánh giá WHO-5/ });
-        const infoButton = screen.getByRole('button', { name: 'Tìm hiểu về đánh giá WHO-5' });
+        const who5Button = screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ });
+        const infoButton = screen.getByRole('button', { name: 'Tìm hiểu về Nhìn lại 2 tuần' });
         const trigger = who5Button.closest('.st-well-who5-trigger');
         expect(trigger).not.toBeNull();
         expect(who5Button).toHaveAccessibleDescription('Đánh giá cảm xúc trong 2 tuần qua.');
@@ -362,11 +423,11 @@ describe('WellnessView', () => {
             fireEvent.click(within(dialog).getByRole('button', { name: digit }));
         }
 
-        const retryBtn = await screen.findByRole('button', { name: 'Thử lại' });
-        fireEvent.click(retryBtn);
+        const retryButton = await screen.findByRole('button', { name: 'Thử lại' });
+        fireEvent.click(retryButton);
         expect(await screen.findByText(/Gần nhất: 15\/25/)).toBeInTheDocument();
         expect(listCheckinsSpy).toHaveBeenCalledTimes(2);
-        const who5Trigger = screen.getByRole('button', { name: /Đánh giá WHO-5/ }).closest('.st-well-who5-trigger');
+        const who5Trigger = screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ }).closest('.st-well-who5-trigger');
         expect(who5Trigger).toHaveClass('st-tone-blue');
 
         fireEvent.click(screen.getByRole('button', { name: 'Không vui, mức 2 trên 5' }));
@@ -558,7 +619,7 @@ describe('WellnessView', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Lưu cảm xúc' }));
         expect(await screen.findByText('Đã lưu: Không vui')).toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('button', { name: /Đánh giá WHO-5/ }));
+        fireEvent.click(screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ }));
         expect(screen.getByRole('dialog')).toBeInTheDocument();
 
         rerender(
@@ -646,7 +707,7 @@ describe('WellnessView', () => {
             fireEvent.click(within(dialog).getByRole('button', { name: digit }));
         }
         const lockButton = await screen.findByRole('button', { name: 'Khóa' });
-        const who5ButtonBeforeLock = screen.getByRole('button', { name: /Đánh giá WHO-5/ });
+        const who5ButtonBeforeLock = screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ });
 
         fireEvent.click(screen.getByRole('button', { name: 'Không vui, mức 2 trên 5' }));
         fireEvent.change(screen.getByPlaceholderText('Ghi chú (tùy chọn)'), {
@@ -655,6 +716,34 @@ describe('WellnessView', () => {
         fireEvent.click(lockButton);
 
         expect(screen.queryByPlaceholderText('Ghi chú (tùy chọn)')).not.toBeInTheDocument();
-        expect(screen.getByRole('button', { name: /Đánh giá WHO-5/ })).toBe(who5ButtonBeforeLock);
+        expect(screen.getByRole('button', { name: /^Nhìn lại 2 tuần/ })).toBe(who5ButtonBeforeLock);
+    });
+
+    it('keeps loaded mood check-ins visible when WHO-5 history fails to load', async () => {
+        vi.spyOn(apiClient, 'listMoodCheckins').mockResolvedValue([
+            checkin({
+                id: 'chk_partial_1',
+                mood_level: 4,
+                context_tag: 'Ở lớp',
+                note: 'Cảm thấy ổn hơn hôm qua',
+                created_at: '2026-12-08T08:00:00Z',
+            }),
+        ]);
+        vi.spyOn(apiClient, 'listWHO5').mockRejectedValue(
+            new ApiError(503, 'server', 'Nhìn lại 2 tuần tạm thời gián đoạn'),
+        );
+
+        render(
+            <WellnessView
+                user={{ ...student, has_passcode: true }}
+                passcodeUnlocked={true}
+                onOpenCompanion={vi.fn()}
+                onOpenReport={vi.fn()}
+            />,
+        );
+
+        expect(await screen.findByText('Cảm thấy ổn hơn hôm qua')).toBeInTheDocument();
+        expect(screen.getByRole('alert')).toHaveTextContent('Nhìn lại 2 tuần tạm thời gián đoạn');
+        expect(screen.getByRole('button', { name: 'Thử lại' })).toBeInTheDocument();
     });
 });

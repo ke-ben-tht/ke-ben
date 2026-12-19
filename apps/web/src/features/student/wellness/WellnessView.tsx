@@ -1,5 +1,5 @@
-import { KeBenShieldStatic } from '../../../shared/components/KeBenShieldStatic';
-import { useLightShieldReaction } from '../../../shared/components/useLightShieldReaction';
+import { KeBenShield } from '../../../shared/components/KeBenShield';
+import { useNativeShieldReaction } from '../../../shared/components/useNativeShieldReaction';
 import {
     lazy,
     memo,
@@ -35,12 +35,28 @@ import {
     type LucideIcon,
 } from 'lucide-react';
 import { ApiError, apiClient } from '../../../shared/api/client';
-import { Disclosure } from '../../../shared/components/arc/Disclosure';
-import { Skeleton } from '../../../shared/components/arc/Skeleton';
+import { Disclosure } from '../../../shared/components/ui/Disclosure';
+import { Skeleton } from '../../../shared/components/ui/Skeleton';
 import { isMotionAllowed } from '../../../shared/motion';
-import type { MoodCheckin, MoodCheckinResult, UserProfile, WHO5Assessment, WHO5Result } from '../../../shared/types/api';
-import { MOOD_LEVELS, MOOD_META, formatShortDateTime } from '../shared/meta';
+import type {
+    MoodCheckin,
+    MoodCheckinResult,
+    UserProfile,
+    WHO5AnalysisResult,
+    WHO5Assessment,
+    WHO5Result,
+} from '../../../shared/types/api';
+import { formatShortDateTime, type WHO5ChatHandoff } from '../shared/meta';
+import { MOOD_LEVELS, MOOD_META } from '../shared/wellnessMeta';
+import { SectionErrorBoundary } from '../../errors/AppErrorBoundary';
 import { Notice, Sheet } from '../shared/ui';
+import {
+    buildLocalWHO5FallbackAnalysis,
+    WHO5_MIN_ANALYSIS_MS,
+    WHO5_REASONING_STEPS,
+    WHO5AnalyzingStage,
+    WHO5ResultStage,
+} from './WHO5AnalysisView';
 import './WellnessView.css';
 import './WellnessWho5.css';
 
@@ -54,18 +70,18 @@ export interface WellnessViewProps {
     passcodeUnlocked?: boolean;
     onPasscodeUnlocked?: () => void;
     onPasscodeLocked?: () => void;
-    onOpenCompanion: () => void;
+    onOpenCompanion: (handoff?: WHO5ChatHandoff) => void;
     onOpenReport: () => void;
 }
 
-const contextTags: { label: string; icon: LucideIcon }[] = [
+const CONTEXT_TAGS: { label: string; icon: LucideIcon }[] = [
     { label: 'Ở lớp', icon: Building2 },
     { label: 'Trên mạng', icon: Globe },
     { label: 'Ở nhà', icon: House },
     { label: 'Với bạn bè', icon: Users },
 ];
 
-const who5Questions = [
+const WHO5_QUESTIONS = [
     'Tôi cảm thấy vui vẻ và phấn chấn',
     'Tôi cảm thấy bình tĩnh và thư giãn',
     'Tôi cảm thấy năng động và tràn đầy năng lượng',
@@ -73,7 +89,7 @@ const who5Questions = [
     'Cuộc sống hằng ngày của tôi có nhiều điều thú vị',
 ];
 
-const who5ScoreOptions: readonly { score: number; label: string }[] = [
+const WHO5_SCORE_OPTIONS: readonly { score: number; label: string }[] = [
     { score: 5, label: 'Luôn luôn' },
     { score: 4, label: 'Hầu hết thời gian' },
     { score: 3, label: 'Hơn một nửa thời gian' },
@@ -82,19 +98,19 @@ const who5ScoreOptions: readonly { score: number; label: string }[] = [
     { score: 0, label: 'Không lúc nào' },
 ];
 
-const who5MaxScore = 25;
-const who5CounselorThreshold = 12;
-const who5GoodThreshold = 18;
-const who5ImportanceNote = 'Đánh giá cảm xúc trong 2 tuần qua.';
-const moodStripDays = 14;
+const WHO5_MAX_SCORE = 25;
+const WHO5_COUNSELOR_THRESHOLD = 12;
+const WHO5_GOOD_THRESHOLD = 18;
+const WHO5_IMPORTANCE_NOTE = 'Đánh giá cảm xúc trong 2 tuần qua.';
+const MOOD_STRIP_DAYS = 14;
 const MOOD_MAGNIFIER_OMEGA = 22;
 const MOOD_MAGNIFIER_EPSILON = 0.001;
 const MOOD_MAGNIFIER_CARD_SCALE_GAIN = 0.04;
 const MOOD_MAGNIFIER_CARD_LIFT_PX = 2;
 const MOOD_MAGNIFIER_ICON_SCALE_GAIN = 0.36;
 const MOOD_MAGNIFIER_ICON_LIFT_PX = 3;
-const weekdayFormat = new Intl.DateTimeFormat('vi-VN', { weekday: 'narrow' });
-const dayMonthFormat = new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit' });
+const weekdayFormatter = new Intl.DateTimeFormat('vi-VN', { weekday: 'narrow' });
+const dayMonthFormatter = new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit' });
 
 function errorText(error: unknown): string {
     return error instanceof ApiError ? error.message : 'Yêu cầu thất bại. Thử lại.';
@@ -122,11 +138,11 @@ function recentMoodDays(checkins: MoodCheckin[], now: Date): MoodStripDay[] {
             latestByDay.set(key, { checkin, timestamp: createdAt });
         }
     }
-    return Array.from({ length: moodStripDays }, (_, index) => {
-        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (moodStripDays - 1 - index));
+    return Array.from({ length: MOOD_STRIP_DAYS }, (_, index) => {
+        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (MOOD_STRIP_DAYS - 1 - index));
         return {
-            dayLabel: dayMonthFormat.format(day),
-            weekdayLabel: weekdayFormat.format(day),
+            dayLabel: dayMonthFormatter.format(day),
+            weekdayLabel: weekdayFormatter.format(day),
             dayOfMonth: day.getDate(),
             checkin: latestByDay.get(localDayKey(day))?.checkin,
         };
@@ -139,15 +155,15 @@ function keepCreatedDuringLoad<T extends { id: string }>(current: T[], loaded: T
 }
 
 function who5Tone(score: number): 'orange' | 'blue' | 'green' {
-    if (score <= who5CounselorThreshold) return 'orange';
-    if (score < who5GoodThreshold) return 'blue';
+    if (score <= WHO5_COUNSELOR_THRESHOLD) return 'orange';
+    if (score < WHO5_GOOD_THRESHOLD) return 'blue';
     return 'green';
 }
 
 function formatShortDay(iso?: string): string {
     if (!iso) return '';
     const parsed = Date.parse(iso);
-    return Number.isNaN(parsed) ? '' : dayMonthFormat.format(parsed);
+    return Number.isNaN(parsed) ? '' : dayMonthFormatter.format(parsed);
 }
 
 function useMoodHoverMagnifier(disabled: boolean) {
@@ -160,7 +176,7 @@ function useMoodHoverMagnifier(disabled: boolean) {
     const velocityRef = useRef<number[]>(MOOD_LEVELS.map(() => 0));
     const pointerInsideRef = useRef(false);
     const metricsRef = useRef<{ centers: number[]; radius: number } | null>(null);
-    const rafIdRef = useRef(0);
+    const animationFrameIdRef = useRef(0);
     const lastTimeRef = useRef(0);
 
     const clearStyles = useCallback(() => {
@@ -226,11 +242,11 @@ function useMoodHoverMagnifier(disabled: boolean) {
 
     const step = useCallback(
         (now: number) => {
-            rafIdRef.current = 0;
+            animationFrameIdRef.current = 0;
             const previous = lastTimeRef.current || now;
             lastTimeRef.current = now;
-            const dt = Math.min(0.05, Math.max(0.001, (now - previous) / 1000));
-            const decay = Math.exp(-MOOD_MAGNIFIER_OMEGA * dt);
+            const deltaSeconds = Math.min(0.05, Math.max(0.001, (now - previous) / 1000));
+            const decay = Math.exp(-MOOD_MAGNIFIER_OMEGA * deltaSeconds);
             const current = currentRef.current;
             const target = targetRef.current;
             const velocity = velocityRef.current;
@@ -238,9 +254,9 @@ function useMoodHoverMagnifier(disabled: boolean) {
 
             for (let index = 0; index < MOOD_LEVELS.length; index += 1) {
                 const delta = current[index] - target[index];
-                const temp = (velocity[index] + MOOD_MAGNIFIER_OMEGA * delta) * dt;
-                const nextVelocity = (velocity[index] - MOOD_MAGNIFIER_OMEGA * temp) * decay;
-                const nextValue = target[index] + (delta + temp) * decay;
+                const dampingStep = (velocity[index] + MOOD_MAGNIFIER_OMEGA * delta) * deltaSeconds;
+                const nextVelocity = (velocity[index] - MOOD_MAGNIFIER_OMEGA * dampingStep) * decay;
+                const nextValue = target[index] + (delta + dampingStep) * decay;
                 if (
                     Math.abs(target[index] - nextValue) < MOOD_MAGNIFIER_EPSILON &&
                     Math.abs(nextVelocity) < MOOD_MAGNIFIER_EPSILON
@@ -257,7 +273,7 @@ function useMoodHoverMagnifier(disabled: boolean) {
             applyStyles(current);
 
             if (!settled) {
-                rafIdRef.current = window.requestAnimationFrame(step);
+                animationFrameIdRef.current = window.requestAnimationFrame(step);
                 return;
             }
             if (!pointerInsideRef.current) {
@@ -268,10 +284,10 @@ function useMoodHoverMagnifier(disabled: boolean) {
     );
 
     const ensureRunning = useCallback(() => {
-        if (rafIdRef.current !== 0) return;
+        if (animationFrameIdRef.current !== 0) return;
         groupRef.current?.classList.add('is-magnifying');
         lastTimeRef.current = performance.now();
-        rafIdRef.current = window.requestAnimationFrame(step);
+        animationFrameIdRef.current = window.requestAnimationFrame(step);
     }, [step]);
 
     const resetTargets = useCallback(() => {
@@ -288,9 +304,9 @@ function useMoodHoverMagnifier(disabled: boolean) {
             ensureRunning();
             return;
         }
-        if (rafIdRef.current !== 0) {
-            window.cancelAnimationFrame(rafIdRef.current);
-            rafIdRef.current = 0;
+        if (animationFrameIdRef.current !== 0) {
+            window.cancelAnimationFrame(animationFrameIdRef.current);
+            animationFrameIdRef.current = 0;
         }
         for (let index = 0; index < MOOD_LEVELS.length; index += 1) {
             currentRef.current[index] = 0;
@@ -312,9 +328,9 @@ function useMoodHoverMagnifier(disabled: boolean) {
         window.addEventListener('resize', invalidateMetrics, { passive: true });
         return () => {
             window.removeEventListener('resize', invalidateMetrics);
-            if (rafIdRef.current !== 0) {
-                window.cancelAnimationFrame(rafIdRef.current);
-                rafIdRef.current = 0;
+            if (animationFrameIdRef.current !== 0) {
+                window.cancelAnimationFrame(animationFrameIdRef.current);
+                animationFrameIdRef.current = 0;
             }
         };
     }, []);
@@ -390,7 +406,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
 }) {
     const [selectedMood, setSelectedMood] = useState<number | null>(null);
     const artworkRef = useRef<HTMLDivElement>(null);
-    const { play } = useLightShieldReaction(artworkRef);
+    const { play } = useNativeShieldReaction(artworkRef);
     const [selectedTag, setSelectedTag] = useState<string | null>(null);
     const [note, setNote] = useState('');
     const [isSubmittingCheckin, setIsSubmittingCheckin] = useState(false);
@@ -449,7 +465,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
     return (
         <>
             <header className="st-well-question">
-                <KeBenShieldStatic ref={artworkRef} size={80} mood="calm" />
+                <KeBenShield ref={artworkRef} size={64} mood="calm" />
                 <h1 className="st-page-title" id="st-well-question">Hôm nay bạn thế nào?</h1>
             </header>
 
@@ -496,7 +512,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
                                     Ở đâu?
                                 </span>
                                 <div className="st-well-tags" role="group" aria-labelledby="st-well-tag-label">
-                                    {contextTags.map(({ label, icon: Icon }) => {
+                                    {CONTEXT_TAGS.map(({ label, icon: Icon }) => {
                                         const isSelected = selectedTag === label;
                                         return (
                                             <button
@@ -535,7 +551,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
                                 className="st-btn st-btn--primary st-btn--block st-btn--lg"
                                 disabled={isSubmittingCheckin}
                             >
-                                {isSubmittingCheckin ? <Loader2 size={18} className="st-spin" aria-hidden="true" /> : null}
+                                {isSubmittingCheckin ? <Loader2 size={18} className="icon-spin" aria-hidden="true" /> : null}
                                 {isSubmittingCheckin ? 'Đang lưu…' : 'Lưu cảm xúc'}
                             </button>
                         </div>
@@ -577,7 +593,10 @@ export function WellnessView({
 
     const [isWHO5Open, setIsWHO5Open] = useState(false);
     const [isWHO5TouchHintOpen, setIsWHO5TouchHintOpen] = useState(false);
-    const [lastWHO5Result, setLastWHO5Result] = useState<WHO5Result | null>(null);
+    const [lastWHO5Entry, setLastWHO5Entry] = useState<{
+        result: WHO5Result;
+        analysis: WHO5AnalysisResult;
+    } | null>(null);
     const who5TriggerRef = useRef<HTMLDivElement>(null);
     const who5ButtonRef = useRef<HTMLButtonElement>(null);
     const isHistoryUnlockedRef = useRef(isHistoryUnlocked);
@@ -592,7 +611,7 @@ export function WellnessView({
         setCheckins([]);
         setAssessments([]);
         setLastCheckinResult(null);
-        setLastWHO5Result(null);
+        setLastWHO5Entry(null);
         setIsWHO5Open(false);
         setIsWHO5TouchHintOpen(false);
         setIsLoadingHistory(false);
@@ -607,7 +626,7 @@ export function WellnessView({
                 lockGenerationRef.current += 1;
                 setCheckinResetNonce((count) => count + 1);
                 setLastCheckinResult(null);
-                setLastWHO5Result(null);
+                setLastWHO5Entry(null);
                 setIsWHO5Open(false);
             }
             setCheckins([]);
@@ -619,14 +638,28 @@ export function WellnessView({
         const controller = new AbortController();
         setIsLoadingHistory(true);
         setHistoryError(null);
-        Promise.all([apiClient.listMoodCheckins(controller.signal), apiClient.listWHO5(controller.signal)])
-            .then(([loadedCheckins, loadedAssessments]) => {
+        Promise.allSettled([
+            apiClient.listMoodCheckins(controller.signal),
+            apiClient.listWHO5(controller.signal),
+        ])
+            .then(([checkinsOutcome, assessmentsOutcome]) => {
                 if (controller.signal.aborted) return;
-                setCheckins((current) => keepCreatedDuringLoad(current, loadedCheckins));
-                setAssessments((current) => keepCreatedDuringLoad(current, loadedAssessments));
-            })
-            .catch((error: unknown) => {
-                if (!controller.signal.aborted) setHistoryError(errorText(error));
+                const errors: string[] = [];
+                if (checkinsOutcome.status === 'fulfilled') {
+                    setCheckins((current) => keepCreatedDuringLoad(current, checkinsOutcome.value));
+                } else {
+                    errors.push(errorText(checkinsOutcome.reason));
+                }
+                if (assessmentsOutcome.status === 'fulfilled') {
+                    setAssessments((current) =>
+                        keepCreatedDuringLoad(current, assessmentsOutcome.value),
+                    );
+                } else {
+                    errors.push(errorText(assessmentsOutcome.reason));
+                }
+                if (errors.length > 0) {
+                    setHistoryError(errors[0]);
+                }
             })
             .finally(() => {
                 if (!controller.signal.aborted) setIsLoadingHistory(false);
@@ -643,7 +676,7 @@ export function WellnessView({
                 setIsPasscodeSheetOpen(false);
                 setIsWHO5Open(false);
                 setLastCheckinResult(null);
-                setLastWHO5Result(null);
+                setLastWHO5Entry(null);
                 setCheckins([]);
                 setAssessments([]);
             }
@@ -670,7 +703,7 @@ export function WellnessView({
         setCheckins([]);
         setAssessments([]);
         setLastCheckinResult(null);
-        setLastWHO5Result(null);
+        setLastWHO5Entry(null);
         setIsWHO5Open(false);
         setHistoryError(null);
         onPasscodeLocked?.();
@@ -718,11 +751,11 @@ export function WellnessView({
         setIsWHO5Open(true);
     }
 
-    function completeWHO5(result: WHO5Result, generationAtStart: number) {
+    function completeWHO5(result: WHO5Result, analysis: WHO5AnalysisResult, generationAtStart: number) {
         if (lockGenerationRef.current !== generationAtStart) {
             return;
         }
-        setLastWHO5Result(result);
+        setLastWHO5Entry({ result, analysis });
         if (isHistoryUnlockedRef.current) {
             setAssessments((current) => [result.assessment, ...current]);
         }
@@ -746,7 +779,7 @@ export function WellnessView({
                         {lastCheckinResult ? (
                             <CheckinResultCard
                                 result={lastCheckinResult}
-                                onOpenCompanion={onOpenCompanion}
+                                onOpenCompanion={() => onOpenCompanion()}
                                 onOpenReport={onOpenReport}
                             />
                         ) : null}
@@ -775,23 +808,24 @@ export function WellnessView({
                                     )}
                                     <span className="st-well-who5-text">
                                         <span className="st-well-who5-title" id="st-well-who5-title">
-                                            Đánh giá WHO-5
+                                            Nhìn lại 2 tuần
                                         </span>
                                         {latestAssessment ? (
                                             <span className="st-well-who5-sub st-small st-mono">
-                                                Gần nhất: {latestAssessment.total_score}/{who5MaxScore}
+                                                Gần nhất: {latestAssessment.total_score}/{WHO5_MAX_SCORE}
                                                 {latestShortDay ? ` · ${latestShortDay}` : ''}
                                             </span>
                                         ) : (
-                                            <span className="st-muted st-small">5 câu · 2 tuần qua</span>
+                                            <span className="st-muted st-small">5 câu hỏi ngắn</span>
                                         )}
                                     </span>
                                     <ChevronRight size={18} className="st-muted" aria-hidden="true" />
                                 </button>
+                                <span className="st-well-who5-divider" aria-hidden="true" />
                                 <button
                                     type="button"
                                     className="st-icon-btn st-well-who5-info-btn"
-                                    aria-label="Tìm hiểu về đánh giá WHO-5"
+                                    aria-label="Tìm hiểu về Nhìn lại 2 tuần"
                                     aria-expanded={isWHO5TouchHintOpen}
                                     aria-controls="st-well-who5-importance"
                                     onClick={() => setIsWHO5TouchHintOpen((prev) => !prev)}
@@ -804,34 +838,44 @@ export function WellnessView({
                                 <div className="st-well-who5-hint-inner">
                                     <p className="st-well-who5-hint" id="st-well-who5-importance">
                                         <Info size={14} className="st-well-who5-hint-icon" aria-hidden="true" />
-                                        <span>{who5ImportanceNote}</span>
+                                        <span>{WHO5_IMPORTANCE_NOTE}</span>
                                     </p>
                                 </div>
                             </div>
                         </div>
 
                         <div role="status" aria-live="polite">
-                            {lastWHO5Result ? (
+                            {lastWHO5Entry ? (
                                 <div
                                     className={`st-well-who5-banner st-tone-${
-                                        lastWHO5Result.suggest_counselor
+                                        lastWHO5Entry.result.suggest_counselor
                                             ? 'orange'
-                                            : who5Tone(lastWHO5Result.assessment.total_score)
+                                            : who5Tone(lastWHO5Entry.result.assessment.total_score)
                                     }`}
                                 >
-                                    <p className="st-well-guidance">{lastWHO5Result.guidance_note}</p>
-                                    {lastWHO5Result.suggest_counselor ? (
-                                        <div className="st-well-actions">
-                                            <button type="button" className="st-btn st-btn--primary" onClick={onOpenReport}>
+                                    <p className="st-who5-banner-headline">{lastWHO5Entry.analysis.headline}</p>
+                                    <p className="st-well-guidance">{lastWHO5Entry.analysis.summary}</p>
+                                    <div className="st-well-actions">
+                                        <button
+                                            type="button"
+                                            className="st-btn st-btn--primary"
+                                            onClick={() =>
+                                                onOpenCompanion({
+                                                    assessmentId: lastWHO5Entry.result.assessment.id,
+                                                    openerMessage: lastWHO5Entry.analysis.chat_opener,
+                                                })
+                                            }
+                                        >
+                                            <MessageCircleHeart size={17} aria-hidden="true" />
+                                            Trò chuyện với AI
+                                        </button>
+                                        {lastWHO5Entry.result.suggest_counselor ? (
+                                            <button type="button" className="st-btn" onClick={onOpenReport}>
                                                 <ShieldCheck size={17} aria-hidden="true" />
-                                                Nhắn tư vấn viên
+                                                Nhắn chuyên viên tham vấn
                                             </button>
-                                            <button type="button" className="st-btn" onClick={onOpenCompanion}>
-                                                <MessageCircleHeart size={17} aria-hidden="true" />
-                                                Mở trợ lý AI
-                                            </button>
-                                        </div>
-                                    ) : null}
+                                        ) : null}
+                                    </div>
                                 </div>
                             ) : null}
                         </div>
@@ -872,15 +916,28 @@ export function WellnessView({
             </WellnessCheckinSection>
 
             {isPasscodeSheetOpen ? (
-                <Suspense fallback={null}>
-                    <PasscodeSheet
-                        mode={user.has_passcode ? 'unlock' : 'setup'}
-                        reason="Nhập mã 4 số để mở lịch sử."
-                        onClose={() => setIsPasscodeSheetOpen(false)}
-                        onUnlocked={unlockHistory}
-                        onUserUpdated={onUserUpdated}
-                    />
-                </Suspense>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="wellness-passcode"
+                    label="mã khóa"
+                    onDismiss={() => setIsPasscodeSheetOpen(false)}
+                >
+                    <Suspense
+                        fallback={
+                            <div className="st-suspense-toast" role="status">
+                                Đang mở khóa…
+                            </div>
+                        }
+                    >
+                        <PasscodeSheet
+                            mode={user.has_passcode ? 'unlock' : 'setup'}
+                            reason="Nhập mã 4 số để mở lịch sử."
+                            onClose={() => setIsPasscodeSheetOpen(false)}
+                            onUnlocked={unlockHistory}
+                            onUserUpdated={onUserUpdated}
+                        />
+                    </Suspense>
+                </SectionErrorBoundary>
             ) : null}
 
             {isWHO5Open ? (
@@ -888,9 +945,9 @@ export function WellnessView({
                     getLockGeneration={getLockGeneration}
                     onClose={() => setIsWHO5Open(false)}
                     onCompleted={completeWHO5}
-                    onOpenCompanion={() => {
+                    onOpenCompanion={(handoff) => {
                         setIsWHO5Open(false);
-                        onOpenCompanion();
+                        onOpenCompanion(handoff);
                     }}
                     onOpenReport={() => {
                         setIsWHO5Open(false);
@@ -919,12 +976,44 @@ const WellnessJournal = memo(function WellnessJournal({
     onRetry: () => void;
     onLock: () => void;
 }) {
+    const recordedDaysCount = moodDays.reduce((count, day) => count + (day.checkin ? 1 : 0), 0);
+
     return (
-        <div className="st-well-journal">
-            <section className="st-well-journal-chart" aria-labelledby="st-well-history-title">
-                <h2 className="st-section-title" id="st-well-history-title">
-                    14 ngày qua
+        <section className="st-well-journal" aria-labelledby="st-well-list-title">
+            <div className="st-well-list-head">
+                <h2 className="st-section-title" id="st-well-list-title">
+                    Lịch sử
+                    {isLoadingHistory ? <Loader2 size={16} className="icon-spin st-muted" aria-label="Đang tải" /> : null}
                 </h2>
+                <button type="button" className="st-btn st-btn--sm st-well-lock-btn" onClick={onLock}>
+                    <Lock size={14} aria-hidden="true" />
+                    Khóa
+                </button>
+            </div>
+
+            {historyError ? (
+                <Notice tone="orange" icon={CircleAlert} role="alert">
+                    <p>{historyError}</p>
+                    <button type="button" className="st-btn st-btn--ghost" onClick={onRetry}>
+                        <RefreshCw size={15} aria-hidden="true" />
+                        Thử lại
+                    </button>
+                </Notice>
+            ) : null}
+
+            {isLoadingHistory && checkins.length === 0 && assessments.length === 0 ? (
+                <Skeleton variant="list" rows={3} label="Đang tải lịch sử…" />
+            ) : null}
+
+            <section className="st-well-card st-well-journal-chart" aria-labelledby="st-well-history-title">
+                <div className="st-well-card-head">
+                    <h3 className="st-well-card-title" id="st-well-history-title">
+                        14 ngày qua
+                    </h3>
+                    <span className="st-well-card-meta st-mono">
+                        {recordedDaysCount}/{MOOD_STRIP_DAYS} ngày
+                    </span>
+                </div>
                 <ol className="st-well-strip" aria-label="Cảm xúc 14 ngày qua">
                     {moodDays.map(({ dayLabel, weekdayLabel, dayOfMonth, checkin }) => {
                         const meta = checkin ? MOOD_META[checkin.mood_level] : undefined;
@@ -935,11 +1024,11 @@ const WellnessJournal = memo(function WellnessJournal({
                                 className={`st-well-strip-day${meta ? ` st-tone-${meta.tone} is-filled` : ''}`}
                                 title={meta ? `${dayLabel}: ${meta.label}` : `${dayLabel}: chưa ghi`}
                             >
-                                <span className="st-well-sr-only">
+                                <span className="sr-only">
                                     {meta ? `${dayLabel}: ${meta.label}` : `${dayLabel}: chưa ghi`}
                                 </span>
                                 <span className="st-well-strip-icon" aria-hidden="true">
-                                    {Icon ? <Icon size={16} /> : null}
+                                    {Icon ? <Icon size={15} /> : null}
                                 </span>
                                 <span className="st-well-strip-track" aria-hidden="true">
                                     <span
@@ -960,106 +1049,85 @@ const WellnessJournal = memo(function WellnessJournal({
                 </ol>
             </section>
 
-            <section className="st-well-journal-list" aria-labelledby="st-well-list-title">
-                <div className="st-well-list-head">
-                    <h2 className="st-section-title" id="st-well-list-title">
-                        Lịch sử
-                        {isLoadingHistory ? <Loader2 size={16} className="st-spin st-muted" aria-label="Đang tải" /> : null}
-                    </h2>
-                    <button type="button" className="st-btn st-btn--ghost st-well-lock-btn" onClick={onLock}>
-                        <Lock size={14} aria-hidden="true" />
-                        Khóa
-                    </button>
+            {!isLoadingHistory && !historyError && checkins.length === 0 && assessments.length === 0 ? (
+                <div className="st-well-card st-empty st-well-empty">
+                    <span>Chưa có dữ liệu.</span>
                 </div>
+            ) : null}
 
-                {historyError ? (
-                    <Notice tone="orange" icon={CircleAlert} role="alert">
-                        <p>{historyError}</p>
-                        <button type="button" className="st-btn st-btn--ghost" onClick={onRetry}>
-                            <RefreshCw size={15} aria-hidden="true" />
-                            Thử lại
-                        </button>
-                    </Notice>
-                ) : null}
-
-                {isLoadingHistory && checkins.length === 0 && assessments.length === 0 ? (
-                    <Skeleton variant="list" rows={3} label="Đang tải lịch sử…" />
-                ) : null}
-
-                {!isLoadingHistory && !historyError && checkins.length === 0 && assessments.length === 0 ? (
-                    <div className="st-empty st-well-empty">
-                        <span>Chưa có dữ liệu.</span>
+            {checkins.length > 0 ? (
+                <div className="st-well-card st-well-group">
+                    <div className="st-well-group-head">
+                        <h3 className="st-well-card-title">Ghi nhận cảm xúc</h3>
+                        <span className="st-well-card-meta st-mono">{checkins.length}</span>
                     </div>
-                ) : null}
-
-                {checkins.length > 0 ? (
-                    <div className="st-well-group">
-                        <h3 className="st-label">Ghi nhận cảm xúc</h3>
-                        <ul className="st-well-list">
-                            {checkins.map((item) => {
-                                const meta = MOOD_META[item.mood_level];
-                                const Icon = meta?.icon ?? Clock;
-                                return (
-                                    <li key={item.id} className="st-well-row">
-                                        <span className={`st-well-row-icon st-tone-${meta?.tone ?? 'neutral'}`}>
-                                            <Icon size={18} aria-hidden="true" />
-                                        </span>
-                                        <div className="st-well-row-body">
-                                            <div className="st-well-row-head">
-                                                <strong>{meta?.label ?? `Mức ${item.mood_level}`}</strong>
-                                                {item.context_tag ? (
-                                                    <span className="st-muted st-small">· {item.context_tag}</span>
-                                                ) : null}
-                                                <span className="st-muted st-small st-well-row-time">
-                                                    {formatShortDateTime(item.created_at)}
-                                                </span>
-                                            </div>
-                                            {item.note ? <p className="st-muted st-small st-well-row-note">{item.note}</p> : null}
-                                        </div>
-                                    </li>
-                                );
-                            })}
-                        </ul>
-                    </div>
-                ) : null}
-
-                {assessments.length > 0 ? (
-                    <div className="st-well-group">
-                        <h3 className="st-label">Đánh giá WHO-5</h3>
-                        <ul className="st-well-list">
-                            {assessments.map((item) => (
+                    <ul className="st-well-list">
+                        {checkins.map((item) => {
+                            const meta = MOOD_META[item.mood_level];
+                            const Icon = meta?.icon ?? Clock;
+                            return (
                                 <li key={item.id} className="st-well-row">
-                                    <span className={`st-well-row-icon st-tone-${who5Tone(item.total_score)}`}>
-                                        <HeartPulse size={18} aria-hidden="true" />
+                                    <span className={`st-well-row-icon st-tone-${meta?.tone ?? 'neutral'}`}>
+                                        <Icon size={17} aria-hidden="true" />
                                     </span>
                                     <div className="st-well-row-body">
                                         <div className="st-well-row-head">
-                                            <span>Điểm WHO-5</span>
-                                            <span className="st-muted st-small st-well-row-time">
+                                            <strong>{meta?.label ?? `Mức ${item.mood_level}`}</strong>
+                                            {item.context_tag ? (
+                                                <span className="st-muted st-small">· {item.context_tag}</span>
+                                            ) : null}
+                                            <span className="st-muted st-well-row-time">
                                                 {formatShortDateTime(item.created_at)}
                                             </span>
                                         </div>
-                                        <div className={`st-well-mini st-tone-${who5Tone(item.total_score)}`}>
-                                            <span className="st-well-mini-track" aria-hidden="true">
-                                                <span
-                                                    className="st-well-mini-fill"
-                                                    style={{
-                                                        transform: `scaleX(${Math.max(0, Math.min(1, item.total_score / who5MaxScore))})`,
-                                                    }}
-                                                />
-                                            </span>
-                                            <strong className="st-mono">
-                                                {item.total_score}/{who5MaxScore}
-                                            </strong>
-                                        </div>
+                                        {item.note ? <p className="st-muted st-small st-well-row-note">{item.note}</p> : null}
                                     </div>
                                 </li>
-                            ))}
-                        </ul>
+                            );
+                        })}
+                    </ul>
+                </div>
+            ) : null}
+
+            {assessments.length > 0 ? (
+                <div className="st-well-card st-well-group">
+                    <div className="st-well-group-head">
+                        <h3 className="st-well-card-title">Nhìn lại 2 tuần</h3>
+                        <span className="st-well-card-meta st-mono">{assessments.length}</span>
                     </div>
-                ) : null}
-            </section>
-        </div>
+                    <ul className="st-well-list">
+                        {assessments.map((item) => (
+                            <li key={item.id} className="st-well-row">
+                                <span className={`st-well-row-icon st-tone-${who5Tone(item.total_score)}`}>
+                                    <HeartPulse size={17} aria-hidden="true" />
+                                </span>
+                                <div className="st-well-row-body">
+                                    <div className="st-well-row-head">
+                                        <strong>Điểm nhìn lại</strong>
+                                        <span className="st-muted st-well-row-time">
+                                            {formatShortDateTime(item.created_at)}
+                                        </span>
+                                    </div>
+                                    <div className={`st-well-mini st-tone-${who5Tone(item.total_score)}`}>
+                                        <span className="st-well-mini-track" aria-hidden="true">
+                                            <span
+                                                className="st-well-mini-fill"
+                                                style={{
+                                                    transform: `scaleX(${Math.max(0, Math.min(1, item.total_score / WHO5_MAX_SCORE))})`,
+                                                }}
+                                            />
+                                        </span>
+                                        <strong className="st-mono">
+                                            {item.total_score}/{WHO5_MAX_SCORE}
+                                        </strong>
+                                    </div>
+                                </div>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            ) : null}
+        </section>
     );
 });
 
@@ -1111,9 +1179,9 @@ function WHO5RingGauge({
     decorative?: boolean;
 }) {
     const resolvedTone = tone ?? who5Tone(score);
-    const ratio = Math.min(1, Math.max(0, score / who5MaxScore));
-    const size = large ? 132 : 46;
-    const strokeWidth = large ? 11 : 4.5;
+    const ratio = Math.min(1, Math.max(0, score / WHO5_MAX_SCORE));
+    const size = large ? 132 : 44;
+    const strokeWidth = large ? 11 : 4;
     const center = size / 2;
     const radius = center - strokeWidth / 2;
     const circumference = 2 * Math.PI * radius;
@@ -1125,9 +1193,9 @@ function WHO5RingGauge({
             role={decorative ? undefined : 'meter'}
             aria-hidden={decorative ? true : undefined}
             aria-valuemin={decorative ? undefined : 0}
-            aria-valuemax={decorative ? undefined : who5MaxScore}
+            aria-valuemax={decorative ? undefined : WHO5_MAX_SCORE}
             aria-valuenow={decorative ? undefined : score}
-            aria-label={decorative ? undefined : 'Điểm WHO-5'}
+            aria-label={decorative ? undefined : 'Điểm Nhìn lại 2 tuần'}
         >
             <svg viewBox={`0 0 ${size} ${size}`} width={size} height={size} className="st-well-ring-svg" aria-hidden="true">
                 <circle
@@ -1150,7 +1218,7 @@ function WHO5RingGauge({
             </svg>
             <div className="st-well-ring-center st-mono" aria-hidden="true">
                 <span className="st-well-ring-score">{score}</span>
-                {large ? <span className="st-well-ring-max">/ {who5MaxScore}</span> : null}
+                {large ? <span className="st-well-ring-max">/ {WHO5_MAX_SCORE}</span> : null}
             </div>
         </div>
     );
@@ -1165,45 +1233,74 @@ function WHO5Sheet({
 }: {
     getLockGeneration: () => number;
     onClose: () => void;
-    onCompleted: (result: WHO5Result, generationAtStart: number) => void;
-    onOpenCompanion: () => void;
+    onCompleted: (result: WHO5Result, analysis: WHO5AnalysisResult, generationAtStart: number) => void;
+    onOpenCompanion: (handoff: WHO5ChatHandoff) => void;
     onOpenReport: () => void;
 }) {
+    const [stage, setStage] = useState<'questions' | 'analyzing' | 'result'>('questions');
     const [currentIndex, setCurrentIndex] = useState(0);
     const [stepDirection, setStepDirection] = useState<'forward' | 'backward' | null>(null);
-    const [answers, setAnswers] = useState<(number | null)[]>(() => who5Questions.map(() => null));
+    const [answers, setAnswers] = useState<(number | null)[]>(() => WHO5_QUESTIONS.map(() => null));
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const [analyzingStepIndex, setAnalyzingStepIndex] = useState(0);
     const [result, setResult] = useState<WHO5Result | null>(null);
+    const [analysis, setAnalysis] = useState<WHO5AnalysisResult | null>(null);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [cooldownSeconds, setCooldownSeconds] = useState(0);
     const questionHeadingId = useId();
     const questionHeadingRef = useRef<HTMLHeadingElement>(null);
     const resultHeadingRef = useRef<HTMLDivElement>(null);
     const hasMountedRef = useRef(false);
     const submittingRef = useRef(false);
+    const analysisAbortRef = useRef<AbortController | null>(null);
+    const stepTimersRef = useRef<number[]>([]);
+
+    const clearAnalysisTimers = useCallback(() => {
+        for (const timerId of stepTimersRef.current) {
+            window.clearTimeout(timerId);
+        }
+        stepTimersRef.current = [];
+    }, []);
+
+    useEffect(() => {
+        return () => {
+            clearAnalysisTimers();
+            analysisAbortRef.current?.abort();
+            analysisAbortRef.current = null;
+        };
+    }, [clearAnalysisTimers]);
+
+    useEffect(() => {
+        if (cooldownSeconds <= 0) return;
+        const intervalId = window.setInterval(() => {
+            setCooldownSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+        }, 1000);
+        return () => window.clearInterval(intervalId);
+    }, [cooldownSeconds > 0]);
 
     useEffect(() => {
         if (!hasMountedRef.current) {
             hasMountedRef.current = true;
             return;
         }
-        if (!result) {
+        if (stage === 'questions') {
             questionHeadingRef.current?.focus();
         }
-    }, [currentIndex, result]);
+    }, [currentIndex, stage]);
 
     useEffect(() => {
-        if (result) {
+        if (stage === 'result') {
             resultHeadingRef.current?.focus();
         }
-    }, [result]);
+    }, [stage]);
 
     const answeredCount = answers.filter((answer) => answer !== null).length;
-    const isComplete = answeredCount === who5Questions.length;
-    const isLastQuestion = currentIndex === who5Questions.length - 1;
+    const isComplete = answeredCount === WHO5_QUESTIONS.length;
+    const isLastQuestion = currentIndex === WHO5_QUESTIONS.length - 1;
     const currentAnswer = answers[currentIndex];
 
     function goToQuestion(targetIndex: number) {
-        const clamped = Math.min(Math.max(targetIndex, 0), who5Questions.length - 1);
+        const clamped = Math.min(Math.max(targetIndex, 0), WHO5_QUESTIONS.length - 1);
         if (clamped !== currentIndex) {
             setStepDirection(clamped > currentIndex ? 'forward' : 'backward');
             setCurrentIndex(clamped);
@@ -1211,7 +1308,7 @@ function WHO5Sheet({
     }
 
     function handleClose() {
-        if (submittingRef.current || isSubmitting) {
+        if (submittingRef.current || isSubmitting || stage === 'analyzing') {
             return;
         }
         onClose();
@@ -1219,61 +1316,121 @@ function WHO5Sheet({
 
     async function submit() {
         const [q1, q2, q3, q4, q5] = answers;
-        if (q1 == null || q2 == null || q3 == null || q4 == null || q5 == null || submittingRef.current || isSubmitting) {
+        if (
+            q1 == null ||
+            q2 == null ||
+            q3 == null ||
+            q4 == null ||
+            q5 == null ||
+            submittingRef.current ||
+            isSubmitting ||
+            cooldownSeconds > 0
+        ) {
             return;
         }
         submittingRef.current = true;
         setIsSubmitting(true);
         setErrorMessage(null);
         const generationAtStart = getLockGeneration();
+        let createdResult: WHO5Result;
         try {
-            const response = await apiClient.createWHO5({ q1, q2, q3, q4, q5 });
+            createdResult = await apiClient.createWHO5({ q1, q2, q3, q4, q5 });
             if (getLockGeneration() !== generationAtStart) {
                 return;
             }
-            setResult(response);
-            onCompleted(response, generationAtStart);
         } catch (error) {
             if (getLockGeneration() === generationAtStart) {
+                if (error instanceof ApiError && error.status === 429 && error.retryAfterSeconds) {
+                    setCooldownSeconds(error.retryAfterSeconds);
+                }
                 setErrorMessage(errorText(error));
             }
+            submittingRef.current = false;
+            setIsSubmitting(false);
+            return;
+        }
+
+        setResult(createdResult);
+        setAnalyzingStepIndex(0);
+        setStage('analyzing');
+
+        clearAnalysisTimers();
+        for (let stepIdx = 1; stepIdx < WHO5_REASONING_STEPS.length; stepIdx += 1) {
+            const stepTimer = window.setTimeout(() => {
+                setAnalyzingStepIndex(stepIdx);
+            }, WHO5_REASONING_STEPS[stepIdx].startMs);
+            stepTimersRef.current.push(stepTimer);
+        }
+
+        const controller = new AbortController();
+        analysisAbortRef.current = controller;
+        const minWaitPromise = new Promise<void>((resolve) => {
+            const waitTimer = window.setTimeout(resolve, WHO5_MIN_ANALYSIS_MS);
+            stepTimersRef.current.push(waitTimer);
+        });
+        const analysisPromise = apiClient
+            .analyzeWHO5(createdResult.assessment.id, controller.signal)
+            .catch(() => buildLocalWHO5FallbackAnalysis(createdResult));
+
+        try {
+            const [resolvedAnalysis] = await Promise.all([analysisPromise, minWaitPromise]);
+            if (controller.signal.aborted || getLockGeneration() !== generationAtStart) {
+                return;
+            }
+            clearAnalysisTimers();
+            setAnalysis(resolvedAnalysis);
+            setStage('result');
+            onCompleted(createdResult, resolvedAnalysis, generationAtStart);
         } finally {
+            if (analysisAbortRef.current === controller) {
+                analysisAbortRef.current = null;
+            }
             submittingRef.current = false;
             setIsSubmitting(false);
         }
     }
 
-    if (result) {
-        const resultTone = result.suggest_counselor ? 'orange' : who5Tone(result.assessment.total_score);
+    if (stage === 'analyzing') {
+        return (
+            <Sheet title="Nhìn lại 2 tuần" onClose={handleClose} preventClose>
+                <WHO5AnalyzingStage stepIndex={analyzingStepIndex} />
+            </Sheet>
+        );
+    }
+
+    if (stage === 'result' && result && analysis) {
         return (
             <Sheet
-                title="Đánh giá WHO-5"
+                title="Nhìn lại 2 tuần"
                 onClose={onClose}
                 footer={
                     <div className="st-well-who5-result-actions">
+                        <button
+                            type="button"
+                            className="st-btn st-btn--primary st-btn--block st-btn--lg"
+                            onClick={() =>
+                                onOpenCompanion({
+                                    assessmentId: result.assessment.id,
+                                    openerMessage: analysis.chat_opener,
+                                })
+                            }
+                        >
+                            <MessageCircleHeart size={18} aria-hidden="true" />
+                            Trò chuyện với AI
+                        </button>
                         {result.suggest_counselor ? (
-                            <>
-                                <button
-                                    type="button"
-                                    className="st-btn st-btn--primary st-btn--block st-btn--lg"
-                                    onClick={onOpenReport}
-                                >
-                                    <ShieldCheck size={18} aria-hidden="true" />
-                                    Nhắn tư vấn viên
-                                </button>
-                                <button
-                                    type="button"
-                                    className="st-btn st-btn--block st-btn--lg"
-                                    onClick={onOpenCompanion}
-                                >
-                                    <MessageCircleHeart size={18} aria-hidden="true" />
-                                    Mở trợ lý AI
-                                </button>
-                            </>
+                            <button
+                                type="button"
+                                className="st-btn st-btn--block st-btn--lg"
+                                onClick={onOpenReport}
+                            >
+                                <ShieldCheck size={18} aria-hidden="true" />
+                                Nhắn chuyên viên tham vấn
+                            </button>
                         ) : null}
                         <button
                             type="button"
-                            className={`st-btn ${result.suggest_counselor ? '' : 'st-btn--primary '}st-btn--block st-btn--lg`}
+                            className="st-btn st-btn--ghost st-btn--block st-btn--lg"
                             onClick={onClose}
                         >
                             Hoàn tất
@@ -1281,13 +1438,7 @@ function WHO5Sheet({
                     </div>
                 }
             >
-                <div className="st-well-who5-result" role="status" ref={resultHeadingRef} tabIndex={-1}>
-                    <WHO5RingGauge score={result.assessment.total_score} large tone={resultTone} />
-                    <p className="st-well-guidance">{result.guidance_note}</p>
-                    <p className="st-muted st-small st-well-who5-disclaimer">
-                        Chỉ để tham khảo, không thay thế chẩn đoán y tế.
-                    </p>
-                </div>
+                <WHO5ResultStage result={result} analysis={analysis} focusRef={resultHeadingRef} />
             </Sheet>
         );
     }
@@ -1296,16 +1447,16 @@ function WHO5Sheet({
 
     return (
         <Sheet
-            title="Đánh giá WHO-5"
+            title="Nhìn lại 2 tuần"
             headerAside={
                 <span className="st-well-step-count st-mono">
-                    Câu {currentIndex + 1}/{who5Questions.length}
+                    Câu {currentIndex + 1}/{WHO5_QUESTIONS.length}
                 </span>
             }
             onClose={handleClose}
             preventClose={isSubmitting}
             confirmBeforeClose={answeredCount > 0 && !isSubmitting}
-            confirmDiscardText="Bạn đã trả lời một phần đánh giá WHO-5. Bỏ các câu trả lời và đóng?"
+            confirmDiscardText="Bạn đã trả lời một phần Nhìn lại 2 tuần. Bỏ các câu trả lời và đóng?"
             footer={
                 <div className="st-well-who5-footer">
                     {currentIndex > 0 ? (
@@ -1322,7 +1473,10 @@ function WHO5Sheet({
                     <button
                         type="button"
                         className="st-btn st-btn--primary st-btn--lg st-well-who5-next"
-                        disabled={isSubmitting || (isLastQuestion ? !isComplete : currentAnswer === null)}
+                        disabled={
+                            isSubmitting ||
+                            (isLastQuestion ? !isComplete || cooldownSeconds > 0 : currentAnswer === null)
+                        }
                         onClick={() => {
                             if (isLastQuestion) {
                                 void submit();
@@ -1331,31 +1485,39 @@ function WHO5Sheet({
                             }
                         }}
                     >
-                        {isSubmitting ? <Loader2 size={18} className="st-spin" aria-hidden="true" /> : null}
-                        <span>{isSubmitting ? 'Đang lưu…' : isLastQuestion ? 'Xem kết quả' : 'Tiếp theo'}</span>
+                        {isSubmitting ? <Loader2 size={18} className="icon-spin" aria-hidden="true" /> : null}
+                        <span>
+                            {isSubmitting
+                                ? 'Đang lưu…'
+                                : isLastQuestion
+                                  ? cooldownSeconds > 0
+                                      ? `Chờ ${cooldownSeconds}s`
+                                      : 'Xem kết quả'
+                                  : 'Tiếp theo'}
+                        </span>
                         {!isLastQuestion && !isSubmitting ? <ArrowRight size={17} aria-hidden="true" /> : null}
                     </button>
                 </div>
             }
         >
             <div className="st-well-step-shell">
-                <div className="st-well-segments" role="group" aria-label="Tiến độ 5 câu hỏi WHO-5">
-                    {who5Questions.map((question, idx) => {
-                        const isAnswered = answers[idx] !== null;
+                <div className="st-well-segments" role="group" aria-label="Tiến độ 5 câu hỏi Nhìn lại 2 tuần">
+                    {WHO5_QUESTIONS.map((question, questionIndex) => {
+                        const isAnswered = answers[questionIndex] !== null;
                         const canJump =
                             !isSubmitting &&
-                            (idx <= currentIndex || isAnswered || (idx > 0 && answers[idx - 1] !== null));
+                            (questionIndex <= currentIndex || isAnswered || (questionIndex > 0 && answers[questionIndex - 1] !== null));
                         return (
                             <button
                                 key={question}
                                 type="button"
                                 className={`st-well-segment${
-                                    idx === currentIndex ? ' is-current' : isAnswered ? ' is-reached' : ''
+                                    questionIndex === currentIndex ? ' is-current' : isAnswered ? ' is-reached' : ''
                                 }`}
                                 disabled={!canJump}
-                                aria-current={idx === currentIndex ? 'step' : undefined}
-                                aria-label={`Câu ${idx + 1}${isAnswered ? ', đã trả lời' : ''}`}
-                                onClick={() => goToQuestion(idx)}
+                                aria-current={questionIndex === currentIndex ? 'step' : undefined}
+                                aria-label={`Câu ${questionIndex + 1}${isAnswered ? ', đã trả lời' : ''}`}
+                                onClick={() => goToQuestion(questionIndex)}
                             >
                                 <span className="st-well-segment-bar" aria-hidden="true" />
                             </button>
@@ -1372,14 +1534,14 @@ function WHO5Sheet({
                         aria-labelledby={questionHeadingId}
                     >
                         <h3 id={questionHeadingId} ref={questionHeadingRef} tabIndex={-1} className="st-well-step-question">
-                            {who5Questions[currentIndex]}
+                            {WHO5_QUESTIONS[currentIndex]}
                         </h3>
                         <div
                             className="st-well-option-list"
                             role="radiogroup"
                             aria-labelledby={questionHeadingId}
                         >
-                            {who5ScoreOptions.map((option, rowIndex) => {
+                            {WHO5_SCORE_OPTIONS.map((option, rowIndex) => {
                                 const isSelected = currentAnswer === option.score;
                                 return (
                                     <button
@@ -1394,8 +1556,8 @@ function WHO5Sheet({
                                             if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
                                                 event.preventDefault();
                                                 setErrorMessage(null);
-                                                const nextIndex = (rowIndex + 1) % who5ScoreOptions.length;
-                                                const nextScore = who5ScoreOptions[nextIndex].score;
+                                                const nextIndex = (rowIndex + 1) % WHO5_SCORE_OPTIONS.length;
+                                                const nextScore = WHO5_SCORE_OPTIONS[nextIndex].score;
                                                 setAnswers((current) =>
                                                     current.map((answer, index) =>
                                                         index === currentIndex ? nextScore : answer,
@@ -1409,8 +1571,8 @@ function WHO5Sheet({
                                                 event.preventDefault();
                                                 setErrorMessage(null);
                                                 const prevIndex =
-                                                    (rowIndex - 1 + who5ScoreOptions.length) % who5ScoreOptions.length;
-                                                const prevScore = who5ScoreOptions[prevIndex].score;
+                                                    (rowIndex - 1 + WHO5_SCORE_OPTIONS.length) % WHO5_SCORE_OPTIONS.length;
+                                                const prevScore = WHO5_SCORE_OPTIONS[prevIndex].score;
                                                 setAnswers((current) =>
                                                     current.map((answer, index) =>
                                                         index === currentIndex ? prevScore : answer,
