@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     AppErrorBoundary,
@@ -110,7 +110,7 @@ describe('AppErrorBoundary', () => {
                     <ChunkCrash />
                 </AppErrorBoundary>,
             );
-            fireEvent.click(screen.getByRole('button', { name: 'Thử lại' }));
+            fireEvent.click(screen.getByRole('button', { name: 'Tải lại trang' }));
             expect(reloadSpy).toHaveBeenCalledTimes(1);
             fireEvent.click(screen.getByRole('button', { name: 'Về trang chính' }));
             expect(assignSpy).toHaveBeenCalledWith('/');
@@ -221,5 +221,31 @@ describe('AppErrorBoundary', () => {
                 Reflect.deleteProperty(navigator, 'clipboard');
             }
         }
+    });
+
+    it('renders modal SectionErrorBoundary inside an accessible dialog and dismisses on Escape', () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const onDismiss = vi.fn();
+
+        function ModalCrash(): never {
+            throw new Error('sheet-crash');
+        }
+
+        render(
+            <SectionErrorBoundary presentation="modal" label="cài đặt" onDismiss={onDismiss}>
+                <ModalCrash />
+            </SectionErrorBoundary>,
+        );
+
+        const dialog = screen.getByRole('dialog');
+        expect(dialog).toBeInTheDocument();
+        const title = within(dialog).getByText('Không thể hiển thị cài đặt');
+        expect(title).toBeInTheDocument();
+        expect(document.activeElement).toBe(title);
+
+        const cancelEvent = new Event('cancel', { bubbles: false, cancelable: true });
+        fireEvent(dialog, cancelEvent);
+        expect(cancelEvent.defaultPrevented).toBe(true);
+        expect(onDismiss).toHaveBeenCalledTimes(1);
     });
 });

@@ -1,13 +1,13 @@
 import { lazy, Suspense, type ReactNode } from 'react';
 import { ShieldPose } from '../../shared/components/ShieldPose';
-import { KeBenShieldStatic } from '../../shared/components/KeBenShieldStatic';
+import { KeBenShield } from '../../shared/components/KeBenShield';
 import { SilentFallbackBoundary } from './AppErrorBoundary';
 import { getHttpErrorMeta } from './httpErrorCatalog';
 import './error-page.css';
 
-const GradientASCII = lazy(() =>
-    import('../../shared/components/GradientASCII').then((module) => ({
-        default: module.GradientASCII,
+const AsciiBackdrop = lazy(() =>
+    import('../../shared/components/AsciiBackdrop').then((module) => ({
+        default: module.AsciiBackdrop,
     })),
 );
 
@@ -61,7 +61,7 @@ export function HttpErrorPage({
             <div className="intro-backdrop" aria-hidden="true">
                 <SilentFallbackBoundary>
                     <Suspense fallback={null}>
-                        <GradientASCII
+                        <AsciiBackdrop
                             colors={isDark ? DARK_ERROR_GRADIENT_COLORS : LIGHT_ERROR_GRADIENT_COLORS}
                             shape="horizon"
                             characters="01"
@@ -88,7 +88,7 @@ export function HttpErrorPage({
                     {isNetworkError ? (
                         <ShieldPose pose="umbrella" size={112} />
                     ) : (
-                        <KeBenShieldStatic size={112} mood="sad" className="error-shield-artwork" />
+                        <KeBenShield size={112} mood="sad" className="error-shield-artwork" />
                     )}
 
                     <div role="alert" className="error-copy">

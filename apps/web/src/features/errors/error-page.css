@@ -7,14 +7,14 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: var(--space-6);
+    padding: calc(var(--space-12) + env(safe-area-inset-top)) calc(var(--space-6) + env(safe-area-inset-right)) calc(var(--space-6) + env(safe-area-inset-bottom)) calc(var(--space-6) + env(safe-area-inset-left));
     background-color: transparent;
 }
 
 .error-tools {
     position: fixed;
-    top: var(--space-5);
-    right: var(--space-5);
+    top: calc(var(--space-5) + env(safe-area-inset-top));
+    right: calc(var(--space-5) + env(safe-area-inset-right));
     z-index: 10;
 }
 
@@ -191,8 +191,8 @@
 
 @media (max-width: 640px) {
     .error-tools {
-        top: var(--space-4);
-        right: var(--space-4);
+        top: calc(var(--space-4) + env(safe-area-inset-top));
+        right: calc(var(--space-4) + env(safe-area-inset-right));
     }
 
     .error-shell {
@@ -289,4 +289,35 @@
 .section-error-secondary:focus-visible {
     outline: 2px solid var(--accent-ink);
     outline-offset: 2px;
+}
+
+.section-error-modal {
+    width: min(440px, calc(100vw - 32px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    max-width: 100%;
+    margin: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow: visible;
+}
+
+.section-error-modal::backdrop {
+    background: rgba(10, 14, 24, 0.56);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
+}
+
+:root[data-theme='dark'] .section-error-modal::backdrop {
+    background: rgba(4, 6, 12, 0.76);
+}
+
+.section-error-card--modal {
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    box-shadow: var(--shadow-floating);
+}
+
+.section-error-title:focus {
+    outline: none;
 }

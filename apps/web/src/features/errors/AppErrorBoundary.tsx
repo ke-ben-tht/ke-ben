@@ -1,6 +1,5 @@
-import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
-import { KeBenShieldStatic } from '../../shared/components/KeBenShieldStatic';
-import { getHttpErrorMeta } from './httpErrorCatalog';
+import { Component, Fragment, useEffect, useId, useRef, type ErrorInfo, type ReactNode } from 'react';
+import { KeBenShield } from '../../shared/components/KeBenShield';
 import './error-page.css';
 
 interface AppErrorBoundaryProps {
@@ -156,7 +155,6 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
 
     override render() {
         if (this.state.hasError) {
-            const meta = getHttpErrorMeta(500);
             const isChunk = isChunkLoadError(this.state.error);
             const detailText = this.state.error
                 ? `${this.state.error.name}: ${this.state.error.message}`
@@ -164,11 +162,11 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
             return (
                 <div
                     className="error-page"
-                    data-error-group={meta.group}
-                    data-error-status={meta.status}
+                    data-error-group="5xx"
+                    data-error-status={500}
                 >
                     <main className="error-shell" aria-labelledby="boundary-error-title">
-                        <KeBenShieldStatic size={112} mood="sad" className="error-shield-artwork" />
+                        <KeBenShield size={112} mood="sad" className="error-shield-artwork" />
 
                         <div role="alert" className="error-copy">
                             <h1 id="boundary-error-title" className="error-title">
@@ -188,7 +186,7 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
                                 className="auth-cta"
                                 onClick={this.handleRetry}
                             >
-                                {meta.primaryLabel}
+                                {isChunk ? 'Tải lại trang' : 'Thử lại'}
                             </button>
 
                             <button
@@ -260,10 +258,129 @@ export class SilentFallbackBoundary extends Component<
     }
 }
 
+interface ModalSectionErrorDialogProps {
+    heading: string;
+    description: string;
+    showReload: boolean;
+    onRetry: () => void;
+    onReload: () => void;
+    onDismiss?: () => void;
+}
+
+function ModalSectionErrorDialog({
+    heading,
+    description,
+    showReload,
+    onRetry,
+    onReload,
+    onDismiss,
+}: ModalSectionErrorDialogProps) {
+    const titleId = useId();
+    const descId = useId();
+    const dialogRef = useRef<HTMLDialogElement>(null);
+    const titleRef = useRef<HTMLParagraphElement>(null);
+    const backdropPointerDownRef = useRef(false);
+    const unmountingRef = useRef(false);
+    const onDismissRef = useRef(onDismiss);
+    onDismissRef.current = onDismiss;
+
+    useEffect(() => {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        unmountingRef.current = false;
+        const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (typeof dialog.showModal === 'function') {
+            if (!dialog.open) dialog.showModal();
+        } else {
+            dialog.setAttribute('open', '');
+        }
+        titleRef.current?.focus();
+        return () => {
+            unmountingRef.current = true;
+            if (typeof dialog.close === 'function' && dialog.open) {
+                dialog.close();
+            } else {
+                dialog.removeAttribute('open');
+            }
+            if (previousFocus && previousFocus.isConnected) {
+                previousFocus.focus();
+            }
+        };
+    }, []);
+
+    return (
+        <dialog
+            ref={dialogRef}
+            className="section-error-modal"
+            aria-labelledby={titleId}
+            aria-describedby={descId}
+            onCancel={(event) => {
+                if (event.target !== event.currentTarget) return;
+                event.preventDefault();
+                event.stopPropagation();
+                onDismissRef.current?.();
+            }}
+            onClose={(event) => {
+                if (event.target !== event.currentTarget || unmountingRef.current || dialogRef.current?.open) return;
+                onDismissRef.current?.();
+            }}
+            onPointerDown={(event) => {
+                backdropPointerDownRef.current = event.target === event.currentTarget;
+            }}
+            onClick={(event) => {
+                const startedOnBackdrop = backdropPointerDownRef.current;
+                backdropPointerDownRef.current = false;
+                if (startedOnBackdrop && event.target === event.currentTarget) {
+                    onDismissRef.current?.();
+                }
+            }}
+        >
+            <div className="section-error-card section-error-card--modal" role="alert">
+                <div className="section-error-body">
+                    <p id={titleId} ref={titleRef} tabIndex={-1} className="section-error-title">
+                        {heading}
+                    </p>
+                    <p id={descId} className="section-error-description">
+                        {description}
+                    </p>
+                </div>
+                <div className="section-error-actions">
+                    <button
+                        type="button"
+                        className="section-error-retry"
+                        onClick={onRetry}
+                    >
+                        Thử lại
+                    </button>
+                    {showReload ? (
+                        <button
+                            type="button"
+                            className="section-error-secondary"
+                            onClick={onReload}
+                        >
+                            Tải lại trang
+                        </button>
+                    ) : null}
+                    {onDismiss ? (
+                        <button
+                            type="button"
+                            className="section-error-secondary"
+                            onClick={onDismiss}
+                        >
+                            Đóng
+                        </button>
+                    ) : null}
+                </div>
+            </div>
+        </dialog>
+    );
+}
+
 interface SectionErrorBoundaryProps {
     children: ReactNode;
     resetKey?: string | number | null;
     label?: string;
+    presentation?: 'inline' | 'modal';
     onRetry?: () => void;
     onDismiss?: () => void;
 }
@@ -330,6 +447,19 @@ export class SectionErrorBoundary extends Component<
             const description = isChunk
                 ? 'Kết nối mạng bị gián đoạn hoặc ứng dụng vừa cập nhật. Thử lại hoặc tải lại trang.'
                 : 'Đã có lỗi khi tải nội dung này. Các phần khác vẫn hoạt động bình thường.';
+            const showReload = isChunk || this.state.attemptKey >= 1;
+            if (this.props.presentation === 'modal') {
+                return (
+                    <ModalSectionErrorDialog
+                        heading={heading}
+                        description={description}
+                        showReload={showReload}
+                        onRetry={this.handleRetry}
+                        onReload={this.handleReloadPage}
+                        onDismiss={this.props.onDismiss}
+                    />
+                );
+            }
             return (
                 <div className="section-error-card" role="alert">
                     <div className="section-error-body">
@@ -344,7 +474,7 @@ export class SectionErrorBoundary extends Component<
                         >
                             Thử lại
                         </button>
-                        {isChunk || this.state.attemptKey >= 1 ? (
+                        {showReload ? (
                             <button
                                 type="button"
                                 className="section-error-secondary"
