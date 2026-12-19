@@ -12,6 +12,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -33,19 +34,59 @@ interface BiometricAuthenticator {
         title: String,
         subtitle: String = "",
     ): BiometricOutcome
+    suspend fun authenticate(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String = "",
+        requireUnchangedEnrollment: Boolean,
+    ): BiometricOutcome = authenticate(
+        activity = activity,
+        title = title,
+        subtitle = subtitle,
+    )
+    suspend fun authenticate(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String = "",
+        requireUnchangedEnrollment: Boolean,
+        domain: BiometricGateDomain,
+    ): BiometricOutcome = authenticate(
+        activity = activity,
+        title = title,
+        subtitle = subtitle,
+        requireUnchangedEnrollment = requireUnchangedEnrollment,
+    )
+    suspend fun resetEnrollmentInvalidation(domain: BiometricGateDomain = BiometricGateDomain.VAULT): Boolean = false
 }
 
-class AndroidBiometricAuthenticator(
+internal sealed class BiometricPromptExecutionResult {
+    data class Succeeded(val cryptoObject: BiometricPrompt.CryptoObject?) : BiometricPromptExecutionResult()
+    data class Finished(
+        val outcome: BiometricOutcome,
+        val errorMessage: String?,
+    ) : BiometricPromptExecutionResult()
+}
+
+class AndroidBiometricAuthenticator internal constructor(
     context: Context,
+    private val cryptoGate: BiometricStrongGate,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val precheckStatusProvider: (Context) -> Int = { appCtx ->
+        BiometricManager.from(appCtx).canAuthenticate(ALLOWED_AUTHENTICATORS)
+    },
 ) : BiometricAuthenticator {
+    constructor(context: Context) : this(
+        context = context,
+        cryptoGate = AndroidKeystoreBiometricStrongGate,
+    )
+
     private val appContext: Context = context.applicationContext ?: context
 
     @Volatile
     private var latestErrorMessage: String? = null
 
     override fun canAuthenticate(): Boolean {
-        val manager = BiometricManager.from(appContext)
-        return manager.canAuthenticate(ALLOWED_AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+        return precheckStatusProvider(appContext) == BiometricManager.BIOMETRIC_SUCCESS
     }
 
     override fun label(): String {
@@ -64,14 +105,75 @@ class AndroidBiometricAuthenticator(
 
     override fun lastErrorMessage(): String? = latestErrorMessage
 
+    override suspend fun resetEnrollmentInvalidation(domain: BiometricGateDomain): Boolean {
+        return withContext(ioDispatcher) {
+            cryptoGate.resetGateKey(domain)
+        }
+    }
+
     override suspend fun authenticate(
         activity: FragmentActivity,
         title: String,
         subtitle: String,
     ): BiometricOutcome {
+        return authenticate(
+            activity = activity,
+            title = title,
+            subtitle = subtitle,
+            requireUnchangedEnrollment = false,
+            domain = BiometricGateDomain.VAULT,
+        )
+    }
+
+    override suspend fun authenticate(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+        requireUnchangedEnrollment: Boolean,
+    ): BiometricOutcome {
+        return authenticate(
+            activity = activity,
+            title = title,
+            subtitle = subtitle,
+            requireUnchangedEnrollment = requireUnchangedEnrollment,
+            domain = BiometricGateDomain.VAULT,
+        )
+    }
+
+    override suspend fun authenticate(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+        requireUnchangedEnrollment: Boolean,
+        domain: BiometricGateDomain,
+    ): BiometricOutcome {
+        return runAuthentication(
+            title = title,
+            subtitle = subtitle,
+            requireUnchangedEnrollment = requireUnchangedEnrollment,
+            domain = domain,
+            promptRunner = { promptInfo, cryptoObject ->
+                executePrompt(
+                    activity = activity,
+                    promptInfo = promptInfo,
+                    cryptoObject = cryptoObject,
+                )
+            },
+        )
+    }
+
+    internal suspend fun runAuthentication(
+        title: String,
+        subtitle: String,
+        requireUnchangedEnrollment: Boolean,
+        domain: BiometricGateDomain,
+        promptRunner: suspend (
+            BiometricPrompt.PromptInfo,
+            BiometricPrompt.CryptoObject,
+        ) -> BiometricPromptExecutionResult,
+    ): BiometricOutcome {
         latestErrorMessage = null
-        val manager = BiometricManager.from(appContext)
-        val primaryStatus = manager.canAuthenticate(ALLOWED_AUTHENTICATORS)
+        val primaryStatus = precheckStatusProvider(appContext)
         if (primaryStatus != BiometricManager.BIOMETRIC_SUCCESS) {
             val isDeviceSecure = (appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)
                 ?.isDeviceSecure ?: true
@@ -81,6 +183,26 @@ class AndroidBiometricAuthenticator(
             )
             return BiometricOutcome.UNAVAILABLE
         }
+        val preparedCrypto = withContext(ioDispatcher) {
+            cryptoGate.prepareCryptoObject(
+                domain = domain,
+                allowRegenerateOnInvalidation = !requireUnchangedEnrollment,
+            )
+        }
+        val cryptoObject = when (preparedCrypto) {
+            is BiometricCryptoPrepareResult.Ready -> preparedCrypto.cryptoObject
+            BiometricCryptoPrepareResult.InvalidatedByEnrollment -> {
+                latestErrorMessage = when (domain) {
+                    BiometricGateDomain.VAULT -> ERROR_MESSAGE_BIOMETRIC_INVALIDATED_VAULT
+                    BiometricGateDomain.PASSCODE -> ERROR_MESSAGE_BIOMETRIC_INVALIDATED_PASSCODE
+                }
+                return BiometricOutcome.FAILED
+            }
+            BiometricCryptoPrepareResult.Unavailable -> {
+                latestErrorMessage = ERROR_MESSAGE_HW_UNAVAILABLE
+                return BiometricOutcome.UNAVAILABLE
+            }
+        }
         val promptInfoBuilder = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title.ifBlank { DEFAULT_TITLE })
             .setNegativeButtonText(NEGATIVE_BUTTON_TEXT)
@@ -88,51 +210,78 @@ class AndroidBiometricAuthenticator(
         if (subtitle.isNotBlank()) {
             promptInfoBuilder.setSubtitle(subtitle)
         }
-        return executePrompt(
-            activity = activity,
-            promptInfo = promptInfoBuilder.build(),
-        )
+        val promptInfo = promptInfoBuilder.build()
+        val executionResult = promptRunner(promptInfo, cryptoObject)
+        return when (executionResult) {
+            is BiometricPromptExecutionResult.Finished -> {
+                latestErrorMessage = when (executionResult.outcome) {
+                    BiometricOutcome.SUCCESS,
+                    BiometricOutcome.CANCELLED -> null
+                    BiometricOutcome.FAILED,
+                    BiometricOutcome.UNAVAILABLE -> executionResult.errorMessage
+                }
+                executionResult.outcome
+            }
+            is BiometricPromptExecutionResult.Succeeded -> {
+                val returnedCryptoObject = executionResult.cryptoObject
+                val returnedCipher = returnedCryptoObject?.cipher
+                if (returnedCipher == null || returnedCipher !== cryptoObject.cipher) {
+                    latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                    BiometricOutcome.FAILED
+                } else {
+                    val verified = withContext(ioDispatcher) {
+                        cryptoGate.verifyAuthenticatedResult(returnedCryptoObject)
+                    }
+                    if (verified) {
+                        latestErrorMessage = null
+                        BiometricOutcome.SUCCESS
+                    } else {
+                        latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                        BiometricOutcome.FAILED
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun executePrompt(
         activity: FragmentActivity,
         promptInfo: BiometricPrompt.PromptInfo,
-    ): BiometricOutcome {
+        cryptoObject: BiometricPrompt.CryptoObject,
+    ): BiometricPromptExecutionResult {
         return withContext(Dispatchers.Main.immediate) {
             if (activity.isFinishing || activity.isDestroyed) {
-                latestErrorMessage = null
-                return@withContext BiometricOutcome.CANCELLED
+                return@withContext BiometricPromptExecutionResult.Finished(
+                    outcome = BiometricOutcome.CANCELLED,
+                    errorMessage = null,
+                )
             }
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                latestErrorMessage = null
-                return@withContext BiometricOutcome.CANCELLED
+                return@withContext BiometricPromptExecutionResult.Finished(
+                    outcome = BiometricOutcome.CANCELLED,
+                    errorMessage = null,
+                )
             }
-            suspendCancellableCoroutine { continuation ->
+            suspendCancellableCoroutine<BiometricPromptExecutionResult> { continuation ->
                 val completed = AtomicBoolean(false)
-                fun finish(outcome: BiometricOutcome, errorMessage: String?) {
-                    if (completed.compareAndSet(false, true)) {
-                        latestErrorMessage = when (outcome) {
-                            BiometricOutcome.SUCCESS,
-                            BiometricOutcome.CANCELLED -> null
-                            BiometricOutcome.FAILED,
-                            BiometricOutcome.UNAVAILABLE -> errorMessage
-                        }
-                        if (continuation.isActive) {
-                            continuation.resume(outcome)
-                        }
+                fun finish(result: BiometricPromptExecutionResult) {
+                    if (completed.compareAndSet(false, true) && continuation.isActive) {
+                        continuation.resume(result)
                     }
                 }
 
                 val executor = ContextCompat.getMainExecutor(activity)
                 val callback = object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        finish(BiometricOutcome.SUCCESS, null)
+                        finish(BiometricPromptExecutionResult.Succeeded(result.cryptoObject))
                     }
 
                     override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                         finish(
-                            outcome = mapErrorCode(errorCode),
-                            errorMessage = mapErrorMessage(errorCode),
+                            BiometricPromptExecutionResult.Finished(
+                                outcome = mapErrorCode(errorCode),
+                                errorMessage = mapErrorMessage(errorCode),
+                            ),
                         )
                     }
 
@@ -155,9 +304,14 @@ class AndroidBiometricAuthenticator(
 
                 if (!completed.get()) {
                     try {
-                        prompt.authenticate(promptInfo)
+                        prompt.authenticate(promptInfo, cryptoObject)
                     } catch (_: RuntimeException) {
-                        finish(BiometricOutcome.FAILED, ERROR_MESSAGE_FAILED_FALLBACK)
+                        finish(
+                            BiometricPromptExecutionResult.Finished(
+                                outcome = BiometricOutcome.FAILED,
+                                errorMessage = ERROR_MESSAGE_FAILED_FALLBACK,
+                            ),
+                        )
                     }
                 }
             }
@@ -165,14 +319,16 @@ class AndroidBiometricAuthenticator(
     }
 
     companion object {
-        private const val ALLOWED_AUTHENTICATORS =
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                BiometricManager.Authenticators.BIOMETRIC_WEAK
+        internal const val ALLOWED_AUTHENTICATORS = BiometricManager.Authenticators.BIOMETRIC_STRONG
         private const val DEFAULT_TITLE = "Xác thực sinh trắc học"
         private const val NEGATIVE_BUTTON_TEXT = "Hủy"
         private const val LABEL_FINGERPRINT = "Vân tay"
         private const val LABEL_FACE = "Khuôn mặt"
         private const val LABEL_BIOMETRIC = "Sinh trắc học"
+        private const val ERROR_MESSAGE_BIOMETRIC_INVALIDATED_VAULT =
+            "Sinh trắc học trên thiết bị vừa thay đổi. Vui lòng nhập mã PIN để mở khóa."
+        private const val ERROR_MESSAGE_BIOMETRIC_INVALIDATED_PASSCODE =
+            "Sinh trắc học trên thiết bị vừa thay đổi. Vui lòng nhập mã khóa để mở khóa."
         private const val ERROR_MESSAGE_LOCKOUT =
             "Sinh trắc học tạm bị khóa do thử sai nhiều lần. Vui lòng mở khóa màn hình hoặc dùng mã khóa."
         private const val ERROR_MESSAGE_LOCKOUT_PERMANENT =
