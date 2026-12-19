@@ -1,10 +1,11 @@
 import '@testing-library/jest-dom/vitest';
+import { createHash } from 'node:crypto';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, type TokenStorage } from '../../../shared/api/client';
-import * as shieldReaction from '../../../shared/components/useLightShieldReaction';
+import * as shieldReaction from '../../../shared/components/useNativeShieldReaction';
 import type { CaseAttachment, CaseDetail, CaseItem, CaseMessage } from '../../../shared/types/api';
-import { resolveSafeMediaMimeType, sha256Hex } from '../shared/meta';
+import { resolveSafeMediaMimeType, sha256Hex } from '../shared/evidenceHash';
 import { ReportFlow } from './ReportFlow';
 import { StudentCaseView } from '../cases/StudentCaseView';
 
@@ -42,10 +43,10 @@ function makeCase(overrides: Partial<CaseItem> = {}): CaseItem {
     };
 }
 
-function makeClient(fetchFn: typeof fetch): ApiClient {
+function makeClient(fetchClient: typeof fetch): ApiClient {
     const storage = new MemoryStorage();
     storage.setItem('keben_web_session_token', 'tok_student');
-    return new ApiClient({ fetchFn, storage });
+    return new ApiClient({ fetch: fetchClient, storage });
 }
 
 afterEach(() => {
@@ -69,14 +70,14 @@ describe('ReportFlow', () => {
             removeEventListener: vi.fn(),
         }));
         const play = vi.fn();
-        const useReaction = shieldReaction.useLightShieldReaction;
-        vi.spyOn(shieldReaction, 'useLightShieldReaction').mockImplementation((ref) => {
+        const useReaction = shieldReaction.useNativeShieldReaction;
+        vi.spyOn(shieldReaction, 'useNativeShieldReaction').mockImplementation((ref) => {
             const controls = useReaction(ref);
             return {
                 ...controls,
-                play(kind, opts) {
+                play(kind, options) {
                     play(kind);
-                    controls.play(kind, opts);
+                    controls.play(kind, options);
                 },
             };
         });
@@ -897,5 +898,118 @@ describe('StudentCaseView', () => {
         expect(screen.getByText('Nhóm đó lại đứng trước cổng trường.')).toBeInTheDocument();
         const hotline = await screen.findByRole('link', { name: /Gọi 111/ });
         expect(hotline).toHaveAttribute('href', 'tel:111');
+    });
+
+    it('does not abort initial case load when mounted with non-zero caseSyncNonce and shows error recovery UI', async () => {
+        const loadedDetail: CaseDetail = {
+            case: makeCase({ case_code: 'KB-2026-RECOVERY' }),
+            messages: [],
+            attachments: [],
+        };
+        let attempt = 0;
+        const signals: Array<AbortSignal | null | undefined> = [];
+        const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url === '/api/cases/cas_1') {
+                attempt += 1;
+                signals.push(init?.signal);
+                if (attempt === 1) {
+                    return new Response(JSON.stringify({ error: 'Máy chủ tạm bận.' }), {
+                        status: 503,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                }
+                return new Response(JSON.stringify(loadedDetail), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({}), { status: 404 });
+        });
+        const onBack = vi.fn();
+
+        render(
+            <StudentCaseView
+                client={makeClient(fetchMock)}
+                caseId="cas_1"
+                caseSyncNonce={4}
+                onBack={onBack}
+                onCaseUpdated={vi.fn()}
+            />,
+        );
+
+        expect(await screen.findByRole('heading', { name: 'Không tải được hồ sơ' })).toBeInTheDocument();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(signals[0]?.aborted).toBe(false);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thử lại' }));
+        expect(await screen.findByRole('heading', { name: 'KB-2026-RECOVERY' })).toBeInTheDocument();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('streams SHA-256 across 1 MiB blob slices without allocating the full buffer and honors AbortSignal', async () => {
+        const totalSize = 2_500_000;
+        const payload = new Uint8Array(totalSize);
+        payload.fill(0x61);
+        const expectedHex = createHash('sha256').update(payload).digest('hex');
+
+        const sliceSpy = vi.fn((start = 0, end = totalSize) => {
+            const chunk = payload.subarray(start, end);
+            return {
+                size: chunk.byteLength,
+                arrayBuffer: async () =>
+                    chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength),
+            } as unknown as Blob;
+        });
+        const fullArrayBufferSpy = vi.fn(async () => {
+            throw new Error('should not allocate full blob arrayBuffer');
+        });
+        const streamingBlob = {
+            size: totalSize,
+            slice: sliceSpy,
+            arrayBuffer: fullArrayBufferSpy,
+        } as unknown as Blob;
+
+        const originalSubtle = Object.getOwnPropertyDescriptor(crypto, 'subtle');
+        const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+        Object.defineProperty(crypto, 'subtle', { configurable: true, value: undefined });
+        Object.defineProperty(globalThis, 'Worker', { configurable: true, value: undefined });
+
+        try {
+            const digest = await sha256Hex(streamingBlob);
+            expect(digest).toBe(expectedHex);
+            expect(fullArrayBufferSpy).not.toHaveBeenCalled();
+            expect(sliceSpy).toHaveBeenCalledTimes(3);
+
+            const abortController = new AbortController();
+            const abortableBlob = {
+                size: totalSize,
+                slice: vi.fn((start = 0, end = totalSize) => {
+                    if (start > 0) {
+                        abortController.abort();
+                    }
+                    const chunk = payload.subarray(start, end);
+                    return {
+                        size: chunk.byteLength,
+                        arrayBuffer: async () =>
+                            chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength),
+                    } as unknown as Blob;
+                }),
+                arrayBuffer: fullArrayBufferSpy,
+            } as unknown as Blob;
+
+            await expect(sha256Hex(abortableBlob, abortController.signal)).rejects.toMatchObject({
+                name: 'AbortError',
+            });
+        } finally {
+            if (originalSubtle) {
+                Object.defineProperty(crypto, 'subtle', originalSubtle);
+            }
+            if (originalWorker) {
+                Object.defineProperty(globalThis, 'Worker', originalWorker);
+            } else {
+                Reflect.deleteProperty(globalThis, 'Worker');
+            }
+        }
     });
 });

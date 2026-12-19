@@ -27,7 +27,7 @@
     margin-right: var(--space-2);
     border-radius: var(--radius-pill);
     background: var(--border-strong);
-    transition: background-color var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out);
+    transition: background-color var(--duration-normal, 210ms) var(--ease-out-standard, ease-out);
 }
 
 .st-report-stepper li.is-done + li::before {
@@ -105,8 +105,8 @@
     font-size: var(--text-xs);
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    transition: background-color var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out),
-        color var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out);
+    transition: background-color var(--duration-normal, 210ms) var(--ease-out-standard, ease-out),
+        color var(--duration-normal, 210ms) var(--ease-out-standard, ease-out);
 }
 
 .st-report-stepper li.is-current .st-report-step-dot,
@@ -155,7 +155,7 @@
 }
 
 .st-report-step-stage {
-    animation: gentle-fade-up 180ms var(--ease-out-gentle, ease-out) both;
+    animation: fade-up 180ms var(--ease-out-standard, ease-out) both;
 }
 
 .st-report-split {
@@ -274,7 +274,7 @@
     width: 24px;
     height: 24px;
     color: var(--tone);
-    transition: color 160ms var(--ease-out-gentle, ease-out), transform 180ms var(--st-ease-out, ease-out);
+    transition: color 160ms var(--ease-out-standard, ease-out), transform 180ms var(--st-ease-out, ease-out);
 }
 
 .st-report-tile[aria-pressed='true'] .st-report-tile-icon {
@@ -410,40 +410,6 @@
     color: var(--tone);
 }
 
-.st-report-yesno {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-2);
-}
-
-.st-report-choice {
-    min-height: 46px;
-    padding: 0 var(--space-4);
-    border: 1.5px solid transparent;
-    border-radius: 12px;
-    background: var(--bg-elevated);
-    color: var(--ink-secondary);
-    font-weight: 600;
-    font-size: var(--text-sm);
-    transition: border-color 140ms ease-out, background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
-}
-
-@media (hover: hover) {
-    .st-report-choice:hover:not(:disabled):not([aria-pressed='true']) {
-        background: var(--bg-subtle);
-    }
-}
-
-.st-report-choice:active:not(:disabled) {
-    transform: scale(0.97);
-}
-
-.st-report-choice[aria-pressed='true'] {
-    border-color: var(--tone);
-    background: var(--tone-bg);
-    color: var(--tone-ink);
-}
-
 .st-report-meter {
     display: flex;
     flex-direction: column;
@@ -453,8 +419,8 @@
     border-left: 3px solid var(--tone);
     border-radius: 0 10px 10px 0;
     background: var(--tone-bg);
-    transition: background-color var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out),
-        border-color var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out);
+    transition: background-color var(--duration-normal, 210ms) var(--ease-out-standard, ease-out),
+        border-color var(--duration-normal, 210ms) var(--ease-out-standard, ease-out);
 }
 
 .st-report-meter-eyebrow {
@@ -475,7 +441,7 @@
     place-items: center;
     flex-shrink: 0;
     color: var(--tone);
-    transition: color var(--duration-gentle, 210ms) var(--ease-out-gentle, ease-out);
+    transition: color var(--duration-normal, 210ms) var(--ease-out-standard, ease-out);
 }
 
 .st-report-meter-text {
@@ -535,7 +501,7 @@
     background: var(--tone);
 }
 
-.st-report-honest {
+.st-report-emergency-notice {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -545,14 +511,14 @@
     border-radius: 0 10px 10px 0;
     background: var(--tone-bg);
     font-size: var(--text-sm);
-    animation: gentle-fade-up 200ms var(--ease-out-gentle, ease-out) both;
+    animation: fade-up 200ms var(--ease-out-standard, ease-out) both;
 }
 
-.st-report-honest p {
+.st-report-emergency-notice p {
     margin: 0;
 }
 
-.st-report-honest-title {
+.st-report-emergency-notice-title {
     display: flex;
     align-items: center;
     gap: var(--space-2);
@@ -562,7 +528,7 @@
     font-size: var(--text-base);
 }
 
-.st-report-honest-actions {
+.st-report-emergency-notice-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;

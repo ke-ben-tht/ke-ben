@@ -1,6 +1,6 @@
-import { memo, useEffect, useId, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
-import { KeBenShieldStatic } from '../../../shared/components/KeBenShieldStatic';
-import { useLightShieldReaction } from '../../../shared/components/useLightShieldReaction';
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { KeBenShield } from '../../../shared/components/KeBenShield';
+import { useNativeShieldReaction } from '../../../shared/components/useNativeShieldReaction';
 import {
     Check,
     Eye,
@@ -11,7 +11,6 @@ import {
     MessagesSquare,
     MoonStar,
     OctagonAlert,
-    Phone,
     PhoneCall,
     Repeat,
     Siren,
@@ -20,8 +19,7 @@ import {
     type LucideIcon,
 } from 'lucide-react';
 import { ApiClient, apiClient } from '../../../shared/api/client';
-import { CopyButton } from '../../../shared/components/arc/CopyButton';
-import { SegmentedControl } from '../../../shared/components/arc/SegmentedControl';
+import { SegmentedControl } from '../../../shared/components/ui/SegmentedControl';
 import { useDeviceCapabilities } from '../../../shared/device';
 import { prefersReducedMotion } from '../../../shared/motion';
 import type { CaseAttachment, CaseCategory, CaseItem, CaseLane, CreateCaseRequest } from '../../../shared/types/api';
@@ -29,20 +27,21 @@ import {
     CATEGORY_META,
     CATEGORY_ORDER,
     LANE_META,
-    MAX_SENSITIVE_HASH_BYTES,
-    SAFE_IMAGE_MIME_TYPES,
-    SAFE_MEDIA_ACCEPT,
-    SAFE_VIDEO_MIME_TYPES,
-    SENSITIVE_FILE_TOO_LARGE_MESSAGE,
+    capUnicodeScalars,
     laneMeta,
     predictLane,
-    resolveSafeMediaMimeType,
-    sha256Hex,
     toVietnamRFC3339,
     type ReportLaunch,
     type Tone,
 } from '../shared/meta';
+import {
+    SAFE_MEDIA_ACCEPT,
+    SENSITIVE_PRIVACY_REMINDER,
+    formatByteCount,
+} from '../shared/evidenceHash';
+import { Hotline111Actions } from '../shared/Hotline111Actions';
 import { Notice, Pill, Sheet, Spinner } from '../shared/ui';
+import { useEvidenceStaging, type StagedEvidence } from '../shared/useEvidenceStaging';
 import '../shared/evidence.css';
 import './ReportFlow.css';
 
@@ -57,14 +56,6 @@ export interface ReportFlowProps {
 type ReportStep = 'category' | 'triage' | 'details';
 type OccurredPreset = 'morning' | 'afternoon' | 'evening' | 'night';
 type OccurredMode = 'unspecified' | OccurredPreset | 'custom';
-
-interface PickedEvidence {
-    file: File | null;
-    mimeType: string;
-    filename: string;
-    sha256Hash: string;
-    byteCount: number;
-}
 
 interface SubmissionResult {
     item: CaseItem;
@@ -92,29 +83,11 @@ const OCCURRED_OPTIONS: readonly { id: OccurredMode; label: string }[] = [
 
 const QUICK_LOCATIONS = ['Lớp học', 'Hành lang', 'Cổng trường', 'Zalo', 'Facebook', 'TikTok'];
 const LANE_SCALE: readonly CaseLane[] = ['green', 'yellow', 'orange', 'red'];
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const VIETNAM_OFFSET_MS = 7 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const SENSITIVE_PRIVACY_REMINDER =
-    'Không tải ảnh/video nhạy cảm dưới 18 tuổi lên máy chủ. Hệ thống chỉ lưu mô tả và xác thực tệp.';
-const DROPPED_FILE_MESSAGE =
-    'Tệp cũ chỉ lưu xác thực, không có tệp gốc. Chọn lại ảnh nếu cần gửi tệp gốc.';
-
-function capUnicodeScalars(text: string, maxCount: number): string {
-    if (text.length <= maxCount) return text;
-    const scalars = Array.from(text);
-    return scalars.length > maxCount ? scalars.slice(0, maxCount).join('') : text;
-}
 
 function errorMessage(error: unknown): string {
     return error instanceof Error && error.message ? error.message : 'Có lỗi xảy ra. Thử lại.';
-}
-
-function formatByteCount(byteCount: number): string {
-    if (byteCount < 1024 * 1024) {
-        return `${Math.max(1, Math.round(byteCount / 1024))} KB`;
-    }
-    return `${(byteCount / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
 }
 
 function presetOccurredAt(hour: number, now: number = Date.now()): string {
@@ -153,7 +126,7 @@ function combineDescription(description: string, occurredNote: string): string {
 async function sendEvidence(
     client: ApiClient,
     caseId: string,
-    evidence: PickedEvidence,
+    evidence: StagedEvidence,
     isSensitive: boolean,
     metadataNote: string,
 ): Promise<CaseAttachment> {
@@ -188,11 +161,10 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
     const { isDesktop } = useDeviceCapabilities();
     const initialCategory: CaseCategory | null = launch.initialCategory ?? (launch.isWitness ? 'witness' : null);
     const [emergencyMode, setEmergencyMode] = useState(launch.imminentDanger);
-    const isEmergencyLaunch = emergencyMode;
-    const visibleSteps: ReportStep[] = isEmergencyLaunch ? ['category', 'details'] : ['category', 'triage', 'details'];
+    const visibleSteps: ReportStep[] = emergencyMode ? ['category', 'details'] : ['category', 'triage', 'details'];
 
     const [step, setStep] = useState<ReportStep>(
-        initialCategory ? (isEmergencyLaunch ? 'details' : 'triage') : 'category',
+        initialCategory ? (emergencyMode ? 'details' : 'triage') : 'category',
     );
     const [isWitness, setIsWitness] = useState(launch.isWitness);
     const [category, setCategory] = useState<CaseCategory | null>(initialCategory);
@@ -206,13 +178,8 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
     const [customOccurred, setCustomOccurred] = useState(() => toLocalInputValue(new Date()));
     const [occurredNote, setOccurredNote] = useState('');
 
-    const [evidence, setEvidence] = useState<PickedEvidence | null>(null);
-    const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-    const [revealPreview, setRevealPreview] = useState(false);
     const [sensitiveToggle, setSensitiveToggle] = useState(initialCategory === 'sensitive_media');
     const [attachmentNote, setAttachmentNote] = useState('');
-    const [isLoadingFile, setIsLoadingFile] = useState(false);
-    const [fileError, setFileError] = useState<string | null>(null);
 
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
@@ -222,13 +189,27 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
     const stepHeadingRef = useRef<HTMLHeadingElement>(null);
     const submitErrorRef = useRef<HTMLDivElement>(null);
     const hasMountedRef = useRef(false);
-    const filePickTokenRef = useRef(0);
     const submittingRef = useRef(false);
+    const isMountedRef = useRef(true);
 
     const isSensitiveCategory = category === 'sensitive_media';
     const effectiveSensitive = isSensitiveCategory || sensitiveToggle;
-    const sensitiveRef = useRef(effectiveSensitive);
-    sensitiveRef.current = effectiveSensitive;
+
+    const {
+        staged: evidence,
+        previewUrl,
+        revealPreview,
+        setRevealPreview,
+        loadingFile: isLoadingFile,
+        fileError,
+        clearStaged,
+        applySensitivityChange,
+        handleFileChange,
+    } = useEvidenceStaging({
+        effectiveSensitive,
+        defaultFilename: 'bang-chung',
+        fallbackReadError: 'Có lỗi xảy ra. Thử lại.',
+    });
 
     const effectiveCategory: CaseCategory = category ?? 'other';
     const hasSensitiveAttachment = evidence !== null && effectiveSensitive;
@@ -252,34 +233,10 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
         if (disablesSaveOnly) setSaveOnly(false);
     }, [disablesSaveOnly]);
 
-    const previewFile = evidence?.file ?? null;
-    const previewMime = evidence?.mimeType ?? '';
-    useEffect(() => {
-        if (
-            !previewFile ||
-            !SAFE_IMAGE_MIME_TYPES.has(previewMime) ||
-            typeof URL.createObjectURL !== 'function'
-        ) {
-            setPreviewUrl(null);
-            return;
-        }
-        const objectUrl = URL.createObjectURL(previewFile);
-        setPreviewUrl(objectUrl);
-        return () => URL.revokeObjectURL(objectUrl);
-    }, [previewFile, previewMime]);
-
-    const isMountedRef = useRef(true);
-
     useEffect(() => {
         isMountedRef.current = true;
-        const hidePreviewWhenAway = () => {
-            if (document.visibilityState !== 'visible') setRevealPreview(false);
-        };
-        document.addEventListener('visibilitychange', hidePreviewWhenAway);
         return () => {
             isMountedRef.current = false;
-            document.removeEventListener('visibilitychange', hidePreviewWhenAway);
-            filePickTokenRef.current += 1;
         };
     }, []);
 
@@ -304,19 +261,6 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
         return !isLocked && !isSubmitting && (target === 'category' || category !== null);
     }
 
-    function applySensitivity(nextSensitive: boolean) {
-        setRevealPreview(false);
-        if (!evidence) return;
-        if (nextSensitive) {
-            if (evidence.file) setEvidence({ ...evidence, file: null });
-            return;
-        }
-        if (!evidence.file) {
-            setEvidence(null);
-            setFileError(DROPPED_FILE_MESSAGE);
-        }
-    }
-
     function selectCategory(option: CaseCategory) {
         const wasSensitiveCategory = isSensitiveCategory;
         const nextCategory = category === option ? null : option;
@@ -324,74 +268,23 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
         if (nextCategory === 'witness') setIsWitness(true);
         if (nextCategory === 'sensitive_media') {
             setSensitiveToggle(true);
-            applySensitivity(true);
+            applySensitivityChange(true);
         } else if (wasSensitiveCategory) {
             setSensitiveToggle(false);
-            if (evidence && !evidence.file) {
-                setEvidence(null);
-                setFileError(DROPPED_FILE_MESSAGE);
-            }
+            applySensitivityChange(false);
         }
     }
 
     function toggleSensitive(next: boolean) {
         if (isSensitiveCategory) return;
         setSensitiveToggle(next);
-        applySensitivity(next);
+        applySensitivityChange(next);
     }
 
     function clearEvidence(keepNote = false) {
-        filePickTokenRef.current += 1;
-        setEvidence(null);
-        setRevealPreview(false);
+        clearStaged(true);
         if (!keepNote) {
             setAttachmentNote('');
-        }
-        setFileError(null);
-        setIsLoadingFile(false);
-    }
-
-    async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-        const file = event.target.files?.[0];
-        event.target.value = '';
-        if (!file) return;
-        const pickToken = ++filePickTokenRef.current;
-        setIsLoadingFile(true);
-        setFileError(null);
-        try {
-            const normalizedMime = resolveSafeMediaMimeType(file);
-            if (
-                file.size === 0 ||
-                (!SAFE_IMAGE_MIME_TYPES.has(normalizedMime) && !SAFE_VIDEO_MIME_TYPES.has(normalizedMime))
-            ) {
-                throw new Error('Chỉ hỗ trợ tệp ảnh (JPG, PNG, WEBP, GIF, HEIC) hoặc video (MP4, MOV, WEBM).');
-            }
-            if (!sensitiveRef.current && file.size > MAX_UPLOAD_BYTES) {
-                throw new Error('Tệp vượt quá 5 MB.');
-            }
-            if (file.size > MAX_SENSITIVE_HASH_BYTES) {
-                throw new Error(SENSITIVE_FILE_TOO_LARGE_MESSAGE);
-            }
-            const hash = await sha256Hex(file);
-            if (!isMountedRef.current || pickToken !== filePickTokenRef.current) return;
-            if (!sensitiveRef.current && file.size > MAX_UPLOAD_BYTES) {
-                throw new Error('Tệp vượt quá 5 MB.');
-            }
-            const keepFile = !sensitiveRef.current && file.size <= MAX_UPLOAD_BYTES;
-            setEvidence({
-                file: keepFile ? file : null,
-                mimeType: normalizedMime,
-                filename: file.name || 'bang-chung',
-                sha256Hash: hash,
-                byteCount: file.size,
-            });
-            setRevealPreview(false);
-        } catch (error) {
-            if (!isMountedRef.current || pickToken !== filePickTokenRef.current) return;
-            setEvidence(null);
-            setFileError(errorMessage(error));
-        } finally {
-            if (isMountedRef.current && pickToken === filePickTokenRef.current) setIsLoadingFile(false);
         }
     }
 
@@ -568,7 +461,7 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
             </div>
         );
     } else if (step === 'category') {
-        footer = isEmergencyLaunch ? (
+        footer = emergencyMode ? (
             <div className="st-report-actions">
                 <button
                     type="button"
@@ -620,7 +513,7 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
                 <button
                     type="button"
                     className="st-btn"
-                    onClick={() => setStep(isEmergencyLaunch ? 'category' : 'triage')}
+                    onClick={() => setStep(emergencyMode ? 'category' : 'triage')}
                     disabled={isSubmitting}
                 >
                     Quay lại
@@ -634,7 +527,7 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
 
     return (
         <Sheet
-            title={isEmergencyLaunch ? 'Báo khẩn cấp' : 'Gửi báo cáo'}
+            title={emergencyMode ? 'Báo khẩn cấp' : 'Gửi báo cáo'}
             size="wide"
             onClose={requestClose}
             preventClose={isSubmitting}
@@ -651,8 +544,8 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
 
                 {step === 'category' ? (
                     <div key="category" className="st-stack st-report-step-stage">
-                        {isEmergencyLaunch ? (
-                            <HonestRedNotice
+                        {emergencyMode ? (
+                            <EmergencyNotice
                                 isDesktop={isDesktop}
                                 onSwitchToStandard={!isLocked ? switchToStandardReport : undefined}
                             />
@@ -733,7 +626,7 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
                         </div>
                         <aside className="st-report-aside">
                             <LaneMeter lane={predictedLane} />
-                            {willTriggerRedLane ? <HonestRedNotice isDesktop={isDesktop} /> : null}
+                            {willTriggerRedLane ? <EmergencyNotice isDesktop={isDesktop} /> : null}
                         </aside>
                     </div>
                 ) : null}
@@ -830,7 +723,7 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
                         </div>
                         <aside className="st-report-aside">
                             <LaneMeter lane={predictedLane} />
-                            {willTriggerRedLane ? <HonestRedNotice isDesktop={isDesktop} /> : null}
+                            {willTriggerRedLane ? <EmergencyNotice isDesktop={isDesktop} /> : null}
                         </aside>
                     </div>
                 ) : null}
@@ -1028,77 +921,7 @@ const LaneMeter = memo(function LaneMeter({ lane }: { lane: CaseLane }) {
     );
 });
 
-const HotlineAction = memo(function HotlineAction({ isDesktop, prominent = false }: { isDesktop: boolean; prominent?: boolean }) {
-    const [copiedAnnouncement, setCopiedAnnouncement] = useState('');
-    const isMountedRef = useRef(true);
-    const copyTimerRef = useRef<number | null>(null);
-
-    useEffect(() => {
-        isMountedRef.current = true;
-        return () => {
-            isMountedRef.current = false;
-            if (copyTimerRef.current !== null) {
-                window.clearTimeout(copyTimerRef.current);
-                copyTimerRef.current = null;
-            }
-        };
-    }, []);
-
-    const handleCopied = () => {
-        if (copyTimerRef.current !== null) {
-            window.clearTimeout(copyTimerRef.current);
-            copyTimerRef.current = null;
-        }
-        setCopiedAnnouncement('Đã sao chép số tổng đài 111');
-        copyTimerRef.current = window.setTimeout(() => {
-            copyTimerRef.current = null;
-            if (isMountedRef.current) {
-                setCopiedAnnouncement('');
-            }
-        }, 2000);
-    };
-
-    if (isDesktop) {
-        return (
-            <div className="st-report-hotline-desktop">
-                <p className="st-small">
-                    Gọi <strong>111</strong> từ điện thoại (Tổng đài Bảo vệ Trẻ em, miễn phí 24/7).
-                </p>
-                <div className="st-report-hotline-actions">
-                    <a
-                        href="tel:111"
-                        className={`st-btn st-btn--danger ${prominent ? 'st-btn--lg st-report-call-btn' : 'st-btn--sm'}`}
-                    >
-                        <Phone size={prominent ? 20 : 15} aria-hidden="true" />
-                        Gọi 111
-                    </a>
-                    <CopyButton
-                        value="111"
-                        label="Sao chép số 111"
-                        copiedLabel="Đã sao chép số 111"
-                        size={prominent ? 'md' : 'sm'}
-                        onCopied={handleCopied}
-                    />
-                </div>
-                <span className="sr-only" aria-live="polite" aria-atomic="true">
-                    {copiedAnnouncement}
-                </span>
-            </div>
-        );
-    }
-
-    return (
-        <a
-            href="tel:111"
-            className={`st-btn st-btn--danger ${prominent ? 'st-btn--lg st-btn--block st-report-call-btn' : 'st-btn--sm'}`}
-        >
-            <Phone size={prominent ? 20 : 15} aria-hidden="true" />
-            Gọi 111
-        </a>
-    );
-});
-
-const HonestRedNotice = memo(function HonestRedNotice({
+const EmergencyNotice = memo(function EmergencyNotice({
     isDesktop = false,
     onSwitchToStandard,
 }: {
@@ -1106,8 +929,8 @@ const HonestRedNotice = memo(function HonestRedNotice({
     onSwitchToStandard?: () => void;
 }) {
     return (
-        <section className="st-report-honest st-tone-red" aria-labelledby="st-report-honest-title">
-            <h4 id="st-report-honest-title" className="st-report-honest-title">
+        <section className="st-report-emergency-notice st-tone-red" aria-labelledby="st-report-emergency-notice-title">
+            <h4 id="st-report-emergency-notice-title" className="st-report-emergency-notice-title">
                 <OctagonAlert size={18} aria-hidden="true" />
                 Báo khẩn
             </h4>
@@ -1115,8 +938,8 @@ const HonestRedNotice = memo(function HonestRedNotice({
                 Chỉ gửi khi cần giúp ngay. Hệ thống báo tư vấn viên trực và mở nút gọi 111.
             </p>
             <p className="st-muted">Trường chỉ thấy mã ẩn.</p>
-            <div className="st-report-honest-actions">
-                <HotlineAction isDesktop={isDesktop} />
+            <div className="st-report-emergency-notice-actions">
+                <Hotline111Actions isDesktop={isDesktop} variant="report-compact" />
                 {onSwitchToStandard ? (
                     <button type="button" className="st-btn st-btn--ghost st-btn--sm" onClick={onSwitchToStandard}>
                         Chuyển sang báo cáo thường
@@ -1269,7 +1092,7 @@ const EvidenceCard = memo(function EvidenceCard({
     onRemove,
     disabled,
 }: {
-    evidence: PickedEvidence;
+    evidence: StagedEvidence;
     isSensitive: boolean;
     previewUrl: string | null;
     revealPreview: boolean;
@@ -1344,7 +1167,7 @@ function useFocusOnMount<T extends HTMLElement>() {
 const ReportReceipt = memo(function ReportReceipt({ item }: { item: CaseItem }) {
     const artworkRef = useRef<HTMLDivElement>(null);
     const headingRef = useFocusOnMount<HTMLHeadingElement>();
-    const { play } = useLightShieldReaction(artworkRef);
+    const { play } = useNativeShieldReaction(artworkRef);
     const breathe = item.lane === 'red' || item.category === 'self_harm';
     const savedOnly = item.lane === 'green' && !breathe;
     const lane = laneMeta(item.lane);
@@ -1356,7 +1179,7 @@ const ReportReceipt = memo(function ReportReceipt({ item }: { item: CaseItem }) 
     return (
         <section className="st-report-receipt">
             <div className="st-report-confirmation">
-                <KeBenShieldStatic ref={artworkRef} size={80} mood={breathe ? 'calm' : 'happy'} />
+                <KeBenShield ref={artworkRef} size={80} mood={breathe ? 'calm' : 'happy'} />
                 <div>
                     <h3 ref={headingRef} tabIndex={-1} className="st-report-result-title">
                         {savedOnly ? 'Đã lưu hồ sơ' : 'Đã có người nhận được'}
@@ -1424,7 +1247,7 @@ const EmergencyResult = memo(function EmergencyResult({
             ) : null}
 
             <div className="st-report-call" role="group" aria-label="Hỗ trợ khẩn cấp">
-                <HotlineAction isDesktop={isDesktop} prominent />
+                <Hotline111Actions isDesktop={isDesktop} variant="report-prominent" />
                 {!isDesktop ? <p className="st-hint">Tổng đài Bảo vệ Trẻ em · Miễn phí 24/7</p> : null}
             </div>
 
