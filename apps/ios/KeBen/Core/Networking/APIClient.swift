@@ -128,6 +128,12 @@ enum APIErr: LocalizedError, Equatable, Sendable {
             let minutes = Int(ceil(Double(retryAfter) / 60.0))
             return "Nhập sai mã khóa quá nhiều lần. Vui lòng thử lại sau \(minutes) phút."
         }
+        if normalized.contains("who5 cooldown") || normalized.contains("who5 analyze cooldown") {
+            if let retryAfter, retryAfter > 0 {
+                return "Vui lòng đợi \(retryAfter) giây trước khi đánh giá lại."
+            }
+            return "Vui lòng đợi một lát trước khi đánh giá lại."
+        }
         if normalized.contains("duplicate message") {
             return "Bạn vừa gửi nội dung giống hệt. Chờ vài giây rồi gửi lại nhé."
         }
@@ -278,41 +284,78 @@ private struct FriendTypingRequest: Encodable {
     let is_typing: Bool
 }
 
+private final class ReusableCodecPool<Codec>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var available: [Codec] = []
+    private let makeCodec: @Sendable () -> Codec
+    private let maxCount: Int
+
+    init(maxCount: Int = 4, makeCodec: @escaping @Sendable () -> Codec) {
+        self.maxCount = maxCount
+        self.makeCodec = makeCodec
+    }
+
+    func withCodec<Result>(_ body: (Codec) throws -> Result) rethrows -> Result {
+        let codec: Codec = lock.withLock {
+            available.popLast()
+        } ?? makeCodec()
+        defer {
+            lock.withLock {
+                if available.count < maxCount {
+                    available.append(codec)
+                }
+            }
+        }
+        return try body(codec)
+    }
+}
+
 final class SharedJSONCodec: Sendable {
     static let shared = SharedJSONCodec()
     static let persistence = SharedJSONCodec()
 
-    private let configureEncoder: (@Sendable (JSONEncoder) -> Void)?
-    private let configureDecoder: (@Sendable (JSONDecoder) -> Void)?
+    @MainActor private static let mainEncoder = JSONEncoder()
+    @MainActor private static let mainDecoder = JSONDecoder()
+
+    private let encoderPool: ReusableCodecPool<JSONEncoder>
+    private let decoderPool: ReusableCodecPool<JSONDecoder>
 
     init(
         configureEncoder: (@Sendable (JSONEncoder) -> Void)? = nil,
         configureDecoder: (@Sendable (JSONDecoder) -> Void)? = nil
     ) {
-        self.configureEncoder = configureEncoder
-        self.configureDecoder = configureDecoder
+        self.encoderPool = ReusableCodecPool {
+            let encoder = JSONEncoder()
+            configureEncoder?(encoder)
+            return encoder
+        }
+        self.decoderPool = ReusableCodecPool {
+            let decoder = JSONDecoder()
+            configureDecoder?(decoder)
+            return decoder
+        }
     }
 
     func encode<Value: Encodable & Sendable>(_ value: Value) throws -> Data {
-        let encoder = JSONEncoder()
-        configureEncoder?(encoder)
-        return try encoder.encode(value)
+        try encoderPool.withCodec { encoder in
+            try encoder.encode(value)
+        }
     }
 
     func decode<Value: Decodable & Sendable>(_ type: Value.Type, from data: Data) throws -> Value {
-        let decoder = JSONDecoder()
-        configureDecoder?(decoder)
-        return try decoder.decode(type, from: data)
+        try decoderPool.withCodec { decoder in
+            try decoder.decode(type, from: data)
+        }
     }
 
     @MainActor
     static func encodeOnMainActor<Value: Encodable>(_ value: Value) throws -> Data {
-        try JSONEncoder().encode(value)
+        try mainEncoder.encode(value)
     }
 
     @MainActor
     static func decodeOnMainActor<Value: Decodable>(_ type: Value.Type, from data: Data) throws -> Value {
-        try JSONDecoder().decode(type, from: data)
+        try mainDecoder.decode(type, from: data)
     }
 }
 
@@ -345,6 +388,7 @@ private actor ETagCache {
     }
 
     private var activeToken: String?
+    private var revokedTokens: [String] = []
     private var mutationEpoch: UInt64 = 0
     private var resetEpoch: UInt64 = 0
     private var invalidatedPathEpochs: [String: UInt64] = [:]
@@ -356,6 +400,17 @@ private actor ETagCache {
     private let maxEntries = 64
     private let maxTotalBytes = 6 * 1024 * 1024
     private let maxInvalidationEntries = 128
+    private let maxRevokedTokens = 32
+
+    private func recordRevokedToken(_ token: String) {
+        if let existingIndex = revokedTokens.firstIndex(of: token) {
+            revokedTokens.remove(at: existingIndex)
+        }
+        revokedTokens.append(token)
+        if revokedTokens.count > maxRevokedTokens {
+            revokedTokens.removeFirst(revokedTokens.count - maxRevokedTokens)
+        }
+    }
 
     private func resetStorage(activeToken: String?) {
         mutationEpoch &+= 1
@@ -367,6 +422,9 @@ private actor ETagCache {
         invalidatedPathEpochs.removeAll()
         invalidatedPrefixEpochs.removeAll()
         self.activeToken = activeToken
+        if let activeToken {
+            revokedTokens.removeAll { $0 == activeToken }
+        }
     }
 
     private func isEpochValid(_ expectedEpoch: UInt64, for key: String) -> Bool {
@@ -457,6 +515,9 @@ private actor ETagCache {
     }
 
     func prepareLookup(for key: String, token: String) -> LookupSnapshot? {
+        if revokedTokens.contains(token) {
+            return nil
+        }
         if activeToken == nil {
             activeToken = token
             return LookupSnapshot(etag: nil, epoch: mutationEpoch)
@@ -536,10 +597,24 @@ private actor ETagCache {
         }
     }
 
-    func clear(matchingToken: String? = nil) {
-        if let matchingToken, activeToken != matchingToken {
+    func clear(matchingToken: String? = nil, activatingToken: String? = nil) {
+        if let matchingToken {
+            recordRevokedToken(matchingToken)
+            if activeToken == matchingToken {
+                resetStorage(activeToken: activatingToken)
+            } else if let activatingToken {
+                resetStorage(activeToken: activatingToken)
+            }
             return
         }
+        if let activatingToken {
+            if let previous = activeToken, previous != activatingToken {
+                recordRevokedToken(previous)
+            }
+            resetStorage(activeToken: activatingToken)
+            return
+        }
+        revokedTokens.removeAll()
         resetStorage(activeToken: nil)
     }
 }
@@ -1106,23 +1181,23 @@ private final class FriendSSETaskDelegate: NSObject, URLSessionDataDelegate, @un
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         guard let http = response as? HTTPURLResponse else {
-            let cont = state.withLock { current -> AsyncThrowingStream<SSETaskEvent, Error>.Continuation? in
+            let continuation = state.withLock { current -> AsyncThrowingStream<SSETaskEvent, Error>.Continuation? in
                 let captured = current.continuation
                 current.continuation = nil
                 return captured
             }
-            cont?.finish(throwing: APIErr.decode)
+            continuation?.finish(throwing: APIErr.decode)
             completionHandler(.cancel)
             return
         }
         let isEventStream = http.statusCode == 200
             && (http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/event-stream") ?? false)
-        let cont = state.withLock { current -> AsyncThrowingStream<SSETaskEvent, Error>.Continuation? in
+        let continuation = state.withLock { current -> AsyncThrowingStream<SSETaskEvent, Error>.Continuation? in
             current.statusCode = http.statusCode
             current.isStreamingBody = isEventStream
             return current.continuation
         }
-        cont?.yield(.response(http))
+        continuation?.yield(.response(http))
         if !isEventStream && http.statusCode != 401 && http.statusCode != 403 {
             completionHandler(.cancel)
         } else {
@@ -1141,8 +1216,8 @@ private final class FriendSSETaskDelegate: NSObject, URLSessionDataDelegate, @un
             }
             return (current.continuation, false)
         }
-        if let cont = result.0 {
-            if case .dropped = cont.yield(.data(data)) {
+        if let continuation = result.0 {
+            if case .dropped = continuation.yield(.data(data)) {
                 let overflowed = state.withLock { current -> AsyncThrowingStream<SSETaskEvent, Error>.Continuation? in
                     let captured = current.continuation
                     current.continuation = nil
@@ -1498,6 +1573,48 @@ final class APIClient: Sendable {
     private let etagCache: ETagCache
     private let inFlightGETs: InFlightGETCoordinator
     private let eventStream: FriendEventStream
+    private final class LockedHTTPDateFormatter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            return formatter
+        }()
+
+        func parse(_ value: String) -> Date? {
+            lock.withLock {
+                formatter.date(from: value)
+            }
+        }
+    }
+
+    private let latestServerDateLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
+    private static let httpDateFormatter = LockedHTTPDateFormatter()
+
+    var latestServerDate: Date? {
+        latestServerDateLock.withLock { $0 }
+    }
+
+    private func recordServerDate(from response: HTTPURLResponse) {
+        guard (200..<400).contains(response.statusCode),
+              let header = response.value(forHTTPHeaderField: "Date")?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !header.isEmpty,
+              let parsed = Self.httpDateFormatter.parse(header) else {
+            return
+        }
+        latestServerDateLock.withLock { current in
+            if let existing = current {
+                if parsed > existing {
+                    current = parsed
+                }
+            } else {
+                current = parsed
+            }
+        }
+    }
 
     init(
         session: URLSession = APIClient.defaultSession,
@@ -1534,8 +1651,8 @@ final class APIClient: Sendable {
         return message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "account disabled"
     }
 
-    func clearETagCache(matchingToken: String? = nil) async {
-        await etagCache.clear(matchingToken: matchingToken)
+    func clearETagCache(matchingToken: String? = nil, activatingToken: String? = nil) async {
+        await etagCache.clear(matchingToken: matchingToken, activatingToken: activatingToken)
         await inFlightGETs.cancelAll(matchingToken: matchingToken)
     }
 
@@ -1553,7 +1670,7 @@ final class APIClient: Sendable {
         eventStream.caseUpdates(for: auth, initialLastEventID: lastEventID)
     }
 
-    func login(username: String, password: String, host: String = APIClient.defaultHost) async throws -> AuthRes {
+    func login(username: String, password: String, host: String = APIClient.defaultHost) async throws -> AuthResponse {
         let req = try jsonRequest(
             host: host,
             pathComponents: ["api", "auth", "login"],
@@ -1574,7 +1691,7 @@ final class APIClient: Sendable {
         password: String,
         name: String = "",
         host: String = APIClient.defaultHost
-    ) async throws -> AuthRes {
+    ) async throws -> AuthResponse {
         let payload = RegisterStudentRequest(
             invite_code: inviteCode,
             username: username,
@@ -1771,21 +1888,70 @@ final class APIClient: Sendable {
         sensitiveUnder18: Bool,
         for auth: AuthSession
     ) async throws -> CaseAttachment {
+        try await uploadCaseAttachmentMultipart(
+            caseID: caseID,
+            fileSource: .data(fileData),
+            filename: filename,
+            mimeType: mimeType,
+            metadataNote: metadataNote,
+            sha256Hash: sha256Hash,
+            sensitiveUnder18: sensitiveUnder18,
+            for: auth
+        )
+    }
+
+    func uploadCaseAttachmentMultipart(
+        caseID: String,
+        fileURL: URL,
+        filename: String,
+        mimeType: String,
+        metadataNote: String,
+        sha256Hash: String,
+        sensitiveUnder18: Bool,
+        for auth: AuthSession
+    ) async throws -> CaseAttachment {
+        try await uploadCaseAttachmentMultipart(
+            caseID: caseID,
+            fileSource: .fileURL(fileURL),
+            filename: filename,
+            mimeType: mimeType,
+            metadataNote: metadataNote,
+            sha256Hash: sha256Hash,
+            sensitiveUnder18: sensitiveUnder18,
+            for: auth
+        )
+    }
+
+    private enum MultipartFileSource: Sendable {
+        case data(Data)
+        case fileURL(URL)
+    }
+
+    private func uploadCaseAttachmentMultipart(
+        caseID: String,
+        fileSource: MultipartFileSource,
+        filename: String,
+        mimeType: String,
+        metadataNote: String,
+        sha256Hash: String,
+        sensitiveUnder18: Bool,
+        for auth: AuthSession
+    ) async throws -> CaseAttachment {
         let safeID = try validatedPathID(caseID)
         var req = try request(
             host: auth.serverHost,
             pathComponents: ["api", "cases", safeID, "attachments"],
             method: "POST",
             auth: auth,
-            timeoutInterval: 30
+            timeoutInterval: 120
         )
 
         let boundary = "Boundary-\(UUID().uuidString)"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        let bodyTask = Task.detached(priority: .userInitiated) {
-            Self.multipartBody(
+        let stagingTask = Task.detached(priority: .userInitiated) {
+            try Self.writeMultipartBodyFile(
                 boundary: boundary,
-                fileData: fileData,
+                fileSource: fileSource,
                 filename: filename,
                 mimeType: mimeType,
                 metadataNote: metadataNote,
@@ -1793,13 +1959,25 @@ final class APIClient: Sendable {
                 sensitiveUnder18: sensitiveUnder18
             )
         }
-        req.httpBody = await withTaskCancellationHandler {
-            await bodyTask.value
+        let uploadFileURL = try await withTaskCancellationHandler {
+            try await stagingTask.value
         } onCancel: {
-            bodyTask.cancel()
+            stagingTask.cancel()
+        }
+        defer {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: uploadFileURL)
+                EvidenceVaultStore.unregisterActiveTemporaryArtifact(uploadFileURL)
+            }
         }
         try Task.checkCancellation()
-        let uploaded: CaseAttachment = try await response(for: req)
+        let (data, http) = try await performUploadRequest(req, fromFile: uploadFileURL)
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.apiError(from: data, response: http)
+        }
+        guard let uploaded = try? SharedJSONCodec.shared.decode(CaseAttachment.self, from: data) else {
+            throw APIErr.decode
+        }
         await invalidateCachedPath("/api/cases")
         await invalidateCachedPath("/api/cases/\(safeID)")
         return uploaded
@@ -1837,6 +2015,18 @@ final class APIClient: Sendable {
         let req = try request(host: auth.serverHost, pathComponents: ["api", "assessments", "who5"], auth: auth)
         let res: WHO5ListResponse = try await response(for: req)
         return res.assessments
+    }
+
+    func analyzeWHO5(assessmentID: String, for auth: AuthSession) async throws -> WHO5AnalysisResult {
+        let safeID = try validatedPathID(assessmentID)
+        let req = try request(
+            host: auth.serverHost,
+            pathComponents: ["api", "assessments", "who5", safeID, "analyze"],
+            method: "POST",
+            auth: auth,
+            timeoutInterval: 20
+        )
+        return try await response(for: req)
     }
 
     func aiTurn(_ input: AITurnRequest, for auth: AuthSession) async throws -> AITurnResponse {
@@ -2130,6 +2320,24 @@ final class APIClient: Sendable {
         do {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw APIErr.decode }
+            recordServerDate(from: http)
+            return (data, http)
+        } catch let error as URLError {
+            if error.code == .cancelled {
+                throw CancellationError()
+            }
+            throw APIErr.network(error.code)
+        }
+    }
+
+    private func performUploadRequest(
+        _ request: URLRequest,
+        fromFile fileURL: URL
+    ) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await session.upload(for: request, fromFile: fileURL)
+            guard let http = response as? HTTPURLResponse else { throw APIErr.decode }
+            recordServerDate(from: http)
             return (data, http)
         } catch let error as URLError {
             if error.code == .cancelled {
@@ -2240,9 +2448,32 @@ final class APIClient: Sendable {
                     )
                     return decoded
                 }
-                let (freshData, _) = try await self.send(request)
+                let fallbackSnapshot: ETagCache.LookupSnapshot? = !cacheKey.isEmpty
+                    ? await self.etagCache.prepareLookup(for: cacheKey, token: auth.token)
+                    : nil
+                let (freshData, freshHTTP) = try await self.send(request)
                 guard let decoded = try? SharedJSONCodec.shared.decode(Value.self, from: freshData) else {
                     throw APIErr.decode
+                }
+                if !cacheKey.isEmpty, let fallbackEpoch = fallbackSnapshot?.epoch {
+                    if let refreshedETag = freshHTTP.value(forHTTPHeaderField: "ETag")?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !refreshedETag.isEmpty {
+                        await self.etagCache.store(
+                            etag: refreshedETag,
+                            data: freshData,
+                            decodedValue: decoded,
+                            for: cacheKey,
+                            token: auth.token,
+                            expectedEpoch: fallbackEpoch
+                        )
+                    } else {
+                        await self.etagCache.remove(
+                            for: cacheKey,
+                            token: auth.token,
+                            expectedEpoch: fallbackEpoch
+                        )
+                    }
                 }
                 return decoded
             }
@@ -2279,43 +2510,93 @@ final class APIClient: Sendable {
         }
     }
 
-    private static func multipartBody(
+    private static func writeMultipartBodyFile(
         boundary: String,
-        fileData: Data,
+        fileSource: MultipartFileSource,
         filename: String,
         mimeType: String,
         metadataNote: String,
         sha256Hash: String,
         sensitiveUnder18: Bool
-    ) -> Data {
-        var body = Data()
-        body.reserveCapacity(fileData.count + 1024)
-
-        func appendField(name: String, value: String) {
-            body.appendUTF8("--\(boundary)\r\n")
-            body.appendUTF8("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
-            body.appendUTF8("\(value)\r\n")
+    ) throws -> URL {
+        let manager = FileManager.default
+        let stagingURL = manager.temporaryDirectory
+            .appendingPathComponent("keben-upload-\(UUID().uuidString).tmp")
+        EvidenceVaultStore.registerActiveTemporaryArtifact(stagingURL)
+        guard manager.createFile(
+            atPath: stagingURL.path,
+            contents: nil,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        ) else {
+            EvidenceVaultStore.unregisterActiveTemporaryArtifact(stagingURL)
+            throw CocoaError(.fileWriteUnknown)
         }
 
-        if !mimeType.isEmpty {
-            appendField(name: "mime_type", value: mimeType)
-        }
-        if !metadataNote.isEmpty {
-            appendField(name: "metadata_note", value: metadataNote)
-        }
-        if !sha256Hash.isEmpty {
-            appendField(name: "sha256_hash", value: sha256Hash)
-        }
-        appendField(name: "sensitive_under_18", value: sensitiveUnder18 ? "true" : "false")
+        do {
+            let outputHandle = try FileHandle(forWritingTo: stagingURL)
+            var isClosed = false
+            defer {
+                if !isClosed {
+                    try? outputHandle.close()
+                }
+            }
 
-        let safeFilename = sanitizeHeaderValue(filename.isEmpty ? "evidence" : filename)
-        let safeMime = sanitizeHeaderValue(mimeType.isEmpty ? "application/octet-stream" : mimeType)
-        body.appendUTF8("--\(boundary)\r\n")
-        body.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename)\"\r\n")
-        body.appendUTF8("Content-Type: \(safeMime)\r\n\r\n")
-        body.append(fileData)
-        body.appendUTF8("\r\n--\(boundary)--\r\n")
-        return body
+            var preamble = Data()
+            preamble.reserveCapacity(1024)
+
+            func appendField(name: String, value: String) {
+                preamble.appendUTF8("--\(boundary)\r\n")
+                preamble.appendUTF8("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
+                preamble.appendUTF8("\(value)\r\n")
+            }
+
+            if !mimeType.isEmpty {
+                appendField(name: "mime_type", value: mimeType)
+            }
+            if !metadataNote.isEmpty {
+                appendField(name: "metadata_note", value: metadataNote)
+            }
+            if !sha256Hash.isEmpty {
+                appendField(name: "sha256_hash", value: sha256Hash)
+            }
+            appendField(name: "sensitive_under_18", value: sensitiveUnder18 ? "true" : "false")
+
+            let safeFilename = sanitizeHeaderValue(filename.isEmpty ? "evidence" : filename)
+            let safeMime = sanitizeHeaderValue(mimeType.isEmpty ? "application/octet-stream" : mimeType)
+            preamble.appendUTF8("--\(boundary)\r\n")
+            preamble.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename)\"\r\n")
+            preamble.appendUTF8("Content-Type: \(safeMime)\r\n\r\n")
+            try outputHandle.write(contentsOf: preamble)
+
+            switch fileSource {
+            case .data(let fileData):
+                try Task.checkCancellation()
+                try outputHandle.write(contentsOf: fileData)
+            case .fileURL(let sourceURL):
+                let sourceHandle = try FileHandle(forReadingFrom: sourceURL)
+                defer { try? sourceHandle.close() }
+                let chunkSize = 256 * 1024
+                while true {
+                    try Task.checkCancellation()
+                    let chunk = try autoreleasepool { () -> Data? in
+                        try sourceHandle.read(upToCount: chunkSize)
+                    }
+                    guard let chunk, !chunk.isEmpty else { break }
+                    try outputHandle.write(contentsOf: chunk)
+                }
+            }
+
+            try Task.checkCancellation()
+            try outputHandle.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+            try outputHandle.close()
+            isClosed = true
+            try? manager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagingURL.path)
+            return stagingURL
+        } catch {
+            try? manager.removeItem(at: stagingURL)
+            EvidenceVaultStore.unregisterActiveTemporaryArtifact(stagingURL)
+            throw error
+        }
     }
 
     private static func sanitizeHeaderValue(_ raw: String) -> String {
