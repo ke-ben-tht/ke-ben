@@ -58,6 +58,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -96,6 +98,7 @@ import com.keben.app.core.design.AppInputField
 import com.keben.app.core.design.AppLayout
 import com.keben.app.core.design.AppMotion
 import com.keben.app.core.design.KeBenTheme
+import com.keben.app.core.design.LabeledValue
 import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.ProminentCapsuleButton
@@ -103,6 +106,10 @@ import com.keben.app.core.design.RunningShield
 import com.keben.app.core.design.SecondaryCapsuleButton
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
+import com.keben.app.core.design.StableList
+import com.keben.app.core.design.StableMap
+import com.keben.app.core.design.StableSet
+import com.keben.app.core.design.StableStringDraftStore
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.design.StatusToastTone
 import com.keben.app.core.models.AuthSession
@@ -117,7 +124,6 @@ import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.CounselorCasePatch
 import com.keben.app.core.models.OccurredAtFormatter
 import com.keben.app.core.models.School
-import com.keben.app.core.models.SlaRemainingInfo
 import com.keben.app.core.models.StaffPortalHelpers
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.notifications.NotificationSoundKind
@@ -128,6 +134,7 @@ import java.io.IOException
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 private const val DETAIL_ROLE_COUNSELOR: String = "counselor"
@@ -170,6 +177,95 @@ private enum class StaffDetailMode(val label: String) {
     CHAT("Trao đổi"),
 }
 
+@Stable
+private class StaffCaseTriageFormState(initialCase: CaseItem) {
+    private var syncedStatus: CaseStatus = initialCase.status
+    private var syncedLane: CaseLane = initialCase.lane
+    private var syncedResolutionNote: String = initialCase.resolutionNote.orEmpty()
+    private var syncedEscalated: Boolean = initialCase.escalatedToSchool
+    private var syncedFlaggedUnreliable: Boolean = initialCase.flaggedUnreliable
+
+    var draftStatus by mutableStateOf(initialCase.status)
+    var draftLane by mutableStateOf(initialCase.lane)
+    var draftLaneReason by mutableStateOf("")
+    var draftResolutionNote by mutableStateOf(initialCase.resolutionNote.orEmpty())
+    var draftEscalated by mutableStateOf(initialCase.escalatedToSchool)
+    var draftFlaggedUnreliable by mutableStateOf(initialCase.flaggedUnreliable)
+    var submitAttempted by mutableStateOf(false)
+    var isSaving by mutableStateOf(false)
+    var saveError by mutableStateOf<String?>(null)
+    var saveReloadRecommended by mutableStateOf(false)
+    var showsHighImpactConfirmDialog by mutableStateOf(false)
+
+    fun syncFromServer(serverCase: CaseItem) {
+        if (draftStatus == syncedStatus) {
+            draftStatus = serverCase.status
+        }
+        if (draftLane == syncedLane) {
+            draftLane = serverCase.lane
+            if (serverCase.lane != syncedLane) {
+                draftLaneReason = ""
+            }
+        }
+        val nextResolution = serverCase.resolutionNote.orEmpty()
+        if (draftResolutionNote == syncedResolutionNote) {
+            draftResolutionNote = nextResolution
+        }
+        if (draftEscalated == syncedEscalated) {
+            draftEscalated = serverCase.escalatedToSchool
+        }
+        if (draftFlaggedUnreliable == syncedFlaggedUnreliable) {
+            draftFlaggedUnreliable = serverCase.flaggedUnreliable
+        }
+        syncedStatus = serverCase.status
+        syncedLane = serverCase.lane
+        syncedResolutionNote = nextResolution
+        syncedEscalated = serverCase.escalatedToSchool
+        syncedFlaggedUnreliable = serverCase.flaggedUnreliable
+    }
+
+    fun resetToServer(serverCase: CaseItem) {
+        syncedStatus = serverCase.status
+        syncedLane = serverCase.lane
+        syncedResolutionNote = serverCase.resolutionNote.orEmpty()
+        syncedEscalated = serverCase.escalatedToSchool
+        syncedFlaggedUnreliable = serverCase.flaggedUnreliable
+        draftStatus = serverCase.status
+        draftLane = serverCase.lane
+        draftLaneReason = ""
+        draftResolutionNote = syncedResolutionNote
+        draftEscalated = serverCase.escalatedToSchool
+        draftFlaggedUnreliable = serverCase.flaggedUnreliable
+        submitAttempted = false
+        saveError = null
+        saveReloadRecommended = false
+    }
+}
+
+@Stable
+private class StaffCaseAssignState {
+    var isAssigning by mutableStateOf(false)
+    var assignError by mutableStateOf<String?>(null)
+    var assignReloadRecommended by mutableStateOf(false)
+    var showsTakeoverDialog by mutableStateOf(false)
+}
+
+@Stable
+private class StaffCaseChatState {
+    var isSending by mutableStateOf(false)
+    var chatError by mutableStateOf<String?>(null)
+    var chatReloadRecommended by mutableStateOf(false)
+}
+
+@Stable
+private class StaffMutationRunner(
+    private val scope: CoroutineScope,
+) {
+    fun launch(block: suspend CoroutineScope.() -> Unit) {
+        scope.launch(block = block)
+    }
+}
+
 @Composable
 internal fun StaffCaseDetailScreen(
     selectedCaseId: String?,
@@ -177,14 +273,14 @@ internal fun StaffCaseDetailScreen(
     appState: AppState,
     soundPlayer: NotificationSoundPlayer,
     isSoundMuted: Boolean,
-    schoolsById: Map<String, School>,
-    nowMillis: Long,
+    schoolsById: StableMap<String, School>,
+    nowMillisState: State<Long>,
     queueSummary: StaffWorkbenchQueueSummary,
     showCompactBackButton: Boolean,
     syncNonce: Int,
-    restorativeSteps: Set<String>,
+    restorativeSteps: StableSet<String>,
     onToggleRestorativeStep: (String, String) -> Unit,
-    chatDraftsByCase: MutableMap<String, String>,
+    chatDraftsByCase: StableStringDraftStore,
     onBack: () -> Unit,
     onOpenTopCase: (String) -> Unit,
     onCaseUpdated: (CaseItem) -> Unit,
@@ -276,9 +372,6 @@ internal fun StaffCaseDetailScreen(
 
     val activeDetail = detail?.takeIf { candidate -> candidate.caseItem.id == selectedCaseId }
     val caseItem = activeDetail?.caseItem
-    val sla = remember(caseItem, nowMillis) {
-        caseItem?.let { item -> StaffPortalHelpers.computeSlaRemaining(item, nowMillis) }
-    }
 
     Column(
         modifier = modifier
@@ -318,7 +411,7 @@ internal fun StaffCaseDetailScreen(
                 }
             }
 
-            activeDetail == null || caseItem == null || sla == null -> {
+            activeDetail == null || caseItem == null -> {
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -347,7 +440,7 @@ internal fun StaffCaseDetailScreen(
                         isAdmin = isAdmin,
                         detail = activeDetail,
                         caseItem = caseItem,
-                        sla = sla,
+                        nowMillisState = nowMillisState,
                         school = schoolsById[caseItem.schoolId],
                         loadError = loadError,
                         selectedMode = selectedMode,
@@ -356,7 +449,12 @@ internal fun StaffCaseDetailScreen(
                         onToggleRestorativeStep = onToggleRestorativeStep,
                         chatDraftsByCase = chatDraftsByCase,
                         onReload = ::triggerReload,
-                        onDetailUpdated = { updatedDetail -> detail = updatedDetail },
+                        onUpdateDetail = { transform ->
+                            val current = detail
+                            if (current != null && current.caseItem.id == selectedCaseId) {
+                                detail = transform(current)
+                            }
+                        },
                         onCaseUpdated = onCaseUpdated,
                         onCaseMessageSent = onCaseMessageSent,
                         onShowToast = onShowToast,
@@ -480,16 +578,16 @@ private fun StaffCaseDetailLoadedBody(
     isAdmin: Boolean,
     detail: CaseDetail,
     caseItem: CaseItem,
-    sla: SlaRemainingInfo,
+    nowMillisState: State<Long>,
     school: School?,
     loadError: String?,
     selectedMode: StaffDetailMode,
     onSelectMode: (StaffDetailMode) -> Unit,
-    restorativeSteps: Set<String>,
+    restorativeSteps: StableSet<String>,
     onToggleRestorativeStep: (String, String) -> Unit,
-    chatDraftsByCase: MutableMap<String, String>,
+    chatDraftsByCase: StableStringDraftStore,
     onReload: () -> Unit,
-    onDetailUpdated: (CaseDetail) -> Unit,
+    onUpdateDetail: ((CaseDetail) -> CaseDetail) -> Unit,
     onCaseUpdated: (CaseItem) -> Unit,
     onCaseMessageSent: (String, CaseMessage) -> Unit,
     onShowToast: (StatusToastData) -> Unit,
@@ -500,7 +598,23 @@ private fun StaffCaseDetailLoadedBody(
     val reduceMotion = LocalReduceMotion.current
     val bottomContentInset = LocalStaffContentBottomInset.current
     val coroutineScope = rememberCoroutineScope()
+    val mutationRunner = remember(coroutineScope) { StaffMutationRunner(coroutineScope) }
+    val stableAttachments = remember(detail.attachments) { StableList(detail.attachments) }
+    val stableMessages = remember(detail.messages) { StableList(detail.messages) }
     val detailListState = rememberLazyListState()
+    val triageFormState = remember(caseItem.id) { StaffCaseTriageFormState(caseItem) }
+    val assignState = remember(caseItem.id) { StaffCaseAssignState() }
+    val chatState = remember(caseItem.id) { StaffCaseChatState() }
+
+    LaunchedEffect(
+        caseItem.status,
+        caseItem.lane,
+        caseItem.resolutionNote,
+        caseItem.escalatedToSchool,
+        caseItem.flaggedUnreliable,
+    ) {
+        triageFormState.syncFromServer(caseItem)
+    }
 
     val completedRestorativeCount = remember(restorativeSteps) {
         StaffPortalHelpers.restorativeSteps.count { step -> step.id in restorativeSteps }
@@ -684,11 +798,13 @@ private fun StaffCaseDetailLoadedBody(
                             appState = appState,
                             isCounselor = isCounselor,
                             caseItem = caseItem,
-                            sla = sla,
+                            nowMillisState = nowMillisState,
                             school = school,
+                            assignState = assignState,
+                            mutationRunner = mutationRunner,
                             onReload = onReload,
                             onCasePatched = { updatedItem ->
-                                onDetailUpdated(detail.copy(caseItem = updatedItem))
+                                onUpdateDetail { latest -> latest.copy(caseItem = updatedItem) }
                                 onCaseUpdated(updatedItem)
                             },
                             onShowToast = onShowToast,
@@ -699,7 +815,7 @@ private fun StaffCaseDetailLoadedBody(
                     item(key = "section_evidence") {
                         StaffCaseEvidenceSection(
                             caseCategory = caseItem.category,
-                            attachments = detail.attachments,
+                            attachments = stableAttachments,
                             onShowToast = onShowToast,
                             modifier = contentColumnModifier,
                         )
@@ -712,9 +828,11 @@ private fun StaffCaseDetailLoadedBody(
                             isAdmin = isAdmin,
                             caseItem = caseItem,
                             school = school,
+                            formState = triageFormState,
+                            mutationRunner = mutationRunner,
                             onReload = onReload,
                             onCasePatched = { updatedItem ->
-                                onDetailUpdated(detail.copy(caseItem = updatedItem))
+                                onUpdateDetail { latest -> latest.copy(caseItem = updatedItem) }
                                 onCaseUpdated(updatedItem)
                             },
                             onShowToast = onShowToast,
@@ -738,7 +856,7 @@ private fun StaffCaseDetailLoadedBody(
             StaffDetailMode.CHAT -> {
                 StaffCaseChatTab(
                     caseId = caseItem.id,
-                    messages = detail.messages,
+                    messages = stableMessages,
                     currentUserRole = session.role,
                     isCounselor = isCounselor,
                     isWritable = (isCounselor || isSchoolStaff) && caseItem.status != CaseStatus.CLOSED,
@@ -748,21 +866,24 @@ private fun StaffCaseDetailLoadedBody(
                     soundPlayer = soundPlayer,
                     isSoundMuted = isSoundMuted,
                     chatDraftsByCase = chatDraftsByCase,
+                    chatState = chatState,
+                    mutationRunner = mutationRunner,
                     onReload = onReload,
                     onMessageCreated = { created ->
-                        val alreadyPresent = detail.messages.any { item -> item.id == created.id }
-                        if (!alreadyPresent) {
-                            val updatedCase = if (created.createdAt.isNotBlank()) {
-                                detail.caseItem.copy(updatedAt = created.createdAt)
+                        onUpdateDetail { latest ->
+                            if (latest.messages.any { item -> item.id == created.id }) {
+                                latest
                             } else {
-                                detail.caseItem
-                            }
-                            onDetailUpdated(
-                                detail.copy(
+                                val updatedCase = if (created.createdAt.isNotBlank()) {
+                                    latest.caseItem.copy(updatedAt = created.createdAt)
+                                } else {
+                                    latest.caseItem
+                                }
+                                latest.copy(
                                     caseItem = updatedCase,
-                                    messages = detail.messages + created,
-                                ),
-                            )
+                                    messages = latest.messages + created,
+                                )
+                            }
                         }
                         onCaseMessageSent(caseItem.id, created)
                     },
@@ -915,6 +1036,32 @@ private fun StaffJumpChip(
     }
 }
 
+@Composable
+private fun StaffDetailSlaBadge(
+    caseItem: CaseItem,
+    nowMillisState: State<Long>,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KeBenTheme.colors
+    val typography = KeBenTheme.typography
+    val sla = StaffPortalHelpers.computeSlaRemaining(caseItem, nowMillisState.value)
+    val slaTint = staffSlaColor(sla.state, colors)
+
+    Surface(
+        shape = detailChipShape,
+        color = slaTint.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, slaTint.copy(alpha = 0.30f)),
+        modifier = modifier,
+    ) {
+        Text(
+            text = sla.label,
+            style = typography.captionSemibold.copy(fontFeatureSettings = "tnum"),
+            color = slaTint,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StaffCaseInfoSection(
@@ -922,8 +1069,10 @@ private fun StaffCaseInfoSection(
     appState: AppState,
     isCounselor: Boolean,
     caseItem: CaseItem,
-    sla: SlaRemainingInfo,
+    nowMillisState: State<Long>,
     school: School?,
+    assignState: StaffCaseAssignState,
+    mutationRunner: StaffMutationRunner,
     onReload: () -> Unit,
     onCasePatched: (CaseItem) -> Unit,
     onShowToast: (StatusToastData) -> Unit,
@@ -932,7 +1081,6 @@ private fun StaffCaseInfoSection(
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
     val view = LocalView.current
-    val coroutineScope = rememberCoroutineScope()
 
     val isClosed = caseItem.status == CaseStatus.CLOSED
     val isAssignedToSelf = !caseItem.assignedTo.isNullOrBlank() && caseItem.assignedTo == session.userId
@@ -946,21 +1094,20 @@ private fun StaffCaseInfoSection(
     }
     val schoolDisplay = school?.let { record -> StaffPortalHelpers.formatSchoolDisplay(record) }
         ?: caseItem.schoolId
-    val slaTint = staffSlaColor(sla.state, colors)
 
-    var isAssigning by remember(caseItem.id) { mutableStateOf(false) }
-    var assignError by remember(caseItem.id) { mutableStateOf<String?>(null) }
-    var assignReloadRecommended by remember(caseItem.id) { mutableStateOf(false) }
-    var showsTakeoverDialog by remember(caseItem.id) { mutableStateOf(false) }
+    val isAssigning = assignState.isAssigning
+    val assignError = assignState.assignError
+    val assignReloadRecommended = assignState.assignReloadRecommended
+    val showsTakeoverDialog = assignState.showsTakeoverDialog
 
     fun submitAssignment(nextAssignee: String, successToastMessage: String) {
-        if (isAssigning || isClosed) {
+        if (assignState.isAssigning || isClosed) {
             return
         }
-        isAssigning = true
-        assignError = null
-        assignReloadRecommended = false
-        coroutineScope.launch {
+        assignState.isAssigning = true
+        assignState.assignError = null
+        assignState.assignReloadRecommended = false
+        mutationRunner.launch {
             try {
                 val updated = appState.authorized { auth ->
                     appState.api.patchCounselorCase(
@@ -980,17 +1127,17 @@ private fun StaffCaseInfoSection(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                assignReloadRecommended = staffIsReloadRecommendedError(error)
-                assignError = error.message
+                assignState.assignReloadRecommended = staffIsReloadRecommendedError(error)
+                assignState.assignError = error.message
                 AppHaptics.error(view)
             } catch (error: IOException) {
-                assignError = appState.networkErrorMessage(error)
+                assignState.assignError = appState.networkErrorMessage(error)
                 AppHaptics.error(view)
             } catch (_: Exception) {
-                assignError = "Không cập nhật được người phụ trách."
+                assignState.assignError = "Không cập nhật được người phụ trách."
                 AppHaptics.error(view)
             } finally {
-                isAssigning = false
+                assignState.isAssigning = false
             }
         }
     }
@@ -1013,19 +1160,11 @@ private fun StaffCaseInfoSection(
                         .align(Alignment.CenterVertically)
                         .semantics { heading() },
                 )
-                Surface(
-                    shape = detailChipShape,
-                    color = slaTint.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, slaTint.copy(alpha = 0.30f)),
+                StaffDetailSlaBadge(
+                    caseItem = caseItem,
+                    nowMillisState = nowMillisState,
                     modifier = Modifier.align(Alignment.CenterVertically),
-                ) {
-                    Text(
-                        text = sla.label,
-                        style = typography.captionSemibold.copy(fontFeatureSettings = "tnum"),
-                        color = slaTint,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
+                )
             }
 
             if (isCounselor && !isClosed) {
@@ -1110,7 +1249,7 @@ private fun StaffCaseInfoSection(
                                     } else {
                                         "Nhận lại từ $otherAssigneeLabel"
                                     },
-                                    onClick = { showsTakeoverDialog = true },
+                                    onClick = { assignState.showsTakeoverDialog = true },
                                     enabled = !isAssigning,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -1160,22 +1299,32 @@ private fun StaffCaseInfoSection(
                 }
             }
 
-            StaffFactPairGrid(
-                facts = listOf(
-                    "Mã ẩn danh" to caseItem.reporterAnonCode,
-                    "Trường" to schoolDisplay,
-                    "Loại sự việc" to StaffPortalHelpers.staffCategoryLabel(caseItem.category.rawValue),
-                    "Địa điểm" to (caseItem.incidentLocation?.trim()?.ifEmpty { null } ?: "Chưa ghi địa điểm"),
-                    "Thời gian xảy ra" to formatStaffOccurredAt(caseItem.occurredAt),
-                    "Ngày tạo" to CaseTextFormat.shortTimestamp(caseItem.createdAt),
-                    "Hạn phản hồi" to (
-                        caseItem.slaDueAt?.trim()?.takeIf { raw -> raw.isNotEmpty() }
-                            ?.let { due -> CaseTextFormat.shortTimestamp(due) }
-                            ?: "Chỉ lưu hồ sơ"
+            val caseFacts = remember(caseItem, schoolDisplay, assigneeDisplay) {
+                StableList(
+                    listOf(
+                        LabeledValue("Mã ẩn danh", caseItem.reporterAnonCode),
+                        LabeledValue("Trường", schoolDisplay),
+                        LabeledValue(
+                            "Loại sự việc",
+                            StaffPortalHelpers.staffCategoryLabel(caseItem.category.rawValue),
                         ),
-                    "Phụ trách" to assigneeDisplay,
-                ),
-            )
+                        LabeledValue(
+                            "Địa điểm",
+                            caseItem.incidentLocation?.trim()?.ifEmpty { null } ?: "Chưa ghi địa điểm",
+                        ),
+                        LabeledValue("Thời gian xảy ra", formatStaffOccurredAt(caseItem.occurredAt)),
+                        LabeledValue("Ngày tạo", CaseTextFormat.shortTimestamp(caseItem.createdAt)),
+                        LabeledValue(
+                            "Hạn phản hồi",
+                            caseItem.slaDueAt?.trim()?.takeIf { raw -> raw.isNotEmpty() }
+                                ?.let { due -> CaseTextFormat.shortTimestamp(due) }
+                                ?: "Chỉ lưu hồ sơ",
+                        ),
+                        LabeledValue("Phụ trách", assigneeDisplay),
+                    ),
+                )
+            }
+            StaffFactPairGrid(facts = caseFacts)
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -1243,7 +1392,7 @@ private fun StaffCaseInfoSection(
 
     if (showsTakeoverDialog) {
         AlertDialog(
-            onDismissRequest = { showsTakeoverDialog = false },
+            onDismissRequest = { assignState.showsTakeoverDialog = false },
             shape = detailDialogShape,
             containerColor = colors.cardBackground,
             titleContentColor = colors.textPrimary,
@@ -1265,7 +1414,7 @@ private fun StaffCaseInfoSection(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showsTakeoverDialog = false
+                        assignState.showsTakeoverDialog = false
                         submitAssignment(
                             nextAssignee = session.userId,
                             successToastMessage = "Đã tiếp quản xử lý vụ việc.",
@@ -1280,7 +1429,7 @@ private fun StaffCaseInfoSection(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showsTakeoverDialog = false }) {
+                TextButton(onClick = { assignState.showsTakeoverDialog = false }) {
                     Text(
                         text = "Hủy",
                         style = typography.bodyMedium,
@@ -1336,7 +1485,7 @@ private fun StaffRiskFlagTile(
 
 @Composable
 private fun StaffFactPairGrid(
-    facts: List<Pair<String, String>>,
+    facts: StableList<LabeledValue>,
     modifier: Modifier = Modifier,
 ) {
     val colors = KeBenTheme.colors
@@ -1357,12 +1506,12 @@ private fun StaffFactPairGrid(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = left.first,
+                        text = left.label,
                         style = typography.caption,
                         color = colors.textTertiary,
                     )
                     Text(
-                        text = left.second,
+                        text = left.value,
                         style = typography.detailMedium.copy(fontFeatureSettings = "tnum"),
                         color = colors.textPrimary,
                     )
@@ -1374,12 +1523,12 @@ private fun StaffFactPairGrid(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = right.first,
+                            text = right.label,
                             style = typography.caption,
                             color = colors.textTertiary,
                         )
                         Text(
-                            text = right.second,
+                            text = right.value,
                             style = typography.detailMedium.copy(fontFeatureSettings = "tnum"),
                             color = colors.textPrimary,
                         )
@@ -1393,7 +1542,7 @@ private fun StaffFactPairGrid(
 @Composable
 private fun StaffCaseEvidenceSection(
     caseCategory: CaseCategory,
-    attachments: List<CaseAttachment>,
+    attachments: StableList<CaseAttachment>,
     onShowToast: (StatusToastData) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1604,6 +1753,8 @@ private fun StaffCaseTriageSection(
     isAdmin: Boolean,
     caseItem: CaseItem,
     school: School?,
+    formState: StaffCaseTriageFormState,
+    mutationRunner: StaffMutationRunner,
     onReload: () -> Unit,
     onCasePatched: (CaseItem) -> Unit,
     onShowToast: (StatusToastData) -> Unit,
@@ -1613,7 +1764,6 @@ private fun StaffCaseTriageSection(
     val typography = KeBenTheme.typography
     val view = LocalView.current
     val fontScale = LocalDensity.current.fontScale
-    val coroutineScope = rememberCoroutineScope()
 
     if (!isCounselor) {
         AppCard(modifier = modifier) {
@@ -1669,25 +1819,19 @@ private fun StaffCaseTriageSection(
         StaffPortalHelpers.allowedCaseTransitions(caseItem.status)
     }
 
-    var draftStatus by remember(caseItem.id, caseItem.status) { mutableStateOf(caseItem.status) }
-    var draftLane by remember(caseItem.id, caseItem.lane) { mutableStateOf(caseItem.lane) }
-    var draftLaneReason by remember(caseItem.id, caseItem.lane) { mutableStateOf("") }
-    var draftResolutionNote by remember(caseItem.id, caseItem.resolutionNote) {
-        mutableStateOf(caseItem.resolutionNote.orEmpty())
-    }
-    var draftEscalated by remember(caseItem.id, caseItem.escalatedToSchool) {
-        mutableStateOf(caseItem.escalatedToSchool)
-    }
-    var draftFlaggedUnreliable by remember(caseItem.id, caseItem.flaggedUnreliable) {
-        mutableStateOf(caseItem.flaggedUnreliable)
-    }
+    val draftStatus = formState.draftStatus
+    val draftLane = formState.draftLane
+    val draftLaneReason = formState.draftLaneReason
+    val draftResolutionNote = formState.draftResolutionNote
+    val draftEscalated = formState.draftEscalated
+    val draftFlaggedUnreliable = formState.draftFlaggedUnreliable
 
     var statusMenuExpanded by remember(caseItem.id) { mutableStateOf(false) }
-    var submitAttempted by remember(caseItem.id) { mutableStateOf(false) }
-    var isSaving by remember(caseItem.id) { mutableStateOf(false) }
-    var saveError by remember(caseItem.id) { mutableStateOf<String?>(null) }
-    var saveReloadRecommended by remember(caseItem.id) { mutableStateOf(false) }
-    var showsHighImpactConfirmDialog by remember(caseItem.id) { mutableStateOf(false) }
+    val submitAttempted = formState.submitAttempted
+    val isSaving = formState.isSaving
+    val saveError = formState.saveError
+    val saveReloadRecommended = formState.saveReloadRecommended
+    val showsHighImpactConfirmDialog = formState.showsHighImpactConfirmDialog
 
     val statusChanged = draftStatus != caseItem.status
     val laneChanged = draftLane != caseItem.lane
@@ -1729,33 +1873,25 @@ private fun StaffCaseTriageSection(
     val requiresHighImpactConfirm = highImpactNotes.isNotEmpty()
 
     fun resetDrafts() {
-        draftStatus = caseItem.status
-        draftLane = caseItem.lane
-        draftLaneReason = ""
-        draftResolutionNote = caseItem.resolutionNote.orEmpty()
-        draftEscalated = caseItem.escalatedToSchool
-        draftFlaggedUnreliable = caseItem.flaggedUnreliable
-        submitAttempted = false
-        saveError = null
-        saveReloadRecommended = false
+        formState.resetToServer(caseItem)
     }
 
     fun executeTriagePatch() {
-        if (isClosed || isSaving) {
+        if (isClosed || formState.isSaving) {
             return
         }
         val patch = CounselorCasePatch(
-            status = if (statusChanged) draftStatus else null,
-            lane = if (laneChanged) draftLane else null,
+            status = if (statusChanged) formState.draftStatus else null,
+            lane = if (laneChanged) formState.draftLane else null,
             laneReason = if (laneChanged) trimmedLaneReason else null,
-            resolutionNote = if (resolutionChanged || draftStatus == CaseStatus.CLOSED) trimmedResolution else null,
-            escalatedToSchool = if (escalatedChanged) draftEscalated else null,
-            flaggedUnreliable = if (flaggedChanged) draftFlaggedUnreliable else null,
+            resolutionNote = if (resolutionChanged || formState.draftStatus == CaseStatus.CLOSED) trimmedResolution else null,
+            escalatedToSchool = if (escalatedChanged) formState.draftEscalated else null,
+            flaggedUnreliable = if (flaggedChanged) formState.draftFlaggedUnreliable else null,
         )
-        isSaving = true
-        saveError = null
-        saveReloadRecommended = false
-        coroutineScope.launch {
+        formState.isSaving = true
+        formState.saveError = null
+        formState.saveReloadRecommended = false
+        mutationRunner.launch {
             try {
                 val updated = appState.authorized { auth ->
                     appState.api.patchCounselorCase(
@@ -1765,13 +1901,7 @@ private fun StaffCaseTriageSection(
                     )
                 }
                 onCasePatched(updated)
-                draftStatus = updated.status
-                draftLane = updated.lane
-                draftLaneReason = ""
-                draftResolutionNote = updated.resolutionNote.orEmpty()
-                draftEscalated = updated.escalatedToSchool
-                draftFlaggedUnreliable = updated.flaggedUnreliable
-                submitAttempted = false
+                formState.resetToServer(updated)
                 AppHaptics.success(view)
                 onShowToast(
                     StatusToastData(
@@ -1782,49 +1912,49 @@ private fun StaffCaseTriageSection(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                saveReloadRecommended = staffIsReloadRecommendedError(error)
-                saveError = error.message
+                formState.saveReloadRecommended = staffIsReloadRecommendedError(error)
+                formState.saveError = error.message
                 AppHaptics.error(view)
             } catch (error: IOException) {
-                saveError = appState.networkErrorMessage(error)
+                formState.saveError = appState.networkErrorMessage(error)
                 AppHaptics.error(view)
             } catch (_: Exception) {
-                saveError = "Không cập nhật được vụ việc."
+                formState.saveError = "Không cập nhật được vụ việc."
                 AppHaptics.error(view)
             } finally {
-                isSaving = false
+                formState.isSaving = false
             }
         }
     }
 
     fun validateAndSubmit() {
-        submitAttempted = true
-        saveError = null
-        saveReloadRecommended = false
+        formState.submitAttempted = true
+        formState.saveError = null
+        formState.saveReloadRecommended = false
         when {
             needsLaneReason -> {
-                saveError = "Nhập lý do khi đổi mức ưu tiên."
+                formState.saveError = "Nhập lý do khi đổi mức ưu tiên."
                 AppHaptics.error(view)
                 return
             }
             laneReasonTooLong -> {
-                saveError = "Lý do đổi mức ưu tiên tối đa 1.000 ký tự."
+                formState.saveError = "Lý do đổi mức ưu tiên tối đa 1.000 ký tự."
                 AppHaptics.error(view)
                 return
             }
             needsResolutionNote -> {
-                saveError = "Nhập kết quả xử lý trước khi đóng vụ việc."
+                formState.saveError = "Nhập kết quả xử lý trước khi đóng vụ việc."
                 AppHaptics.error(view)
                 return
             }
             resolutionTooLong -> {
-                saveError = "Kết quả xử lý tối đa 4.000 ký tự."
+                formState.saveError = "Kết quả xử lý tối đa 4.000 ký tự."
                 AppHaptics.error(view)
                 return
             }
             !hasPatchChanges -> return
             requiresHighImpactConfirm -> {
-                showsHighImpactConfirmDialog = true
+                formState.showsHighImpactConfirmDialog = true
             }
             else -> executeTriagePatch()
         }
@@ -1939,8 +2069,8 @@ private fun StaffCaseTriageSection(
                                 },
                                 onClick = {
                                     statusMenuExpanded = false
-                                    draftStatus = candidate
-                                    saveError = null
+                                    formState.draftStatus = candidate
+                                    formState.saveError = null
                                 },
                             )
                         }
@@ -1974,11 +2104,11 @@ private fun StaffCaseTriageSection(
                         }
                         Surface(
                             onClick = {
-                                draftLane = lane
+                                formState.draftLane = lane
                                 if (lane == caseItem.lane) {
-                                    draftLaneReason = ""
+                                    formState.draftLaneReason = ""
                                 }
-                                saveError = null
+                                formState.saveError = null
                                 AppHaptics.selection(view)
                             },
                             enabled = !isClosed && !isSaving,
@@ -2034,8 +2164,8 @@ private fun StaffCaseTriageSection(
                     AppInputField(
                         value = draftLaneReason,
                         onValueChange = { next ->
-                            draftLaneReason = next
-                            saveError = null
+                            formState.draftLaneReason = next
+                            formState.saveError = null
                         },
                         placeholder = "Nhập lý do điều chỉnh mức ưu tiên…",
                         singleLine = false,
@@ -2091,8 +2221,8 @@ private fun StaffCaseTriageSection(
                 AppInputField(
                     value = draftResolutionNote,
                     onValueChange = { next ->
-                        draftResolutionNote = next
-                        saveError = null
+                        formState.draftResolutionNote = next
+                        formState.saveError = null
                     },
                     placeholder = "Tóm tắt biện pháp hỗ trợ và kết quả…",
                     singleLine = false,
@@ -2140,8 +2270,8 @@ private fun StaffCaseTriageSection(
                     checked = draftEscalated,
                     enabled = !isClosed && !isSaving,
                     onCheckedChange = { checked ->
-                        draftEscalated = checked
-                        saveError = null
+                        formState.draftEscalated = checked
+                        formState.saveError = null
                     },
                 )
                 StaffTriageSwitchRow(
@@ -2149,8 +2279,8 @@ private fun StaffCaseTriageSection(
                     checked = draftFlaggedUnreliable,
                     enabled = !isClosed && !isSaving,
                     onCheckedChange = { checked ->
-                        draftFlaggedUnreliable = checked
-                        saveError = null
+                        formState.draftFlaggedUnreliable = checked
+                        formState.saveError = null
                     },
                 )
             }
@@ -2225,7 +2355,7 @@ private fun StaffCaseTriageSection(
 
     if (showsHighImpactConfirmDialog) {
         AlertDialog(
-            onDismissRequest = { showsHighImpactConfirmDialog = false },
+            onDismissRequest = { formState.showsHighImpactConfirmDialog = false },
             shape = detailDialogShape,
             containerColor = colors.cardBackground,
             titleContentColor = colors.textPrimary,
@@ -2251,7 +2381,7 @@ private fun StaffCaseTriageSection(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showsHighImpactConfirmDialog = false
+                        formState.showsHighImpactConfirmDialog = false
                         executeTriagePatch()
                     },
                 ) {
@@ -2267,7 +2397,7 @@ private fun StaffCaseTriageSection(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showsHighImpactConfirmDialog = false }) {
+                TextButton(onClick = { formState.showsHighImpactConfirmDialog = false }) {
                     Text(
                         text = "Kiểm tra lại",
                         style = typography.bodyMedium,
@@ -2330,7 +2460,7 @@ private fun StaffTriageSwitchRow(
 @Composable
 private fun StaffRestorativeChecklistSection(
     caseId: String,
-    checkedSteps: Set<String>,
+    checkedSteps: StableSet<String>,
     onToggleStep: (String, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2476,7 +2606,7 @@ private fun StaffRestorativeChecklistSection(
 @Composable
 private fun StaffCaseChatTab(
     caseId: String,
-    messages: List<CaseMessage>,
+    messages: StableList<CaseMessage>,
     currentUserRole: String,
     isCounselor: Boolean,
     isWritable: Boolean,
@@ -2485,7 +2615,9 @@ private fun StaffCaseChatTab(
     appState: AppState,
     soundPlayer: NotificationSoundPlayer,
     isSoundMuted: Boolean,
-    chatDraftsByCase: MutableMap<String, String>,
+    chatDraftsByCase: StableStringDraftStore,
+    chatState: StaffCaseChatState,
+    mutationRunner: StaffMutationRunner,
     onReload: () -> Unit,
     onMessageCreated: (CaseMessage) -> Unit,
     modifier: Modifier = Modifier,
@@ -2494,13 +2626,12 @@ private fun StaffCaseChatTab(
     val typography = KeBenTheme.typography
     val reduceMotion = LocalReduceMotion.current
     val view = LocalView.current
-    val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     var draftText by remember(caseId) { mutableStateOf(chatDraftsByCase[caseId].orEmpty()) }
-    var isSending by remember(caseId) { mutableStateOf(false) }
-    var chatError by remember(caseId) { mutableStateOf<String?>(null) }
-    var chatReloadRecommended by remember(caseId) { mutableStateOf(false) }
+    val isSending = chatState.isSending
+    val chatError = chatState.chatError
+    val chatReloadRecommended = chatState.chatReloadRecommended
 
     LaunchedEffect(caseId, messages.size) {
         if (messages.isNotEmpty()) {
@@ -2523,25 +2654,25 @@ private fun StaffCaseChatTab(
     }
 
     fun submitMessage() {
-        if (!isWritable || isSending) {
+        if (!isWritable || chatState.isSending) {
             return
         }
         val trimmed = draftText.trim()
         if (trimmed.isEmpty()) {
-            chatError = "Nhập nội dung tin nhắn."
-            chatReloadRecommended = false
+            chatState.chatError = "Nhập nội dung tin nhắn."
+            chatState.chatReloadRecommended = false
             return
         }
         if (CaseTextFormat.unicodeScalarCount(trimmed) > MAX_CHAT_MESSAGE_SCALARS) {
-            chatError = "Tin nhắn tối đa 4.000 ký tự."
-            chatReloadRecommended = false
+            chatState.chatError = "Tin nhắn tối đa 4.000 ký tự."
+            chatState.chatReloadRecommended = false
             return
         }
 
-        isSending = true
-        chatError = null
-        chatReloadRecommended = false
-        coroutineScope.launch {
+        chatState.isSending = true
+        chatState.chatError = null
+        chatState.chatReloadRecommended = false
+        mutationRunner.launch {
             try {
                 val created = appState.authorized { auth ->
                     if (isCounselor) {
@@ -2571,21 +2702,21 @@ private fun StaffCaseChatTab(
                 val isClosedTransition = error is ApiError.Server &&
                     error.statusCode == 400 &&
                     error.serverMessage.lowercase(Locale.ROOT).contains("transition")
-                chatReloadRecommended = staffIsReloadRecommendedError(error)
-                chatError = if (isClosedTransition) {
+                chatState.chatReloadRecommended = staffIsReloadRecommendedError(error)
+                chatState.chatError = if (isClosedTransition) {
                     "Vụ việc đã đóng, không thể gửi thêm tin nhắn."
                 } else {
                     error.message
                 }
                 AppHaptics.error(view)
             } catch (error: IOException) {
-                chatError = appState.networkErrorMessage(error)
+                chatState.chatError = appState.networkErrorMessage(error)
                 AppHaptics.error(view)
             } catch (_: Exception) {
-                chatError = "Không gửi được tin nhắn. Vui lòng thử lại."
+                chatState.chatError = "Không gửi được tin nhắn. Vui lòng thử lại."
                 AppHaptics.error(view)
             } finally {
-                isSending = false
+                chatState.isSending = false
             }
         }
     }
@@ -2728,8 +2859,8 @@ private fun StaffCaseChatTab(
                                 actionLabel = if (chatReloadRecommended) "Tải lại" else "Thử gửi lại",
                                 onAction = {
                                     if (chatReloadRecommended) {
-                                        chatError = null
-                                        chatReloadRecommended = false
+                                        chatState.chatError = null
+                                        chatState.chatReloadRecommended = false
                                         onReload()
                                     } else {
                                         submitMessage()
@@ -2759,8 +2890,8 @@ private fun StaffCaseChatTab(
                                                 MAX_CHAT_MESSAGE_SCALARS,
                                             ),
                                         )
-                                        chatError = null
-                                        chatReloadRecommended = false
+                                        chatState.chatError = null
+                                        chatState.chatReloadRecommended = false
                                         AppHaptics.selection(view)
                                     },
                                     enabled = !isSending,
@@ -2799,8 +2930,8 @@ private fun StaffCaseChatTab(
                                     if (!isSending) {
                                         updateDraft(next)
                                         if (chatError != null) {
-                                            chatError = null
-                                            chatReloadRecommended = false
+                                            chatState.chatError = null
+                                            chatState.chatReloadRecommended = false
                                         }
                                     }
                                 },

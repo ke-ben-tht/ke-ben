@@ -1,8 +1,10 @@
 package com.keben.app.features.staff
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.os.SystemClock
+import androidx.core.content.edit
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
@@ -61,6 +63,7 @@ import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.material3.adaptive.navigationsuite.rememberNavigationSuiteScaffoldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -72,9 +75,11 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +98,9 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.R
@@ -106,6 +114,10 @@ import com.keben.app.core.design.KeBenColors
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
+import com.keben.app.core.design.StableList
+import com.keben.app.core.design.StableMap
+import com.keben.app.core.design.StableSet
+import com.keben.app.core.design.StableStringDraftStore
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.design.StatusToastHost
 import com.keben.app.core.design.ThemeModeQuickToggle
@@ -194,8 +206,39 @@ internal class StaffPortalTabMemory {
     var analyticsSnapshot by mutableStateOf<StaffAnalyticsSnapshot?>(null)
     var workbenchExtraSchoolId by mutableStateOf<String?>(null)
     var workbenchExtraCases by mutableStateOf<List<CaseItem>>(emptyList())
+    var workbenchExtraServerCursorIds by mutableStateOf<List<String>>(emptyList())
     var workbenchExtraExhausted by mutableStateOf(false)
     var workbenchQueueResetNonce by mutableIntStateOf(0)
+}
+
+@Stable
+internal class StaffPortalSessionViewModel : ViewModel() {
+    private var boundUserId: String? = null
+    var tabMemory: StaffPortalTabMemory = StaffPortalTabMemory()
+        private set
+    var chatDraftsByCase: SnapshotStateMap<String, String> = mutableStateMapOf()
+        private set
+
+    fun stateFor(userId: String): Pair<StaffPortalTabMemory, SnapshotStateMap<String, String>> {
+        if (boundUserId != userId) {
+            boundUserId = userId
+            tabMemory = StaffPortalTabMemory()
+            chatDraftsByCase = mutableStateMapOf()
+        }
+        return tabMemory to chatDraftsByCase
+    }
+
+    fun clear() {
+        boundUserId = null
+        tabMemory = StaffPortalTabMemory()
+        chatDraftsByCase = mutableStateMapOf()
+    }
+}
+
+private tailrec fun Context.findViewModelStoreOwner(): ViewModelStoreOwner? = when (this) {
+    is ViewModelStoreOwner -> this
+    is ContextWrapper -> baseContext.findViewModelStoreOwner()
+    else -> null
 }
 
 @Immutable
@@ -241,7 +284,26 @@ fun StaffPortalRoot(
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     val tabSaveableStateHolder = rememberSaveableStateHolder()
-    val tabMemory = remember(session.userId) { StaffPortalTabMemory() }
+    val sessionViewModel = remember(context) {
+        context.findViewModelStoreOwner()?.let { owner ->
+            ViewModelProvider(owner)[StaffPortalSessionViewModel::class.java]
+        }
+    }
+    val (tabMemory, chatDraftsByCase) = remember(sessionViewModel, session.userId) {
+        sessionViewModel?.stateFor(session.userId)
+            ?: (StaffPortalTabMemory() to mutableStateMapOf())
+    }
+    val stableChatDraftsByCase = remember(chatDraftsByCase) {
+        StableStringDraftStore(chatDraftsByCase)
+    }
+
+    DisposableEffect(sessionViewModel, session.userId) {
+        onDispose {
+            if (appState.currentSession?.userId != session.userId) {
+                sessionViewModel?.clear()
+            }
+        }
+    }
 
     val appearance by appState.appearance.collectAsStateWithLifecycle()
     val isOnline by rememberIsOnline()
@@ -251,7 +313,7 @@ fun StaffPortalRoot(
 
     val isCounselor = session.role == ROLE_COUNSELOR
     val isAdmin = session.role == ROLE_ADMIN
-    val isResponder = StaffPortalHelpers.isWebResponderRole(session.role)
+    val isResponder = StaffPortalHelpers.isCaseResponderRole(session.role)
 
     val navItems = remember(isAdmin) {
         buildList {
@@ -306,6 +368,8 @@ fun StaffPortalRoot(
     var schoolsLoadTrigger by remember(session.userId) { mutableIntStateOf(0) }
 
     var cases by remember(session.userId) { mutableStateOf<List<CaseItem>>(emptyList()) }
+    var pageOneServerCaseIds by remember(session.userId) { mutableStateOf<List<String>>(emptyList()) }
+    var pageOneServerWasFull by remember(session.userId) { mutableStateOf(false) }
     var casesLoading by remember(session.userId) { mutableStateOf(false) }
     var casesRefreshing by remember(session.userId) { mutableStateOf(false) }
     var casesError by remember(session.userId) { mutableStateOf<String?>(null) }
@@ -335,7 +399,6 @@ fun StaffPortalRoot(
     var restorativeByCase by remember(session.userId) {
         mutableStateOf<Map<String, Set<String>>>(emptyMap())
     }
-    val chatDraftsByCase = remember(session.userId) { mutableStateMapOf<String, String>() }
     val recentLocalMutations = remember(session.userId) { LinkedHashMap<String, String>() }
 
     var isSoundMuted by remember(session.userId) {
@@ -359,6 +422,10 @@ fun StaffPortalRoot(
             activeTab
         }
     }
+
+    val currentIsForegroundActive by rememberUpdatedState(isForegroundActive)
+    val currentResolvedActiveTab by rememberUpdatedState(resolvedActiveTab)
+    val currentIsOnline by rememberUpdatedState(isOnline)
 
     val urgentCount = remember(cases) {
         cases.count { item -> item.lane == CaseLane.RED && item.status != CaseStatus.CLOSED }
@@ -469,7 +536,11 @@ fun StaffPortalRoot(
             if (casesRequestGeneration != generation) {
                 return
             }
+            val serverOrderedIds = loadedItems.map { item -> item.id }
+            val serverPageWasFull = loadedItems.size >= STAFF_CASE_PAGE_SIZE
             val sortedItems = StaffPortalHelpers.sortCasesByPriority(loadedItems)
+            pageOneServerCaseIds = serverOrderedIds
+            pageOneServerWasFull = serverPageWasFull
             cases = sortedItems
             casesError = null
             casesDirty = false
@@ -534,14 +605,14 @@ fun StaffPortalRoot(
     }
 
     fun scheduleDebouncedQueueRefresh() {
-        if (resolvedActiveTab != StaffWorkspaceTab.CASES) {
+        if (currentResolvedActiveTab != StaffWorkspaceTab.CASES) {
             casesDirty = true
             return
         }
         debouncedRefreshJob?.cancel()
         debouncedRefreshJob = coroutineScope.launch {
             delay(STAFF_QUEUE_REFRESH_DEBOUNCE_MS)
-            if (resolvedActiveTab != StaffWorkspaceTab.CASES) {
+            if (currentResolvedActiveTab != StaffWorkspaceTab.CASES) {
                 casesDirty = true
                 return@launch
             }
@@ -560,10 +631,12 @@ fun StaffPortalRoot(
         selectedSchoolId = nextSchoolId
         selectedCaseId = null
         cases = emptyList()
+        pageOneServerCaseIds = emptyList()
+        pageOneServerWasFull = false
         casesError = null
         casesDirty = true
         queueResetNonce += 1
-        if (resolvedActiveTab == StaffWorkspaceTab.CASES) {
+        if (currentResolvedActiveTab == StaffWorkspaceTab.CASES) {
             triggerCasesReload(
                 schoolFilterId = nextSchoolId,
                 pullRefresh = false,
@@ -751,8 +824,9 @@ fun StaffPortalRoot(
         val isSelfEcho = isKnownUpdateEcho || isKnownMessageEcho
 
         val isRedAlert = event.type == SSE_TYPE_RED_CREATED || event.type == SSE_TYPE_RED_ESCALATED
-        val isViewingSameCase = isForegroundActive &&
-            resolvedActiveTab == StaffWorkspaceTab.CASES &&
+        val isActiveNow = currentIsForegroundActive
+        val isViewingSameCase = isActiveNow &&
+            currentResolvedActiveTab == StaffWorkspaceTab.CASES &&
             eventCaseId.isNotEmpty() &&
             selectedCaseId == eventCaseId
 
@@ -768,7 +842,7 @@ fun StaffPortalRoot(
                     isSoundEnabled = true,
                 )
             }
-            if (isForegroundActive) {
+            if (isActiveNow) {
                 AppHaptics.warning(view)
             }
         } else {
@@ -834,7 +908,21 @@ fun StaffPortalRoot(
                 }
             }
             if (schoolsRequestGeneration == generation) {
-                schools = sortSchoolsForStaffPortal(loadedSchools)
+                val sortedSchools = sortSchoolsForStaffPortal(loadedSchools)
+                schools = sortedSchools
+                if (
+                    isCounselor &&
+                    selectedSchoolId.isNotEmpty() &&
+                    sortedSchools.none { school -> school.id == selectedSchoolId }
+                ) {
+                    selectedSchoolId = ""
+                    selectedCaseId = null
+                    cases = emptyList()
+                    pageOneServerCaseIds = emptyList()
+                    pageOneServerWasFull = false
+                    casesDirty = true
+                    queueResetNonce += 1
+                }
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -891,6 +979,9 @@ fun StaffPortalRoot(
         }
     }
 
+    val currentHandleIncomingCaseEvent by rememberUpdatedState(::handleIncomingCaseEvent)
+    val currentScheduleDebouncedQueueRefresh by rememberUpdatedState(::scheduleDebouncedQueueRefresh)
+
     LaunchedEffect(
         session.userId,
         session.token,
@@ -929,15 +1020,18 @@ fun StaffPortalRoot(
                     sawDisruption = false
                     sseStatus = StaffSseStatus.CONNECTED
                     if (shouldResync) {
+                        if (isCounselor) {
+                            schoolsLoadTrigger += 1
+                        }
                         sseResyncNonce += 1
                         queueResetNonce += 1
-                        scheduleDebouncedQueueRefresh()
+                        currentScheduleDebouncedQueueRefresh()
                     }
                 }
 
                 CaseStreamUpdate.Disconnected -> {
                     sawDisruption = true
-                    sseStatus = if (isOnline) {
+                    sseStatus = if (currentIsOnline) {
                         StaffSseStatus.RECONNECTING
                     } else {
                         StaffSseStatus.DISCONNECTED
@@ -946,7 +1040,10 @@ fun StaffPortalRoot(
 
                 is CaseStreamUpdate.Unauthorized -> {
                     val error = update.error
-                    if (error is ApiError.Server && error.statusCode == 403 && !error.isAccountDisabled) {
+                    if (error.isCounselorAssignmentsChanged) {
+                        sseStatus = StaffSseStatus.RECONNECTING
+                        schoolsLoadTrigger += 1
+                    } else if (error is ApiError.Server && error.statusCode == 403 && !error.isAccountDisabled) {
                         sseStatus = StaffSseStatus.FORBIDDEN
                     } else {
                         sseStatus = StaffSseStatus.UNAUTHORIZED
@@ -959,7 +1056,7 @@ fun StaffPortalRoot(
                     if (!frameEventId.isNullOrBlank()) {
                         lastSseEventId = frameEventId
                     }
-                    handleIncomingCaseEvent(update.frame.event)
+                    currentHandleIncomingCaseEvent(update.frame.event)
                 }
             }
         }
@@ -1113,6 +1210,16 @@ fun StaffPortalRoot(
         (showSchoolSelector && !schoolsError.isNullOrBlank()) ||
         !deletedCaseNotice.isNullOrBlank() ||
         alertState.activeAlert != null
+    val stableSchools = remember(schools) { StableList(schools) }
+    val stableCases = remember(cases) { StableList(cases) }
+    val stablePageOneServerCaseIds = remember(pageOneServerCaseIds) {
+        StableList(pageOneServerCaseIds)
+    }
+    val stableRestorativeByCase = remember(restorativeByCase) {
+        StableMap(restorativeByCase.mapValues { (_, steps) -> StableSet(steps) })
+    }
+    val stableUnreadCaseIds = remember(unreadCaseIds) { StableSet(unreadCaseIds) }
+    val stableDeletedCaseEvents = remember(deletedCaseEvents) { StableList(deletedCaseEvents) }
 
     Box(
         modifier = modifier
@@ -1190,7 +1297,7 @@ fun StaffPortalRoot(
                 if (!hideNavSuiteForCompactDetail) {
                     StaffPortalHeaderBar(
                         session = session,
-                        schools = schools,
+                        schools = stableSchools,
                         selectedSchoolId = effectiveSchoolSelectionId,
                         showContextRow = showHeaderContextRow,
                         showSchoolSelector = showSchoolSelector,
@@ -1229,7 +1336,7 @@ fun StaffPortalRoot(
                         schoolsError = if (showSchoolSelector) schoolsError else null,
                         deletedCaseNotice = deletedCaseNotice,
                         alertState = alertState,
-                        schools = schools,
+                        schools = stableSchools,
                         session = session,
                         onRefresh = ::handleRefreshActiveTab,
                         onRetrySchools = { schoolsLoadTrigger += 1 },
@@ -1257,8 +1364,10 @@ fun StaffPortalRoot(
                                         appState = appState,
                                         soundPlayer = soundPlayer,
                                         isSoundMuted = isSoundMuted,
-                                        cases = cases,
-                                        schools = schools,
+                                        cases = stableCases,
+                                        pageOneServerCaseIds = stablePageOneServerCaseIds,
+                                        pageOneServerWasFull = pageOneServerWasFull,
+                                        schools = stableSchools,
                                         selectedSchoolId = selectedSchoolId,
                                         loading = casesLoading,
                                         isRefreshing = casesRefreshing,
@@ -1278,11 +1387,11 @@ fun StaffPortalRoot(
                                         },
                                         onCaseUpdated = ::handleCaseUpdated,
                                         onCaseMessageSent = ::handleCaseMessageSent,
-                                        restorativeByCase = restorativeByCase,
+                                        restorativeByCase = stableRestorativeByCase,
                                         onToggleRestorativeStep = ::toggleRestorativeStep,
-                                        chatDraftsByCase = chatDraftsByCase,
-                                        unreadCaseIds = unreadCaseIds,
-                                        deletedCaseEvents = deletedCaseEvents,
+                                        chatDraftsByCase = stableChatDraftsByCase,
+                                        unreadCaseIds = stableUnreadCaseIds,
+                                        deletedCaseEvents = stableDeletedCaseEvents,
                                         queueResetNonce = queueResetNonce,
                                         sseResyncNonce = sseResyncNonce,
                                         activeCaseSyncNonce = activeCaseSyncNonce,
@@ -1300,7 +1409,7 @@ fun StaffPortalRoot(
                                     StaffAnalyticsScreen(
                                         session = session,
                                         appState = appState,
-                                        schools = schools,
+                                        schools = stableSchools,
                                         selectedSchoolId = selectedSchoolId,
                                         refreshNonce = analyticsRefreshNonce,
                                         onLoadingChanged = { busy -> analyticsTabLoading = busy },
@@ -1313,7 +1422,7 @@ fun StaffPortalRoot(
                                     AdminSchoolsScreen(
                                         session = session,
                                         appState = appState,
-                                        schools = schools,
+                                        schools = stableSchools,
                                         onSchoolsChanged = { updatedSchools ->
                                             schools = sortSchoolsForStaffPortal(updatedSchools)
                                         },
@@ -1329,7 +1438,7 @@ fun StaffPortalRoot(
                                     AdminUsersScreen(
                                         session = session,
                                         appState = appState,
-                                        schools = schools,
+                                        schools = stableSchools,
                                         refreshNonce = usersRefreshNonce,
                                         onLoadingChanged = { busy -> usersTabLoading = busy },
                                         tabMemory = tabMemory,
@@ -1377,6 +1486,7 @@ fun StaffPortalRoot(
                 TextButton(
                     onClick = {
                         showsSignOutDialog = false
+                        sessionViewModel?.clear()
                         appState.signOut()
                     },
                 ) {
@@ -1403,7 +1513,7 @@ fun StaffPortalRoot(
 @Composable
 private fun StaffPortalHeaderBar(
     session: AuthSession,
-    schools: List<School>,
+    schools: StableList<School>,
     selectedSchoolId: String,
     showContextRow: Boolean,
     showSchoolSelector: Boolean,
@@ -1607,7 +1717,7 @@ private fun StaffPortalHeaderBar(
 
 @Composable
 private fun StaffSchoolSelectorButton(
-    schools: List<School>,
+    schools: StableList<School>,
     selectedSchoolId: String,
     showAllSchoolsOption: Boolean,
     onSelectSchool: (String) -> Unit,
@@ -1771,7 +1881,7 @@ private fun StaffPortalNoticeStack(
     schoolsError: String?,
     deletedCaseNotice: String?,
     alertState: StaffLiveAlertState,
-    schools: List<School>,
+    schools: StableList<School>,
     session: AuthSession,
     onRefresh: () -> Unit,
     onRetrySchools: () -> Unit,
@@ -1889,7 +1999,7 @@ private fun StaffPortalNoticeStack(
 private fun StaffLiveAlertBanner(
     event: CaseSseEvent,
     extraRedCount: Int,
-    schools: List<School>,
+    schools: StableList<School>,
     session: AuthSession,
     onOpen: () -> Unit,
     onDismiss: () -> Unit,
@@ -2242,11 +2352,11 @@ private fun writeRestorativeCaseSteps(
     caseId: String,
     steps: Set<String>,
 ) {
-    val editor = prefs.edit()
-    if (steps.isEmpty()) {
-        editor.remove(caseId)
-    } else {
-        editor.putStringSet(caseId, HashSet(steps))
+    prefs.edit {
+        if (steps.isEmpty()) {
+            remove(caseId)
+        } else {
+            putStringSet(caseId, HashSet(steps))
+        }
     }
-    editor.apply()
 }

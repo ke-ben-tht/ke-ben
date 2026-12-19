@@ -10,14 +10,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,20 +45,28 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -88,6 +94,10 @@ import com.keben.app.core.design.RunningShield
 import com.keben.app.core.design.SecondaryCapsuleButton
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
+import com.keben.app.core.design.StableList
+import com.keben.app.core.design.StableMap
+import com.keben.app.core.design.StableSet
+import com.keben.app.core.design.StableStringDraftStore
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.models.AuthSession
 import com.keben.app.core.models.CaseItem
@@ -107,6 +117,7 @@ import java.time.Instant
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -155,11 +166,30 @@ private enum class StaffQueueSortMode(val label: String) {
 }
 
 @Immutable
+private data class StaffDropdownOption<out Value>(
+    val value: Value,
+    val label: String,
+)
+
+@Immutable
+private data class StaffDropdownOptions<out Value>(
+    val items: List<StaffDropdownOption<Value>>,
+)
+
+private val staffStatusFilterOptions = StaffDropdownOptions(
+    StaffStatusFilter.entries.map { entry -> StaffDropdownOption(entry, entry.label) },
+)
+
+private val staffQueueSortOptions = StaffDropdownOptions(
+    StaffQueueSortMode.entries.map { entry -> StaffDropdownOption(entry, entry.label) },
+)
+
+@Immutable
 internal data class StaffWorkbenchQueueSummary(
     val total: Int,
     val openRedCount: Int,
     val unassignedCount: Int,
-    val urgentSlaCount: Int,
+    val urgentSlaCount: Int = 0,
     val topCaseId: String?,
 )
 
@@ -177,17 +207,19 @@ private data class WorkbenchStaticCaseEntry(
 )
 
 @Immutable
-private data class WorkbenchCaseEntry(
-    val item: CaseItem,
-    val schoolName: String?,
-    val categoryLabel: String,
-    val searchText: String,
-    val sla: SlaRemainingInfo,
-    val isUnassigned: Boolean,
-    val isUrgentSla: Boolean,
-    val updatedMillis: Long,
-    val createdMillis: Long,
-    val relativeCreatedLabel: String,
+private data class WorkbenchStaticCaseEntries(
+    val items: List<WorkbenchStaticCaseEntry>,
+)
+
+@Immutable
+private data class WorkbenchLaneCounts(
+    val openByLane: Map<CaseLane, Int>,
+    val closedByLane: Map<CaseLane, Int>,
+)
+
+@Immutable
+private data class WorkbenchCaseIdSet(
+    val ids: Set<String>,
 )
 
 private fun resolveSchoolNameFromMap(
@@ -266,8 +298,8 @@ internal fun StaffCaseWorkbenchScreen(
     appState: AppState,
     soundPlayer: NotificationSoundPlayer,
     isSoundMuted: Boolean,
-    cases: List<CaseItem>,
-    schools: List<School>,
+    cases: StableList<CaseItem>,
+    schools: StableList<School>,
     selectedSchoolId: String,
     loading: Boolean,
     isRefreshing: Boolean,
@@ -277,17 +309,19 @@ internal fun StaffCaseWorkbenchScreen(
     onRefresh: () -> Unit,
     onCaseUpdated: (CaseItem) -> Unit,
     onCaseMessageSent: (String, CaseMessage) -> Unit,
-    restorativeByCase: Map<String, Set<String>>,
+    restorativeByCase: StableMap<String, StableSet<String>>,
     onToggleRestorativeStep: (String, String) -> Unit,
-    chatDraftsByCase: MutableMap<String, String>,
-    unreadCaseIds: Set<String>,
-    deletedCaseEvents: List<StaffDeletedCaseEvent>,
+    chatDraftsByCase: StableStringDraftStore,
+    unreadCaseIds: StableSet<String>,
+    deletedCaseEvents: StableList<StaffDeletedCaseEvent>,
     queueResetNonce: Int,
     sseResyncNonce: Int,
     activeCaseSyncNonce: Int,
     onCompactDetailVisibleChanged: (Boolean) -> Unit,
     onShowToast: (StatusToastData) -> Unit,
     modifier: Modifier = Modifier,
+    pageOneServerCaseIds: StableList<String> = StableList(cases.map { item -> item.id }),
+    pageOneServerWasFull: Boolean = cases.size >= STAFF_CASE_PAGE_SIZE,
     applyCompactDetailTopInsets: Boolean = true,
     tabMemory: StaffPortalTabMemory? = null,
 ) {
@@ -307,10 +341,24 @@ internal fun StaffCaseWorkbenchScreen(
     var sortMode by rememberSaveable(session.userId) { mutableStateOf(StaffQueueSortMode.PRIORITY) }
     var searchQuery by rememberSaveable(session.userId) { mutableStateOf("") }
 
+    val currentCases by rememberUpdatedState(cases)
+    val currentSelectedSchoolId by rememberUpdatedState(selectedSchoolId)
+    val currentPageOneServerCaseIds by rememberUpdatedState(pageOneServerCaseIds)
+    val currentOnRefresh by rememberUpdatedState(onRefresh)
+
     var extraCases by remember(session.userId, selectedSchoolId) {
         mutableStateOf(
             if (tabMemory != null && tabMemory.workbenchExtraSchoolId == selectedSchoolId) {
                 tabMemory.workbenchExtraCases
+            } else {
+                emptyList()
+            },
+        )
+    }
+    var extraServerCursorIds by remember(session.userId, selectedSchoolId) {
+        mutableStateOf(
+            if (tabMemory != null && tabMemory.workbenchExtraSchoolId == selectedSchoolId) {
+                tabMemory.workbenchExtraServerCursorIds
             } else {
                 emptyList()
             },
@@ -330,32 +378,55 @@ internal fun StaffCaseWorkbenchScreen(
     }
     var loadingMoreCases by remember(session.userId, selectedSchoolId) { mutableStateOf(false) }
     var loadMoreError by remember(session.userId, selectedSchoolId) { mutableStateOf<String?>(null) }
+    var loadMoreJob by remember(session.userId, selectedSchoolId) { mutableStateOf<Job?>(null) }
+    var loadMoreGeneration by remember(session.userId, selectedSchoolId) { mutableIntStateOf(0) }
+    var deletedCaseIds by remember(session.userId, selectedSchoolId) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     var lastHandledQueueResetNonce by remember(session.userId) {
         mutableIntStateOf(tabMemory?.workbenchQueueResetNonce ?: queueResetNonce)
     }
     var lastHandledDeletedSeq by remember(session.userId) { mutableLongStateOf(0L) }
-    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val nowMillisState = remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val queueListState = rememberLazyListState()
 
-    LaunchedEffect(selectedSchoolId, extraCases, extraExhausted) {
+    fun cancelLoadMore() {
+        loadMoreGeneration += 1
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        loadingMoreCases = false
+    }
+
+    DisposableEffect(session.userId, selectedSchoolId) {
+        onDispose {
+            cancelLoadMore()
+        }
+    }
+
+    LaunchedEffect(selectedSchoolId, extraCases, extraServerCursorIds, extraExhausted) {
         if (tabMemory != null) {
             tabMemory.workbenchExtraSchoolId = selectedSchoolId
             tabMemory.workbenchExtraCases = extraCases
+            tabMemory.workbenchExtraServerCursorIds = extraServerCursorIds
             tabMemory.workbenchExtraExhausted = extraExhausted
         }
     }
 
-    LaunchedEffect(cases) {
-        localCaseOverrides = emptyMap()
+    LaunchedEffect(cases, pageOneServerWasFull) {
         val pageOneIds = cases.mapTo(HashSet(cases.size)) { item -> item.id }
+        if (localCaseOverrides.isNotEmpty()) {
+            localCaseOverrides = localCaseOverrides.filterKeys { caseId -> caseId !in pageOneIds }
+        }
         if (extraCases.any { item -> item.id in pageOneIds }) {
             extraCases = extraCases.filterNot { item -> item.id in pageOneIds }
         }
-        if (cases.size < STAFF_CASE_PAGE_SIZE) {
+        if (!pageOneServerWasFull) {
             extraCases = emptyList()
+            extraServerCursorIds = emptyList()
             extraExhausted = false
             loadMoreError = null
+            localCaseOverrides = emptyMap()
         }
     }
 
@@ -365,10 +436,12 @@ internal fun StaffCaseWorkbenchScreen(
         }
         lastHandledQueueResetNonce = queueResetNonce
         tabMemory?.workbenchQueueResetNonce = queueResetNonce
+        cancelLoadMore()
         extraCases = emptyList()
+        extraServerCursorIds = emptyList()
         localCaseOverrides = emptyMap()
+        deletedCaseIds = emptySet()
         extraExhausted = false
-        loadingMoreCases = false
         loadMoreError = null
     }
 
@@ -385,7 +458,9 @@ internal fun StaffCaseWorkbenchScreen(
         }
         if (removedIds.isNotEmpty()) {
             lastHandledDeletedSeq = highestSeq
+            deletedCaseIds = deletedCaseIds + removedIds
             extraCases = extraCases.filterNot { item -> item.id in removedIds }
+            extraServerCursorIds = extraServerCursorIds.filterNot { id -> id in removedIds }
             localCaseOverrides = localCaseOverrides.filterKeys { caseId -> caseId !in removedIds }
         }
     }
@@ -394,15 +469,15 @@ internal fun StaffCaseWorkbenchScreen(
         if (!isForegroundVisible) {
             return@LaunchedEffect
         }
-        nowMillis = System.currentTimeMillis()
+        nowMillisState.longValue = System.currentTimeMillis()
         while (isActive) {
             delay(WORKBENCH_SLA_TICK_MS)
-            nowMillis = System.currentTimeMillis()
+            nowMillisState.longValue = System.currentTimeMillis()
         }
     }
 
     val schoolsById = remember(schools) {
-        schools.associateBy { school -> school.id }
+        StableMap(schools.associateBy { school -> school.id })
     }
 
     val mergedCases = remember(cases, extraCases, localCaseOverrides) {
@@ -492,34 +567,11 @@ internal fun StaffCaseWorkbenchScreen(
         }
     }
 
-    val allEntries = remember(staticEntries, nowMillis) {
-        val referenceInstant = Instant.ofEpochMilli(nowMillis)
-        staticEntries.map { staticEntry ->
-            val sla = computeSlaRemainingFromDueMillis(
-                item = staticEntry.item,
-                slaDueMillis = staticEntry.slaDueMillis,
-                nowMillis = nowMillis,
-            )
-            val isUrgentSla = sla.state == SlaState.WARNING || sla.state == SlaState.OVERDUE
-            val relativeCreatedLabel = staticEntry.createdInstant?.let { instant ->
-                CaseTextFormat.relativeTimestamp(
-                    instant = instant,
-                    referenceInstant = referenceInstant,
-                )
-            }.orEmpty()
-            WorkbenchCaseEntry(
-                item = staticEntry.item,
-                schoolName = staticEntry.schoolName,
-                categoryLabel = staticEntry.categoryLabel,
-                searchText = staticEntry.searchText,
-                sla = sla,
-                isUnassigned = staticEntry.isUnassigned,
-                isUrgentSla = isUrgentSla,
-                updatedMillis = staticEntry.updatedMillis,
-                createdMillis = staticEntry.createdMillis,
-                relativeCreatedLabel = relativeCreatedLabel,
-            )
-        }
+    val laneCounts = remember(openLaneCounts, closedLaneCounts) {
+        WorkbenchLaneCounts(
+            openByLane = openLaneCounts,
+            closedByLane = closedLaneCounts,
+        )
     }
 
     val unassignedCount = remember(staticEntries) {
@@ -530,24 +582,60 @@ internal fun StaffCaseWorkbenchScreen(
             entry.item.status != CaseStatus.CLOSED && entry.item.assignedTo == session.userId
         }
     }
-    val urgentSlaCount = remember(allEntries) {
-        allEntries.count { entry -> entry.isUrgentSla }
+    val urgentSlaCountState = remember(staticEntries, nowMillisState) {
+        derivedStateOf {
+            val currentMillis = nowMillisState.longValue
+            var count = 0
+            for (entry in staticEntries) {
+                val sla = computeSlaRemainingFromDueMillis(
+                    item = entry.item,
+                    slaDueMillis = entry.slaDueMillis,
+                    nowMillis = currentMillis,
+                )
+                if (sla.state == SlaState.WARNING || sla.state == SlaState.OVERDUE) {
+                    count += 1
+                }
+            }
+            count
+        }
+    }
+    val urgentSlaCaseIds by remember(staticEntries, urgentSlaOnly, nowMillisState) {
+        derivedStateOf {
+            if (!urgentSlaOnly) {
+                emptySet()
+            } else {
+                val currentMillis = nowMillisState.longValue
+                buildSet {
+                    for (entry in staticEntries) {
+                        val sla = computeSlaRemainingFromDueMillis(
+                            item = entry.item,
+                            slaDueMillis = entry.slaDueMillis,
+                            nowMillis = currentMillis,
+                        )
+                        if (sla.state == SlaState.WARNING || sla.state == SlaState.OVERDUE) {
+                            add(entry.item.id)
+                        }
+                    }
+                }
+            }
+        }
     }
     val openRedCount = openLaneCounts[CaseLane.RED] ?: 0
 
     val filteredEntries = remember(
-        allEntries,
+        staticEntries,
         laneFilter,
         statusFilter,
         unassignedOnly,
         assignedToMeOnly,
         urgentSlaOnly,
+        urgentSlaCaseIds,
         searchQuery,
         sortMode,
         session.userId,
     ) {
         val normalizedQuery = StaffPortalHelpers.normalizeSearchText(searchQuery.trim())
-        val matching = allEntries.filter { entry ->
+        val matching = staticEntries.filter { entry ->
             val item = entry.item
             if (laneFilter != null && item.lane != laneFilter) {
                 return@filter false
@@ -561,7 +649,7 @@ internal fun StaffCaseWorkbenchScreen(
             if (assignedToMeOnly && (item.status == CaseStatus.CLOSED || item.assignedTo != session.userId)) {
                 return@filter false
             }
-            if (urgentSlaOnly && !entry.isUrgentSla) {
+            if (urgentSlaOnly && item.id !in urgentSlaCaseIds) {
                 return@filter false
             }
             if (normalizedQuery.isNotEmpty() && !entry.searchText.contains(normalizedQuery)) {
@@ -569,11 +657,13 @@ internal fun StaffCaseWorkbenchScreen(
             }
             true
         }
-        when (sortMode) {
-            StaffQueueSortMode.PRIORITY -> matching
-            StaffQueueSortMode.UPDATED_DESC -> matching.sortedByDescending { entry -> entry.updatedMillis }
-            StaffQueueSortMode.CREATED_DESC -> matching.sortedByDescending { entry -> entry.createdMillis }
-        }
+        WorkbenchStaticCaseEntries(
+            when (sortMode) {
+                StaffQueueSortMode.PRIORITY -> matching
+                StaffQueueSortMode.UPDATED_DESC -> matching.sortedByDescending { entry -> entry.updatedMillis }
+                StaffQueueSortMode.CREATED_DESC -> matching.sortedByDescending { entry -> entry.createdMillis }
+            },
+        )
     }
 
     val hasActiveFilters = laneFilter != null ||
@@ -598,7 +688,6 @@ internal fun StaffCaseWorkbenchScreen(
         mergedCases.size,
         openRedCount,
         unassignedCount,
-        urgentSlaCount,
         filteredEntries,
         mergedCases,
     ) {
@@ -606,62 +695,147 @@ internal fun StaffCaseWorkbenchScreen(
             total = mergedCases.size,
             openRedCount = openRedCount,
             unassignedCount = unassignedCount,
-            urgentSlaCount = urgentSlaCount,
-            topCaseId = filteredEntries.firstOrNull()?.item?.id ?: mergedCases.firstOrNull()?.id,
+            topCaseId = filteredEntries.items.firstOrNull()?.item?.id ?: mergedCases.firstOrNull()?.id,
         )
     }
 
+    val draftCaseIds by remember(chatDraftsByCase) {
+        derivedStateOf {
+            WorkbenchCaseIdSet(
+                buildSet {
+                    for ((caseId, draftText) in chatDraftsByCase.entriesSnapshot()) {
+                        if (draftText.isNotBlank()) {
+                            add(caseId)
+                        }
+                    }
+                },
+            )
+        }
+    }
+    val unreadCaseIdSet = remember(unreadCaseIds) {
+        WorkbenchCaseIdSet(unreadCaseIds)
+    }
+
     val canLoadMore = isCounselor && (
-        (!extraExhausted && cases.size >= STAFF_CASE_PAGE_SIZE) || loadMoreError != null
+        (!extraExhausted && pageOneServerWasFull) || loadMoreError != null
         )
 
     fun handleLoadMoreCases() {
         if (!isCounselor || loadingMoreCases) {
             return
         }
-        val cursorCaseId = extraCases.lastOrNull()?.id ?: cases.lastOrNull()?.id
-        if (cursorCaseId.isNullOrBlank()) {
+        val activeDeleted = deletedCaseIds
+        val candidateCursors = buildList {
+            val seen = HashSet<String>()
+            for (id in currentPageOneServerCaseIds) {
+                if (id.isNotBlank() && id !in activeDeleted && seen.add(id)) {
+                    add(id)
+                }
+            }
+            for (id in extraServerCursorIds) {
+                if (id.isNotBlank() && id !in activeDeleted && seen.add(id)) {
+                    add(id)
+                }
+            }
+        }
+        if (candidateCursors.isEmpty()) {
             extraExhausted = true
             return
         }
+        loadMoreJob?.cancel()
+        loadMoreGeneration += 1
+        val generation = loadMoreGeneration
+        val targetSchoolId = currentSelectedSchoolId
         loadingMoreCases = true
         loadMoreError = null
-        coroutineScope.launch {
+        loadMoreJob = coroutineScope.launch {
             try {
-                val nextPage = appState.authorized { auth ->
-                    appState.api.listCounselorCases(
-                        auth = auth,
-                        filter = CounselorCaseFilter(
-                            schoolId = selectedSchoolId.ifBlank { null },
-                            limit = STAFF_CASE_PAGE_SIZE,
-                            afterId = cursorCaseId,
-                        ),
-                    )
+                var nextPage: List<CaseItem>? = null
+                var attemptCursorIndex = candidateCursors.lastIndex
+                var attemptsRemaining = 4
+                var shouldTriggerCleanRefresh = false
+
+                while (attemptCursorIndex >= 0 && attemptsRemaining > 0) {
+                    val cursorCaseId = candidateCursors[attemptCursorIndex]
+                    attemptsRemaining -= 1
+                    try {
+                        nextPage = appState.authorized { auth ->
+                            appState.api.listCounselorCases(
+                                auth = auth,
+                                filter = CounselorCaseFilter(
+                                    schoolId = targetSchoolId.ifBlank { null },
+                                    limit = STAFF_CASE_PAGE_SIZE,
+                                    afterId = cursorCaseId,
+                                ),
+                            )
+                        }
+                        break
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (error: ApiError.Server) {
+                        if (error.statusCode == 400) {
+                            attemptCursorIndex -= 1
+                            if (attemptCursorIndex < 0 || attemptsRemaining <= 0) {
+                                shouldTriggerCleanRefresh = true
+                            }
+                        } else {
+                            throw error
+                        }
+                    }
                 }
-                val existingIds = HashSet<String>(cases.size + extraCases.size)
-                for (item in cases) {
+
+                if (loadMoreGeneration != generation || currentSelectedSchoolId != targetSchoolId) {
+                    return@launch
+                }
+
+                if (shouldTriggerCleanRefresh) {
+                    currentOnRefresh()
+                    return@launch
+                }
+
+                val fetchedPage = nextPage ?: emptyList()
+                val livePageOneCases = currentCases
+                val existingIds = HashSet<String>(livePageOneCases.size + extraCases.size)
+                for (item in livePageOneCases) {
                     existingIds.add(item.id)
                 }
                 for (item in extraCases) {
                     existingIds.add(item.id)
                 }
-                val appended = nextPage.filter { candidate -> existingIds.add(candidate.id) }
+                val fetchedCursorIds = fetchedPage.map { item -> item.id }
+                if (fetchedCursorIds.isNotEmpty()) {
+                    val existingCursorSet = extraServerCursorIds.toHashSet()
+                    val newCursorIds = fetchedCursorIds.filter { id -> existingCursorSet.add(id) }
+                    if (newCursorIds.isNotEmpty()) {
+                        extraServerCursorIds = extraServerCursorIds + newCursorIds
+                    }
+                }
+                val appended = fetchedPage.filter { candidate -> existingIds.add(candidate.id) }
                 if (appended.isNotEmpty()) {
                     extraCases = extraCases + appended
                 }
-                if (nextPage.size < STAFF_CASE_PAGE_SIZE || appended.isEmpty()) {
+                if (fetchedPage.size < STAFF_CASE_PAGE_SIZE || appended.isEmpty()) {
                     extraExhausted = true
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                loadMoreError = error.message
+                if (loadMoreGeneration == generation && currentSelectedSchoolId == targetSchoolId) {
+                    loadMoreError = error.message
+                }
             } catch (error: IOException) {
-                loadMoreError = appState.networkErrorMessage(error)
+                if (loadMoreGeneration == generation && currentSelectedSchoolId == targetSchoolId) {
+                    loadMoreError = appState.networkErrorMessage(error)
+                }
             } catch (_: Exception) {
-                loadMoreError = "Không tải thêm được vụ việc."
+                if (loadMoreGeneration == generation && currentSelectedSchoolId == targetSchoolId) {
+                    loadMoreError = "Không tải thêm được vụ việc."
+                }
             } finally {
-                loadingMoreCases = false
+                if (loadMoreGeneration == generation) {
+                    loadingMoreCases = false
+                    loadMoreJob = null
+                }
             }
         }
     }
@@ -713,11 +887,11 @@ internal fun StaffCaseWorkbenchScreen(
                     session = session,
                     isCounselor = isCounselor,
                     listState = queueListState,
-                    openLaneCounts = openLaneCounts,
-                    closedLaneCounts = closedLaneCounts,
+                    laneCounts = laneCounts,
                     unassignedCount = unassignedCount,
                     assignedToMeCount = assignedToMeCount,
-                    urgentSlaCount = urgentSlaCount,
+                    urgentSlaCountState = urgentSlaCountState,
+                    nowMillisState = nowMillisState,
                     totalCasesCount = mergedCases.size,
                     filteredEntries = filteredEntries,
                     selectedCaseId = selectedCaseId,
@@ -729,8 +903,8 @@ internal fun StaffCaseWorkbenchScreen(
                     sortMode = sortMode,
                     searchQuery = searchQuery,
                     hasActiveFilters = hasActiveFilters,
-                    unreadCaseIds = unreadCaseIds,
-                    chatDraftsByCase = chatDraftsByCase,
+                    unreadCaseIds = unreadCaseIdSet,
+                    draftCaseIds = draftCaseIds,
                     loading = loading,
                     isRefreshing = isRefreshing,
                     error = error,
@@ -779,12 +953,12 @@ internal fun StaffCaseWorkbenchScreen(
                     soundPlayer = soundPlayer,
                     isSoundMuted = isSoundMuted,
                     schoolsById = schoolsById,
-                    nowMillis = nowMillis,
+                    nowMillisState = nowMillisState,
                     queueSummary = queueSummary,
                     showCompactBackButton = false,
                     applyTopSafeInsets = false,
                     syncNonce = detailSyncNonce,
-                    restorativeSteps = selectedCaseId?.let { id -> restorativeByCase[id] }.orEmpty(),
+                    restorativeSteps = selectedCaseId?.let { id -> restorativeByCase[id] } ?: StableSet(),
                     onToggleRestorativeStep = onToggleRestorativeStep,
                     chatDraftsByCase = chatDraftsByCase,
                     onBack = { onSelectCase(null) },
@@ -805,12 +979,12 @@ internal fun StaffCaseWorkbenchScreen(
                 soundPlayer = soundPlayer,
                 isSoundMuted = isSoundMuted,
                 schoolsById = schoolsById,
-                nowMillis = nowMillis,
+                nowMillisState = nowMillisState,
                 queueSummary = queueSummary,
                 showCompactBackButton = true,
                 applyTopSafeInsets = applyCompactDetailTopInsets,
                 syncNonce = detailSyncNonce,
-                restorativeSteps = restorativeByCase[selectedCaseId].orEmpty(),
+                restorativeSteps = restorativeByCase[selectedCaseId] ?: StableSet(),
                 onToggleRestorativeStep = onToggleRestorativeStep,
                 chatDraftsByCase = chatDraftsByCase,
                 onBack = { onSelectCase(null) },
@@ -825,11 +999,11 @@ internal fun StaffCaseWorkbenchScreen(
                 session = session,
                 isCounselor = isCounselor,
                 listState = queueListState,
-                openLaneCounts = openLaneCounts,
-                closedLaneCounts = closedLaneCounts,
+                laneCounts = laneCounts,
                 unassignedCount = unassignedCount,
                 assignedToMeCount = assignedToMeCount,
-                urgentSlaCount = urgentSlaCount,
+                urgentSlaCountState = urgentSlaCountState,
+                nowMillisState = nowMillisState,
                 totalCasesCount = mergedCases.size,
                 filteredEntries = filteredEntries,
                 selectedCaseId = selectedCaseId,
@@ -841,8 +1015,8 @@ internal fun StaffCaseWorkbenchScreen(
                 sortMode = sortMode,
                 searchQuery = searchQuery,
                 hasActiveFilters = hasActiveFilters,
-                unreadCaseIds = unreadCaseIds,
-                chatDraftsByCase = chatDraftsByCase,
+                unreadCaseIds = unreadCaseIdSet,
+                draftCaseIds = draftCaseIds,
                 loading = loading,
                 isRefreshing = isRefreshing,
                 error = error,
@@ -886,13 +1060,13 @@ private fun StaffCaseQueuePane(
     session: AuthSession,
     isCounselor: Boolean,
     listState: LazyListState,
-    openLaneCounts: Map<CaseLane, Int>,
-    closedLaneCounts: Map<CaseLane, Int>,
+    laneCounts: WorkbenchLaneCounts,
     unassignedCount: Int,
     assignedToMeCount: Int,
-    urgentSlaCount: Int,
+    urgentSlaCountState: State<Int>,
+    nowMillisState: State<Long>,
     totalCasesCount: Int,
-    filteredEntries: List<WorkbenchCaseEntry>,
+    filteredEntries: WorkbenchStaticCaseEntries,
     selectedCaseId: String?,
     laneFilter: CaseLane?,
     statusFilter: StaffStatusFilter,
@@ -902,8 +1076,8 @@ private fun StaffCaseQueuePane(
     sortMode: StaffQueueSortMode,
     searchQuery: String,
     hasActiveFilters: Boolean,
-    unreadCaseIds: Set<String>,
-    chatDraftsByCase: Map<String, String>,
+    unreadCaseIds: WorkbenchCaseIdSet,
+    draftCaseIds: WorkbenchCaseIdSet,
     loading: Boolean,
     isRefreshing: Boolean,
     error: String?,
@@ -951,8 +1125,7 @@ private fun StaffCaseQueuePane(
         ) {
             item(key = "queue_kpi_strip", contentType = "kpi_strip") {
                 StaffLaneKpiStrip(
-                    openLaneCounts = openLaneCounts,
-                    closedLaneCounts = closedLaneCounts,
+                    laneCounts = laneCounts,
                     selectedLane = laneFilter,
                     onToggleLane = onToggleLaneFilter,
                 )
@@ -975,7 +1148,7 @@ private fun StaffCaseQueuePane(
                     isCounselor = isCounselor,
                     unassignedCount = unassignedCount,
                     assignedToMeCount = assignedToMeCount,
-                    urgentSlaCount = urgentSlaCount,
+                    urgentSlaCountState = urgentSlaCountState,
                     unassignedOnly = unassignedOnly,
                     assignedToMeOnly = assignedToMeOnly,
                     urgentSlaOnly = urgentSlaOnly,
@@ -998,7 +1171,7 @@ private fun StaffCaseQueuePane(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "Danh sách · ${filteredEntries.size}/$totalCasesCount vụ việc",
+                        text = "Danh sách · ${filteredEntries.items.size}/$totalCasesCount vụ việc",
                         style = typography.detailSemibold.copy(fontFeatureSettings = "tnum"),
                         color = colors.textSecondary,
                         modifier = Modifier.semantics { heading() },
@@ -1019,7 +1192,7 @@ private fun StaffCaseQueuePane(
                 }
             }
 
-            if (loading && filteredEntries.isEmpty()) {
+            if (loading && filteredEntries.items.isEmpty()) {
                 item(key = "queue_loading_state", contentType = "loading_state") {
                     Column(
                         modifier = Modifier
@@ -1036,7 +1209,7 @@ private fun StaffCaseQueuePane(
                         )
                     }
                 }
-            } else if (filteredEntries.isEmpty()) {
+            } else if (filteredEntries.items.isEmpty()) {
                 item(key = "queue_empty_state", contentType = "empty_state") {
                     StaffQueueEmptyState(
                         hasError = !error.isNullOrBlank(),
@@ -1048,18 +1221,18 @@ private fun StaffCaseQueuePane(
                 }
             } else {
                 items(
-                    items = filteredEntries,
+                    items = filteredEntries.items,
                     key = { entry -> entry.item.id },
                     contentType = { "case_rail_item" },
                 ) { entry ->
-                    val hasDraft = !chatDraftsByCase[entry.item.id].isNullOrBlank()
                     StaffCaseRailItem(
                         entry = entry,
+                        nowMillisState = nowMillisState,
                         isSelected = selectedCaseId == entry.item.id,
                         isCounselor = isCounselor,
                         currentUserId = session.userId,
-                        hasUnread = entry.item.id in unreadCaseIds,
-                        hasDraft = hasDraft,
+                        hasUnread = entry.item.id in unreadCaseIds.ids,
+                        hasDraft = entry.item.id in draftCaseIds.ids,
                         onClick = { onSelectCase(entry.item.id) },
                     )
                 }
@@ -1115,12 +1288,13 @@ private fun StaffCaseQueuePane(
 
 @Composable
 private fun StaffLaneKpiStrip(
-    openLaneCounts: Map<CaseLane, Int>,
-    closedLaneCounts: Map<CaseLane, Int>,
+    laneCounts: WorkbenchLaneCounts,
     selectedLane: CaseLane?,
     onToggleLane: (CaseLane) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val openLaneCounts = laneCounts.openByLane
+    val closedLaneCounts = laneCounts.closedByLane
     val density = LocalDensity.current
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
@@ -1299,7 +1473,7 @@ private fun StaffQueueFilterToolbar(
     isCounselor: Boolean,
     unassignedCount: Int,
     assignedToMeCount: Int,
-    urgentSlaCount: Int,
+    urgentSlaCountState: State<Int>,
     unassignedOnly: Boolean,
     assignedToMeOnly: Boolean,
     urgentSlaOnly: Boolean,
@@ -1342,8 +1516,8 @@ private fun StaffQueueFilterToolbar(
                     onClick = onToggleAssignedToMeOnly,
                 )
             }
-            StaffQuickFilterChip(
-                label = "Sắp hết hạn ($urgentSlaCount)",
+            StaffUrgentSlaFilterChip(
+                urgentSlaCountState = urgentSlaCountState,
                 selected = urgentSlaOnly,
                 accentTint = colors.laneRed,
                 onClick = onToggleUrgentSlaOnly,
@@ -1358,7 +1532,7 @@ private fun StaffQueueFilterToolbar(
             StaffCompactDropdownSelector(
                 prefixLabel = "Trạng thái",
                 selectedLabel = statusFilter.label,
-                options = StaffStatusFilter.entries.map { entry -> entry to entry.label },
+                options = staffStatusFilterOptions,
                 selectedValue = statusFilter,
                 onSelect = onSelectStatusFilter,
                 modifier = Modifier.weight(1f),
@@ -1366,7 +1540,7 @@ private fun StaffQueueFilterToolbar(
             StaffCompactDropdownSelector(
                 prefixLabel = "Sắp xếp",
                 selectedLabel = sortMode.label,
-                options = StaffQueueSortMode.entries.map { entry -> entry to entry.label },
+                options = staffQueueSortOptions,
                 selectedValue = sortMode,
                 onSelect = onSelectSortMode,
                 modifier = Modifier.weight(1f),
@@ -1405,6 +1579,21 @@ private fun StaffQueueFilterToolbar(
             modifier = Modifier.fillMaxWidth(),
         )
     }
+}
+
+@Composable
+private fun StaffUrgentSlaFilterChip(
+    urgentSlaCountState: State<Int>,
+    selected: Boolean,
+    accentTint: Color,
+    onClick: () -> Unit,
+) {
+    StaffQuickFilterChip(
+        label = "Sắp hết hạn (${urgentSlaCountState.value})",
+        selected = selected,
+        accentTint = accentTint,
+        onClick = onClick,
+    )
 }
 
 @Composable
@@ -1459,7 +1648,7 @@ private fun StaffQuickFilterChip(
 private fun <Value> StaffCompactDropdownSelector(
     prefixLabel: String,
     selectedLabel: String,
-    options: List<Pair<Value, String>>,
+    options: StaffDropdownOptions<Value>,
     selectedValue: Value,
     onSelect: (Value) -> Unit,
     modifier: Modifier = Modifier,
@@ -1522,7 +1711,9 @@ private fun <Value> StaffCompactDropdownSelector(
             containerColor = colors.cardBackground,
             modifier = Modifier.widthIn(min = 180.dp),
         ) {
-            for ((optionValue, optionLabel) in options) {
+            for (option in options.items) {
+                val optionValue = option.value
+                val optionLabel = option.label
                 val isCurrent = optionValue == selectedValue
                 DropdownMenuItem(
                     text = {
@@ -1545,7 +1736,8 @@ private fun <Value> StaffCompactDropdownSelector(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StaffCaseRailItem(
-    entry: WorkbenchCaseEntry,
+    entry: WorkbenchStaticCaseEntry,
+    nowMillisState: State<Long>,
     isSelected: Boolean,
     isCounselor: Boolean,
     currentUserId: String,
@@ -1558,7 +1750,6 @@ private fun StaffCaseRailItem(
     val typography = KeBenTheme.typography
     val item = entry.item
     val laneTint = KeBenTheme.laneColor(item.lane.rawValue, colors)
-    val slaTint = staffSlaColor(entry.sla.state, colors)
     val isUrgentRed = item.lane == CaseLane.RED && item.status != CaseStatus.CLOSED
     val isMine = !item.assignedTo.isNullOrBlank() && item.assignedTo == currentUserId
     val otherAssigneeName = if (!item.assignedTo.isNullOrBlank() && !isMine) {
@@ -1580,12 +1771,12 @@ private fun StaffCaseRailItem(
     val borderWidth = if (isSelected) 1.5.dp else 1.dp
     val schoolDisplay = entry.schoolName ?: item.schoolId
 
-    val rowAccessibilitySummary = buildString {
+    val rowAccessibilityPrefix = buildString {
         if (hasUnread) {
             append("Có tin nhắn mới. ")
         }
         append("Hồ sơ ${item.caseCode}, ${staffLaneTitle(item.lane)}, ${KeBenTheme.statusLabel(item.status.rawValue)}, ")
-        append("${entry.categoryLabel}, $schoolDisplay, ${entry.sla.label}")
+        append("${entry.categoryLabel}, $schoolDisplay, ")
     }
 
     Surface(
@@ -1595,7 +1786,12 @@ private fun StaffCaseRailItem(
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 selected = isSelected
-                contentDescription = rowAccessibilitySummary
+                val slaLabel = computeSlaRemainingFromDueMillis(
+                    item = item,
+                    slaDueMillis = entry.slaDueMillis,
+                    nowMillis = nowMillisState.value,
+                ).label
+                contentDescription = "$rowAccessibilityPrefix$slaLabel"
             },
         shape = queueRowShape,
         color = containerColor,
@@ -1604,24 +1800,25 @@ private fun StaffCaseRailItem(
         shadowElevation = 0.dp,
         tonalElevation = 0.dp,
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(IntrinsicSize.Min),
+                .drawBehind {
+                    val stripeWidthPx = 5.dp.toPx()
+                    val leftX = if (layoutDirection == LayoutDirection.Rtl) {
+                        size.width - stripeWidthPx
+                    } else {
+                        0f
+                    }
+                    drawRect(
+                        color = laneTint,
+                        topLeft = Offset(leftX, 0f),
+                        size = Size(stripeWidthPx, size.height),
+                    )
+                }
+                .padding(start = 19.dp, top = 12.dp, end = 14.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .width(5.dp)
-                    .fillMaxHeight()
-                    .background(laneTint),
-            )
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1723,37 +1920,67 @@ private fun StaffCaseRailItem(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Surface(
-                        shape = filterChipShape,
-                        color = slaTint.copy(alpha = 0.12f),
-                        shadowElevation = 0.dp,
-                        tonalElevation = 0.dp,
-                    ) {
-                        Text(
-                            text = entry.sla.label,
-                            style = typography.captionSemibold.copy(fontFeatureSettings = "tnum"),
-                            color = slaTint,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    if (entry.relativeCreatedLabel.isNotEmpty()) {
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                            Text(
-                                text = entry.relativeCreatedLabel,
-                                style = typography.caption.copy(fontFeatureSettings = "tnum"),
-                                color = colors.textTertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
+                StaffCaseRailTimingRow(
+                    item = item,
+                    slaDueMillis = entry.slaDueMillis,
+                    createdInstant = entry.createdInstant,
+                    nowMillisState = nowMillisState,
+                )
+            }
+        }
+    }
+
+@Composable
+private fun StaffCaseRailTimingRow(
+    item: CaseItem,
+    slaDueMillis: Long?,
+    createdInstant: Instant?,
+    nowMillisState: State<Long>,
+) {
+    val colors = KeBenTheme.colors
+    val typography = KeBenTheme.typography
+    val currentMillis = nowMillisState.value
+    val sla = computeSlaRemainingFromDueMillis(
+        item = item,
+        slaDueMillis = slaDueMillis,
+        nowMillis = currentMillis,
+    )
+    val slaTint = staffSlaColor(sla.state, colors)
+    val relativeCreatedLabel = createdInstant?.let { instant ->
+        CaseTextFormat.relativeTimestamp(
+            instant = instant,
+            referenceInstant = Instant.ofEpochMilli(currentMillis),
+        )
+    }.orEmpty()
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            shape = filterChipShape,
+            color = slaTint.copy(alpha = 0.12f),
+            shadowElevation = 0.dp,
+            tonalElevation = 0.dp,
+        ) {
+            Text(
+                text = sla.label,
+                style = typography.captionSemibold.copy(fontFeatureSettings = "tnum"),
+                color = slaTint,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+        if (relativeCreatedLabel.isNotEmpty()) {
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                Text(
+                    text = relativeCreatedLabel,
+                    style = typography.caption.copy(fontFeatureSettings = "tnum"),
+                    color = colors.textTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
