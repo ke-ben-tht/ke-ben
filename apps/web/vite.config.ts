@@ -23,6 +23,24 @@ const previewContentSecurityPolicy = [
     "img-src 'self' blob: data:",
     "media-src 'self' blob:",
     "connect-src 'self'",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+].join('; ');
+
+const devContentSecurityPolicy = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self'",
+    "img-src 'self' blob: data:",
+    "media-src 'self' blob:",
+    "connect-src 'self' ws: wss:",
+    "worker-src 'self'",
+    "manifest-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -33,15 +51,65 @@ function previewCacheHeadersPlugin(): Plugin {
     return {
         name: 'keben-preview-cache-headers',
         configurePreviewServer(server) {
-            server.middlewares.use((req, res, next) => {
-                const urlPath = req.url?.split('?')[0] ?? '';
+            server.middlewares.use((request, response, next) => {
+                const urlPath = request.url?.split('?')[0] ?? '';
                 if (urlPath.startsWith('/assets/')) {
-                    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                    response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                } else if (urlPath === '/theme-init.js') {
+                    response.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
                 } else if (urlPath === '/' || urlPath === '/sw.js' || urlPath.endsWith('.html') || !urlPath.includes('.')) {
-                    res.setHeader('Cache-Control', 'no-cache');
+                    response.setHeader('Cache-Control', 'no-cache');
                 }
                 next();
             });
+        },
+    };
+}
+
+function fontPreloadPlugin(): Plugin {
+    return {
+        name: 'keben-font-preload',
+        transformIndexHtml: {
+            order: 'post',
+            handler(_html, context) {
+                if (!context.bundle) {
+                    return [];
+                }
+                const preloadFontFileNames = Object.values(context.bundle)
+                    .filter((item) => {
+                        if (item.type !== 'asset') {
+                            return false;
+                        }
+                        const fileName = item.fileName;
+                        return (
+                            fileName.endsWith('.woff2') &&
+                            !fileName.includes('latin-ext') &&
+                            (fileName.includes('google-sans-vietnamese-') ||
+                                fileName.includes('google-sans-latin-'))
+                        );
+                    })
+                    .map((item) => item.fileName)
+                    .sort((left, right) => {
+                        const leftIsVietnamese = left.includes('vietnamese');
+                        const rightIsVietnamese = right.includes('vietnamese');
+                        if (leftIsVietnamese !== rightIsVietnamese) {
+                            return leftIsVietnamese ? -1 : 1;
+                        }
+                        return left.localeCompare(right);
+                    });
+
+                return preloadFontFileNames.map((fileName) => ({
+                    tag: 'link',
+                    attrs: {
+                        rel: 'preload',
+                        as: 'font',
+                        type: 'font/woff2',
+                        href: `/${fileName}`,
+                        crossorigin: '',
+                    },
+                    injectTo: 'head',
+                }));
+            },
         },
     };
 }
@@ -51,13 +119,16 @@ export default defineConfig(({ mode }) => {
     const allowedHosts = KEBEN_WEB_HOST ? [KEBEN_WEB_HOST] : [];
 
     return {
-        plugins: [react(), previewCacheHeadersPlugin()],
+        plugins: [react(), previewCacheHeadersPlugin(), fontPreloadPlugin()],
         build: {
             rollupOptions: {
                 output: {
                     manualChunks(id) {
+                        if (id.includes('vite/preload-helper')) {
+                            return 'vendor-react';
+                        }
                         if (
-                            id.includes('/src/shared/components/KeBenShieldStatic') ||
+                            id.includes('/src/shared/components/KeBenShield.tsx') ||
                             id.includes('/src/shared/components/KeBenBrandIcon')
                         ) {
                             return 'brand-shield';
@@ -74,15 +145,6 @@ export default defineConfig(({ mode }) => {
                         if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
                             return 'vendor-react';
                         }
-                        if (id.includes('/gsap/')) {
-                            return 'vendor-gsap';
-                        }
-                        if (id.includes('/motion/') || id.includes('/framer-motion/')) {
-                            return 'vendor-motion';
-                        }
-                        if (id.includes('/lucide-react/')) {
-                            return 'vendor-lucide';
-                        }
                         return undefined;
                     },
                 },
@@ -94,7 +156,10 @@ export default defineConfig(({ mode }) => {
         server: {
             port: 5173,
             allowedHosts,
-            headers: commonSecurityHeaders,
+            headers: {
+                ...commonSecurityHeaders,
+                'Content-Security-Policy': devContentSecurityPolicy,
+            },
             proxy: {
                 '/api': {
                     target: apiOrigin,
