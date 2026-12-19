@@ -25,22 +25,35 @@ import (
 )
 
 const (
-	timeLayout                  = "2006-01-02T15:04:05.000000Z"
-	anonAlphabet                = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-	anonCodePrefix              = "KB-"
-	anonCodeLength              = 8
-	friendCodePrefix            = "FR-"
-	friendCodeLength            = 8
-	sessionTTL                  = 30 * 24 * time.Hour
-	sessionPruneInterval        = time.Hour
-	sessionPruneGrace           = time.Hour
-	sqliteMmapBytes             = 64 << 20
-	sqliteJournalLimit          = 64 << 20
-	maxWriteBatchSize           = 32
-	minLeaderBatchClaimHeadroom = 50 * time.Millisecond
-	maxTimeFloorEntriesPerKind  = 4096
-	passcodeLockStripeCount     = 256
+	timeLayout                     = "2006-01-02T15:04:05.000000Z"
+	anonAlphabet                   = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	anonCodePrefix                 = "KB-"
+	anonCodeLength                 = 8
+	friendCodePrefix               = "FR-"
+	friendCodeLength               = 8
+	sessionTTL                     = 30 * 24 * time.Hour
+	sessionPruneInterval           = time.Hour
+	sessionPruneGrace              = time.Hour
+	sqliteMmapBytes                = 64 << 20
+	sqliteJournalLimit             = 64 << 20
+	maxWriteBatchSize              = 32
+	minLeaderBatchClaimHeadroom    = 50 * time.Millisecond
+	maxTimeFloorEntriesPerKind     = 4096
+	passcodeLockStripeCount        = 256
+	evidenceReconcileInterval      = 15 * time.Minute
+	evidenceOrphanMinAge           = 10 * time.Minute
+	viewCaseAuditPruneInterval     = time.Hour
+	viewCaseAuditRetention         = 30 * 24 * time.Hour
+	viewCaseAuditPruneBatch        = 500
+	viewCaseAuditPruneMaxBatches   = 20
+	viewCaseAuditPruneYield        = 50 * time.Millisecond
+	sqliteOptimizeInterval         = 6 * time.Hour
+	walCheckpointInterval          = 5 * time.Minute
+	walPassiveCheckpointThreshold  = 16 << 20
+	walTruncateCheckpointThreshold = 48 << 20
 )
+
+var testReaderConns int
 
 const (
 	floorKindMood uint8 = iota
@@ -118,18 +131,21 @@ type txCaseOverlayEntry struct {
 }
 
 type writeBatchItem struct {
-	ctx          context.Context
-	inFlightMask cacheDomain
-	bumpMask     cacheDomain
-	fn           func(context.Context, *sql.Conn) error
-	onCommit     func()
-	done         chan struct{}
-	claimed      bool
-	aborted      bool
-	retryLeader  bool
-	handedLeader bool
-	err          error
-	panicVal     any
+	ctx               context.Context
+	inFlightMask      cacheDomain
+	bumpMask          cacheDomain
+	fn                func(context.Context, *sql.Conn) error
+	onCommit          func()
+	done              chan struct{}
+	claimed           bool
+	aborted           bool
+	noOp              bool
+	ranDirty          bool
+	keepErrOnRollback bool
+	retryLeader       bool
+	handedLeader      bool
+	err               error
+	recovered         any
 }
 
 var errNoOpTx = errors.New("no-op write transaction")
@@ -236,6 +252,26 @@ var runtimePerformanceIndexes = []struct {
 		ddl: `CREATE INDEX IF NOT EXISTS idx_audit_logs_target_type_id
 			ON audit_logs(target_type, id DESC)`,
 	},
+	{
+		name: "idx_audit_logs_view_case_created",
+		ddl: `CREATE INDEX IF NOT EXISTS idx_audit_logs_view_case_created
+			ON audit_logs(created_at, id) WHERE action = 'view_case'`,
+	},
+	{
+		name: "idx_web_push_subs_session_token_hash_user",
+		ddl: `CREATE INDEX IF NOT EXISTS idx_web_push_subs_session_token_hash_user
+			ON web_push_subscriptions(session_token_hash, user_id) WHERE session_token_hash != ''`,
+	},
+	{
+		name: "idx_case_messages_student_case",
+		ddl: `CREATE INDEX IF NOT EXISTS idx_case_messages_student_case
+			ON case_messages(case_id) WHERE sender_role = 'student'`,
+	},
+	{
+		name: "idx_case_attachments_stored_case_id",
+		ddl: `CREATE INDEX IF NOT EXISTS idx_case_attachments_stored_case_id
+			ON case_attachments(case_id, id, file_path) WHERE file_path IS NOT NULL AND file_path != ''`,
+	},
 }
 
 var obsoletePerformanceIndexes = []string{
@@ -249,40 +285,52 @@ var obsoletePerformanceIndexes = []string{
 	"idx_web_push_subscriptions_user",
 	"idx_users_active_student_id",
 	"idx_web_push_subscriptions_user_desc",
+	"idx_audit_logs_target",
+	"idx_case_messages_student_recent",
+	"idx_web_push_subs_session_token_hash",
 }
 
 type Store struct {
-	db               *sql.DB
-	writeConn        *sql.Conn
-	readDB           *sql.DB
-	stmts            *preparedStmts
-	dataDir          string
-	realDataDir      string
-	dbPath           string
-	walPath          string
-	shmPath          string
-	statFDMu         sync.RWMutex
-	dbFD             int
-	walFD            int
-	shmFD            int
-	statFDsClosed    bool
-	closeOnce        sync.Once
-	closeErr         error
-	writeSem         chan struct{}
-	bcryptSem        chan struct{}
-	lastSessionPrune atomic.Int64
-	lastWriteDataVer int64
-	readCache        *storeReadCache
+	db                     *sql.DB
+	writeConn              *sql.Conn
+	readDB                 *sql.DB
+	stmts                  *preparedStatements
+	dataDir                string
+	realDataDir            string
+	dbPath                 string
+	walPath                string
+	shmPath                string
+	statFDMu               sync.RWMutex
+	dbFD                   int
+	walFD                  int
+	shmFD                  int
+	statFDsClosed          bool
+	closeOnce              sync.Once
+	closeErr               error
+	writeSem               chan struct{}
+	bcryptSem              chan struct{}
+	lastSessionPrune       atomic.Int64
+	lastWriteDataVer       int64
+	bcryptCostOverride     int
+	shmCoarseClockAcquired bool
+	shmInodeVerifyMu       sync.Mutex
+	evidenceDirMu          sync.Mutex
+	activeStageFiles       map[string]int
+	maintenanceCancel      context.CancelFunc
+	maintenanceWG          sync.WaitGroup
+	lastFallbackStatNano   atomic.Int64
+	readCache              *storeReadCache
 
-	closed         atomic.Bool
-	writePreNoExt  atomic.Bool
-	txWriteWaiters atomic.Int32
-	writeSemOwned  atomic.Bool
+	closed                   atomic.Bool
+	writeSawNoExternalChange atomic.Bool
+	txWriteWaiters           atomic.Int32
+	writeSemOwned            atomic.Bool
 
 	writeBatchMu     sync.Mutex
 	writeBatchLeader bool
 	writeBatchQueue  []*writeBatchItem
 	txPrunedSessions bool
+	txWroteAudit     bool
 	txFloorUpdates   []writeTimeFloorUpdate
 	txCaseOverlay    []txCaseOverlayEntry
 	timeFloors       [timeFloorKindsCount]boundedTimeFloorMap
@@ -304,7 +352,13 @@ type Store struct {
 	_                  [56]byte
 	knownStamp         atomic.Pointer[dbFileStamp]
 	_                  [56]byte
+	shmStampBase       atomic.Pointer[dbFileStamp]
+	_                  [56]byte
+	shmStamp           atomicSHMStamp
+	_                  [64]byte
 	shmMapping         atomic.Pointer[shmMapping]
+	_                  [56]byte
+	lastSHMInodeTick   atomic.Uint64
 	_                  [56]byte
 	commitPublishSeq   atomic.Uint64
 	_                  [56]byte
@@ -345,6 +399,8 @@ type Store struct {
 	invitesGen         atomic.Uint64
 	_                  [56]byte
 	adminUsersGen      atomic.Uint64
+	_                  [56]byte
+	auditGen           atomic.Uint64
 	_                  [56]byte
 }
 
@@ -456,7 +512,7 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 	for stripeIndex := range store.passcodeLocks {
 		store.passcodeLocks[stripeIndex] = make(chan struct{}, 1)
 	}
-	store.readCache = newStoreReadCache(store)
+	store.readCache = newStoreReadCache()
 	store.externalGen.Store(1)
 	store.authMutationSeq.Store(1)
 
@@ -491,6 +547,9 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 			return nil, fmt.Errorf("open sqlite read pool: %w", openErr)
 		}
 		readerConns := max(4, min(runtime.GOMAXPROCS(0)*2, 12))
+		if testReaderConns > 0 {
+			readerConns = testReaderConns
+		}
 		openedReadDB.SetMaxOpenConns(readerConns)
 		openedReadDB.SetMaxIdleConns(readerConns)
 		openedReadDB.SetConnMaxLifetime(0)
@@ -518,8 +577,11 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 		})
 	}
 	store.writeConn = writeConn
+	if dataDir != "" {
+		store.db.SetMaxIdleConns(0)
+	}
 
-	stmts, err := prepareStoreStatements(ctx, store.readDB, store.db, store.writeConn)
+	stmts, err := prepareStoreStatements(ctx, store.readDB, store.writeConn)
 	if err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("prepare store statements: %w", err)
@@ -534,7 +596,10 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 		store.ensureStatFDsLocked()
 		initialStamp := store.statDisk()
 		if !initialStamp.shmTorn {
-			store.knownStamp.Store(&initialStamp)
+			store.storeKnownStamp(&initialStamp)
+			if !platformSupportsSHMMmap {
+				store.lastFallbackStatNano.Store(time.Now().UnixNano())
+			}
 		}
 		var dataVer int64
 		if err := store.stmts.dataVersion.QueryRowContext(ctx).Scan(&dataVer); err == nil {
@@ -543,12 +608,192 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 	}
 
 	store.hydratePushSubCounts(ctx)
+	if cleanupOrphanedStages && dataDir != "" {
+		_ = store.ReconcileOrphanedEvidence(ctx, 0)
+	}
+	if platformSupportsSHMMmap && dataDir != "" {
+		acquireSHMCoarseClock()
+		store.shmCoarseClockAcquired = true
+		store.lastSHMInodeTick.Store(shmCoarseClockTick.Load())
+	}
+	if cleanupOrphanedStages && dataDir != "" {
+		store.startMaintenanceLoop()
+	}
 
 	return store, nil
 }
 
-func cleanupOrphanedAttachmentStageFiles(dataDir string) {
-	entries, err := os.ReadDir(dataDir)
+func (s *Store) startMaintenanceLoop() {
+	maintCtx, cancel := context.WithCancel(context.Background())
+	s.maintenanceCancel = cancel
+	s.maintenanceWG.Add(1)
+	go s.runMaintenanceLoop(maintCtx)
+}
+
+func (s *Store) runMaintenanceLoop(ctx context.Context) {
+	defer s.maintenanceWG.Done()
+	evidenceTicker := time.NewTicker(evidenceReconcileInterval)
+	auditTicker := time.NewTicker(viewCaseAuditPruneInterval)
+	walTicker := time.NewTicker(walCheckpointInterval)
+	optimizeTicker := time.NewTicker(sqliteOptimizeInterval)
+	defer evidenceTicker.Stop()
+	defer auditTicker.Stop()
+	defer walTicker.Stop()
+	defer optimizeTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-evidenceTicker.C:
+			if s.closed.Load() {
+				return
+			}
+			_ = s.ReconcileOrphanedEvidence(ctx, evidenceOrphanMinAge)
+		case <-auditTicker.C:
+			if s.closed.Load() {
+				return
+			}
+			_, _ = s.pruneViewCaseAuditLogsMaintenance(ctx)
+		case <-walTicker.C:
+			if s.closed.Load() {
+				return
+			}
+			_, _, _, _, _ = s.maintainWALCheckpoint(ctx, walPassiveCheckpointThreshold, walTruncateCheckpointThreshold)
+		case <-optimizeTicker.C:
+			if s.closed.Load() {
+				return
+			}
+			_ = s.runPeriodicOptimize(ctx)
+		}
+	}
+}
+
+func (s *Store) pruneViewCaseAuditLogsMaintenance(ctx context.Context) (int64, error) {
+	cutoff := time.Now().UTC().Add(-viewCaseAuditRetention)
+	var totalDeleted int64
+	for batchIdx := 0; batchIdx < viewCaseAuditPruneMaxBatches; batchIdx++ {
+		if s.closed.Load() || ctx.Err() != nil {
+			break
+		}
+		deleted, err := s.PruneViewCaseAuditLogsBefore(ctx, cutoff, viewCaseAuditPruneBatch)
+		totalDeleted += deleted
+		if err != nil {
+			return totalDeleted, err
+		}
+		if deleted < int64(viewCaseAuditPruneBatch) {
+			break
+		}
+		if batchIdx+1 < viewCaseAuditPruneMaxBatches && viewCaseAuditPruneYield > 0 {
+			timer := time.NewTimer(viewCaseAuditPruneYield)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return totalDeleted, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return totalDeleted, nil
+}
+
+func (s *Store) hasQueuedWriters() bool {
+	if s.txWriteWaiters.Load() > 0 {
+		return true
+	}
+	s.writeBatchMu.Lock()
+	queued := len(s.writeBatchQueue) > 0
+	s.writeBatchMu.Unlock()
+	return queued
+}
+
+func (s *Store) maintainWALCheckpoint(ctx context.Context, passiveThreshold, truncateThreshold int64) (busy, logFrames, checkpointedFrames int, ran bool, err error) {
+	if s == nil || s.closed.Load() || s.walPath == "" || s.writeConn == nil {
+		return 0, 0, 0, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	walInfo, statErr := os.Stat(s.walPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return 0, 0, 0, false, nil
+		}
+		return 0, 0, 0, false, statErr
+	}
+	walSize := walInfo.Size()
+	if walSize < passiveThreshold {
+		return 0, 0, 0, false, nil
+	}
+
+	s.txWriteWaiters.Add(1)
+	semErr := s.acquireWriteSem(ctx)
+	s.txWriteWaiters.Add(-1)
+	if semErr != nil {
+		if s.tryAcquireWriteSem() {
+			s.handoffOrReleaseWriteLeaderFrom(true)
+		}
+		return 0, 0, 0, false, semErr
+	}
+	if s.closed.Load() {
+		s.handoffOrReleaseWriteLeaderFrom(true)
+		return 0, 0, 0, false, nil
+	}
+	defer s.handoffOrReleaseWriteLeaderFrom(true)
+
+	s.localWriteInFlight.Store(true)
+	defer func() {
+		s.reconcileWriteStamp(true, false)
+		s.clearWriteInFlightState()
+	}()
+
+	mode := "PASSIVE"
+	if truncateThreshold > 0 && walSize >= truncateThreshold && !s.hasQueuedWriters() {
+		mode = "TRUNCATE"
+	}
+	query := "PRAGMA wal_checkpoint(" + mode + ")"
+	if scanErr := s.writeConn.QueryRowContext(ctx, query).Scan(&busy, &logFrames, &checkpointedFrames); scanErr != nil {
+		return 0, 0, 0, true, scanErr
+	}
+	return busy, logFrames, checkpointedFrames, true, nil
+}
+
+func (s *Store) runPeriodicOptimize(ctx context.Context) error {
+	if s == nil || s.closed.Load() || s.writeConn == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.txWriteWaiters.Add(1)
+	semErr := s.acquireWriteSem(ctx)
+	s.txWriteWaiters.Add(-1)
+	if semErr != nil {
+		if s.tryAcquireWriteSem() {
+			s.handoffOrReleaseWriteLeaderFrom(true)
+		}
+		return semErr
+	}
+	if s.closed.Load() {
+		s.handoffOrReleaseWriteLeaderFrom(true)
+		return nil
+	}
+	defer s.handoffOrReleaseWriteLeaderFrom(true)
+
+	s.localWriteInFlight.Store(true)
+	defer func() {
+		s.reconcileWriteStamp(true, false)
+		s.clearWriteInFlightState()
+	}()
+
+	if _, err := s.writeConn.ExecContext(ctx, "PRAGMA analysis_limit=400"); err != nil {
+		return err
+	}
+	_, err := s.writeConn.ExecContext(ctx, "PRAGMA optimize")
+	return err
+}
+
+func cleanupOrphanedAttachmentStageFilesInDir(dir string) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
@@ -558,9 +803,14 @@ func cleanupOrphanedAttachmentStageFiles(dataDir string) {
 		}
 		name := entry.Name()
 		if strings.HasPrefix(name, ".att-stage-") {
-			_ = os.Remove(filepath.Join(dataDir, name))
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
+}
+
+func cleanupOrphanedAttachmentStageFiles(dataDir string) {
+	cleanupOrphanedAttachmentStageFilesInDir(dataDir)
+	cleanupOrphanedAttachmentStageFilesInDir(filepath.Join(dataDir, "evidence", ".stage"))
 }
 
 func restrictDatabasePermissions(dataDir, dbPath string) error {
@@ -643,6 +893,10 @@ func warmReadDBPool(ctx context.Context, db *sql.DB, count int) {
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		if s.maintenanceCancel != nil {
+			s.maintenanceCancel()
+			s.maintenanceWG.Wait()
+		}
 		if s.writeSem != nil {
 			s.txWriteWaiters.Add(1)
 			s.writeSem <- struct{}{}
@@ -650,6 +904,12 @@ func (s *Store) Close() error {
 			defer s.handoffOrReleaseWriteLeaderFrom(true)
 		}
 		s.closeStatFDs()
+		if s.shmCoarseClockAcquired {
+			releaseSHMCoarseClock()
+		}
+		if s.readCache != nil {
+			s.readCache.clearUserPreferences()
+		}
 		var errs []error
 		if s.stmts != nil {
 			if err := s.stmts.Close(); err != nil {
@@ -734,7 +994,7 @@ func (s *Store) readerDB() *sql.DB {
 }
 
 func (s *Store) WithWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	return s.withWriteTxExec(ctx, domAll, domAll, false, fn, nil)
+	return s.withWriteTxExec(ctx, cacheDomainAll, cacheDomainAll, false, fn, nil)
 }
 
 func (s *Store) withWriteTx(ctx context.Context, domains cacheDomain, fn func(*sql.Tx) error) error {
@@ -745,21 +1005,27 @@ func (s *Store) withWriteTxPostCommit(ctx context.Context, domains cacheDomain, 
 	return s.withWriteTxExec(ctx, domains, domains, true, fn, onCommit)
 }
 
-func (s *Store) capturePreWriteSHM() ([6]uint64, bool, bool, bool, *dbFileStamp) {
+func (s *Store) capturePreWriteSHM() ([6]uint64, uint64, bool, bool, bool, dbFileStamp, bool) {
 	if s.dbPath == "" {
-		return [6]uint64{}, false, false, false, nil
+		return [6]uint64{}, 0, false, false, false, dbFileStamp{}, false
 	}
-	prevStamp := s.knownStamp.Load()
-	preHdr, preValid, preTorn, preMapped := s.readSHMMmapHeader()
-	return preHdr, preValid, preTorn, preMapped, prevStamp
+	prevStamp, hasPrev := s.loadKnownStamp()
+	preHdr, preInode, preValid, preTorn, preMapped := s.readSHMMmapHeader()
+	return preHdr, preInode, preValid, preTorn, preMapped, prevStamp, hasPrev
 }
 
-func (s *Store) tryFastCommitSHM(preHdr [6]uint64, preValid, preTorn, preMapped bool, prevStamp *dbFileStamp) bool {
-	if s.dbPath == "" || !preMapped || !preValid || preTorn || prevStamp == nil || !prevStamp.shmHasHdr || preHdr != prevStamp.shmWords {
+func (s *Store) tryCommitSHMStamp(preHdr [6]uint64, preInode uint64, preValid, preTorn, preMapped bool, prevStamp dbFileStamp, hasPrev bool) bool {
+	if s.dbPath == "" || !preMapped || !preValid || preTorn || !hasPrev || !prevStamp.shmHasHdr || preHdr != prevStamp.shmWords {
 		return false
 	}
-	postHdr, postValid, postTorn, postMapped := s.readSHMMmapHeader()
+	if prevStamp.shmInode != 0 && preInode != 0 && prevStamp.shmInode != preInode {
+		return false
+	}
+	postHdr, postInode, postValid, postTorn, postMapped := s.readSHMMmapHeader()
 	if !postMapped || !postValid || postTorn {
+		return false
+	}
+	if preInode != 0 && postInode != 0 && postInode != preInode {
 		return false
 	}
 	preChange, preSalt := walIndexHeaderChangeAndSalt(preHdr)
@@ -767,26 +1033,27 @@ func (s *Store) tryFastCommitSHM(preHdr [6]uint64, preValid, preTorn, preMapped 
 	if postSalt != preSalt || postChange != preChange+1 {
 		return false
 	}
-	postStamp := dbFileStamp{
-		shmExists: true,
-		shmHasHdr: true,
-		shmWords:  postHdr,
-	}
-	s.knownStamp.Store(&postStamp)
+	s.updateFastSHMStamp(postInode, postHdr)
 	return true
 }
 
 func (s *Store) reconcileWriteStamp(committed, fastCommitted bool) {
 	if !fastCommitted && s.dbPath != "" {
+		if !platformSupportsSHMMmap {
+			s.lastFallbackStatNano.Store(0)
+		} else if !s.verifySHMInodeLive() {
+			s.refreshStatFDs(true, true, true)
+		}
 		var postStamp dbFileStamp
 		usedMmap := false
-		if hdr, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
+		if hdr, inode, valid, torn, mapped := s.readSHMMmapHeader(); mapped {
 			if torn {
 				postStamp.shmTorn = true
 				usedMmap = true
 			} else if valid {
 				postStamp = dbFileStamp{
 					shmExists: true,
+					shmInode:  inode,
 					shmHasHdr: true,
 					shmWords:  hdr,
 				}
@@ -797,8 +1064,8 @@ func (s *Store) reconcileWriteStamp(committed, fastCommitted bool) {
 			s.ensureStatFDsLocked()
 			postStamp = s.statDisk()
 		}
-		prev := s.knownStamp.Load()
-		stampChanged := prev == nil || !stampsMatch(prev, &postStamp)
+		prev, hasPrev := s.loadKnownStamp()
+		stampChanged := !hasPrev || !stampsMatch(&prev, &postStamp)
 		var curDataVer int64
 		var verErr error
 		if s.stmts != nil && s.stmts.dataVersion != nil {
@@ -817,7 +1084,12 @@ func (s *Store) reconcileWriteStamp(committed, fastCommitted bool) {
 		if postStamp.shmTorn {
 			s.externalGen.Add(1)
 		} else if stampChanged {
-			s.knownStamp.Store(&postStamp)
+			s.storeKnownStamp(&postStamp)
+			if !platformSupportsSHMMmap {
+				s.lastFallbackStatNano.Store(time.Now().UnixNano())
+			} else if postStamp.shmExists {
+				s.lastSHMInodeTick.Store(shmCoarseClockTick.Load())
+			}
 		}
 	}
 }
@@ -827,8 +1099,32 @@ func (s *Store) clearWriteInFlightState() {
 	s.localWriteInFlight.Store(false)
 }
 
+func (s *Store) restoreTxOverlays(prevFloorLen, prevCaseLen int, prevPrunedSessions, prevWroteAudit bool) {
+	for i := prevFloorLen; i < len(s.txFloorUpdates); i++ {
+		s.txFloorUpdates[i].key = ""
+	}
+	s.txFloorUpdates = s.txFloorUpdates[:prevFloorLen]
+	for i := prevCaseLen; i < len(s.txCaseOverlay); i++ {
+		s.txCaseOverlay[i] = txCaseOverlayEntry{}
+	}
+	s.txCaseOverlay = s.txCaseOverlay[:prevCaseLen]
+	s.txPrunedSessions = prevPrunedSessions
+	s.txWroteAudit = prevWroteAudit
+}
+
+func withoutCancelIfNeeded(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if ctx.Done() == nil {
+		return ctx
+	}
+	return context.WithoutCancel(ctx)
+}
+
 func (s *Store) resetTxOverlays() {
 	s.txPrunedSessions = false
+	s.txWroteAudit = false
 	for i := range s.txFloorUpdates {
 		s.txFloorUpdates[i].key = ""
 	}
@@ -843,13 +1139,13 @@ func (s *Store) publishTxOverlays() {
 	if len(s.txFloorUpdates) > 0 {
 		extGen := s.externalGen.Load()
 		for i := range s.txFloorUpdates {
-			upd := &s.txFloorUpdates[i]
-			if upd.key == "" || int(upd.kind) >= len(s.timeFloors) {
+			update := &s.txFloorUpdates[i]
+			if update.key == "" || int(update.kind) >= len(s.timeFloors) {
 				continue
 			}
-			s.timeFloors[upd.kind].set(upd.key, scopedTimeFloor{
+			s.timeFloors[update.kind].set(update.key, scopedTimeFloor{
 				extGen:   extGen,
-				microUTC: upd.microUTC,
+				microUTC: update.microUTC,
 			})
 		}
 	}
@@ -893,7 +1189,7 @@ func (s *Store) resolvedDataDir() string {
 	return s.dataDir
 }
 
-func (s *Store) clampWriteFloorMicro(ctx context.Context, kind uint8, key string, wallNow time.Time, queryLatestFn func() (string, error)) (time.Time, error) {
+func (s *Store) tryClampWriteFloorFast(kind uint8, key string, wallNow time.Time) (time.Time, bool) {
 	candidate := wallNow.UTC().Truncate(time.Microsecond)
 
 	for i := len(s.txFloorUpdates) - 1; i >= 0; i-- {
@@ -904,11 +1200,11 @@ func (s *Store) clampWriteFloorMicro(ctx context.Context, kind uint8, key string
 				key:      key,
 				microUTC: clamped.UnixMicro(),
 			})
-			return clamped, nil
+			return clamped, true
 		}
 	}
 
-	if s.dbPath != "" && s.writePreNoExt.Load() && int(kind) < len(s.timeFloors) {
+	if s.dbPath != "" && s.writeSawNoExternalChange.Load() && int(kind) < len(s.timeFloors) {
 		if floor, ok := s.timeFloors[kind].get(key); ok {
 			if floor.extGen == s.externalGen.Load() {
 				clamped := clampMicroTime(candidate, floor.microUTC)
@@ -917,27 +1213,40 @@ func (s *Store) clampWriteFloorMicro(ctx context.Context, kind uint8, key string
 					key:      key,
 					microUTC: clamped.UnixMicro(),
 				})
-				return clamped, nil
+				return clamped, true
 			}
 		}
 	}
 
-	latestRaw, err := queryLatestFn()
-	if err != nil {
-		return time.Time{}, err
-	}
+	return candidate, false
+}
+
+func (s *Store) recordWriteFloorRaw(kind uint8, key string, candidate time.Time, latestRaw string) time.Time {
 	clamped := clampMonotonicTime(candidate, latestRaw)
 	s.txFloorUpdates = append(s.txFloorUpdates, writeTimeFloorUpdate{
 		kind:     kind,
 		key:      key,
 		microUTC: clamped.UnixMicro(),
 	})
-	return clamped, nil
+	return clamped
+}
+
+func (s *Store) clampWriteFloorMicro(kind uint8, key string, wallNow time.Time, queryLatestFn func() (string, error)) (time.Time, error) {
+	candidate, ok := s.tryClampWriteFloorFast(kind, key, wallNow)
+	if ok {
+		return candidate, nil
+	}
+
+	latestRaw, err := queryLatestFn()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return s.recordWriteFloorRaw(kind, key, candidate, latestRaw), nil
 }
 
 func clampMicroTime(candidateUTC time.Time, latestMicro int64) time.Time {
-	candMicro := candidateUTC.UnixMicro()
-	if candMicro <= latestMicro {
+	candidateMicro := candidateUTC.UnixMicro()
+	if candidateMicro <= latestMicro {
 		return time.UnixMicro(latestMicro + 1).UTC()
 	}
 	return candidateUTC
@@ -1008,6 +1317,7 @@ func (s *Store) withWriteTxExec(ctx context.Context, inFlightMask, bumpMask cach
 	reconciled := false
 	publishSeqOdd := false
 	defer func() {
+		s.txWroteAudit = false
 		if !reconciled && !fastCommitted {
 			s.reconcileWriteStamp(committed, false)
 		}
@@ -1031,14 +1341,12 @@ func (s *Store) withWriteTxExec(ctx context.Context, inFlightMask, bumpMask cach
 		_ = tx.Rollback()
 	}()
 
-	preHdr, preValid, preTorn, preMapped, prevStamp := s.capturePreWriteSHM()
+	preHdr, preInode, preValid, preTorn, preMapped, prevStamp, hasPrev := s.capturePreWriteSHM()
+	s.txWroteAudit = false
 
 	if err := fn(tx); err != nil {
 		if errors.Is(err, errNoOpTx) {
 			_ = tx.Rollback()
-			if onCommit != nil {
-				onCommit()
-			}
 			return nil
 		}
 		return err
@@ -1050,14 +1358,19 @@ func (s *Store) withWriteTxExec(ctx context.Context, inFlightMask, bumpMask cach
 		return err
 	}
 	committed = true
-	if allowFastCommit && bumpMask != 0 {
-		fastCommitted = s.tryFastCommitSHM(preHdr, preValid, preTorn, preMapped, prevStamp)
+	if allowFastCommit {
+		fastCommitted = s.tryCommitSHMStamp(preHdr, preInode, preValid, preTorn, preMapped, prevStamp, hasPrev)
 	}
 	if !fastCommitted {
 		s.reconcileWriteStamp(true, false)
 		reconciled = true
 	}
-	s.bumpDomains(bumpMask)
+	effectiveBumpMask := bumpMask
+	if s.txWroteAudit {
+		effectiveBumpMask |= cacheDomainAudit
+		s.txWroteAudit = false
+	}
+	s.bumpDomains(effectiveBumpMask)
 	if !allowFastCommit {
 		s.bumpAllGlobalEpochs(bumpMask)
 		s.pushSubMutationSeq.Add(1)
@@ -1123,20 +1436,23 @@ func (s *Store) execBatchReleaseSavepoint() error {
 	return err
 }
 
-func (s *Store) execBatchRollbackSavepoint() {
+func (s *Store) execBatchRollbackSavepoint() error {
 	if s.stmts != nil && s.stmts.rawRollbackSavepoint != nil {
-		_ = s.stmts.rawRollbackSavepoint.execNoArgs(context.Background())
-		_ = s.stmts.rawReleaseSavepoint.execNoArgs(context.Background())
-		return
+		if err := s.stmts.rawRollbackSavepoint.execNoArgs(context.Background()); err != nil {
+			return err
+		}
+		return s.execBatchReleaseSavepoint()
 	}
-	_, _ = s.writeConn.ExecContext(context.Background(), `ROLLBACK TO SAVEPOINT keben_batch`)
-	_, _ = s.writeConn.ExecContext(context.Background(), `RELEASE SAVEPOINT keben_batch`)
+	if _, err := s.writeConn.ExecContext(context.Background(), `ROLLBACK TO SAVEPOINT keben_batch`); err != nil {
+		return err
+	}
+	return s.execBatchReleaseSavepoint()
 }
 
-func (s *Store) runWriteConnCallbackSafely(execCtx context.Context, conn *sql.Conn, fn func(context.Context, *sql.Conn) error) (err error, panicVal any) {
+func (s *Store) runWriteConnCallbackSafely(execCtx context.Context, conn *sql.Conn, fn func(context.Context, *sql.Conn) error) (err error, recovered any) {
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			panicVal = recovered
+		if caught := recover(); caught != nil {
+			recovered = caught
 		}
 	}()
 	return fn(execCtx, conn), nil
@@ -1219,15 +1535,11 @@ func (s *Store) handoffOrReleaseWriteLeaderFrom(fromTx bool) {
 			if rem > 0 {
 				copy(s.writeBatchQueue, s.writeBatchQueue[nextIdx+1:])
 			}
-			for j := rem; j < len(s.writeBatchQueue); j++ {
-				s.writeBatchQueue[j] = nil
-			}
+			clear(s.writeBatchQueue[rem:])
 			s.writeBatchQueue = s.writeBatchQueue[:rem]
 		} else {
 			s.writeBatchLeader = false
-			for j := range s.writeBatchQueue {
-				s.writeBatchQueue[j] = nil
-			}
+			clear(s.writeBatchQueue)
 			s.writeBatchQueue = s.writeBatchQueue[:0]
 			s.releaseWriteSem()
 		}
@@ -1325,8 +1637,8 @@ func (s *Store) withWriteConnDomains(ctx context.Context, inFlightMask, bumpMask
 			if item.retryLeader {
 				continue
 			}
-			if item.panicVal != nil {
-				panic(item.panicVal)
+			if item.recovered != nil {
+				panic(item.recovered)
 			}
 			return item.err
 		case <-ctx.Done():
@@ -1347,15 +1659,77 @@ func (s *Store) withWriteConnDomains(ctx context.Context, inFlightMask, bumpMask
 			if item.retryLeader {
 				return ctx.Err()
 			}
-			if item.panicVal != nil {
-				panic(item.panicVal)
+			if item.recovered != nil {
+				panic(item.recovered)
 			}
 			return item.err
 		}
 	}
 }
 
-func (s *Store) runLeaderWriteBatch(ctx context.Context, inFlightMask, bumpMask cacheDomain, fn func(context.Context, *sql.Conn) error, onCommit func(), alreadyLeader bool) (retErr error) {
+type leaderWriteBatch struct {
+	active        bool
+	committed     bool
+	fastCommitted bool
+	reconciled    bool
+	publishSeqOdd bool
+	txOpen        bool
+	noExt         bool
+	preValid      bool
+	preTorn       bool
+	preMapped     bool
+	hasPrev       bool
+	preInode      uint64
+	preHdr        [6]uint64
+	prevStamp     dbFileStamp
+	batch         []*writeBatchItem
+	retErr        error
+}
+
+func enqueueWriteConnOp[T any](
+	s *Store,
+	ctx context.Context,
+	inFlightMask, bumpMask cacheDomain,
+	op *T,
+	execFn func(*Store, context.Context, *sql.Conn, *T) error,
+	postCommitFn func(*Store, *T),
+) error {
+	heapOp := new(T)
+	*heapOp = *op
+	var onCommit func()
+	if postCommitFn != nil {
+		onCommit = func() {
+			postCommitFn(s, heapOp)
+		}
+	}
+	err := s.withWriteConnDomains(ctx, inFlightMask, bumpMask, func(wCtx context.Context, conn *sql.Conn) error {
+		return execFn(s, wCtx, conn, heapOp)
+	}, onCommit)
+	*op = *heapOp
+	return err
+}
+
+func (s *Store) tryBeginLeaderWrite(ctx context.Context, lb *leaderWriteBatch, inFlightMask cacheDomain) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || s.closed.Load() {
+		return false, nil
+	}
+	if !s.tryAcquireWriteSem() {
+		return false, nil
+	}
+	if s.closed.Load() {
+		s.handoffOrReleaseWriteLeaderFrom(true)
+		return false, nil
+	}
+	if err := s.beginLeaderWrite(ctx, lb, inFlightMask, false); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (s *Store) beginLeaderWrite(ctx context.Context, lb *leaderWriteBatch, inFlightMask cacheDomain, alreadyLeader bool) error {
 	if !alreadyLeader {
 		s.writeBatchMu.Lock()
 		s.writeBatchLeader = true
@@ -1363,89 +1737,52 @@ func (s *Store) runLeaderWriteBatch(ctx context.Context, inFlightMask, bumpMask 
 	}
 
 	s.localWriteInFlight.Store(true)
-	combinedInFlight := inFlightMask
-	if combinedInFlight != 0 {
-		s.localWritingMask.Store(uint32(combinedInFlight))
+	if inFlightMask != 0 {
+		s.localWritingMask.Store(uint32(inFlightMask))
 	}
-
-	committed := false
-	fastCommitted := false
-	reconciled := false
-	publishSeqOdd := false
-	txOpen := false
-	var batch []*writeBatchItem
-
-	defer func() {
-		if txOpen {
-			s.execRollbackTx()
-		}
-		s.resetTxOverlays()
-		s.writePreNoExt.Store(false)
-		if !reconciled && !fastCommitted {
-			s.reconcileWriteStamp(committed, false)
-		}
-		s.clearWriteInFlightState()
-		if publishSeqOdd {
-			s.commitPublishSeq.Add(1)
-		}
-
-		s.handoffOrReleaseWriteLeader()
-
-		if !committed {
-			failErr := error(ErrWriteBatchAborted)
-			if retErr != nil && !errors.Is(retErr, context.Canceled) && !errors.Is(retErr, context.DeadlineExceeded) {
-				if errors.Is(retErr, ErrWriteBatchAborted) {
-					failErr = retErr
-				} else {
-					failErr = fmt.Errorf("%w: %w", ErrWriteBatchAborted, retErr)
-				}
-			}
-			for _, follower := range batch {
-				if follower.claimed && follower.err == nil && follower.panicVal == nil {
-					if follower.ctx != nil && follower.ctx.Err() != nil {
-						follower.err = follower.ctx.Err()
-					} else {
-						follower.err = failErr
-					}
-				}
-			}
-		}
-		for _, follower := range batch {
-			close(follower.done)
-		}
-	}()
+	lb.active = true
 
 	if err := s.execBeginImmediate(ctx); err != nil {
 		if ctx.Err() != nil {
 			s.execRollbackTx()
 		}
+		lb.retErr = err
+		s.finishLeaderWrite(lb)
 		return err
 	}
-	txOpen = true
+	lb.txOpen = true
 
-	preHdr, preValid, preTorn, preMapped, prevStamp := s.capturePreWriteSHM()
-	noExt := s.dbPath != "" && preMapped && preValid && !preTorn && prevStamp != nil && prevStamp.shmHasHdr && preHdr == prevStamp.shmWords
-	s.writePreNoExt.Store(noExt)
+	lb.preHdr, lb.preInode, lb.preValid, lb.preTorn, lb.preMapped, lb.prevStamp, lb.hasPrev = s.capturePreWriteSHM()
+	lb.noExt = s.dbPath != "" && lb.preMapped && lb.preValid && !lb.preTorn && lb.hasPrev && lb.prevStamp.shmHasHdr &&
+		(lb.prevStamp.shmInode == 0 || lb.preInode == 0 || lb.prevStamp.shmInode == lb.preInode) &&
+		lb.preHdr == lb.prevStamp.shmWords
+	s.writeSawNoExternalChange.Store(lb.noExt)
+	return nil
+}
 
-	if err := fn(ctx, s.writeConn); err != nil {
-		if errors.Is(err, errNoOpTx) {
-			txOpen = false
+func (s *Store) commitLeaderWrite(ctx context.Context, lb *leaderWriteBatch, bumpMask cacheDomain, opErr error) (bool, error) {
+	if opErr != nil {
+		if errors.Is(opErr, errNoOpTx) {
+			lb.txOpen = false
 			s.execRollbackTx()
-			if noExt {
-				postHdr, postValid, postTorn, postMapped := s.readSHMMmapHeader()
-				if postMapped && postValid && !postTorn && postHdr == preHdr {
-					reconciled = true
+			if lb.noExt {
+				postHdr, postInode, postValid, postTorn, postMapped := s.readSHMMmapHeader()
+				if postMapped && postValid && !postTorn && postHdr == lb.preHdr && (lb.preInode == 0 || postInode == 0 || postInode == lb.preInode) {
+					lb.reconciled = true
 				}
 			}
-			if onCommit != nil {
-				onCommit()
-			}
-			return nil
+			lb.retErr = nil
+			s.finishLeaderWrite(lb)
+			return false, nil
 		}
-		return err
+		lb.retErr = opErr
+		s.finishLeaderWrite(lb)
+		return false, opErr
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		lb.retErr = err
+		s.finishLeaderWrite(lb)
+		return false, err
 	}
 
 	totalBumpMask := bumpMask
@@ -1463,81 +1800,98 @@ func (s *Store) runLeaderWriteBatch(ctx context.Context, inFlightMask, bumpMask 
 				if item.ctx != nil && item.ctx.Err() != nil {
 					item.aborted = true
 					item.err = item.ctx.Err()
-					batch = append(batch, item)
+					lb.batch = append(lb.batch, item)
 					continue
 				}
 				if remaining > 0 {
 					item.claimed = true
-					batch = append(batch, item)
+					lb.batch = append(lb.batch, item)
 					remaining--
 					continue
 				}
 				s.writeBatchQueue[keptIdx] = item
 				keptIdx++
 			}
-			if keptIdx == 0 {
-				s.writeBatchQueue = s.writeBatchQueue[:0]
-			} else {
-				for j := keptIdx; j < len(s.writeBatchQueue); j++ {
-					s.writeBatchQueue[j] = nil
-				}
-				s.writeBatchQueue = s.writeBatchQueue[:keptIdx]
-			}
+			clear(s.writeBatchQueue[keptIdx:])
+			s.writeBatchQueue = s.writeBatchQueue[:keptIdx]
 		}
 		s.writeBatchMu.Unlock()
 	}
 
 	hasMutatingSucceededFollower := false
-	for _, item := range batch {
+	for _, item := range lb.batch {
 		if !item.claimed {
 			continue
 		}
 		if item.ctx != nil && item.ctx.Err() != nil {
 			item.err = item.ctx.Err()
+			item.keepErrOnRollback = true
 			continue
 		}
 		if item.inFlightMask != 0 {
-			combinedInFlight |= item.inFlightMask
-			s.localWritingMask.Store(uint32(combinedInFlight))
+			s.localWritingMask.Or(uint32(item.inFlightMask))
 		}
-		followerExecCtx := context.Background()
-		if item.ctx != nil {
-			followerExecCtx = context.WithoutCancel(item.ctx)
-		}
-		if spErr := s.execBatchSavepoint(context.WithoutCancel(ctx)); spErr != nil {
-			item.err = spErr
-			continue
+		followerExecCtx := withoutCancelIfNeeded(item.ctx)
+		if spErr := s.execBatchSavepoint(withoutCancelIfNeeded(ctx)); spErr != nil {
+			abortErr := fmt.Errorf("%w: create savepoint: %w", ErrWriteBatchAborted, spErr)
+			item.err = abortErr
+			item.keepErrOnRollback = true
+			lb.retErr = abortErr
+			s.finishLeaderWrite(lb)
+			return false, abortErr
 		}
 		prevFloorLen := len(s.txFloorUpdates)
 		prevCaseLen := len(s.txCaseOverlay)
 		prevPrunedSessions := s.txPrunedSessions
+		prevWroteAudit := s.txWroteAudit
 
-		cbErr, panicVal := s.runWriteConnCallbackSafely(followerExecCtx, s.writeConn, item.fn)
-		if panicVal != nil {
-			s.txFloorUpdates = s.txFloorUpdates[:prevFloorLen]
-			s.txCaseOverlay = s.txCaseOverlay[:prevCaseLen]
-			s.txPrunedSessions = prevPrunedSessions
-			s.execBatchRollbackSavepoint()
-			item.panicVal = panicVal
+		item.ranDirty = true
+		cbErr, recovered := s.runWriteConnCallbackSafely(followerExecCtx, s.writeConn, item.fn)
+		if recovered != nil {
+			s.restoreTxOverlays(prevFloorLen, prevCaseLen, prevPrunedSessions, prevWroteAudit)
+			item.recovered = recovered
+			if rbErr := s.execBatchRollbackSavepoint(); rbErr != nil {
+				abortErr := fmt.Errorf("%w: rollback savepoint after panic: %w", ErrWriteBatchAborted, rbErr)
+				lb.retErr = abortErr
+				s.finishLeaderWrite(lb)
+				return false, abortErr
+			}
 			continue
 		}
 		if cbErr != nil {
 			if !errors.Is(cbErr, errNoOpTx) && isWriteInterrupted(followerExecCtx, cbErr) {
 				item.err = cbErr
-				return fmt.Errorf("%w: follower write interrupted: %w", ErrWriteBatchAborted, cbErr)
+				item.keepErrOnRollback = true
+				abortErr := fmt.Errorf("%w: follower write interrupted: %w", ErrWriteBatchAborted, cbErr)
+				lb.retErr = abortErr
+				s.finishLeaderWrite(lb)
+				return false, abortErr
 			}
-			s.txFloorUpdates = s.txFloorUpdates[:prevFloorLen]
-			s.txCaseOverlay = s.txCaseOverlay[:prevCaseLen]
-			s.txPrunedSessions = prevPrunedSessions
-			s.execBatchRollbackSavepoint()
-			if !errors.Is(cbErr, errNoOpTx) {
+			s.restoreTxOverlays(prevFloorLen, prevCaseLen, prevPrunedSessions, prevWroteAudit)
+			if errors.Is(cbErr, errNoOpTx) {
+				item.noOp = true
+			} else {
 				item.err = cbErr
+			}
+			if rbErr := s.execBatchRollbackSavepoint(); rbErr != nil {
+				abortErr := fmt.Errorf("%w: rollback savepoint: %w", ErrWriteBatchAborted, rbErr)
+				if item.err == nil {
+					item.err = abortErr
+				}
+				item.keepErrOnRollback = true
+				lb.retErr = abortErr
+				s.finishLeaderWrite(lb)
+				return false, abortErr
 			}
 			continue
 		}
 		if relErr := s.execBatchReleaseSavepoint(); relErr != nil {
-			item.err = relErr
-			return fmt.Errorf("%w: release savepoint: %w", ErrWriteBatchAborted, relErr)
+			abortErr := fmt.Errorf("%w: release savepoint: %w", ErrWriteBatchAborted, relErr)
+			item.err = abortErr
+			item.keepErrOnRollback = true
+			lb.retErr = abortErr
+			s.finishLeaderWrite(lb)
+			return false, abortErr
 		}
 		hasMutatingSucceededFollower = true
 		totalBumpMask |= item.bumpMask
@@ -1545,41 +1899,115 @@ func (s *Store) runLeaderWriteBatch(ctx context.Context, inFlightMask, bumpMask 
 
 	if !hasMutatingSucceededFollower {
 		if err := ctx.Err(); err != nil {
-			return err
+			lb.retErr = err
+			s.finishLeaderWrite(lb)
+			return false, err
 		}
 	}
 
 	s.commitPublishSeq.Add(1)
-	publishSeqOdd = true
-	if err := s.execCommitTx(context.WithoutCancel(ctx)); err != nil {
-		for _, item := range batch {
-			if item.claimed && item.err == nil && item.panicVal == nil {
-				item.err = err
+	lb.publishSeqOdd = true
+	if err := s.execCommitTx(withoutCancelIfNeeded(ctx)); err != nil {
+		lb.retErr = err
+		s.finishLeaderWrite(lb)
+		return false, err
+	}
+	lb.txOpen = false
+	lb.committed = true
+
+	lb.fastCommitted = s.tryCommitSHMStamp(lb.preHdr, lb.preInode, lb.preValid, lb.preTorn, lb.preMapped, lb.prevStamp, lb.hasPrev)
+	if !lb.fastCommitted {
+		s.reconcileWriteStamp(true, false)
+		lb.reconciled = true
+	}
+	if s.txWroteAudit {
+		totalBumpMask |= cacheDomainAudit
+	}
+	if totalBumpMask != 0 {
+		s.bumpDomains(totalBumpMask)
+	}
+	if len(s.txFloorUpdates) > 0 || len(s.txCaseOverlay) > 0 || s.txPrunedSessions || s.txWroteAudit {
+		s.publishTxOverlays()
+	}
+	return true, nil
+}
+
+func (s *Store) finishLeaderWrite(lb *leaderWriteBatch) {
+	if !lb.active {
+		return
+	}
+	lb.active = false
+
+	defer func() {
+		if lb.txOpen {
+			s.execRollbackTx()
+			lb.txOpen = false
+		}
+		s.resetTxOverlays()
+		s.writeSawNoExternalChange.Store(false)
+		if !lb.reconciled && !lb.fastCommitted {
+			s.reconcileWriteStamp(lb.committed, false)
+		}
+		s.clearWriteInFlightState()
+		if lb.publishSeqOdd {
+			s.commitPublishSeq.Add(1)
+			lb.publishSeqOdd = false
+		}
+
+		s.handoffOrReleaseWriteLeader()
+
+		if !lb.committed {
+			failErr := error(ErrWriteBatchAborted)
+			if lb.retErr != nil && !errors.Is(lb.retErr, context.Canceled) && !errors.Is(lb.retErr, context.DeadlineExceeded) {
+				if errors.Is(lb.retErr, ErrWriteBatchAborted) {
+					failErr = lb.retErr
+				} else {
+					failErr = fmt.Errorf("%w: %w", ErrWriteBatchAborted, lb.retErr)
+				}
+			}
+			for _, follower := range lb.batch {
+				if !follower.claimed || follower.recovered != nil || follower.keepErrOnRollback {
+					continue
+				}
+				if follower.err == nil || follower.ranDirty {
+					if follower.ctx != nil && follower.ctx.Err() != nil {
+						follower.err = follower.ctx.Err()
+					} else {
+						follower.err = failErr
+					}
+				}
 			}
 		}
-		return err
-	}
-	txOpen = false
-	committed = true
+		for _, follower := range lb.batch {
+			close(follower.done)
+		}
+	}()
 
-	fastCommitted = s.tryFastCommitSHM(preHdr, preValid, preTorn, preMapped, prevStamp)
-	if !fastCommitted {
-		s.reconcileWriteStamp(true, false)
-		reconciled = true
-	}
-	s.bumpDomains(totalBumpMask)
-	s.publishTxOverlays()
-	if onCommit != nil {
-		onCommit()
-	}
-	for _, item := range batch {
-		if item.claimed && item.err == nil && item.panicVal == nil && item.onCommit != nil {
-			item.onCommit()
+	if lb.committed {
+		for _, item := range lb.batch {
+			if item.claimed && !item.noOp && item.err == nil && item.recovered == nil && item.onCommit != nil {
+				item.onCommit()
+			}
 		}
 	}
-	s.clearWriteInFlightState()
-	s.commitPublishSeq.Add(1)
-	publishSeqOdd = false
+}
+
+func (s *Store) runLeaderWriteBatch(ctx context.Context, inFlightMask, bumpMask cacheDomain, fn func(context.Context, *sql.Conn) error, onCommit func(), alreadyLeader bool) error {
+	var lb leaderWriteBatch
+	if err := s.beginLeaderWrite(ctx, &lb, inFlightMask, alreadyLeader); err != nil {
+		return err
+	}
+	defer s.finishLeaderWrite(&lb)
+
+	opErr := fn(ctx, s.writeConn)
+	committed, err := s.commitLeaderWrite(ctx, &lb, bumpMask, opErr)
+	if err != nil {
+		return err
+	}
+	if committed && onCommit != nil {
+		onCommit()
+	}
+	s.finishLeaderWrite(&lb)
 	return nil
 }
 
@@ -1868,6 +2296,12 @@ func clampMonotonicTime(now time.Time, latestRaw string) time.Time {
 	if latestRaw == "" {
 		return candidate
 	}
+	if latest, ok := parseMicroUTCISO(latestRaw); ok {
+		if !candidate.After(latest) {
+			candidate = latest.Add(time.Microsecond)
+		}
+		return candidate
+	}
 	latest, err := ParseTime(latestRaw)
 	if err != nil {
 		return candidate
@@ -1876,8 +2310,11 @@ func clampMonotonicTime(now time.Time, latestRaw string) time.Time {
 	if !candidate.After(latest) {
 		candidate = latest.Add(time.Microsecond)
 	}
-	if (strings.HasSuffix(latestRaw, "Z") || strings.HasSuffix(latestRaw, "z")) && FormatTime(candidate) <= latestRaw {
-		candidate = latest.Add(time.Second)
+	if strings.HasSuffix(latestRaw, "Z") || strings.HasSuffix(latestRaw, "z") {
+		var buf [32]byte
+		if string(candidate.AppendFormat(buf[:0], timeLayout)) <= latestRaw {
+			candidate = latest.Add(time.Second)
+		}
 	}
 	return candidate
 }
@@ -1886,14 +2323,14 @@ func ParseTime(raw string) (time.Time, error) {
 	if parsed, ok := parseMicroUTCISO(raw); ok {
 		return parsed, nil
 	}
+	if len(raw) < 20 || raw[4] != '-' || raw[7] != '-' || raw[10] != 'T' || raw[13] != ':' || raw[16] != ':' {
+		return time.Time{}, fmt.Errorf("invalid timestamp %q", raw)
+	}
 	if strings.HasSuffix(raw, "z") {
 		raw = raw[:len(raw)-1] + "Z"
 		if parsed, ok := parseMicroUTCISO(raw); ok {
 			return parsed, nil
 		}
-	}
-	if parsed, err := time.Parse(timeLayout, raw); err == nil {
-		return parsed.UTC(), nil
 	}
 	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
 		return parsed.UTC(), nil

@@ -100,7 +100,7 @@ func (s *Store) importLegacyState(ctx context.Context) error {
 				return genErr
 			}
 
-			res, err := tx.ExecContext(
+			userResult, err := tx.ExecContext(
 				ctx,
 				`INSERT OR IGNORE INTO users (id, username, name, pass_hash, role, school_id, anon_code, friend_code, prefs_json, status, created_at)
 				 VALUES (?, ?, ?, ?, ?, NULL, ?, ?, '{}', ?, ?)`,
@@ -109,14 +109,14 @@ func (s *Store) importLegacyState(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("insert legacy user %s: %w", userID, err)
 			}
-			rowsAffected, _ := res.RowsAffected()
+			rowsAffected, _ := userResult.RowsAffected()
 			if rowsAffected > 0 {
 				importedUsers++
 			}
 
 			if rowsAffected > 0 && status == UserStatusActive {
 				if rawToken := strings.TrimSpace(entry.Token); rawToken != "" {
-					sessionRes, err := tx.ExecContext(
+					sessionResult, err := tx.ExecContext(
 						ctx,
 						`INSERT OR IGNORE INTO sessions (token_hash, user_id, expires_at, revoked_at, created_at)
 						 VALUES (?, ?, ?, NULL, ?)`,
@@ -125,7 +125,7 @@ func (s *Store) importLegacyState(ctx context.Context) error {
 					if err != nil {
 						return fmt.Errorf("insert legacy session for %s: %w", userID, err)
 					}
-					sessionRows, _ := sessionRes.RowsAffected()
+					sessionRows, _ := sessionResult.RowsAffected()
 					if sessionRows > 0 {
 						importedSessions++
 					}

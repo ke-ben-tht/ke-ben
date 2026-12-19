@@ -20,26 +20,160 @@ const friendMessagePageSQL = `SELECT m.id, m.friendship_id, m.sender_id, m.body,
 const insertFriendMessageSQL = `INSERT INTO friend_messages (id, friendship_id, sender_id, body, created_at, reply_to_message_id)
 	 VALUES (?, ?, ?, ?, ?, NULLIF(?, ''))`
 
-type rawWriteStmt struct {
+type rawWriteStatement struct {
 	stmt  driver.Stmt
 	exec  driver.StmtExecContext
 	query driver.StmtQueryContext
 	args  [24]driver.NamedValue
+	dest  [10]driver.Value
 }
 
-func prepareRawWriteStmt(ctx context.Context, prep driver.ConnPrepareContext, sqlText string) (*rawWriteStmt, error) {
-	st, err := prep.PrepareContext(ctx, sqlText)
+var (
+	dvRoleStudent             driver.Value = RoleStudent
+	dvRoleCounselor           driver.Value = RoleCounselor
+	dvRoleSchoolStaff         driver.Value = RoleSchoolStaff
+	dvRoleAdmin               driver.Value = RoleAdmin
+	dvLaneRed                 driver.Value = LaneRed
+	dvLaneOrange              driver.Value = LaneOrange
+	dvLaneYellow              driver.Value = LaneYellow
+	dvLaneGreen               driver.Value = LaneGreen
+	dvUserStatusActive        driver.Value = UserStatusActive
+	dvFriendshipStatusPending driver.Value = FriendshipStatusPending
+	dvFriendshipStatusAccept  driver.Value = FriendshipStatusAccepted
+	dvTargetCase              driver.Value = "case"
+	dvTargetFriendship        driver.Value = "friendship"
+	dvTargetUser              driver.Value = "user"
+	dvTargetSchool            driver.Value = "school"
+	dvActionViewCase          driver.Value = "view_case"
+	dvActionCaseMsgSent       driver.Value = "case_message_sent"
+	dvActionCaseCreated       driver.Value = "case_created"
+	dvActionFriendReqSent     driver.Value = "friend_request_sent"
+	dvActionFriendReqAccepted driver.Value = "friend_request_accepted"
+	dvActionFriendRemoved     driver.Value = "friend_removed"
+	dvEmptyJSON               driver.Value = "{}"
+	dvAuditAutoAccepted       driver.Value = staticAuditAutoAccepted
+	dvEmptyString             driver.Value = ""
+	dvSmallInts                            = [8]driver.Value{
+		int64(0),
+		int64(1),
+		int64(2),
+		int64(3),
+		int64(4),
+		int64(5),
+		int64(6),
+		int64(7),
+	}
+)
+
+func driverValueForRole(role string) driver.Value {
+	switch role {
+	case RoleStudent:
+		return dvRoleStudent
+	case RoleCounselor:
+		return dvRoleCounselor
+	case RoleSchoolStaff:
+		return dvRoleSchoolStaff
+	case RoleAdmin:
+		return dvRoleAdmin
+	default:
+		return role
+	}
+}
+
+func driverValueForLane(lane string) driver.Value {
+	switch lane {
+	case LaneRed:
+		return dvLaneRed
+	case LaneOrange:
+		return dvLaneOrange
+	case LaneYellow:
+		return dvLaneYellow
+	case LaneGreen:
+		return dvLaneGreen
+	default:
+		return lane
+	}
+}
+
+func driverValueForAuditAction(action string) driver.Value {
+	switch action {
+	case "view_case":
+		return dvActionViewCase
+	case "case_message_sent":
+		return dvActionCaseMsgSent
+	case "case_created":
+		return dvActionCaseCreated
+	case "friend_request_sent":
+		return dvActionFriendReqSent
+	case "friend_request_accepted":
+		return dvActionFriendReqAccepted
+	case "friend_removed":
+		return dvActionFriendRemoved
+	default:
+		return action
+	}
+}
+
+func driverValueForAuditTarget(targetType string) driver.Value {
+	switch targetType {
+	case "case":
+		return dvTargetCase
+	case "friendship":
+		return dvTargetFriendship
+	case "user":
+		return dvTargetUser
+	case "school":
+		return dvTargetSchool
+	default:
+		return targetType
+	}
+}
+
+func driverValueForDetailJSON(detailJSON string) driver.Value {
+	switch detailJSON {
+	case "{}":
+		return dvEmptyJSON
+	case staticAuditAutoAccepted:
+		return dvAuditAutoAccepted
+	default:
+		return detailJSON
+	}
+}
+
+func driverValueForBoolInt(v bool) driver.Value {
+	if v {
+		return dvSmallInts[1]
+	}
+	return dvSmallInts[0]
+}
+
+func driverValueForSmallInt(v int) driver.Value {
+	if v >= 0 && v < len(dvSmallInts) {
+		return dvSmallInts[v]
+	}
+	return int64(v)
+}
+
+func driverValueForString(v string) driver.Value {
+	if v == "" {
+		return dvEmptyString
+	}
+	return v
+}
+
+func prepareRawWriteStatement(ctx context.Context, prep driver.ConnPrepareContext, sqlText string) (*rawWriteStatement, error) {
+	stmt, err := prep.PrepareContext(ctx, sqlText)
 	if err != nil {
 		return nil, err
 	}
-	execCtx, okExec := st.(driver.StmtExecContext)
-	queryCtx, okQuery := st.(driver.StmtQueryContext)
+	execCtx, okExec := stmt.(driver.StmtExecContext)
+	queryCtx, okQuery := stmt.(driver.StmtQueryContext)
 	if !okExec && !okQuery {
-		_ = st.Close()
+		_ = stmt.Close()
 		return nil, errors.New("sqlite driver stmt missing ExecContext/QueryContext")
 	}
-	rw := &rawWriteStmt{
-		stmt:  st,
+	rw := &rawWriteStatement{
+		stmt:  stmt,
 		exec:  execCtx,
 		query: queryCtx,
 	}
@@ -49,12 +183,12 @@ func prepareRawWriteStmt(ctx context.Context, prep driver.ConnPrepareContext, sq
 	return rw, nil
 }
 
-func (r *rawWriteStmt) execNoArgs(ctx context.Context) error {
+func (r *rawWriteStatement) execNoArgs(ctx context.Context) error {
 	_, err := r.exec.ExecContext(ctx, nil)
 	return err
 }
 
-func (r *rawWriteStmt) execArgs(ctx context.Context, count int) error {
+func (r *rawWriteStatement) execArgs(ctx context.Context, count int) error {
 	_, err := r.exec.ExecContext(ctx, r.args[:count])
 	for i := 0; i < count; i++ {
 		r.args[i].Value = nil
@@ -62,7 +196,7 @@ func (r *rawWriteStmt) execArgs(ctx context.Context, count int) error {
 	return err
 }
 
-func (r *rawWriteStmt) queryOne(ctx context.Context, count int, dest []driver.Value) error {
+func (r *rawWriteStatement) queryOne(ctx context.Context, count int, dest []driver.Value) error {
 	rows, err := r.query.QueryContext(ctx, r.args[:count])
 	for i := 0; i < count; i++ {
 		r.args[i].Value = nil
@@ -81,14 +215,20 @@ func (r *rawWriteStmt) queryOne(ctx context.Context, count int, dest []driver.Va
 	return closeErr
 }
 
-func (r *rawWriteStmt) close() error {
+func (r *rawWriteStatement) clearDest(cols int) {
+	for i := 0; i < cols; i++ {
+		r.dest[i] = nil
+	}
+}
+
+func (r *rawWriteStatement) close() error {
 	if r == nil || r.stmt == nil {
 		return nil
 	}
 	return r.stmt.Close()
 }
 
-type preparedStmts struct {
+type preparedStatements struct {
 	authToken                               *sql.Stmt
 	loginUser                               *sql.Stmt
 	userByID                                *sql.Stmt
@@ -102,6 +242,7 @@ type preparedStmts struct {
 	caseMessages                            *sql.Stmt
 	caseAttachments                         *sql.Stmt
 	caseAttachmentCount                     *sql.Stmt
+	listStoredAttachmentsRead               *sql.Stmt
 	studentCases                            *sql.Stmt
 	counselorSchools                        *sql.Stmt
 	counselorSchoolRows                     *sql.Stmt
@@ -111,10 +252,16 @@ type preparedStmts struct {
 	schoolMoodRows                          *sql.Stmt
 	listMoodCheckins                        *sql.Stmt
 	listWHO5                                *sql.Stmt
+	who5ByIDForUser                         *sql.Stmt
+	previousWHO5Before                      *sql.Stmt
 	counselorCasesSingle                    *sql.Stmt
 	counselorCasesSingleStatus              *sql.Stmt
 	counselorCasesSingleLane                *sql.Stmt
 	counselorCasesSingleLaneStatus          *sql.Stmt
+	counselorCaseRowIDsSingleOffset         *sql.Stmt
+	counselorCaseRowIDsSingleStatusOffset   *sql.Stmt
+	counselorCaseRowIDsSingleLaneOffset     *sql.Stmt
+	counselorCaseRowIDsSingleLaneStatusOff  *sql.Stmt
 	counselorCasesSingleKeyset              *sql.Stmt
 	counselorCasesSingleStatusKeyset        *sql.Stmt
 	counselorCasesSingleLaneKeyset          *sql.Stmt
@@ -131,7 +278,7 @@ type preparedStmts struct {
 	counselorCasesByRowIDJSON               *sql.Stmt
 	schoolEscalatedCases                    *sql.Stmt
 	schoolEscalatedCasesAll                 *sql.Stmt
-	recentStudentCaseMsgsRead               *sql.Stmt
+	recentStudentCaseMessagesRead           *sql.Stmt
 	studentCaseMsgSnapshotRead              *sql.Stmt
 	lookupFriendByCodeWithPair              *sql.Stmt
 	lookupFriendshipByPair                  *sql.Stmt
@@ -158,131 +305,132 @@ type preparedStmts struct {
 	listSchoolInviteCodesBySchool           *sql.Stmt
 	getVAPIDKeys                            *sql.Stmt
 	countPushSubsByUser                     *sql.Stmt
-	getUserPrefsRead                        *sql.Stmt
 	listWebPushSubsSingle                   *sql.Stmt
 	listWebPushSubsMulti                    *sql.Stmt
 	listCaseStaffWebPushSubs                *sql.Stmt
 	listPasskeys                            *sql.Stmt
 	passcodeRevision                        *sql.Stmt
 
-	beginImmediate                        *sql.Stmt
-	commitTx                              *sql.Stmt
-	rollbackTx                            *sql.Stmt
-	loginUserVerifyTx                     *sql.Stmt
-	insertAuditLog                        *sql.Stmt
-	insertCounselorSchoolsBatch           *sql.Stmt
-	insertAuditLogConn                    *sql.Stmt
-	insertSession                         *sql.Stmt
-	revokeSession                         *sql.Stmt
-	pruneExpiredSessionsTx                *sql.Stmt
-	pruneRevokedSessionsTx                *sql.Stmt
-	lookupValidInviteCodeTx               *sql.Stmt
-	incrementInviteCodeUsedTx             *sql.Stmt
-	usernameExistsTx                      *sql.Stmt
-	anonCodeExistsTx                      *sql.Stmt
-	friendCodeExistsTx                    *sql.Stmt
-	insertStudentUserTx                   *sql.Stmt
-	userByIDTx                            *sql.Stmt
-	updateUserPrefsTx                     *sql.Stmt
-	passcodeFailureSelectTx               *sql.Stmt
-	passcodeUpdateFailureTx               *sql.Stmt
-	setPasscodeSelectTx                   *sql.Stmt
-	setPasscodeUpdateTx                   *sql.Stmt
-	verifyPasscodeTx                      *sql.Stmt
-	clearPasscodeFailuresTx               *sql.Stmt
-	insertMoodCheckin                     *sql.Stmt
-	latestMoodCheckinCreatedAtTx          *sql.Stmt
-	recentMoodLevels                      *sql.Stmt
-	prevWHO5                              *sql.Stmt
-	insertWHO5                            *sql.Stmt
-	caseRateCount                         *sql.Stmt
-	latestStudentCaseCreatedAtTx          *sql.Stmt
-	schoolSLA                             *sql.Stmt
-	caseCodeExists                        *sql.Stmt
-	insertCase                            *sql.Stmt
-	caseByIDTx                            *sql.Stmt
-	counselorCaseByIDTx                   *sql.Stmt
-	isCounselorAssignedTx                 *sql.Stmt
-	caseAttachmentCountTx                 *sql.Stmt
-	latestCaseAttachmentCreatedAtTx       *sql.Stmt
-	insertCaseMessage                     *sql.Stmt
-	latestCaseMessageCreatedAtTx          *sql.Stmt
-	recentStudentCaseMsgs                 *sql.Stmt
-	studentCaseMsgSnapshotTx              *sql.Stmt
-	touchCaseUpdatedAt                    *sql.Stmt
-	touchCaseSensitiveMediaTx             *sql.Stmt
-	closeStudentCaseTx                    *sql.Stmt
-	reopenStudentCaseTx                   *sql.Stmt
-	escalateCaseLaneTx                    *sql.Stmt
-	insertCaseAttachmentTx                *sql.Stmt
-	updateCounselorCase                   *sql.Stmt
-	lookupActiveStudentAndPairTx          *sql.Stmt
-	loadFriendshipForActorTx              *sql.Stmt
-	loadFriendshipForMessageWriteTx       *sql.Stmt
-	recentFriendMessagesForWriteTx        *sql.Stmt
-	loadFriendshipAndMessageForReactionTx *sql.Stmt
-	loadFriendshipAndMessageForRecallTx   *sql.Stmt
-	countActiveAcceptedPairTx             *sql.Stmt
-	countFriendPairLimitsTx               *sql.Stmt
-	insertFriendshipTx                    *sql.Stmt
-	acceptFriendshipTx                    *sql.Stmt
-	deleteFriendshipReturningTx           *sql.Stmt
-	insertFriendMessage                   *sql.Stmt
-	loadFriendMessageReplyTargetTx        *sql.Stmt
-	touchFriendshipUpdatedAt              *sql.Stmt
-	recallFriendMessageTx                 *sql.Stmt
-	deleteFriendMessageReactionsByMsgTx   *sql.Stmt
-	latestFriendMessageIDTx               *sql.Stmt
-	markFriendshipLastMessageRecalledTx   *sql.Stmt
-	upsertFriendMessageReactionTx         *sql.Stmt
-	deleteFriendMessageReactionTx         *sql.Stmt
-	listFriendMessageReactionsByMsgTx     *sql.Stmt
-	insertVAPIDKeysIgnoreTx               *sql.Stmt
-	getVAPIDKeysTx                        *sql.Stmt
-	userStatusByIDTx                      *sql.Stmt
-	activeSessionByHashAndUserTx          *sql.Stmt
-	lookupWebPushEndpointUserTx           *sql.Stmt
-	upsertWebPushSubTx                    *sql.Stmt
-	pruneWebPushSubsTx                    *sql.Stmt
-	countUserWebPushSubsTx                *sql.Stmt
-	deleteWebPushSubTx                    *sql.Stmt
-	deleteWebPushSubsBySessionTx          *sql.Stmt
-	pruneOrphanedSessionWebPushSubsTx     *sql.Stmt
-	deleteWebPushEndpointReturningTx      *sql.Stmt
-	listCaseStoredAttachmentIDsTx         *sql.Stmt
-	deleteCaseMessagesByCaseTx            *sql.Stmt
-	deleteCaseAttachmentsByCaseTx         *sql.Stmt
-	deleteCaseByIDTx                      *sql.Stmt
-	insertPasskeyTx                       *sql.Stmt
-	updatePasskeyTx                       *sql.Stmt
-	deletePasskeysByUserTx                *sql.Stmt
-	dataVersion                           *sql.Stmt
+	beginImmediate                          *sql.Stmt
+	commitTx                                *sql.Stmt
+	rollbackTx                              *sql.Stmt
+	loginUserVerifyTx                       *sql.Stmt
+	insertAuditLogConn                      *sql.Stmt
+	insertSession                           *sql.Stmt
+	revokeSession                           *sql.Stmt
+	pruneExpiredSessionsTx                  *sql.Stmt
+	pruneRevokedSessionsTx                  *sql.Stmt
+	lookupValidInviteCodeTx                 *sql.Stmt
+	incrementInviteCodeUsedTx               *sql.Stmt
+	usernameExistsTx                        *sql.Stmt
+	anonCodeExistsTx                        *sql.Stmt
+	friendCodeExistsTx                      *sql.Stmt
+	insertStudentUserTx                     *sql.Stmt
+	userByIDTx                              *sql.Stmt
+	updateUserPrefsTx                       *sql.Stmt
+	passcodeFailureSelectTx                 *sql.Stmt
+	passcodeUpdateFailureTx                 *sql.Stmt
+	setPasscodeSelectTx                     *sql.Stmt
+	setPasscodeUpdateTx                     *sql.Stmt
+	verifyPasscodeTx                        *sql.Stmt
+	clearPasscodeFailuresTx                 *sql.Stmt
+	insertMoodCheckin                       *sql.Stmt
+	latestMoodCheckinCreatedAtTx            *sql.Stmt
+	recentMoodLevels                        *sql.Stmt
+	previousWHO5                            *sql.Stmt
+	insertWHO5                              *sql.Stmt
+	caseRateCount                           *sql.Stmt
+	latestStudentCaseCreatedAtTx            *sql.Stmt
+	schoolSLA                               *sql.Stmt
+	caseCodeExists                          *sql.Stmt
+	insertCase                              *sql.Stmt
+	caseByIDTx                              *sql.Stmt
+	counselorCaseByIDTx                     *sql.Stmt
+	isCounselorAssignedTx                   *sql.Stmt
+	resolveSchoolCounselorTx                *sql.Stmt
+	caseAttachmentCountTx                   *sql.Stmt
+	latestCaseAttachmentCreatedAtTx         *sql.Stmt
+	insertCaseMessage                       *sql.Stmt
+	latestCaseMessageCreatedAtTx            *sql.Stmt
+	recentStudentCaseMessages               *sql.Stmt
+	studentCaseMsgSnapshotTx                *sql.Stmt
+	touchCaseUpdatedAt                      *sql.Stmt
+	touchCaseSensitiveMediaTx               *sql.Stmt
+	closeStudentCaseTx                      *sql.Stmt
+	reopenStudentCaseTx                     *sql.Stmt
+	escalateCaseLaneTx                      *sql.Stmt
+	insertCaseAttachmentTx                  *sql.Stmt
+	updateCounselorCase                     *sql.Stmt
+	lookupActiveStudentAndPairTx            *sql.Stmt
+	loadFriendshipForActorTx                *sql.Stmt
+	loadFriendshipForMessageWriteTx         *sql.Stmt
+	recentFriendMessagesForWriteTx          *sql.Stmt
+	loadFriendshipAndMessageForReactionTx   *sql.Stmt
+	loadFriendshipAndMessageForRecallTx     *sql.Stmt
+	countActiveAcceptedPairTx               *sql.Stmt
+	countFriendPairLimitsTx                 *sql.Stmt
+	insertFriendshipTx                      *sql.Stmt
+	acceptFriendshipTx                      *sql.Stmt
+	deleteFriendshipReturningTx             *sql.Stmt
+	insertFriendMessage                     *sql.Stmt
+	loadFriendMessageReplyTargetTx          *sql.Stmt
+	touchFriendshipUpdatedAt                *sql.Stmt
+	recallFriendMessageTx                   *sql.Stmt
+	deleteFriendMessageReactionsByMessageTx *sql.Stmt
+	latestFriendMessageIDTx                 *sql.Stmt
+	markFriendshipLastMessageRecalledTx     *sql.Stmt
+	upsertFriendMessageReactionTx           *sql.Stmt
+	deleteFriendMessageReactionTx           *sql.Stmt
+	listFriendMessageReactionsByMessageTx   *sql.Stmt
+	insertVAPIDKeysIgnoreTx                 *sql.Stmt
+	getVAPIDKeysTx                          *sql.Stmt
+	userStatusByIDTx                        *sql.Stmt
+	activeSessionByHashAndUserTx            *sql.Stmt
+	lookupWebPushEndpointUserTx             *sql.Stmt
+	upsertWebPushSubTx                      *sql.Stmt
+	pruneWebPushSubsTx                      *sql.Stmt
+	pruneOrphanedUserWebPushSubsTx          *sql.Stmt
+	countUserWebPushSubsTx                  *sql.Stmt
+	deleteWebPushSubTx                      *sql.Stmt
+	deleteWebPushSubsBySessionTx            *sql.Stmt
+	pruneOrphanedSessionWebPushSubsTx       *sql.Stmt
+	deleteWebPushEndpointReturningTx        *sql.Stmt
+	listCaseStoredAttachmentIDsTx           *sql.Stmt
+	storedAttachmentExistsTx                *sql.Stmt
+	caseHasStoredAttachmentsTx              *sql.Stmt
+	pruneViewCaseAuditLogsTx                *sql.Stmt
+	deleteCaseMessagesByCaseTx              *sql.Stmt
+	deleteCaseAttachmentsByCaseTx           *sql.Stmt
+	deleteCaseByIDTx                        *sql.Stmt
+	insertPasskeyTx                         *sql.Stmt
+	updatePasskeyTx                         *sql.Stmt
+	deletePasskeysByUserTx                  *sql.Stmt
+	dataVersion                             *sql.Stmt
 
-	rawBeginImmediate                *rawWriteStmt
-	rawCommitTx                      *rawWriteStmt
-	rawRollbackTx                    *rawWriteStmt
-	rawSavepoint                     *rawWriteStmt
-	rawReleaseSavepoint              *rawWriteStmt
-	rawRollbackSavepoint             *rawWriteStmt
-	rawInsertAuditLogConn            *rawWriteStmt
-	rawInsertMoodCheckin             *rawWriteStmt
-	rawInsertCase                    *rawWriteStmt
-	rawInsertCaseMessage             *rawWriteStmt
-	rawTouchCaseUpdatedAt            *rawWriteStmt
-	rawEscalateCaseLaneTx            *rawWriteStmt
-	rawInsertFriendshipTx            *rawWriteStmt
-	rawAcceptFriendshipTx            *rawWriteStmt
-	rawInsertFriendMessage           *rawWriteStmt
-	rawTouchFriendshipUpdatedAt      *rawWriteStmt
-	rawLookupActiveStudentAndPairTx  *rawWriteStmt
-	rawCountFriendPairLimitsTx       *rawWriteStmt
-	rawCountActiveAcceptedPairTx     *rawWriteStmt
-	rawLoadFriendshipForMessageWrite *rawWriteStmt
-	rawLatestMoodCheckinCreatedAtTx  *rawWriteStmt
+	rawBeginImmediate                *rawWriteStatement
+	rawCommitTx                      *rawWriteStatement
+	rawRollbackTx                    *rawWriteStatement
+	rawSavepoint                     *rawWriteStatement
+	rawReleaseSavepoint              *rawWriteStatement
+	rawRollbackSavepoint             *rawWriteStatement
+	rawInsertAuditLogConn            *rawWriteStatement
+	rawInsertMoodCheckin             *rawWriteStatement
+	rawInsertCase                    *rawWriteStatement
+	rawInsertCaseMessage             *rawWriteStatement
+	rawTouchCaseUpdatedAt            *rawWriteStatement
+	rawEscalateCaseLaneTx            *rawWriteStatement
+	rawInsertFriendshipTx            *rawWriteStatement
+	rawAcceptFriendshipTx            *rawWriteStatement
+	rawInsertFriendMessage           *rawWriteStatement
+	rawTouchFriendshipUpdatedAt      *rawWriteStatement
+	rawLookupActiveStudentAndPairTx  *rawWriteStatement
+	rawCountActiveAcceptedPairTx     *rawWriteStatement
+	rawLoadFriendshipForMessageWrite *rawWriteStatement
+	rawLatestMoodCheckinCreatedAtTx  *rawWriteStatement
 }
 
-func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeConn *sql.Conn) (*preparedStmts, error) {
-	stmts := &preparedStmts{}
+func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.Conn) (*preparedStatements, error) {
+	stmts := &preparedStatements{}
 	var err error
 
 	prepare := func(db *sql.DB, target **sql.Stmt, query string) {
@@ -330,7 +478,6 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 FROM school_invite_codes ic
 		 LEFT JOIN schools sch ON sch.id = ic.school_id
 		 WHERE UPPER(ic.code) = UPPER(?)
-		 ORDER BY CASE WHEN ic.code = ? THEN 0 ELSE 1 END
 		 LIMIT 1`)
 
 	prepare(readDB, &stmts.passcodeCheckRead, `SELECT passcode_hash, passcode_failed_attempts, passcode_locked_until, status
@@ -355,7 +502,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 	prepare(readDB, &stmts.caseMessages, `SELECT id, case_id, sender_id, sender_role, body, created_at
 		 FROM case_messages
 		 WHERE case_id = ?
-		 ORDER BY created_at ASC, id ASC
+		 ORDER BY created_at DESC, id DESC
 		 LIMIT ?`)
 
 	prepare(readDB, &stmts.caseAttachments, `SELECT id, case_id, sha256_hash, file_path, mime_type, metadata_note, sensitive_under_18, created_at
@@ -365,6 +512,8 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 LIMIT ?`)
 
 	prepare(readDB, &stmts.caseAttachmentCount, `SELECT COUNT(*) FROM case_attachments WHERE case_id = ?`)
+
+	prepare(readDB, &stmts.listStoredAttachmentsRead, `SELECT case_id, id FROM case_attachments WHERE file_path IS NOT NULL AND file_path != ''`)
 
 	prepare(readDB, &stmts.studentCases, caseSelectColumns+` FROM cases WHERE reporter_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`)
 
@@ -401,25 +550,41 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 ORDER BY created_at DESC, rowid DESC
 		 LIMIT ?`)
 
+	prepare(readDB, &stmts.who5ByIDForUser, `SELECT id, user_id, q1, q2, q3, q4, q5, total_score, created_at
+		 FROM who5_assessments
+		 WHERE id = ? AND user_id = ?
+		 LIMIT 1`)
+
+	prepare(readDB, &stmts.previousWHO5Before, `SELECT id, user_id, q1, q2, q3, q4, q5, total_score, created_at
+		 FROM who5_assessments
+		 WHERE user_id = ? AND created_at < ? AND id != ?
+		 ORDER BY created_at DESC, rowid DESC
+		 LIMIT 1`)
+
 	prepare(readDB, &stmts.counselorCasesSingle, counselorCaseSelectColumns+`
 		 FROM cases c
 		 LEFT JOIN users u ON u.id = c.assigned_to
-		 WHERE c.school_id = ?`+counselorCaseTriageOrder+` LIMIT ? OFFSET ?`)
+		 WHERE c.school_id = ?`+counselorCaseTriageOrder+` LIMIT ?`)
 
 	prepare(readDB, &stmts.counselorCasesSingleStatus, counselorCaseSelectColumns+`
 		 FROM cases c
 		 LEFT JOIN users u ON u.id = c.assigned_to
-		 WHERE c.school_id = ? AND c.status = ?`+counselorCaseStatusFilteredTriageOrder+` LIMIT ? OFFSET ?`)
+		 WHERE c.school_id = ? AND c.status = ?`+counselorCaseStatusFilteredTriageOrder+` LIMIT ?`)
 
 	prepare(readDB, &stmts.counselorCasesSingleLane, counselorCaseSelectColumns+`
 		 FROM cases c
 		 LEFT JOIN users u ON u.id = c.assigned_to
-		 WHERE c.school_id = ? AND c.lane_rank = ?`+counselorCaseLaneFilteredTriageOrder+` LIMIT ? OFFSET ?`)
+		 WHERE c.school_id = ? AND c.lane_rank = ?`+counselorCaseLaneFilteredTriageOrder+` LIMIT ?`)
 
 	prepare(readDB, &stmts.counselorCasesSingleLaneStatus, counselorCaseSelectColumns+`
 		 FROM cases c
 		 LEFT JOIN users u ON u.id = c.assigned_to
-		 WHERE c.school_id = ? AND c.status = ? AND c.lane_rank = ?`+counselorCaseLaneStatusFilteredTriageOrder+` LIMIT ? OFFSET ?`)
+		 WHERE c.school_id = ? AND c.status = ? AND c.lane_rank = ?`+counselorCaseLaneStatusFilteredTriageOrder+` LIMIT ?`)
+
+	prepare(readDB, &stmts.counselorCaseRowIDsSingleOffset, counselorCaseRowIDsSingleOffsetQuery)
+	prepare(readDB, &stmts.counselorCaseRowIDsSingleStatusOffset, counselorCaseRowIDsSingleStatusOffsetQuery)
+	prepare(readDB, &stmts.counselorCaseRowIDsSingleLaneOffset, counselorCaseRowIDsSingleLaneOffsetQuery)
+	prepare(readDB, &stmts.counselorCaseRowIDsSingleLaneStatusOff, counselorCaseRowIDsSingleLaneStatusOffsetQuery)
 
 	prepare(readDB, &stmts.counselorCasesSingleKeyset, counselorCasesSingleKeysetQuery)
 	prepare(readDB, &stmts.counselorCasesSingleStatusKeyset, counselorCasesSingleStatusKeysetQuery)
@@ -461,10 +626,10 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 FROM cases
 		 WHERE escalated_to_school = 1`+caseTriageOrder+` LIMIT ?`)
 
-	prepare(readDB, &stmts.recentStudentCaseMsgsRead, `SELECT body
+	prepare(readDB, &stmts.recentStudentCaseMessagesRead, `SELECT body
 		 FROM case_messages
 		 WHERE case_id = ? AND sender_role = 'student'
-		 ORDER BY created_at DESC, rowid DESC
+		 ORDER BY created_at DESC, id DESC
 		 LIMIT ?`)
 
 	prepare(readDB, &stmts.studentCaseMsgSnapshotRead, `SELECT COUNT(*), COALESCE(MAX(rowid), 0)
@@ -554,21 +719,21 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 ORDER BY id DESC
 		 LIMIT ?`)
 
-	prepare(readDB, &stmts.listAuditLogsByType, `SELECT id, actor_id, actor_role, action, target_type, target_id, detail_json, created_at
+	prepare(readDB, &stmts.listAuditLogsByType, `SELECT id, actor_id, actor_role, action, target_id, detail_json, created_at
 		 FROM audit_logs
 		 WHERE target_type = ?
 		 ORDER BY id DESC
 		 LIMIT ?`)
 
-	prepare(readDB, &stmts.listAuditLogsByTargetID, `SELECT id, actor_id, actor_role, action, target_type, target_id, detail_json, created_at
+	prepare(readDB, &stmts.listAuditLogsByTargetID, `SELECT id, actor_id, actor_role, action, target_type, detail_json, created_at
 		 FROM audit_logs
 		 WHERE target_id = ?
 		 ORDER BY id DESC
 		 LIMIT ?`)
 
-	prepare(readDB, &stmts.listAuditLogsByTypeAndID, `SELECT id, actor_id, actor_role, action, target_type, target_id, detail_json, created_at
+	prepare(readDB, &stmts.listAuditLogsByTypeAndID, `SELECT id, actor_id, actor_role, action, detail_json, created_at
 		 FROM audit_logs
-		 WHERE target_type = ? AND target_id = ?
+		 WHERE +target_type = ? AND target_id = ?
 		 ORDER BY id DESC
 		 LIMIT ?`)
 
@@ -711,8 +876,6 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 
 	prepare(readDB, &stmts.countPushSubsByUser, `SELECT user_id, COUNT(*) FROM web_push_subscriptions GROUP BY user_id`)
 
-	prepare(readDB, &stmts.getUserPrefsRead, `SELECT COALESCE(prefs_json, '{}'), status FROM users WHERE id = ?`)
-
 	prepare(readDB, &stmts.listWebPushSubsSingle, `SELECT sub.id, sub.user_id, sub.endpoint, sub.p256dh, sub.auth, sub.updated_at, COALESCE(u.prefs_json, '{}')
 		 FROM web_push_subscriptions sub
 		 JOIN users u ON u.id = sub.user_id
@@ -741,7 +904,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		   ))
 		 ORDER BY sub.updated_at DESC, sub.id DESC`)
 
-	prepare(readDB, &stmts.listCaseStaffWebPushSubs, `WITH assigned_ok AS (
+	prepare(readDB, &stmts.listCaseStaffWebPushSubs, `WITH assigned_ok AS MATERIALIZED (
 			SELECT u.id, COALESCE(u.prefs_json, '{}') AS prefs_json
 			FROM users u
 			JOIN counselor_schools cs ON cs.user_id = u.id
@@ -752,7 +915,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 			UNION ALL
 			SELECT u.id, COALESCE(u.prefs_json, '{}') AS prefs_json
 			FROM counselor_schools cs
-			JOIN users u ON u.id = cs.user_id
+			CROSS JOIN users u ON u.id = cs.user_id
 			WHERE cs.school_id = ? AND u.role = 'counselor' AND u.status = 'active'
 			  AND NOT EXISTS (SELECT 1 FROM assigned_ok)
 			UNION ALL
@@ -784,15 +947,6 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 
 	prepareConn(&stmts.loginUserVerifyTx, `SELECT pass_hash, status FROM users WHERE id = ?`)
 
-	prepare(writeDB, &stmts.insertAuditLog, `INSERT INTO audit_logs (actor_id, actor_role, action, target_type, target_id, detail_json, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`)
-
-	prepare(writeDB, &stmts.insertCounselorSchoolsBatch, `INSERT INTO counselor_schools (user_id, school_id, created_at)
-		 SELECT ?, j.value, ?
-		 FROM json_each(?) j
-		 WHERE j.value != ''
-		 ON CONFLICT (user_id, school_id) DO NOTHING`)
-
 	prepareConn(&stmts.insertAuditLogConn, `INSERT INTO audit_logs (actor_id, actor_role, action, target_type, target_id, detail_json, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`)
 
@@ -814,7 +968,6 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 FROM school_invite_codes ic
 		 LEFT JOIN schools sch ON sch.id = ic.school_id
 		 WHERE UPPER(ic.code) = UPPER(?)
-		 ORDER BY CASE WHEN ic.code = ? THEN 0 ELSE 1 END
 		 LIMIT 1`)
 
 	prepareConn(&stmts.incrementInviteCodeUsedTx, `UPDATE school_invite_codes
@@ -884,7 +1037,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 ORDER BY created_at DESC, rowid DESC
 		 LIMIT ?`)
 
-	prepareConn(&stmts.prevWHO5, `SELECT q1, q2, q3, q4, q5, total_score, created_at
+	prepareConn(&stmts.previousWHO5, `SELECT q1, q2, q3, q4, q5, total_score, created_at
 		 FROM who5_assessments
 		 WHERE user_id = ?
 		 ORDER BY created_at DESC, rowid DESC
@@ -916,6 +1069,11 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 
 	prepareConn(&stmts.isCounselorAssignedTx, `SELECT 1 FROM counselor_schools WHERE user_id = ? AND school_id = ?`)
 
+	prepareConn(&stmts.resolveSchoolCounselorTx, `SELECT COALESCE(NULLIF(trim(u.name), ''), u.username, '')
+		 FROM users u
+		 JOIN counselor_schools cs ON cs.user_id = u.id
+		 WHERE u.id = ? AND u.role = ? AND u.status = ? AND cs.school_id = ?`)
+
 	prepareConn(&stmts.caseAttachmentCountTx, `SELECT COUNT(*) FROM case_attachments WHERE case_id = ?`)
 
 	prepareConn(&stmts.latestCaseAttachmentCreatedAtTx, `SELECT COALESCE(MAX(created_at), '') FROM case_attachments WHERE case_id = ?`)
@@ -925,10 +1083,10 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 
 	prepareConn(&stmts.latestCaseMessageCreatedAtTx, `SELECT COALESCE(MAX(created_at), '') FROM case_messages WHERE case_id = ?`)
 
-	prepareConn(&stmts.recentStudentCaseMsgs, `SELECT body
+	prepareConn(&stmts.recentStudentCaseMessages, `SELECT body
 		 FROM case_messages
 		 WHERE case_id = ? AND sender_role = 'student'
-		 ORDER BY created_at DESC, rowid DESC
+		 ORDER BY created_at DESC, id DESC
 		 LIMIT ?`)
 
 	prepareConn(&stmts.studentCaseMsgSnapshotTx, `SELECT COUNT(*), COALESCE(MAX(rowid), 0)
@@ -1024,27 +1182,35 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		)`
 	prepareConn(&stmts.countActiveAcceptedPairTx, sqlCountActiveAcceptedPair)
 
-	const sqlCountFriendPairLimits = `SELECT COALESCE(SUM(actor_cnt), 0), COALESCE(SUM(target_cnt), 0) FROM (
-		SELECT 1 AS actor_cnt, 0 AS target_cnt
-		FROM friendships f
-		JOIN users u ON u.id = f.user_high_id
-		WHERE f.user_low_id = ? AND f.status IN ('accepted', 'pending') AND (f.status = 'accepted' OR f.requester_id = ?) AND u.status = 'active' AND u.role = 'student'
-		UNION ALL
-		SELECT 1 AS actor_cnt, 0 AS target_cnt
-		FROM friendships f
-		JOIN users u ON u.id = f.user_low_id
-		WHERE f.user_high_id = ? AND f.status IN ('accepted', 'pending') AND (f.status = 'accepted' OR f.requester_id = ?) AND u.status = 'active' AND u.role = 'student'
-		UNION ALL
-		SELECT 0 AS actor_cnt, COUNT(*) AS target_cnt
-		FROM friendships f
-		JOIN users u ON u.id = f.user_high_id
-		WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student'
-		UNION ALL
-		SELECT 0 AS actor_cnt, COUNT(*) AS target_cnt
-		FROM friendships f
-		JOIN users u ON u.id = f.user_low_id
-		WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student'
-	)`
+	const sqlCountFriendPairLimits = `SELECT
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id = ? AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id = ? AND u.status = 'active' AND u.role = 'student')
+		),
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student')
+		)`
 	prepareConn(&stmts.countFriendPairLimitsTx, sqlCountFriendPairLimits)
 
 	prepareConn(&stmts.insertFriendshipTx, `INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at, accepted_at)
@@ -1077,7 +1243,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 SET body = '', recalled_at = ?
 		 WHERE id = ? AND friendship_id = ? AND sender_id = ? AND recalled_at = ''`)
 
-	prepareConn(&stmts.deleteFriendMessageReactionsByMsgTx, `DELETE FROM friend_message_reactions
+	prepareConn(&stmts.deleteFriendMessageReactionsByMessageTx, `DELETE FROM friend_message_reactions
 		 WHERE message_id = ?`)
 
 	prepareConn(&stmts.latestFriendMessageIDTx, `SELECT id
@@ -1097,7 +1263,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 	prepareConn(&stmts.deleteFriendMessageReactionTx, `DELETE FROM friend_message_reactions
 		 WHERE message_id = ? AND user_id = ?`)
 
-	prepareConn(&stmts.listFriendMessageReactionsByMsgTx, `SELECT user_id, emoji
+	prepareConn(&stmts.listFriendMessageReactionsByMessageTx, `SELECT user_id, emoji
 		 FROM friend_message_reactions
 		 WHERE message_id = ?`)
 
@@ -1134,6 +1300,17 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		       LIMIT ?
 		   )`)
 
+	prepareConn(&stmts.pruneOrphanedUserWebPushSubsTx, `DELETE FROM web_push_subscriptions
+		 WHERE user_id = ?
+		   AND session_token_hash != ''
+		   AND NOT EXISTS (
+		       SELECT 1 FROM sessions s
+		       WHERE s.token_hash = web_push_subscriptions.session_token_hash
+		         AND s.user_id = web_push_subscriptions.user_id
+		         AND s.revoked_at IS NULL
+		         AND s.expires_at > ?
+		   )`)
+
 	prepareConn(&stmts.countUserWebPushSubsTx, `SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?`)
 
 	prepareConn(&stmts.deleteWebPushSubTx, `DELETE FROM web_push_subscriptions WHERE user_id = ? AND endpoint = ?`)
@@ -1142,21 +1319,36 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 		 WHERE user_id = ? AND session_token_hash = ? AND session_token_hash != ''`)
 
 	prepareConn(&stmts.pruneOrphanedSessionWebPushSubsTx, `DELETE FROM web_push_subscriptions
-		 WHERE session_token_hash != ''
-		   AND session_token_hash IN (
-		       SELECT token_hash FROM (
-		           SELECT token_hash FROM sessions WHERE expires_at <= ? LIMIT 500
-		       )
-		       UNION ALL
-		       SELECT token_hash FROM (
-		           SELECT token_hash FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at <= ? LIMIT 500
-		       )
+		 WHERE rowid IN (
+		       SELECT sub.rowid
+		       FROM web_push_subscriptions sub
+		       WHERE sub.session_token_hash != ''
+		         AND NOT EXISTS (
+		             SELECT 1 FROM sessions s
+		             WHERE s.token_hash = sub.session_token_hash
+		               AND s.user_id = sub.user_id
+		               AND s.revoked_at IS NULL
+		               AND s.expires_at > ?
+		         )
+		       LIMIT 500
 		   )
 		 RETURNING user_id`)
 
 	prepareConn(&stmts.deleteWebPushEndpointReturningTx, `DELETE FROM web_push_subscriptions WHERE endpoint = ? RETURNING user_id`)
 
 	prepareConn(&stmts.listCaseStoredAttachmentIDsTx, `SELECT id FROM case_attachments WHERE case_id = ? AND file_path IS NOT NULL AND file_path != ''`)
+
+	prepareConn(&stmts.storedAttachmentExistsTx, `SELECT 1 FROM case_attachments WHERE case_id = ? AND id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`)
+
+	prepareConn(&stmts.caseHasStoredAttachmentsTx, `SELECT 1 FROM case_attachments WHERE case_id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`)
+
+	prepareConn(&stmts.pruneViewCaseAuditLogsTx, `DELETE FROM audit_logs
+		 WHERE id IN (
+		     SELECT id FROM audit_logs
+		     WHERE action = 'view_case' AND created_at < ?
+		     ORDER BY created_at ASC, id ASC
+		     LIMIT ?
+		 )`)
 
 	prepareConn(&stmts.deleteCaseMessagesByCaseTx, `DELETE FROM case_messages WHERE case_id = ?`)
 
@@ -1184,8 +1376,8 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 			if !ok {
 				return nil
 			}
-			prepRaw := func(target **rawWriteStmt, query string) error {
-				rw, rwErr := prepareRawWriteStmt(ctx, prep, query)
+			prepRaw := func(target **rawWriteStatement, query string) error {
+				rw, rwErr := prepareRawWriteStatement(ctx, prep, query)
 				if rwErr != nil {
 					return rwErr
 				}
@@ -1193,7 +1385,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 				return nil
 			}
 			for _, spec := range []struct {
-				target **rawWriteStmt
+				target **rawWriteStatement
 				query  string
 			}{
 				{&stmts.rawBeginImmediate, `BEGIN IMMEDIATE`},
@@ -1213,20 +1405,71 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 				{&stmts.rawInsertCaseMessage, `INSERT INTO case_messages (id, case_id, sender_id, sender_role, body, created_at) VALUES (?, ?, ?, ?, ?, ?)`},
 				{&stmts.rawTouchCaseUpdatedAt, `UPDATE cases SET updated_at = ? WHERE id = ?`},
 				{&stmts.rawEscalateCaseLaneTx, `UPDATE cases SET lane = ?, sla_due_at = ?, updated_at = ?, has_sensitive_media = CASE WHEN ? = 1 THEN 1 ELSE has_sensitive_media END WHERE id = ?`},
-				{&stmts.rawInsertFriendshipTx, `INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at, accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`},
+				{&stmts.rawInsertFriendshipTx, `INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at, accepted_at) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5, NULL)`},
 				{&stmts.rawAcceptFriendshipTx, `UPDATE friendships SET status = ?, updated_at = ?, accepted_at = ? WHERE id = ?`},
 				{&stmts.rawInsertFriendMessage, insertFriendMessageSQL},
 				{&stmts.rawTouchFriendshipUpdatedAt, `UPDATE friendships SET updated_at = ?, last_message_body = ?, last_message_at = ?, last_message_recalled = 0 WHERE id = ?`},
-				{&stmts.rawLookupActiveStudentAndPairTx, `SELECT u.id, u.username, u.name, u.friend_code,
-		        f.id, f.requester_id, f.status, f.created_at, f.updated_at
+				{&stmts.rawLookupActiveStudentAndPairTx, `SELECT u.id, u.username, u.name,
+		        f.id, f.requester_id, f.status, f.created_at, f.updated_at,
+		        CASE WHEN f.id IS NULL AND u.id != ?1 THEN (
+		            (SELECT COUNT(*)
+		             FROM friendships fl
+		             JOIN users ul ON ul.id = fl.user_high_id
+		             WHERE fl.user_low_id = ?1 AND fl.status = 'accepted' AND ul.status = 'active' AND ul.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships fl
+		             JOIN users ul ON ul.id = fl.user_high_id
+		             WHERE fl.user_low_id = ?1 AND fl.status = 'pending' AND fl.requester_id = ?1 AND ul.status = 'active' AND ul.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships fh
+		             JOIN users uh ON uh.id = fh.user_low_id
+		             WHERE fh.user_high_id = ?1 AND fh.status = 'accepted' AND uh.status = 'active' AND uh.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships fh
+		             JOIN users uh ON uh.id = fh.user_low_id
+		             WHERE fh.user_high_id = ?1 AND fh.status = 'pending' AND fh.requester_id = ?1 AND uh.status = 'active' AND uh.role = 'student')
+		        ) ELSE 0 END AS a,
+		        CASE WHEN f.id IS NULL AND u.id != ?1 THEN (
+		            (SELECT COUNT(*)
+		             FROM friendships tl
+		             JOIN users ul ON ul.id = tl.user_high_id
+		             WHERE tl.user_low_id = u.id AND tl.status = 'pending' AND tl.requester_id != u.id AND ul.status = 'active' AND ul.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships th
+		             JOIN users uh ON uh.id = th.user_low_id
+		             WHERE th.user_high_id = u.id AND th.status = 'pending' AND th.requester_id != u.id AND uh.status = 'active' AND uh.role = 'student')
+		        ) ELSE 0 END AS b
 		 FROM users u
 		 LEFT JOIN friendships f
-		   ON f.user_low_id = CASE WHEN ? < u.id THEN ? ELSE u.id END
-		  AND f.user_high_id = CASE WHEN ? < u.id THEN u.id ELSE ? END
-		 WHERE u.friend_code IS NOT NULL AND u.friend_code = ? AND u.status = ? AND u.role = ?`},
-				{&stmts.rawCountFriendPairLimitsTx, sqlCountFriendPairLimits},
-				{&stmts.rawCountActiveAcceptedPairTx, sqlCountActiveAcceptedPair},
-				{&stmts.rawLoadFriendshipForMessageWrite, sqlLoadFriendshipForMessageWrite},
+		   ON f.user_low_id = CASE WHEN ?1 < u.id THEN ?1 ELSE u.id END
+		  AND f.user_high_id = CASE WHEN ?1 < u.id THEN u.id ELSE ?1 END
+		 WHERE u.friend_code IS NOT NULL AND u.friend_code = ?2 AND u.status = 'active' AND u.role = 'student'`},
+				{&stmts.rawCountActiveAcceptedPairTx, `SELECT
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ?1 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ?1 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
+		),
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ?2 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ?2 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
+		)`},
+				{&stmts.rawLoadFriendshipForMessageWrite, `SELECT f.id, f.user_low_id, f.user_high_id, f.status, f.updated_at, f.last_message_at,
+		        u.status, u.role
+		 FROM friendships f
+		 JOIN users u ON u.id = CASE WHEN f.user_low_id = ?1 THEN f.user_high_id ELSE f.user_low_id END
+		 WHERE f.id = ?2 AND (f.user_low_id = ?1 OR f.user_high_id = ?1)`},
 				{&stmts.rawLatestMoodCheckinCreatedAtTx, sqlLatestMoodCheckinCreatedAt},
 			} {
 				if rawErr := prepRaw(spec.target, spec.query); rawErr != nil {
@@ -1244,7 +1487,7 @@ func prepareStoreStatements(ctx context.Context, readDB, writeDB *sql.DB, writeC
 	return stmts, nil
 }
 
-func (ps *preparedStmts) Close() error {
+func (ps *preparedStatements) Close() error {
 	if ps == nil {
 		return nil
 	}
@@ -1262,6 +1505,7 @@ func (ps *preparedStmts) Close() error {
 		ps.caseMessages,
 		ps.caseAttachments,
 		ps.caseAttachmentCount,
+		ps.listStoredAttachmentsRead,
 		ps.studentCases,
 		ps.counselorSchools,
 		ps.counselorSchoolRows,
@@ -1271,10 +1515,16 @@ func (ps *preparedStmts) Close() error {
 		ps.schoolMoodRows,
 		ps.listMoodCheckins,
 		ps.listWHO5,
+		ps.who5ByIDForUser,
+		ps.previousWHO5Before,
 		ps.counselorCasesSingle,
 		ps.counselorCasesSingleStatus,
 		ps.counselorCasesSingleLane,
 		ps.counselorCasesSingleLaneStatus,
+		ps.counselorCaseRowIDsSingleOffset,
+		ps.counselorCaseRowIDsSingleStatusOffset,
+		ps.counselorCaseRowIDsSingleLaneOffset,
+		ps.counselorCaseRowIDsSingleLaneStatusOff,
 		ps.counselorCasesSingleKeyset,
 		ps.counselorCasesSingleStatusKeyset,
 		ps.counselorCasesSingleLaneKeyset,
@@ -1291,7 +1541,7 @@ func (ps *preparedStmts) Close() error {
 		ps.counselorCasesByRowIDJSON,
 		ps.schoolEscalatedCases,
 		ps.schoolEscalatedCasesAll,
-		ps.recentStudentCaseMsgsRead,
+		ps.recentStudentCaseMessagesRead,
 		ps.studentCaseMsgSnapshotRead,
 		ps.lookupFriendByCodeWithPair,
 		ps.lookupFriendshipByPair,
@@ -1318,7 +1568,6 @@ func (ps *preparedStmts) Close() error {
 		ps.listSchoolInviteCodesBySchool,
 		ps.getVAPIDKeys,
 		ps.countPushSubsByUser,
-		ps.getUserPrefsRead,
 		ps.listWebPushSubsSingle,
 		ps.listWebPushSubsMulti,
 		ps.listCaseStaffWebPushSubs,
@@ -1328,8 +1577,6 @@ func (ps *preparedStmts) Close() error {
 		ps.commitTx,
 		ps.rollbackTx,
 		ps.loginUserVerifyTx,
-		ps.insertAuditLog,
-		ps.insertCounselorSchoolsBatch,
 		ps.insertAuditLogConn,
 		ps.insertSession,
 		ps.revokeSession,
@@ -1352,7 +1599,7 @@ func (ps *preparedStmts) Close() error {
 		ps.insertMoodCheckin,
 		ps.latestMoodCheckinCreatedAtTx,
 		ps.recentMoodLevels,
-		ps.prevWHO5,
+		ps.previousWHO5,
 		ps.insertWHO5,
 		ps.caseRateCount,
 		ps.latestStudentCaseCreatedAtTx,
@@ -1362,11 +1609,12 @@ func (ps *preparedStmts) Close() error {
 		ps.caseByIDTx,
 		ps.counselorCaseByIDTx,
 		ps.isCounselorAssignedTx,
+		ps.resolveSchoolCounselorTx,
 		ps.caseAttachmentCountTx,
 		ps.latestCaseAttachmentCreatedAtTx,
 		ps.insertCaseMessage,
 		ps.latestCaseMessageCreatedAtTx,
-		ps.recentStudentCaseMsgs,
+		ps.recentStudentCaseMessages,
 		ps.studentCaseMsgSnapshotTx,
 		ps.touchCaseUpdatedAt,
 		ps.touchCaseSensitiveMediaTx,
@@ -1390,12 +1638,12 @@ func (ps *preparedStmts) Close() error {
 		ps.loadFriendMessageReplyTargetTx,
 		ps.touchFriendshipUpdatedAt,
 		ps.recallFriendMessageTx,
-		ps.deleteFriendMessageReactionsByMsgTx,
+		ps.deleteFriendMessageReactionsByMessageTx,
 		ps.latestFriendMessageIDTx,
 		ps.markFriendshipLastMessageRecalledTx,
 		ps.upsertFriendMessageReactionTx,
 		ps.deleteFriendMessageReactionTx,
-		ps.listFriendMessageReactionsByMsgTx,
+		ps.listFriendMessageReactionsByMessageTx,
 		ps.insertVAPIDKeysIgnoreTx,
 		ps.getVAPIDKeysTx,
 		ps.userStatusByIDTx,
@@ -1403,12 +1651,16 @@ func (ps *preparedStmts) Close() error {
 		ps.lookupWebPushEndpointUserTx,
 		ps.upsertWebPushSubTx,
 		ps.pruneWebPushSubsTx,
+		ps.pruneOrphanedUserWebPushSubsTx,
 		ps.countUserWebPushSubsTx,
 		ps.deleteWebPushSubTx,
 		ps.deleteWebPushSubsBySessionTx,
 		ps.pruneOrphanedSessionWebPushSubsTx,
 		ps.deleteWebPushEndpointReturningTx,
 		ps.listCaseStoredAttachmentIDsTx,
+		ps.storedAttachmentExistsTx,
+		ps.caseHasStoredAttachmentsTx,
+		ps.pruneViewCaseAuditLogsTx,
 		ps.deleteCaseMessagesByCaseTx,
 		ps.deleteCaseAttachmentsByCaseTx,
 		ps.deleteCaseByIDTx,
@@ -1425,7 +1677,7 @@ func (ps *preparedStmts) Close() error {
 			}
 		}
 	}
-	rawAll := []*rawWriteStmt{
+	rawAll := []*rawWriteStatement{
 		ps.rawBeginImmediate,
 		ps.rawCommitTx,
 		ps.rawRollbackTx,
@@ -1443,7 +1695,6 @@ func (ps *preparedStmts) Close() error {
 		ps.rawInsertFriendMessage,
 		ps.rawTouchFriendshipUpdatedAt,
 		ps.rawLookupActiveStudentAndPairTx,
-		ps.rawCountFriendPairLimitsTx,
 		ps.rawCountActiveAcceptedPairTx,
 		ps.rawLoadFriendshipForMessageWrite,
 		ps.rawLatestMoodCheckinCreatedAtTx,

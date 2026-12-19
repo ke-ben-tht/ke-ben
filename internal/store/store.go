@@ -20,18 +20,26 @@ const (
 	maxCachedUserPrefs      = 512
 	maxCachedUserPrefsBytes = 512
 	bcryptSlotWaitTimeout   = 3 * time.Second
+	defaultPasswordHashCost = bcrypt.DefaultCost
 )
 
 var (
-	userPrefsEvictMu sync.Mutex
-	userPrefsCount   atomic.Int32
-	userPrefsCache   sync.Map
+	bcryptPasswordCost     atomic.Int32
+	dummyLoginPasswordHash = sync.OnceValue(mustDummyLoginPasswordHash)
 )
 
-var dummyLoginPasswordHash = sync.OnceValue(mustDummyLoginPasswordHash)
+func effectiveBcryptCost(override int) int {
+	if override > 0 {
+		return override
+	}
+	if cost := int(bcryptPasswordCost.Load()); cost > 0 {
+		return cost
+	}
+	return defaultPasswordHashCost
+}
 
 func mustDummyLoginPasswordHash() []byte {
-	hash, err := bcrypt.GenerateFromPassword([]byte("keben-timing-dummy-password"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("keben-timing-dummy-password"), effectiveBcryptCost(0))
 	if err != nil {
 		panic(err)
 	}
@@ -92,10 +100,14 @@ func (s *Store) generatePasswordHash(ctx context.Context, password []byte) ([]by
 		return nil, err
 	}
 	defer s.releaseBcryptSlot()
-	return bcrypt.GenerateFromPassword(password, bcrypt.DefaultCost)
+	override := 0
+	if s != nil {
+		override = s.bcryptCostOverride
+	}
+	return bcrypt.GenerateFromPassword(password, effectiveBcryptCost(override))
 }
 
-func (s *Store) LoginContext(ctx context.Context, username, password string) (User, string, error) {
+func (s *Store) Login(ctx context.Context, username, password string) (User, string, error) {
 	username = NormalizeUsername(username)
 	if len(username) < 3 || len(username) > 32 || len(password) < minPasswordBytes || len(password) > maxPasswordBytes {
 		return User{}, "", ErrInvalidCredentials
@@ -137,7 +149,7 @@ func (s *Store) LoginContext(ctx context.Context, username, password string) (Us
 		return User{}, "", err
 	}
 
-	if err := hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
+	if err := s.hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
 		return User{}, "", err
 	}
 
@@ -163,7 +175,7 @@ func (s *Store) LoginContext(ctx context.Context, username, password string) (Us
 	inFlightMask := cacheDomain(0)
 	lastPrune := s.lastSessionPrune.Load()
 	if lastPrune == 0 || time.Now().UTC().UnixNano()-lastPrune >= int64(sessionPruneInterval)-int64(time.Minute) {
-		inFlightMask = domPush
+		inFlightMask = cacheDomainPush
 	}
 	if err := s.withWriteConnDomains(ctx, inFlightMask, 0, func(ctx context.Context, _ *sql.Conn) error {
 		prunedSessions = false
@@ -187,7 +199,7 @@ func (s *Store) LoginContext(ctx context.Context, username, password string) (Us
 		if err := s.insertSessionHashConn(ctx, tokenHash, user.ID, now); err != nil {
 			return err
 		}
-		if inFlightMask&domPush != 0 {
+		if inFlightMask&cacheDomainPush != 0 {
 			pruned, prunedPush, err := s.pruneExpiredSessionsAndPushConn(ctx, now)
 			if err != nil {
 				return err
@@ -204,7 +216,7 @@ func (s *Store) LoginContext(ctx context.Context, username, password string) (Us
 			s.lastSessionPrune.Store(prunedAtNano)
 		}
 		for prunedUserID, deletedCount := range deletedPushByUser {
-			s.decUserPushSubCount(prunedUserID, deletedCount)
+			s.decrementUserPushSubCount(prunedUserID, deletedCount)
 		}
 	}); err != nil {
 		return User{}, "", err
@@ -215,9 +227,9 @@ func (s *Store) LoginContext(ctx context.Context, username, password string) (Us
 
 func hashTokenDigest(trimmed string) [sha256.Size]byte {
 	if len(trimmed) <= 128 {
-		var stackToken [128]byte
-		copiedLen := copy(stackToken[:], trimmed)
-		return sha256.Sum256(stackToken[:copiedLen])
+		var tokenBuf [128]byte
+		copiedLen := copy(tokenBuf[:], trimmed)
+		return sha256.Sum256(tokenBuf[:copiedLen])
 	}
 	return sha256.Sum256([]byte(trimmed))
 }
@@ -231,7 +243,7 @@ func (s *Store) AuthenticateTokenCachedOnly(token string) (User, bool) {
 }
 
 func (s *Store) AuthenticateTokenDigestCachedOnly(tokenDigest [sha256.Size]byte) (User, bool) {
-	snapExt, cacheable := s.syncExternalStamp(domAuth)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainAuth)
 	if !cacheable {
 		return User{}, false
 	}
@@ -240,11 +252,11 @@ func (s *Store) AuthenticateTokenDigestCachedOnly(tokenDigest [sha256.Size]byte)
 	if !ok {
 		return User{}, false
 	}
-	expNS := cached.expiresAtNano
-	if expNS == 0 {
-		expNS = cached.expiresAt.UnixNano()
+	expiresAtNano := cached.expiresAtNano
+	if expiresAtNano == 0 {
+		expiresAtNano = cached.expiresAt.UnixNano()
 	}
-	if time.Now().UnixNano() >= expNS {
+	if time.Now().UnixNano() >= expiresAtNano {
 		return User{}, false
 	}
 	if cached.user.Status != UserStatusActive {
@@ -262,15 +274,15 @@ func (s *Store) AuthenticateToken(ctx context.Context, token string) (User, erro
 }
 
 func (s *Store) AuthenticateTokenDigest(ctx context.Context, tokenDigest [sha256.Size]byte) (User, error) {
-	snapExt, cacheable := s.syncExternalStamp(domAuth)
+	snapExt, cacheable := s.syncExternalStamp(cacheDomainAuth)
 	snapAuth := s.authGen.Load()
 	if cacheable {
 		if cached, ok := s.readCache.getAuth(tokenDigest, snapExt, snapAuth); ok {
-			expNS := cached.expiresAtNano
-			if expNS == 0 {
-				expNS = cached.expiresAt.UnixNano()
+			expiresAtNano := cached.expiresAtNano
+			if expiresAtNano == 0 {
+				expiresAtNano = cached.expiresAt.UnixNano()
 			}
-			if time.Now().UnixNano() >= expNS {
+			if time.Now().UnixNano() >= expiresAtNano {
 				return User{}, ErrInvalidCredentials
 			}
 			if cached.user.Status == UserStatusDisabled {
@@ -322,7 +334,7 @@ func (s *Store) AuthenticateTokenDigest(ctx context.Context, tokenDigest [sha256
 		return User{}, err
 	}
 
-	if err := hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
+	if err := s.hydrateUserFields(&user, schoolID, schoolName, anonCode, friendCode, prefsJSON); err != nil {
 		return User{}, err
 	}
 
@@ -354,7 +366,17 @@ func (s *Store) AuthenticateTokenDigest(ctx context.Context, tokenDigest [sha256
 	return user, nil
 }
 
-func parseCachedUserPreferences(raw string) (UserPreferences, error) {
+func (c *storeReadCache) clearUserPreferences() {
+	if c == nil {
+		return
+	}
+	c.userPrefsEvictMu.Lock()
+	c.userPrefsCache.Clear()
+	c.userPrefsCount.Store(0)
+	c.userPrefsEvictMu.Unlock()
+}
+
+func (c *storeReadCache) parseUserPreferences(raw string) (UserPreferences, error) {
 	if raw == "" || raw == "{}" {
 		return UserPreferences{}, nil
 	}
@@ -363,36 +385,46 @@ func parseCachedUserPreferences(raw string) (UserPreferences, error) {
 		return UserPreferences{}, nil
 	}
 
-	if rawCached, ok := userPrefsCache.Load(trimmed); ok {
-		return *rawCached.(*UserPreferences), nil
+	if c != nil {
+		if rawCached, ok := c.userPrefsCache.Load(trimmed); ok {
+			return *rawCached.(*UserPreferences), nil
+		}
 	}
 
 	var prefs UserPreferences
 	if err := json.Unmarshal([]byte(trimmed), &prefs); err != nil {
 		return UserPreferences{}, err
 	}
-	if len(trimmed) <= maxCachedUserPrefsBytes {
+	if c != nil && len(trimmed) <= maxCachedUserPrefsBytes {
 		stored := prefs
-		userPrefsEvictMu.Lock()
-		if _, exists := userPrefsCache.Load(trimmed); !exists && userPrefsCount.Load() >= maxCachedUserPrefs {
+		c.userPrefsEvictMu.Lock()
+		if _, exists := c.userPrefsCache.Load(trimmed); !exists && c.userPrefsCount.Load() >= maxCachedUserPrefs {
 			toEvict := max(1, maxCachedUserPrefs/4)
-			userPrefsCache.Range(func(k, _ any) bool {
-				if _, loaded := userPrefsCache.LoadAndDelete(k); loaded {
-					userPrefsCount.Add(-1)
+			c.userPrefsCache.Range(func(k, _ any) bool {
+				if _, loaded := c.userPrefsCache.LoadAndDelete(k); loaded {
+					c.userPrefsCount.Add(-1)
 					toEvict--
 				}
 				return toEvict > 0
 			})
 		}
-		if _, loaded := userPrefsCache.LoadOrStore(trimmed, &stored); !loaded {
-			userPrefsCount.Add(1)
+		if _, loaded := c.userPrefsCache.LoadOrStore(trimmed, &stored); !loaded {
+			c.userPrefsCount.Add(1)
 		}
-		userPrefsEvictMu.Unlock()
+		c.userPrefsEvictMu.Unlock()
 	}
 	return prefs, nil
 }
 
-func hydrateUserFields(user *User, schoolID, schoolName, anonCode, friendCode sql.NullString, prefsJSON string) error {
+func (s *Store) parseCachedUserPreferences(raw string) (UserPreferences, error) {
+	if s == nil {
+		var rc *storeReadCache
+		return rc.parseUserPreferences(raw)
+	}
+	return s.readCache.parseUserPreferences(raw)
+}
+
+func (s *Store) hydrateUserFields(user *User, schoolID, schoolName, anonCode, friendCode sql.NullString, prefsJSON string) error {
 	if schoolID.Valid {
 		user.SchoolID = schoolID.String
 	}
@@ -405,7 +437,7 @@ func hydrateUserFields(user *User, schoolID, schoolName, anonCode, friendCode sq
 	if friendCode.Valid {
 		user.FriendCode = friendCode.String
 	}
-	prefs, err := parseCachedUserPreferences(prefsJSON)
+	prefs, err := s.parseCachedUserPreferences(prefsJSON)
 	if err != nil {
 		return fmt.Errorf("decode prefs_json for user %s: %w", user.ID, err)
 	}
