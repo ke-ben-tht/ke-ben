@@ -16,7 +16,7 @@ struct WellnessView: View {
     var app: AppState
     var vault: EvidenceVaultStore
     var isTabVisible: Bool = true
-    var onOpenCompanion: () -> Void = {}
+    var onOpenCompanion: (WHO5ChatHandoff?) -> Void = { _ in }
     var onOpenReport: () -> Void = {}
     var onOpenSettings: () -> Void = {}
 
@@ -26,6 +26,8 @@ struct WellnessView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .title3) private var cardIconBadgeSize: CGFloat = 40
+    @ScaledMetric(relativeTo: .title3) private var moodRowIconWidth: CGFloat = 26
 
     @State private var isSubmittingCheckin = false
     @State private var lastCheckinResult: MoodCheckinResult?
@@ -42,6 +44,7 @@ struct WellnessView: View {
     @State private var historyLoadGeneration = 0
 
     @State private var lastWHO5Result: WHO5Result?
+    @State private var lastWHO5Analysis: WHO5AnalysisResult?
     @State private var pendingWHO5Action: PendingWHO5Action?
     @State private var mutationEpoch = 0
     @State private var calendarTimeVersion = 0
@@ -59,7 +62,7 @@ struct WellnessView: View {
     }
 
     private enum PendingWHO5Action {
-        case openCompanion
+        case openCompanion(WHO5ChatHandoff?)
         case openReport
     }
 
@@ -203,6 +206,7 @@ struct WellnessView: View {
             assessments = []
             lastCheckinResult = nil
             lastWHO5Result = nil
+            lastWHO5Analysis = nil
             checkinResetToken += 1
             checkinError = nil
             historyError = nil
@@ -246,22 +250,29 @@ struct WellnessView: View {
                     vault: vault,
                     mode: hasSharedPasscode ? .unlock : .setup,
                     reason: "Nhập mã 4 số để xem lịch sử.",
-                    biometricReason: "Mở khóa Lịch sử cảm xúc và đánh giá WHO-5."
+                    biometricReason: "Mở khóa Lịch sử cảm xúc và Nhìn lại 2 tuần."
                 ) {
                     app.unlockPasscodeSession()
                 }
             case .who5:
                 WHO5ReflectionSheet(
                     app: app,
-                    onCompleted: { result in
+                    onSubmitted: { result in
                         mutationEpoch += 1
                         lastWHO5Result = result
+                        lastWHO5Analysis = nil
                         if isHistoryUnlocked {
                             assessments.insert(result.assessment, at: 0)
                         }
                     },
-                    onOpenCompanion: {
-                        pendingWHO5Action = .openCompanion
+                    onAnalysisReady: { result, analysis in
+                        if lastWHO5Result?.assessment.id == result.assessment.id || lastWHO5Result == nil {
+                            lastWHO5Result = result
+                            lastWHO5Analysis = analysis
+                        }
+                    },
+                    onOpenCompanion: { handoff in
+                        pendingWHO5Action = .openCompanion(handoff)
                         activeSheet = nil
                     },
                     onOpenReport: {
@@ -282,8 +293,8 @@ struct WellnessView: View {
         guard let action = pendingWHO5Action else { return }
         pendingWHO5Action = nil
         switch action {
-        case .openCompanion:
-            onOpenCompanion()
+        case .openCompanion(let handoff):
+            onOpenCompanion(handoff)
         case .openReport:
             onOpenReport()
         }
@@ -327,7 +338,9 @@ struct WellnessView: View {
 
     @ViewBuilder
     private var supportActionButtons: some View {
-        Button(action: onOpenCompanion) {
+        Button {
+            onOpenCompanion(nil)
+        } label: {
             Label("Trò chuyện AI", systemImage: "bubble.left.and.text.bubble.right.fill")
                 .font(AppTheme.detailSemibold)
                 .frame(maxWidth: .infinity, minHeight: 44)
@@ -377,7 +390,7 @@ struct WellnessView: View {
                         .font(.title3.weight(.semibold))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(AppTheme.statusInfo)
-                        .frame(width: 40, height: 40)
+                        .frame(width: cardIconBadgeSize, height: cardIconBadgeSize)
                         .background(
                             AppTheme.statusInfo.opacity(0.12),
                             in: RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -386,7 +399,7 @@ struct WellnessView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Đánh giá WHO-5")
+                    Text("Nhìn lại 2 tuần")
                         .font(AppTheme.action)
                         .foregroundStyle(.primary)
                     if let latest {
@@ -394,7 +407,7 @@ struct WellnessView: View {
                             .font(AppTheme.detail.monospacedDigit())
                             .foregroundStyle(latestTint)
                     } else {
-                        Text("5 câu về 2 tuần qua")
+                        Text("5 câu hỏi ngắn")
                             .font(AppTheme.detail)
                             .foregroundStyle(.secondary)
                     }
@@ -416,24 +429,35 @@ struct WellnessView: View {
     }
 
     private func who5ResultBanner(_ result: WHO5Result) -> some View {
-        let tint = who5ScoreColor(result.assessment.total_score, suggestCounselor: result.suggest_counselor)
+        let resolvedAnalysis: WHO5AnalysisResult = if let cached = lastWHO5Analysis,
+                                                      cached.assessment_id == result.assessment.id {
+            cached
+        } else {
+            WHO5LocalFallbackBuilder.build(from: result)
+        }
+        let suggestCounselor = resolvedAnalysis.suggest_counselor || result.suggest_counselor
+        let tint = who5ScoreColor(result.assessment.total_score, suggestCounselor: suggestCounselor)
+        let handoff = WHO5ChatHandoff(
+            assessmentId: result.assessment.id,
+            openerMessage: WHO5LocalFallbackBuilder.normalizedOpener(
+                from: resolvedAnalysis,
+                totalScore: result.assessment.total_score
+            )
+        )
 
-        return VStack(alignment: .leading, spacing: 12) {
-            Text(result.guidance_note)
-                .font(AppTheme.detail)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(resolvedAnalysis.headline)
+                .font(AppTheme.action)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if result.suggest_counselor {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(spacing: 8) {
-                        counselorSuggestionButtons
-                    }
-                } else {
-                    HStack(spacing: 10) {
-                        counselorSuggestionButtons
-                    }
-                }
+            Text(resolvedAnalysis.summary)
+                .font(AppTheme.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(spacing: 8) {
+                who5BannerActionButtons(handoff: handoff, showCounselor: suggestCounselor)
             }
         }
         .padding(14)
@@ -442,9 +466,11 @@ struct WellnessView: View {
     }
 
     @ViewBuilder
-    private var counselorSuggestionButtons: some View {
-        Button(action: onOpenReport) {
-            Label("Kết nối tư vấn viên", systemImage: "shield.lefthalf.filled")
+    private func who5BannerActionButtons(handoff: WHO5ChatHandoff, showCounselor: Bool) -> some View {
+        Button {
+            onOpenCompanion(handoff)
+        } label: {
+            Label("Trò chuyện với AI", systemImage: "bubble.left.and.text.bubble.right.fill")
                 .font(AppTheme.detailSemibold)
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
@@ -452,13 +478,15 @@ struct WellnessView: View {
         .buttonBorderShape(.capsule)
         .tint(AppTheme.prominentAccentFill)
 
-        Button(action: onOpenCompanion) {
-            Label("Trò chuyện AI", systemImage: "bubble.left.and.text.bubble.right.fill")
-                .font(AppTheme.detailSemibold)
-                .frame(maxWidth: .infinity, minHeight: 44)
+        if showCounselor {
+            Button(action: onOpenReport) {
+                Label("Nhắn chuyên viên tham vấn", systemImage: "shield.lefthalf.filled")
+                    .font(AppTheme.detailSemibold)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
         }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
     }
 
     private func nonStudentNotice(role: String) -> some View {
@@ -473,7 +501,7 @@ struct WellnessView: View {
                     .accessibilityAddTraits(.isHeader)
             }
 
-            Text("Nhật ký cảm xúc và WHO-5 dành cho học sinh.")
+            Text("Nhật ký cảm xúc và Nhìn lại 2 tuần dành cho học sinh.")
                 .font(AppTheme.body)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -491,12 +519,12 @@ struct WellnessView: View {
                 Group {
                     if isAuthenticatingHistory {
                         ProgressView()
-                            .frame(width: 40, height: 40)
+                            .frame(width: cardIconBadgeSize, height: cardIconBadgeSize)
                     } else {
                         Image(systemName: (hasSharedPasscode && vault.canUseBiometrics) ? vault.biometrySymbol : "lock.fill")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(AppTheme.accentText)
-                            .frame(width: 40, height: 40)
+                            .frame(width: cardIconBadgeSize, height: cardIconBadgeSize)
                             .background(
                                 AppTheme.accent.opacity(0.12),
                                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -555,6 +583,7 @@ struct WellnessView: View {
         assessments = []
         lastCheckinResult = nil
         lastWHO5Result = nil
+        lastWHO5Analysis = nil
         checkinResetToken += 1
         checkinError = nil
         historyError = nil
@@ -570,7 +599,7 @@ struct WellnessView: View {
             let expectedUserID = app.session?.userID
             isAuthenticatingHistory = true
             let result = await vault.authenticateBiometrics(
-                reason: "Mở khóa Lịch sử cảm xúc và đánh giá WHO-5."
+                reason: "Mở khóa Lịch sử cảm xúc và Nhìn lại 2 tuần."
             )
             isAuthenticatingHistory = false
             guard !Task.isCancelled,
@@ -640,14 +669,15 @@ struct WellnessView: View {
             }
 
             if !checkins.isEmpty {
+                let lastCheckinID = checkins.last?.id
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(checkins.enumerated()), id: \.element.id) { index, item in
+                    ForEach(checkins) { item in
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: AppTheme.moodSymbol(item.mood_level))
                                 .font(.title3)
                                 .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(AppTheme.moodColor(item.mood_level))
-                                .frame(width: 26)
+                                .frame(minWidth: moodRowIconWidth)
                                 .padding(.top, 1)
                                 .accessibilityHidden(true)
 
@@ -694,8 +724,9 @@ struct WellnessView: View {
                             }
                         }
                         .padding(.vertical, 12)
+                        .accessibilityElement(children: .combine)
 
-                        if index < checkins.count - 1 {
+                        if item.id != lastCheckinID {
                             Divider().padding(.leading, 38)
                         }
                     }
@@ -724,7 +755,7 @@ struct WellnessView: View {
         defer { isSubmittingCheckin = false }
 
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        let req = MoodCheckinRequest(
+        let request = MoodCheckinRequest(
             mood_level: mood,
             context_tag: selectedTag,
             note: cleanNote.isEmpty ? nil : cleanNote
@@ -732,7 +763,7 @@ struct WellnessView: View {
 
         do {
             let result = try await app.authorized { auth in
-                try await app.api.createMoodCheckin(req, for: auth)
+                try await app.api.createMoodCheckin(request, for: auth)
             }
             guard !Task.isCancelled, app.session?.userID == expectedUserID, isStudentAccount else { return false }
             mutationEpoch += 1
@@ -1285,7 +1316,7 @@ private struct MoodWeatherMorphGlyph: View, Animatable {
     }
 }
 
-private struct MoodAmbientGlow: View, Animatable {
+private struct MoodBackdropGradient: View, Animatable {
     var level: Double
     let palette: [Color.Resolved]
     let isDark: Bool
@@ -1562,7 +1593,7 @@ private struct WellnessCheckinCard: View {
 
     private func moodSpectrumStage(resolvedPalette: [Color.Resolved]) -> some View {
         VStack(spacing: 16) {
-            heroDisplay(resolvedPalette: resolvedPalette)
+            selectedMoodDisplay(resolvedPalette: resolvedPalette)
 
             VStack(spacing: 8) {
                 spectrumTrack(resolvedPalette: resolvedPalette)
@@ -1607,7 +1638,7 @@ private struct WellnessCheckinCard: View {
     @ViewBuilder
     private func stageBackground(resolvedPalette: [Color.Resolved]) -> some View {
         if let morphLevel = activeMorphLevel, contrast != .increased {
-            MoodAmbientGlow(
+            MoodBackdropGradient(
                 level: morphLevel,
                 palette: resolvedPalette,
                 isDark: colorScheme == .dark
@@ -1616,7 +1647,7 @@ private struct WellnessCheckinCard: View {
         }
     }
 
-    private func heroDisplay(resolvedPalette: [Color.Resolved]) -> some View {
+    private func selectedMoodDisplay(resolvedPalette: [Color.Resolved]) -> some View {
         let titleTransition: AnyTransition = reduceMotion
             ? .identity
             : .asymmetric(
@@ -2023,9 +2054,16 @@ private struct MoodSpectrumGestureOverlay: UIViewRepresentable {
 }
 
 private struct WHO5ReflectionSheet: View {
+    private enum Stage {
+        case questions
+        case analyzing(WHO5Result)
+        case result(WHO5Result, WHO5AnalysisResult)
+    }
+
     var app: AppState
-    let onCompleted: (WHO5Result) -> Void
-    let onOpenCompanion: () -> Void
+    let onSubmitted: (WHO5Result) -> Void
+    let onAnalysisReady: (WHO5Result, WHO5AnalysisResult) -> Void
+    let onOpenCompanion: (WHO5ChatHandoff) -> Void
     let onOpenReport: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2033,14 +2071,19 @@ private struct WHO5ReflectionSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dismiss) private var dismiss
-    @AccessibilityFocusState(for: .voiceOver) private var resultFocused: Bool
     @AccessibilityFocusState(for: .voiceOver) private var questionFocused: Bool
 
     @State private var currentIndex = 0
     @State private var answers: [Int?] = Array(repeating: nil, count: 5)
     @State private var isSubmitting = false
-    @State private var result: WHO5Result?
+    @State private var stage: Stage = .questions
+    @State private var analyzingPhase: WHO5AnalyzingPhase = .collecting
+    @State private var orbPulseTrigger = 0
+    @State private var orbPulseStrength: Double = 0.5
     @State private var errorMessage: String?
+    @State private var cooldownRemainingSeconds = 0
+    @State private var cooldownTask: Task<Void, Never>?
+    @State private var analysisTask: Task<Void, Never>?
     @State private var submitErrorPulse = 0
     @State private var showsDiscardConfirm = false
 
@@ -2077,12 +2120,35 @@ private struct WHO5ReflectionSheet: View {
         answers[currentIndex]
     }
 
+    private var isQuestionsStage: Bool {
+        if case .questions = stage { return true }
+        return false
+    }
+
+    private var isAnalyzingStage: Bool {
+        if case .analyzing = stage { return true }
+        return false
+    }
+
+    private var isResultStage: Bool {
+        if case .result = stage { return true }
+        return false
+    }
+
+    private var isCoolingDown: Bool {
+        cooldownRemainingSeconds > 0
+    }
+
     private var hasUnsavedAnswers: Bool {
-        result == nil && answers.contains(where: { $0 != nil })
+        isQuestionsStage && answers.contains(where: { $0 != nil })
     }
 
     private var firstUnansweredIndex: Int? {
         answers.firstIndex(where: { $0 == nil })
+    }
+
+    private var navigationTitleText: String {
+        isResultStage ? "Phân tích sơ bộ" : "Nhìn lại 2 tuần"
     }
 
     var body: some View {
@@ -2091,11 +2157,23 @@ private struct WHO5ReflectionSheet: View {
                 ScrollViewReader { scrollProxy in
                     ScrollView {
                         Group {
-                            if let result {
-                                resultView(result)
-                                    .frame(minHeight: max(0, viewport.size.height - 32), alignment: .center)
-                            } else {
+                            switch stage {
+                            case .questions:
                                 questionStage
+                            case .analyzing:
+                                WHO5AnalyzingStageView(
+                                    phase: analyzingPhase,
+                                    pulseTrigger: orbPulseTrigger,
+                                    pulseStrength: orbPulseStrength
+                                )
+                                .frame(minHeight: max(0, viewport.size.height - 40), alignment: .center)
+                                .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
+                            case .result(let submittedResult, let resolvedAnalysis):
+                                WHO5ResultStageView(
+                                    result: submittedResult,
+                                    analysis: resolvedAnalysis
+                                )
+                                .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
                             }
                         }
                         .id("who5-top")
@@ -2107,34 +2185,65 @@ private struct WHO5ReflectionSheet: View {
                     .onChange(of: currentIndex) { _, _ in
                         scrollProxy.scrollTo("who5-top", anchor: .top)
                     }
+                    .onChange(of: isResultStage) { _, isResult in
+                        if isResult {
+                            scrollProxy.scrollTo("who5-top", anchor: .top)
+                        }
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if result == nil {
+                switch stage {
+                case .questions:
                     bottomActionBar
+                case .analyzing:
+                    EmptyView()
+                case .result(let submittedResult, let resolvedAnalysis):
+                    WHO5ResultActionBar(
+                        suggestCounselor: resolvedAnalysis.suggest_counselor || submittedResult.suggest_counselor,
+                        onOpenCompanion: {
+                            let opener = WHO5LocalFallbackBuilder.normalizedOpener(
+                                from: resolvedAnalysis,
+                                totalScore: submittedResult.assessment.total_score
+                            )
+                            onOpenCompanion(
+                                WHO5ChatHandoff(
+                                    assessmentId: submittedResult.assessment.id,
+                                    openerMessage: opener
+                                )
+                            )
+                        },
+                        onOpenCounselor: onOpenReport,
+                        onDone: { dismiss() }
+                    )
                 }
             }
-            .background(AppTheme.canvasBackground.ignoresSafeArea())
-            .navigationTitle("WHO-5")
+            .background(
+                (isResultStage ? AppTheme.surfaceBackground : AppTheme.canvasBackground)
+                    .ignoresSafeArea()
+            )
+            .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        if hasUnsavedAnswers {
-                            showsDiscardConfirm = true
-                        } else {
-                            dismiss()
+                if !isAnalyzingStage {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button {
+                            if hasUnsavedAnswers {
+                                showsDiscardConfirm = true
+                            } else {
+                                dismiss()
+                            }
+                        } label: {
+                            Label("Đóng", systemImage: "xmark")
                         }
-                    } label: {
-                        Label("Đóng", systemImage: "xmark")
+                        .disabled(isSubmitting)
                     }
-                    .disabled(isSubmitting)
                 }
             }
         }
-        .interactiveDismissDisabled(isSubmitting || hasUnsavedAnswers)
+        .interactiveDismissDisabled(isSubmitting || isAnalyzingStage || hasUnsavedAnswers)
         .confirmationDialog(
-            "Bỏ câu trả lời WHO-5?",
+            "Bỏ câu trả lời Nhìn lại 2 tuần?",
             isPresented: $showsDiscardConfirm,
             titleVisibility: .visible
         ) {
@@ -2145,21 +2254,27 @@ private struct WHO5ReflectionSheet: View {
         } message: {
             Text("Các câu bạn đã chọn chưa được lưu lại.")
         }
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(isAnalyzingStage ? .hidden : .visible)
         .sensoryFeedback(.selection, trigger: currentAnswer)
         .sensoryFeedback(.error, trigger: submitErrorPulse)
+        .onDisappear {
+            cooldownTask?.cancel()
+            cooldownTask = nil
+            analysisTask?.cancel()
+            analysisTask = nil
+        }
     }
 
     private var questionStage: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    ForEach(questions.indices, id: \.self) { idx in
-                        let isReached = idx <= currentIndex
-                        let isAnswered = answers[idx] != nil
-                        let canJump = idx <= currentIndex || isAnswered || (idx > 0 && answers[idx - 1] != nil)
+                    ForEach(questions.indices, id: \.self) { index in
+                        let isReached = index <= currentIndex
+                        let isAnswered = answers[index] != nil
+                        let canJump = index <= currentIndex || isAnswered || (index > 0 && answers[index - 1] != nil)
 
-                        let segmentColor: Color = if idx == currentIndex {
+                        let segmentColor: Color = if index == currentIndex {
                             AppTheme.accentText
                         } else if isAnswered {
                             AppTheme.statusPositive.opacity(0.65)
@@ -2170,8 +2285,8 @@ private struct WHO5ReflectionSheet: View {
                         }
 
                         Button {
-                            guard canJump, idx != currentIndex else { return }
-                            goToQuestion(idx)
+                            guard canJump, index != currentIndex else { return }
+                            goToQuestion(index)
                         } label: {
                             Capsule()
                                 .fill(segmentColor)
@@ -2181,8 +2296,8 @@ private struct WHO5ReflectionSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!canJump || isSubmitting)
-                        .accessibilityLabel("Câu \(idx + 1)\(isAnswered ? ", đã trả lời" : ", chưa trả lời")")
-                        .accessibilityAddTraits(idx == currentIndex ? .isSelected : [])
+                        .accessibilityLabel("Câu \(index + 1)\(isAnswered ? ", đã trả lời" : ", chưa trả lời")")
+                        .accessibilityAddTraits(index == currentIndex ? .isSelected : [])
                     }
                 }
                 .animation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion), value: currentIndex)
@@ -2207,7 +2322,8 @@ private struct WHO5ReflectionSheet: View {
                     .accessibilityFocused($questionFocused)
 
                 VStack(spacing: 0) {
-                    ForEach(Array(scoreOptions.enumerated()), id: \.element.score) { rowIndex, option in
+                    let lastOptionScore = scoreOptions.last?.score
+                    ForEach(scoreOptions, id: \.score) { option in
                         let isSelected = answers[currentIndex] == option.score
 
                         Button {
@@ -2259,7 +2375,7 @@ private struct WHO5ReflectionSheet: View {
                         .accessibilityLabel("\(option.label), \(option.score) điểm")
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
 
-                        if rowIndex < scoreOptions.count - 1 {
+                        if option.score != lastOptionScore {
                             Divider().padding(.leading, 42)
                         }
                     }
@@ -2268,7 +2384,7 @@ private struct WHO5ReflectionSheet: View {
             .id(currentIndex)
             .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
 
-            Text("Chỉ mang tính tham khảo, không thay thế chuyên môn.")
+            Text("Kết quả chỉ mang tính tham khảo, không thay thế chẩn đoán y tế.")
                 .font(AppTheme.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2277,7 +2393,13 @@ private struct WHO5ReflectionSheet: View {
 
     private var bottomActionBar: some View {
         VStack(spacing: 8) {
-            if let errorMessage {
+            if isCoolingDown {
+                NoticeBanner(
+                    symbol: "clock.badge.exclamationmark",
+                    tint: AppTheme.statusWarning,
+                    text: "Vui lòng đợi \(cooldownRemainingSeconds) giây trước khi đánh giá lại."
+                )
+            } else if let errorMessage {
                 NoticeBanner(
                     symbol: "exclamationmark.triangle.fill",
                     tint: AppTheme.statusCritical,
@@ -2351,7 +2473,7 @@ private struct WHO5ReflectionSheet: View {
                     reduceTransparency: reduceTransparency,
                     increasedContrast: contrast == .increased
                 )
-                .disabled(isSubmitting || (isLastQuestion ? !isComplete : currentAnswer == nil))
+                .disabled(isSubmitting || (isLastQuestion ? (!isComplete || isCoolingDown) : currentAnswer == nil))
             }
         }
         .padding(.horizontal, AppLayout.pageHorizontal)
@@ -2368,7 +2490,10 @@ private struct WHO5ReflectionSheet: View {
             return "Đang lưu…"
         }
         if isLastQuestion {
-            return "Xem kết quả"
+            if isCoolingDown {
+                return "Đợi \(cooldownRemainingSeconds)s…"
+            }
+            return "Phân tích kết quả"
         }
         return "Tiếp theo"
     }
@@ -2382,94 +2507,31 @@ private struct WHO5ReflectionSheet: View {
         AccessibilityNotification.Announcement("Câu \(clamped + 1)/\(questions.count): \(questions[clamped])").post()
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, result == nil, currentIndex == clamped else { return }
+            guard !Task.isCancelled, isQuestionsStage, currentIndex == clamped else { return }
             questionFocused = true
         }
     }
 
-    private func resultView(_ res: WHO5Result) -> some View {
-        let tint = who5ScoreColor(res.assessment.total_score, suggestCounselor: res.suggest_counselor)
-
-        return VStack(spacing: 22) {
-            VStack(spacing: 16) {
-                WHO5RingGauge(
-                    score: res.assessment.total_score,
-                    tint: tint,
-                    size: 128,
-                    lineWidth: 11,
-                    compact: false
-                )
-
-                Text(res.guidance_note)
-                    .font(AppTheme.body)
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text("Chỉ mang tính tham khảo, không thay thế chuyên môn.")
-                    .font(AppTheme.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, 12)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityFocused($resultFocused)
-            .onAppear {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(120))
-                    guard !Task.isCancelled else { return }
-                    resultFocused = true
+    private func startRateLimitCooldown(seconds: Int) {
+        let clamped = max(1, seconds)
+        cooldownTask?.cancel()
+        cooldownRemainingSeconds = clamped
+        errorMessage = nil
+        let targetDate = Date().addingTimeInterval(TimeInterval(clamped))
+        cooldownTask = Task { @MainActor in
+            while !Task.isCancelled {
+                let remaining = Int(ceil(targetDate.timeIntervalSinceNow))
+                if remaining <= 0 {
+                    cooldownRemainingSeconds = 0
+                    cooldownTask = nil
+                    return
                 }
-            }
-
-            VStack(spacing: 10) {
-                if res.suggest_counselor {
-                    Button(action: onOpenReport) {
-                        Label("Nhắn tư vấn viên", systemImage: "shield.lefthalf.filled")
-                            .font(AppTheme.action)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .appProminentCapsuleButton(
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: contrast == .increased
-                    )
-
-                    Button(action: onOpenCompanion) {
-                        Label("Trò chuyện AI", systemImage: "bubble.left.and.text.bubble.right.fill")
-                            .font(AppTheme.action)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
+                if cooldownRemainingSeconds != remaining {
+                    cooldownRemainingSeconds = remaining
                 }
-
-                if res.suggest_counselor {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text("Xong")
-                            .font(AppTheme.action)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                } else {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text("Xong")
-                            .font(AppTheme.action)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .appProminentCapsuleButton(
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: contrast == .increased
-                    )
-                }
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
-        .frame(maxWidth: .infinity)
     }
 
     private func submitWHO5() async {
@@ -2479,6 +2541,7 @@ private struct WHO5ReflectionSheet: View {
               let q4 = answers[3],
               let q5 = answers[4],
               !isSubmitting,
+              !isCoolingDown,
               (app.session?.role ?? "student") == "student" else {
             return
         }
@@ -2488,7 +2551,7 @@ private struct WHO5ReflectionSheet: View {
         defer { isSubmitting = false }
 
         do {
-            let res = try await app.authorized { auth in
+            let submittedResult = try await app.authorized { auth in
                 try await app.api.createWHO5(
                     WHO5Request(q1: q1, q2: q2, q3: q3, q4: q4, q5: q5),
                     for: auth
@@ -2499,12 +2562,30 @@ private struct WHO5ReflectionSheet: View {
                   (app.session?.role ?? "student") == "student" else {
                 return
             }
-            withAnimation(reduceMotion ? nil : AppTheme.feedbackAnimation) {
-                result = res
+            onSubmitted(submittedResult)
+            analyzingPhase = .collecting
+            orbPulseStrength = 0.5
+            withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
+                stage = .analyzing(submittedResult)
             }
-            onCompleted(res)
+            analysisTask?.cancel()
+            analysisTask = Task { @MainActor in
+                await runAnalysisPipeline(for: submittedResult, expectedUserID: expectedUserID)
+            }
         } catch is CancellationError {
             return
+        } catch let apiError as APIErr where apiError.isRateLimited {
+            guard !Task.isCancelled,
+                  app.session?.userID == expectedUserID,
+                  (app.session?.role ?? "student") == "student" else {
+                return
+            }
+            let waitSeconds = max(1, apiError.retryAfterSeconds ?? 10)
+            startRateLimitCooldown(seconds: waitSeconds)
+            submitErrorPulse += 1
+            AccessibilityNotification.Announcement(
+                "Vui lòng đợi \(waitSeconds) giây trước khi đánh giá lại."
+            ).post()
         } catch {
             guard !Task.isCancelled,
                   app.session?.userID == expectedUserID,
@@ -2515,6 +2596,90 @@ private struct WHO5ReflectionSheet: View {
             errorMessage = message
             submitErrorPulse += 1
             AccessibilityNotification.Announcement(message).post()
+        }
+    }
+
+    private func runAnalysisPipeline(for submittedResult: WHO5Result, expectedUserID: String?) async {
+        async let minimumWaitTask: Void = runAnalyzingPhases()
+        async let fetchedAnalysisTask: WHO5AnalysisResult = fetchOrBuildAnalysis(
+            for: submittedResult,
+            expectedUserID: expectedUserID
+        )
+        let (_, resolvedAnalysis) = await (minimumWaitTask, fetchedAnalysisTask)
+
+        guard !Task.isCancelled,
+              app.session?.userID == expectedUserID,
+              (app.session?.role ?? "student") == "student" else {
+            return
+        }
+
+        onAnalysisReady(submittedResult, resolvedAnalysis)
+        withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
+            stage = .result(submittedResult, resolvedAnalysis)
+        }
+    }
+
+    private func runAnalyzingPhases() async {
+        let clock = ContinuousClock()
+        let startedAt = clock.now
+        let phases = WHO5AnalyzingPhase.allCases
+        for (index, phase) in phases.enumerated() {
+            guard !Task.isCancelled else { return }
+            analyzingPhase = phase
+            if index > 0 {
+                orbPulseStrength = 0.5
+                orbPulseTrigger += 1
+            }
+            AccessibilityNotification.Announcement(phase.title).post()
+            try? await Task.sleep(for: .milliseconds(phase.durationMilliseconds))
+        }
+        guard !Task.isCancelled else { return }
+        let elapsed = startedAt.duration(to: clock.now)
+        let minimumDuration = Duration.seconds(10)
+        if elapsed < minimumDuration {
+            try? await Task.sleep(for: minimumDuration - elapsed)
+        }
+        guard !Task.isCancelled else { return }
+        orbPulseStrength = 0.75
+        orbPulseTrigger += 1
+    }
+
+    private func fetchOrBuildAnalysis(
+        for submittedResult: WHO5Result,
+        expectedUserID: String?
+    ) async -> WHO5AnalysisResult {
+        let fallback = WHO5LocalFallbackBuilder.build(from: submittedResult)
+        guard app.session?.userID == expectedUserID,
+              (app.session?.role ?? "student") == "student" else {
+            return fallback
+        }
+        do {
+            let remote = try await app.authorized { auth in
+                try await app.api.analyzeWHO5(assessmentID: submittedResult.assessment.id, for: auth)
+            }
+            let cleanHeadline = remote.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanSummary = remote.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanHeadline.isEmpty, !cleanSummary.isEmpty else {
+                return fallback
+            }
+            let resolvedOpener = WHO5LocalFallbackBuilder.normalizedOpener(
+                from: remote,
+                totalScore: submittedResult.assessment.total_score
+            )
+            return WHO5AnalysisResult(
+                assessment_id: remote.assessment_id.isEmpty ? submittedResult.assessment.id : remote.assessment_id,
+                source: remote.source,
+                tone: remote.tone,
+                headline: cleanHeadline,
+                summary: cleanSummary,
+                chat_opener: resolvedOpener,
+                suggest_counselor: remote.suggest_counselor,
+                previous_total_score: remote.previous_total_score ?? submittedResult.previous_total_score,
+                previous_created_at: remote.previous_created_at ?? submittedResult.previous_created_at,
+                score_delta: remote.score_delta ?? submittedResult.score_delta
+            )
+        } catch {
+            return fallback
         }
     }
 }
@@ -2596,7 +2761,7 @@ private struct WHO5RingGauge: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Điểm WHO-5: \(score) trên 25, tương đương \(percentage) phần trăm")
+        .accessibilityLabel("Điểm Nhìn lại 2 tuần: \(score) trên 25, tương đương \(percentage) phần trăm")
     }
 }
 
@@ -2640,14 +2805,14 @@ private struct WHO5HistoryChartSection: View {
 
     private static func buildPoints(from assessments: [WHO5Assessment]) -> [WHO5ChartPoint] {
         let recent = Array(assessments.prefix(8).reversed())
-        return recent.enumerated().map { idx, item in
+        return recent.enumerated().map { index, item in
             let formatted = WellnessDates.formatPair(item.created_at)
             return WHO5ChartPoint(
                 id: item.id,
-                index: idx,
+                index: index,
                 assessment: item,
                 score: min(max(item.total_score, 0), 25),
-                shortDate: formatted.shortDay.isEmpty ? "#\(idx + 1)" : formatted.shortDay,
+                shortDate: formatted.shortDay.isEmpty ? "#\(index + 1)" : formatted.shortDay,
                 fullDate: formatted.fullDate
             )
         }
@@ -2685,10 +2850,10 @@ private struct WHO5HistoryChartSection: View {
     }
 
     private func accessibilityOverview(for points: [WHO5ChartPoint]) -> String {
-        guard let latest = points.last else { return "Chưa có dữ liệu WHO-5" }
+        guard let latest = points.last else { return "Chưa có dữ liệu Nhìn lại 2 tuần" }
         let percent = latest.score * 4
         let label = zoneLabel(for: latest.score, suggestCounselor: suggestsCounselor(for: latest))
-        return "Biểu đồ WHO-5 gồm \(points.count) lần đánh giá. Gần nhất ngày \(latest.fullDate) đạt \(latest.score) trên 25 điểm (\(percent) phần trăm, mức \(label)). Ngưỡng tham chiếu là 13 trên 25."
+        return "Biểu đồ Nhìn lại 2 tuần gồm \(points.count) lần ghi nhận. Gần nhất ngày \(latest.fullDate) đạt \(latest.score) trên 25 điểm (\(percent) phần trăm, mức \(label)). Ngưỡng tham chiếu là 13 trên 25."
     }
 
     private func accessibilityPointValue(for point: WHO5ChartPoint, totalCount: Int) -> String {
@@ -2699,122 +2864,124 @@ private struct WHO5HistoryChartSection: View {
 
     var body: some View {
         let points = cachedPoints
-        if let active = activePoint(in: points) {
-            let activeSuggestsCounselor = suggestsCounselor(for: active)
-            let activeTint = who5ScoreColor(active.score, suggestCounselor: activeSuggestsCounselor)
-            let activeZoneLabel = zoneLabel(for: active.score, suggestCounselor: activeSuggestsCounselor)
+        Group {
+            if let active = activePoint(in: points) {
+                let activeSuggestsCounselor = suggestsCounselor(for: active)
+                let activeTint = who5ScoreColor(active.score, suggestCounselor: activeSuggestsCounselor)
+                let activeZoneLabel = zoneLabel(for: active.score, suggestCounselor: activeSuggestsCounselor)
 
-            VStack(alignment: .leading, spacing: 14) {
-                Group {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Group {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("Nhìn lại 2 tuần")
+                                        .font(AppTheme.detailSemibold)
+                                        .foregroundStyle(.secondary)
+                                    Text("\(active.score)/25")
+                                        .font(AppTheme.title3.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                }
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(activeZoneLabel)
+                                        .font(AppTheme.captionSemibold)
+                                        .foregroundStyle(activeTint)
+                                    Spacer(minLength: 4)
+                                    Text(active.shortDate)
+                                        .font(AppTheme.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text("WHO-5")
+                                Text("Nhìn lại 2 tuần")
                                     .font(AppTheme.detailSemibold)
                                     .foregroundStyle(.secondary)
+
                                 Text("\(active.score)/25")
                                     .font(AppTheme.title3.monospacedDigit())
                                     .foregroundStyle(.primary)
-                            }
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+
                                 Text(activeZoneLabel)
                                     .font(AppTheme.captionSemibold)
                                     .foregroundStyle(activeTint)
+
                                 Spacer(minLength: 4)
+
                                 Text(active.shortDate)
                                     .font(AppTheme.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
                         }
-                    } else {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("WHO-5")
-                                .font(AppTheme.detailSemibold)
-                                .foregroundStyle(.secondary)
+                    }
+                    .accessibilityHidden(true)
 
-                            Text("\(active.score)/25")
-                                .font(AppTheme.title3.monospacedDigit())
-                                .foregroundStyle(.primary)
-
-                            Text(activeZoneLabel)
-                                .font(AppTheme.captionSemibold)
-                                .foregroundStyle(activeTint)
-
-                            Spacer(minLength: 4)
-
-                            Text(active.shortDate)
-                                .font(AppTheme.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                    Group {
+                        if points.count >= 2 {
+                            trendChart(points: points, active: active, activeTint: activeTint)
+                        } else {
+                            singleScoreBar(score: active.score, tint: activeTint)
                         }
                     }
-                }
-                .accessibilityHidden(true)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(accessibilityOverview(for: points))
+                    .accessibilityValue(accessibilityPointValue(for: active, totalCount: points.count))
+                    .optionalAccessibilityAdjustable(isEnabled: points.count >= 2) { direction in
+                        guard points.count >= 2 else { return }
+                        let currentIndex = active.index
+                        let nextIndex: Int
+                        switch direction {
+                        case .increment:
+                            nextIndex = min(points.count - 1, currentIndex + 1)
+                        case .decrement:
+                            nextIndex = max(0, currentIndex - 1)
+                        @unknown default:
+                            nextIndex = currentIndex
+                        }
+                        selectedID = points[nextIndex].id
+                    }
 
-                Group {
-                    if points.count >= 2 {
-                        trendChart(points: points, active: active, activeTint: activeTint)
-                    } else {
-                        singleScoreBar(score: active.score, tint: activeTint)
+                    Button {
+                        withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
+                            showsBreakdown.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(showsBreakdown ? "Ẩn chi tiết 5 mục" : "Chi tiết 5 mục")
+                                .font(AppTheme.captionMedium)
+                                .foregroundStyle(.secondary)
+                            Image(systemName: showsBreakdown ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(accessibilityOverview(for: points))
-                .accessibilityValue(accessibilityPointValue(for: active, totalCount: points.count))
-                .optionalAccessibilityAdjustable(isEnabled: points.count >= 2) { direction in
-                    guard points.count >= 2 else { return }
-                    let currentIdx = active.index
-                    let nextIdx: Int
-                    switch direction {
-                    case .increment:
-                        nextIdx = min(points.count - 1, currentIdx + 1)
-                    case .decrement:
-                        nextIdx = max(0, currentIdx - 1)
-                    @unknown default:
-                        nextIdx = currentIdx
-                    }
-                    selectedID = points[nextIdx].id
-                }
+                    .buttonStyle(.plain)
 
-                Button {
-                    withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
-                        showsBreakdown.toggle()
+                    if showsBreakdown {
+                        pillarList(for: active.assessment, tint: activeTint)
+                            .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(showsBreakdown ? "Ẩn chi tiết 5 mục" : "Chi tiết 5 mục")
-                            .font(AppTheme.captionMedium)
-                            .foregroundStyle(.secondary)
-                        Image(systemName: showsBreakdown ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-
-                if showsBreakdown {
-                    pillarList(for: active.assessment, tint: activeTint)
-                        .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
-                }
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onChange(of: assessments) { _, nextAssessments in
-                cachedPoints = Self.buildPoints(from: nextAssessments)
-                if let currentSelected = selectedID,
-                   !cachedPoints.contains(where: { $0.id == currentSelected }) {
-                    selectedID = nil
-                }
-            }
-            .onChange(of: assessments.first?.id) { _, _ in
+        }
+        .onChange(of: assessments) { _, nextAssessments in
+            cachedPoints = Self.buildPoints(from: nextAssessments)
+            if let currentSelected = selectedID,
+               !cachedPoints.contains(where: { $0.id == currentSelected }) {
                 selectedID = nil
             }
-            .onChange(of: timeVersion) { _, _ in
-                cachedPoints = Self.buildPoints(from: assessments)
-            }
+        }
+        .onChange(of: assessments.first?.id) { _, _ in
+            selectedID = nil
+        }
+        .onChange(of: timeVersion) { _, _ in
+            cachedPoints = Self.buildPoints(from: assessments)
         }
     }
 
@@ -2920,8 +3087,8 @@ private struct WHO5HistoryChartSection: View {
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     .foregroundStyle(Color.secondary.opacity(0.14))
                 AxisValueLabel {
-                    if let num = value.as(Int.self) {
-                        Text("\(num)")
+                    if let scoreValue = value.as(Int.self) {
+                        Text("\(scoreValue)")
                             .font(AppTheme.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -2931,8 +3098,8 @@ private struct WHO5HistoryChartSection: View {
         .chartXAxis {
             AxisMarks(values: xTicks) { value in
                 AxisValueLabel {
-                    if let idx = value.as(Int.self), points.indices.contains(idx) {
-                        Text(points[idx].shortDate)
+                    if let index = value.as(Int.self), points.indices.contains(index) {
+                        Text(points[index].shortDate)
                             .font(AppTheme.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -2959,6 +3126,26 @@ private struct WHO5HistoryChartSection: View {
             }
         }
         .frame(height: 140)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Biểu đồ xu hướng Nhìn lại 2 tuần")
+        .accessibilityValue("Lần \(active.index + 1) trên \(points.count), \(active.fullDate), \(active.score) trên 25 điểm")
+        .accessibilityHint("Vuốt lên hoặc xuống để xem từng lần ghi nhận.")
+        .accessibilityAdjustableAction { direction in
+            guard let currentIdx = points.firstIndex(where: { $0.id == active.id }) else { return }
+            let nextIdx: Int
+            switch direction {
+            case .increment:
+                nextIdx = min(points.count - 1, currentIdx + 1)
+            case .decrement:
+                nextIdx = max(0, currentIdx - 1)
+            @unknown default:
+                return
+            }
+            guard nextIdx != currentIdx else { return }
+            withAnimation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion)) {
+                selectedID = points[nextIdx].id
+            }
+        }
     }
 
     private func pillarList(for item: WHO5Assessment, tint: Color) -> some View {
@@ -3061,16 +3248,16 @@ enum MoodTrendCalendar {
             guard let day = calendar.date(byAdding: .day, value: -daysAgo, to: todayStart) else {
                 return nil
             }
-            let comps = calendar.dateComponents([.year, .month, .day], from: day)
-            let year = comps.year ?? 0
-            let month = comps.month ?? 0
-            let dayNum = comps.day ?? 0
-            let key = year * 10000 + month * 100 + dayNum
+            let components = calendar.dateComponents([.year, .month, .day], from: day)
+            let year = components.year ?? 0
+            let month = components.month ?? 0
+            let dayNumber = components.day ?? 0
+            let key = year * 10000 + month * 100 + dayNumber
             return MoodDayBucket(
-                id: formatDayID(year: year, month: month, day: dayNum),
+                id: formatDayID(year: year, month: month, day: dayNumber),
                 date: day,
-                dayNumber: "\(dayNum)",
-                fullDayLabel: formatShortDay(day: dayNum, month: month),
+                dayNumber: "\(dayNumber)",
+                fullDayLabel: formatShortDay(day: dayNumber, month: month),
                 isToday: daysAgo == 0,
                 checkin: latestByDayKey[key]?.checkin
             )
@@ -3078,21 +3265,21 @@ enum MoodTrendCalendar {
     }
 
     private static func numericDayKey(for date: Date, calendar: Calendar) -> Int {
-        let comps = calendar.dateComponents([.year, .month, .day], from: date)
-        return (comps.year ?? 0) * 10000 + (comps.month ?? 0) * 100 + (comps.day ?? 0)
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return (components.year ?? 0) * 10000 + (components.month ?? 0) * 100 + (components.day ?? 0)
     }
 
     private static func formatDayID(year: Int, month: Int, day: Int) -> String {
-        let y = year < 1000 ? String(format: "%04d", year) : "\(year)"
-        let m = month < 10 ? "0\(month)" : "\(month)"
-        let d = day < 10 ? "0\(day)" : "\(day)"
-        return "\(y)-\(m)-\(d)"
+        let yearText = year < 1000 ? String(format: "%04d", year) : "\(year)"
+        let monthText = month < 10 ? "0\(month)" : "\(month)"
+        let dayText = day < 10 ? "0\(day)" : "\(day)"
+        return "\(yearText)-\(monthText)-\(dayText)"
     }
 
     private static func formatShortDay(day: Int, month: Int) -> String {
-        let d = day < 10 ? "0\(day)" : "\(day)"
-        let m = month < 10 ? "0\(month)" : "\(month)"
-        return "\(d)/\(m)"
+        let dayText = day < 10 ? "0\(day)" : "\(day)"
+        let monthText = month < 10 ? "0\(month)" : "\(month)"
+        return "\(dayText)/\(monthText)"
     }
 }
 
@@ -3103,6 +3290,8 @@ private struct MoodTrendStrip: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .title3) private var cardIconBadgeSize: CGFloat = 40
+    @ScaledMetric(relativeTo: .title3) private var moodRowIconWidth: CGFloat = 26
     @State private var selectedBucketID: String?
     @State private var cachedBuckets: [MoodDayBucket]
     @State private var cachedDayStart: Date
