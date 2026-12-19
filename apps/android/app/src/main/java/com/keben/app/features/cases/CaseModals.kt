@@ -589,6 +589,7 @@ private fun CaseActionModalScaffold(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentIsSubmittingState = rememberUpdatedState(isSubmitting)
     val elevatedColors = keBenColors(
         darkTheme = KeBenTheme.isDark,
         highContrast = KeBenTheme.isHighContrast,
@@ -597,7 +598,7 @@ private fun CaseActionModalScaffold(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !isSubmitting
+            targetValue != SheetValue.Hidden || !currentIsSubmittingState.value
         },
     )
 

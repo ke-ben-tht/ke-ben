@@ -60,9 +60,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -191,8 +189,10 @@ import com.keben.app.features.vault.VaultItem
 import java.io.IOException
 import java.util.Arrays
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -356,12 +356,12 @@ fun CaseDetailScreen(
     vault: EvidenceVaultStore,
     notifications: MessageNotificationCenter,
     biometrics: BiometricAuthenticator,
-    openChatTabNonce: Int = 0,
-    isTabVisible: Boolean = true,
     onBack: () -> Unit,
     onCaseUpdated: (CaseItem) -> Unit,
     onCaseDeleted: (String) -> Unit,
     modifier: Modifier = Modifier,
+    openChatTabNonce: Int = 0,
+    isTabVisible: Boolean = true,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -403,7 +403,7 @@ fun CaseDetailScreen(
     var stagedEvidence by remember { mutableStateOf<StagedCaseEvidence?>(null) }
     var revealStagedPreview by remember { mutableStateOf(false) }
     var sensitiveUnder18 by remember { mutableStateOf(false) }
-    var attachmentNote by rememberSaveable(caseId) { mutableStateOf("") }
+    var attachmentNote by remember(caseId) { mutableStateOf("") }
     var isLoadingPhoto by remember { mutableStateOf(false) }
     var isLoadingFromVault by remember { mutableStateOf(false) }
     var mediaLoadGeneration by remember { mutableIntStateOf(0) }
@@ -418,6 +418,7 @@ fun CaseDetailScreen(
         }
     }
     var isSendingMessage by remember { mutableStateOf(false) }
+    var sendMessageGeneration by remember { mutableIntStateOf(0) }
     var isComposerFocused by remember { mutableStateOf(false) }
     var messageError by remember { mutableStateOf<String?>(null) }
     val spamGuard = remember(caseId) {
@@ -446,11 +447,17 @@ fun CaseDetailScreen(
     var liveAnnouncementNonce by remember { mutableIntStateOf(0) }
     var mutationEpoch by remember { mutableIntStateOf(0) }
     var loadGeneration by remember { mutableIntStateOf(0) }
-    var isInBackground by remember { mutableStateOf(false) }
+    val isInBackground = remember { AtomicBoolean(false) }
+    val isScreenDisposed = remember { AtomicBoolean(false) }
 
-    val isClosed = detail?.caseItem?.status == CaseStatus.CLOSED
-    val isSensitiveCategory = detail?.caseItem?.category == CaseCategory.SENSITIVE_MEDIA
-    val effectiveSensitiveUnder18 = isSensitiveCategory || sensitiveUnder18
+    fun currentIsClosed(): Boolean = detail?.caseItem?.status == CaseStatus.CLOSED
+    fun currentIsSensitiveCategory(): Boolean = detail?.caseItem?.category == CaseCategory.SENSITIVE_MEDIA
+    fun currentEffectiveSensitiveUnder18(): Boolean = currentIsSensitiveCategory() || sensitiveUnder18
+    fun currentIsForeground(): Boolean = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+
+    val isClosed = currentIsClosed()
+    val isSensitiveCategory = currentIsSensitiveCategory()
+    val effectiveSensitiveUnder18 = currentEffectiveSensitiveUnder18()
 
     val isNearLatest by remember(chatListState, nearLatestThresholdPx) {
         derivedStateOf {
@@ -472,22 +479,7 @@ fun CaseDetailScreen(
         }
     }
 
-    val latestDetail by rememberUpdatedState(detail)
-    val latestIsClosed by rememberUpdatedState(isClosed)
-    val latestIsLoading by rememberUpdatedState(isLoading)
-    val latestIsUploadingAttachment by rememberUpdatedState(isUploadingAttachment)
-    val latestIsSendingMessage by rememberUpdatedState(isSendingMessage)
-    val latestSelectedTab by rememberUpdatedState(selectedTab)
-    val latestIsForeground by rememberUpdatedState(isForeground)
     val latestIsTabVisible by rememberUpdatedState(isTabVisible)
-    val latestIsNearLatest by rememberUpdatedState(isNearLatest)
-    val latestEffectiveSensitive by rememberUpdatedState(effectiveSensitiveUnder18)
-    val latestStagedEvidence by rememberUpdatedState(stagedEvidence)
-    val latestMediaLoadGeneration by rememberUpdatedState(mediaLoadGeneration)
-    val latestMediaLoadJob by rememberUpdatedState(mediaLoadJob)
-    val latestIsInBackground by rememberUpdatedState(isInBackground)
-    val latestMutationEpoch by rememberUpdatedState(mutationEpoch)
-    val latestLoadGeneration by rememberUpdatedState(loadGeneration)
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -573,10 +565,10 @@ fun CaseDetailScreen(
 
     fun syncActiveNotificationThread() {
         if (
-            latestIsForeground &&
+            currentIsForeground() &&
             latestIsTabVisible &&
-            latestSelectedTab == CaseDetailTab.CHAT &&
-            latestDetail != null &&
+            selectedTab == CaseDetailTab.CHAT &&
+            detail != null &&
             appState.currentSession != null
         ) {
             notifications.setActiveThread(MessageThreadKey.CaseThread(currentCaseId))
@@ -592,7 +584,7 @@ fun CaseDetailScreen(
     ): Boolean {
         val targetCaseId = currentCaseId
         val expectedUserId = appState.currentSession?.userId
-        val epochAtStart = latestMutationEpoch
+        val epochAtStart = mutationEpoch
         val generation: Int
         if (!isBackgroundPoll) {
             loadGeneration += 1
@@ -605,7 +597,7 @@ fun CaseDetailScreen(
             }
             loadError = null
         } else {
-            generation = latestLoadGeneration
+            generation = loadGeneration
         }
 
         return try {
@@ -613,23 +605,24 @@ fun CaseDetailScreen(
                 appState.api.caseDetail(id = targetCaseId, auth = auth)
             }
             if (
+                isScreenDisposed.get() ||
                 currentCaseId != targetCaseId ||
                 appState.currentSession?.userId != expectedUserId ||
-                epochAtStart != latestMutationEpoch ||
-                latestLoadGeneration != generation
+                epochAtStart != mutationEpoch ||
+                loadGeneration != generation
             ) {
                 return true
             }
 
-            val previousLastId = latestDetail?.messages?.lastOrNull()?.id
-            if (latestDetail != loaded) {
+            val previousLastId = detail?.messages?.lastOrNull()?.id
+            if (detail != loaded) {
                 detail = loaded
                 appState.upsertCachedCase(loaded.caseItem)
                 currentOnCaseUpdated(loaded.caseItem)
             }
 
-            val isViewingChat = latestSelectedTab == CaseDetailTab.CHAT &&
-                latestIsForeground &&
+            val isViewingChat = selectedTab == CaseDetailTab.CHAT &&
+                currentIsForeground() &&
                 latestIsTabVisible
             if (isViewingChat) {
                 syncActiveNotificationThread()
@@ -639,7 +632,7 @@ fun CaseDetailScreen(
             val newestId = loaded.messages.lastOrNull()?.id
             if (newestId != null && newestId != previousLastId) {
                 if (previousLastId != null) {
-                    if (latestIsNearLatest) {
+                    if (isNearLatest) {
                         lastScrolledMessageId = newestId
                     } else {
                         hasUnseenReply = true
@@ -674,18 +667,19 @@ fun CaseDetailScreen(
             throw cancellation
         } catch (error: Exception) {
             if (
+                isScreenDisposed.get() ||
                 currentCaseId != targetCaseId ||
                 appState.currentSession?.userId != expectedUserId ||
-                latestLoadGeneration != generation
+                loadGeneration != generation
             ) {
                 return true
             }
-            if (error is ApiError.Server && error.statusCode == 404 && latestDetail != null) {
+            if (error is ApiError.Server && error.statusCode == 404 && detail != null) {
                 appState.removeCachedCase(targetCaseId)
                 currentOnCaseDeleted(targetCaseId)
                 return true
             }
-            if (!isBackgroundPoll || latestDetail == null) {
+            if (!isBackgroundPoll || detail == null) {
                 loadError = CaseLoadError(
                     message = resolveCaseErrorMessage(error, appState),
                     isNetwork = error is IOException,
@@ -695,7 +689,8 @@ fun CaseDetailScreen(
         } finally {
             if (
                 !isBackgroundPoll &&
-                latestLoadGeneration == generation &&
+                !isScreenDisposed.get() &&
+                loadGeneration == generation &&
                 currentCaseId == targetCaseId
             ) {
                 isLoading = false
@@ -744,11 +739,11 @@ fun CaseDetailScreen(
                     uri = uri,
                     sensitiveUnder18 = sensitiveAtStart,
                 )
-                if (latestMediaLoadGeneration != generation || latestIsInBackground) {
+                if (mediaLoadGeneration != generation || isInBackground.get()) {
                     zeroStagedEvidenceBytes(loaded)
                     return@launch
                 }
-                val sensitiveNow = latestEffectiveSensitive
+                val sensitiveNow = currentEffectiveSensitiveUnder18()
                 if (sensitiveAtStart && !sensitiveNow) {
                     zeroStagedEvidenceBytes(loaded)
                     zeroStagedEvidenceBytes(stagedEvidence)
@@ -764,7 +759,7 @@ fun CaseDetailScreen(
                 }
                 zeroStagedEvidenceBytes(stagedEvidence)
                 stagedEvidence = finalized
-                if (!sensitiveNow && finalized.uploadBytes == null && finalized.metadataOnlyDueToFormat) {
+                if (!sensitiveNow && !finalized.hasUploadPayload) {
                     attachmentError = CaseEvidenceSupport.metadataOnlyNotice(
                         evidence = finalized,
                         forReportFlow = false,
@@ -774,14 +769,14 @@ fun CaseDetailScreen(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                if (latestMediaLoadGeneration == generation && !latestIsInBackground) {
+                if (mediaLoadGeneration == generation && !isInBackground.get()) {
                     zeroStagedEvidenceBytes(stagedEvidence)
                     stagedEvidence = null
                     revealStagedPreview = false
                     attachmentError = resolveCaseErrorMessage(error, appState)
                 }
             } finally {
-                if (latestMediaLoadGeneration == generation) {
+                if (mediaLoadGeneration == generation) {
                     isLoadingPhoto = false
                     mediaLoadJob = null
                 }
@@ -838,21 +833,21 @@ fun CaseDetailScreen(
                     sensitiveUnder18 = false,
                 )
                 if (
-                    latestMediaLoadGeneration != generation ||
-                    latestIsInBackground ||
+                    mediaLoadGeneration != generation ||
+                    isInBackground.get() ||
                     !vault.isUnlocked.value
                 ) {
                     zeroStagedEvidenceBytes(loaded)
                     return@launch
                 }
-                if (latestEffectiveSensitive) {
+                if (currentEffectiveSensitiveUnder18()) {
                     zeroStagedEvidenceBytes(loaded)
                     zeroStagedEvidenceBytes(stagedEvidence)
                     stagedEvidence = loaded.strippedForSensitiveMode()
                     revealStagedPreview = false
                 } else {
                     zeroStagedEvidenceBytes(stagedEvidence)
-                    if (loaded.uploadBytes == null) {
+                    if (!loaded.hasUploadPayload) {
                         stagedEvidence = loaded.copy(
                             blurredPreview = null,
                             clearPreview = null,
@@ -876,14 +871,14 @@ fun CaseDetailScreen(
                 throw cancellation
             } catch (error: Exception) {
                 if (
-                    latestMediaLoadGeneration == generation &&
-                    !latestIsInBackground &&
+                    mediaLoadGeneration == generation &&
+                    !isInBackground.get() &&
                     vault.isUnlocked.value
                 ) {
                     attachmentError = resolveCaseErrorMessage(error, appState)
                 }
             } finally {
-                if (latestMediaLoadGeneration == generation) {
+                if (mediaLoadGeneration == generation) {
                     isLoadingFromVault = false
                     isLoadingPhoto = false
                     mediaLoadJob = null
@@ -914,12 +909,16 @@ fun CaseDetailScreen(
         val effectiveEvidence = if (wasSensitive && !evidence.isSensitiveUnder18) {
             evidence.copy(
                 uploadBytes = null,
+                vaultSourceItem = null,
                 blurredPreview = null,
                 clearPreview = null,
                 isSensitiveUnder18 = true,
             )
         } else {
-            evidence.copy(uploadBytes = ownedUploadBytes)
+            evidence.copy(
+                uploadBytes = ownedUploadBytes,
+                vaultSourceItem = if (wasSensitive) null else evidence.vaultSourceItem,
+            )
         }
 
         mutationEpoch += 1
@@ -938,6 +937,7 @@ fun CaseDetailScreen(
                         evidence = effectiveEvidence,
                         note = noteSnapshot,
                         forceMetadataOnly = wasSensitive,
+                        vault = vault,
                     )
                 }
                 if (appState.currentSession?.userId != expectedUserId) {
@@ -957,8 +957,8 @@ fun CaseDetailScreen(
                 }
                 AppHaptics.success(view)
 
-                val laneBeforeUpload = latestDetail?.caseItem?.lane
-                val currentLoaded = latestDetail
+                val laneBeforeUpload = detail?.caseItem?.lane
+                val currentLoaded = detail
                 if (currentLoaded != null && currentLoaded.caseItem.id == targetCaseId) {
                     val updatedCase = currentLoaded.caseItem.copy(
                         lane = if (wasSensitive) CaseLane.RED else currentLoaded.caseItem.lane,
@@ -990,7 +990,7 @@ fun CaseDetailScreen(
                     ) {
                         return@launch
                     }
-                    val refreshed = latestDetail
+                    val refreshed = detail
                     if (
                         refreshed != null &&
                         refreshed.caseItem.id == targetCaseId &&
@@ -1042,7 +1042,7 @@ fun CaseDetailScreen(
 
     fun validateMessageSend(text: String): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || latestIsSendingMessage || latestIsClosed) {
+        if (trimmed.isEmpty() || isSendingMessage || currentIsClosed()) {
             return false
         }
         val spamCheck = spamGuard.evaluate(text = trimmed, bypassUrgent = true)
@@ -1063,13 +1063,15 @@ fun CaseDetailScreen(
 
     suspend fun sendMessage(text: String): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || latestIsSendingMessage || latestIsClosed) {
+        if (trimmed.isEmpty() || isSendingMessage || currentIsClosed()) {
             return false
         }
         clearRateLimitCooldown()
 
         val targetCaseId = currentCaseId
         val expectedUserId = appState.currentSession?.userId
+        sendMessageGeneration += 1
+        val activeSendGeneration = sendMessageGeneration
         mutationEpoch += 1
         messageError = null
         isSendingMessage = true
@@ -1087,10 +1089,12 @@ fun CaseDetailScreen(
             if (appState.currentSession?.userId != expectedUserId) {
                 return false
             }
-            if (currentCaseId != targetCaseId) {
-                appState.caseChatDrafts.remove(targetCaseId)
+            if (isScreenDisposed.get() || currentCaseId != targetCaseId) {
+                if (appState.caseChatDrafts[targetCaseId] == text) {
+                    appState.caseChatDrafts.remove(targetCaseId)
+                }
                 appState.invalidateCasesCache()
-                return false
+                return true
             }
             if (draftCache.text.trim().isEmpty()) {
                 appState.caseChatDrafts.remove(targetCaseId)
@@ -1099,7 +1103,7 @@ fun CaseDetailScreen(
             notifications.playOutgoingSend()
             mutationEpoch += 1
 
-            val currentLoaded = latestDetail
+            val currentLoaded = detail
             if (currentLoaded != null && currentLoaded.caseItem.id == targetCaseId) {
                 val nextMessages = if (
                     currentLoaded.messages.any { existing -> existing.id == sent.id }
@@ -1124,14 +1128,14 @@ fun CaseDetailScreen(
             lastScrolledMessageId = sent.id
             notifications.markCaseSeen(
                 caseId = targetCaseId,
-                updatedAt = sent.createdAt.ifBlank { latestDetail?.caseItem?.updatedAt.orEmpty() },
-                latestIncomingMessageId = latestDetail?.messages
+                updatedAt = sent.createdAt.ifBlank { detail?.caseItem?.updatedAt.orEmpty() },
+                latestIncomingMessageId = detail?.messages
                     ?.lastOrNull { message -> message.senderRole != STUDENT_ROLE }
                     ?.id,
             )
 
             if (
-                latestDetail?.caseItem?.lane != CaseLane.RED &&
+                detail?.caseItem?.lane != CaseLane.RED &&
                 ChatSpamGuard.containsUrgentHelpSignal(trimmed)
             ) {
                 loadDetail(showSpinner = false, isBackgroundPoll = true)
@@ -1141,6 +1145,7 @@ fun CaseDetailScreen(
             throw cancellation
         } catch (apiError: ApiError) {
             if (
+                isScreenDisposed.get() ||
                 currentCaseId != targetCaseId ||
                 appState.currentSession?.userId != expectedUserId
             ) {
@@ -1171,6 +1176,7 @@ fun CaseDetailScreen(
             false
         } catch (error: Exception) {
             if (
+                isScreenDisposed.get() ||
                 currentCaseId != targetCaseId ||
                 appState.currentSession?.userId != expectedUserId
             ) {
@@ -1180,14 +1186,18 @@ fun CaseDetailScreen(
             AppHaptics.error(view)
             false
         } finally {
-            if (currentCaseId == targetCaseId) {
+            if (
+                !isScreenDisposed.get() &&
+                currentCaseId == targetCaseId &&
+                sendMessageGeneration == activeSendGeneration
+            ) {
                 isSendingMessage = false
             }
         }
     }
 
     fun closeCurrentCase(note: String) {
-        if (latestIsClosed || modalSubmitting) {
+        if (currentIsClosed() || modalSubmitting) {
             return
         }
         val targetCaseId = currentCaseId
@@ -1217,7 +1227,7 @@ fun CaseDetailScreen(
                 clearStagedEvidence(clearNote = true)
                 clearRateLimitCooldown()
 
-                val currentLoaded = latestDetail
+                val currentLoaded = detail
                 detail = if (currentLoaded != null && currentLoaded.caseItem.id == targetCaseId) {
                     currentLoaded.copy(caseItem = closed)
                 } else {
@@ -1264,7 +1274,7 @@ fun CaseDetailScreen(
     }
 
     fun reopenCurrentCase(note: String, imminentDanger: Boolean) {
-        if (!latestIsClosed || modalSubmitting) {
+        if (!currentIsClosed() || modalSubmitting) {
             return
         }
         val targetCaseId = currentCaseId
@@ -1341,7 +1351,7 @@ fun CaseDetailScreen(
             return
         }
         val targetCaseId = currentCaseId
-        val deletedCode = latestDetail?.caseItem?.caseCode.orEmpty()
+        val deletedCode = detail?.caseItem?.caseCode.orEmpty()
         val expectedUserId = appState.currentSession?.userId
         modalSubmitting = true
         modalErrorMessage = null
@@ -1410,6 +1420,7 @@ fun CaseDetailScreen(
         isUploadingAttachment = false
         attachmentError = null
         attachmentSuccessMessage = null
+        sendMessageGeneration += 1
         isSendingMessage = false
         isComposerFocused = false
         messageError = null
@@ -1502,10 +1513,10 @@ fun CaseDetailScreen(
                 baseSeconds * Random.nextDouble(POLL_JITTER_MIN, POLL_JITTER_MAX) * 1000.0
                 ).toLong()
             delay(jitteredMillis)
-            if (!isForeground || !latestIsTabVisible || appState.currentSession == null || latestIsClosed) {
+            if (!currentIsForeground() || !latestIsTabVisible || appState.currentSession == null || currentIsClosed()) {
                 break
             }
-            if (latestIsLoading || latestIsUploadingAttachment || latestIsSendingMessage) {
+            if (isLoading || isUploadingAttachment || isSendingMessage) {
                 continue
             }
             val succeeded = loadDetail(showSpinner = false, isBackgroundPoll = true)
@@ -1527,11 +1538,11 @@ fun CaseDetailScreen(
                 return@collect
             }
             if (
-                !latestIsForeground ||
+                !currentIsForeground() ||
                 !latestIsTabVisible ||
-                latestIsLoading ||
-                latestIsUploadingAttachment ||
-                latestIsSendingMessage
+                isLoading ||
+                isUploadingAttachment ||
+                isSendingMessage
             ) {
                 pendingRealtimeRefresh = true
             } else {
@@ -1637,18 +1648,18 @@ fun CaseDetailScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    isInBackground = false
+                    isInBackground.set(false)
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     revealStagedPreview = false
-                    if (latestEffectiveSensitive) {
+                    if (currentEffectiveSensitiveUnder18()) {
                         stripSensitiveStagedBytes()
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    isInBackground = true
+                    isInBackground.set(true)
                     revealStagedPreview = false
-                    if (latestEffectiveSensitive) {
+                    if (currentEffectiveSensitiveUnder18()) {
                         stripSensitiveStagedBytes()
                     }
                 }
@@ -1661,11 +1672,17 @@ fun CaseDetailScreen(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            isScreenDisposed.set(true)
+        }
+    }
+
     DisposableEffect(caseId) {
         onDispose {
             notifications.clearActiveThread(ifMatching = MessageThreadKey.CaseThread(caseId))
-            latestMediaLoadJob?.cancel()
-            zeroStagedEvidenceBytes(latestStagedEvidence)
+            mediaLoadJob?.cancel()
+            zeroStagedEvidenceBytes(stagedEvidence)
         }
     }
 
@@ -1905,7 +1922,7 @@ fun CaseDetailScreen(
                     val dismissLoadError: () -> Unit = {
                         loadError = null
                     }
-                    val chatTabAlpha by animateFloatAsState(
+                    val chatTabAlphaState = animateFloatAsState(
                         targetValue = if (isChatTab) 1f else 0f,
                         animationSpec = AppMotion.motionSpec(
                             AppMotion.snappySpring(),
@@ -1972,7 +1989,7 @@ fun CaseDetailScreen(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-                                        alpha = chatTabAlpha
+                                        alpha = chatTabAlphaState.value
                                     }
                                     .then(
                                         if (isChatTab) {
@@ -2033,7 +2050,7 @@ fun CaseDetailScreen(
                                     onDismissKeyboard = ::dismissKeyboard,
                                     onViewportHeightChanged = { newHeightPx ->
                                         if (
-                                            latestSelectedTab == CaseDetailTab.CHAT &&
+                                            selectedTab == CaseDetailTab.CHAT &&
                                             previousViewportHeightPx > 0 &&
                                             newHeightPx < previousViewportHeightPx &&
                                             lastStableNearLatest &&
@@ -2051,7 +2068,7 @@ fun CaseDetailScreen(
                                         } else if (newHeightPx >= previousViewportHeightPx) {
                                             ignoreNextNearLatestDrop = false
                                         }
-                                        if (latestSelectedTab == CaseDetailTab.CHAT) {
+                                        if (selectedTab == CaseDetailTab.CHAT) {
                                             previousViewportHeightPx = newHeightPx
                                         }
                                     },
@@ -2082,9 +2099,10 @@ fun CaseDetailScreen(
                                     caseId = caseId,
                                     draftCache = draftCache,
                                     onPersistDraft = { persistedText ->
+                                        val expectedUserId = appState.currentSession?.userId
                                         if (persistedText.trim().isEmpty()) {
                                             appState.caseChatDrafts.remove(caseId)
-                                        } else {
+                                        } else if (appState.canPersistSensitiveDraft(expectedUserId)) {
                                             appState.caseChatDrafts[caseId] = persistedText
                                         }
                                     },
@@ -2107,15 +2125,19 @@ fun CaseDetailScreen(
                                     onSendMessage = { textToSend, onRestoreDraft ->
                                         val sentCaseId = currentCaseId
                                         val expectedUserId = appState.currentSession?.userId
-                                        coroutineScope.launch {
+                                        appState.caseChatDrafts.remove(sentCaseId)
+                                        appState.launchSensitiveSessionTask(
+                                            context = Dispatchers.Main.immediate,
+                                            expectedUserId = expectedUserId,
+                                        ) {
                                             val sent = sendMessage(textToSend)
                                             if (
                                                 !sent &&
-                                                appState.currentSession?.userId == expectedUserId
+                                                appState.canPersistSensitiveDraft(expectedUserId)
                                             ) {
-                                                if (currentCaseId == sentCaseId) {
+                                                if (!isScreenDisposed.get() && currentCaseId == sentCaseId) {
                                                     onRestoreDraft()
-                                                } else {
+                                                } else if (appState.caseChatDrafts[sentCaseId] != textToSend) {
                                                     val existingDraft =
                                                         appState.caseChatDrafts[sentCaseId].orEmpty()
                                                     appState.caseChatDrafts[sentCaseId] =
@@ -3190,19 +3212,6 @@ private fun CaseMessageBubble(
     } else {
         null
     }
-    val bubbleSelectionColors = remember(isStudent, colors) {
-        if (isStudent) {
-            TextSelectionColors(
-                handleColor = colors.onProminent,
-                backgroundColor = colors.onProminent.copy(alpha = 0.32f),
-            )
-        } else {
-            TextSelectionColors(
-                handleColor = colors.accentText,
-                backgroundColor = colors.accentText.copy(alpha = 0.28f),
-            )
-        }
-    }
 
     Column(
         modifier = modifier
@@ -3255,20 +3264,14 @@ private fun CaseMessageBubble(
                     shadowElevation = 0.dp,
                     tonalElevation = 0.dp,
                 ) {
-                    CompositionLocalProvider(
-                        LocalTextSelectionColors provides bubbleSelectionColors,
+                    Box(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
                     ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = message.body,
-                                    style = typography.body,
-                                    color = bubbleTextColor,
-                                )
-                            }
-                        }
+                        Text(
+                            text = message.body,
+                            style = typography.body,
+                            color = bubbleTextColor,
+                        )
                     }
                 }
 
@@ -3399,7 +3402,6 @@ private fun CaseChatComposerBar(
 
     var draftMessage by remember(caseId) { mutableStateOf(draftCache.text) }
     var isComposerActive by remember(caseId) { mutableStateOf(true) }
-    val latestDraftMessage by rememberUpdatedState(draftMessage)
     val currentOnPersistDraft by rememberUpdatedState(onPersistDraft)
     val currentOnComposerFocusChanged by rememberUpdatedState(onComposerFocusChanged)
     val currentOnClearMessageError by rememberUpdatedState(onClearMessageError)
@@ -3440,7 +3442,7 @@ private fun CaseChatComposerBar(
     val showsQuickMeetChip = !isFocused
     val showsDraftCounter = draftScalarCount >= CHAT_COUNTER_VISIBLE_THRESHOLD
     val showsAccessoryRow = showsQuickMeetChip || showsDraftCounter
-    val sendButtonScale by animateFloatAsState(
+    val sendButtonScaleState = animateFloatAsState(
         targetValue = if (isSendPressed && canSendDraft && !reduceMotion) {
             SEND_BUTTON_PRESSED_SCALE
         } else {
@@ -3679,7 +3681,7 @@ private fun CaseChatComposerBar(
                                 currentOnPersistDraft("")
                                 currentOnSendMessage(textToSend) {
                                     val currentDraft = if (isComposerActive) {
-                                        latestDraftMessage
+                                        draftMessage
                                     } else {
                                         draftCache.text
                                     }
@@ -3709,8 +3711,8 @@ private fun CaseChatComposerBar(
                                 modifier = Modifier
                                     .size(38.dp)
                                     .graphicsLayer {
-                                        scaleX = sendButtonScale
-                                        scaleY = sendButtonScale
+                                        scaleX = sendButtonScaleState.value
+                                        scaleY = sendButtonScaleState.value
                                         alpha = if (canSendDraft || isSendingMessage) 1f else 0.35f
                                     }
                                     .clip(CircleShape)
@@ -4533,7 +4535,7 @@ private fun CaseAttachmentUploadControls(
                     else -> R.drawable.ic_keben_photo
                 }
                 val metadataSuffix = if (
-                    !effectiveSensitiveUnder18 && stagedEvidence.uploadBytes == null
+                    !effectiveSensitiveUnder18 && !stagedEvidence.hasUploadPayload
                 ) {
                     " · Không gửi tệp gốc"
                 } else {
