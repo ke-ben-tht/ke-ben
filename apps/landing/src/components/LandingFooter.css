@@ -1,0 +1,205 @@
+.landing-bottom {
+    padding-top: clamp(64px, 9vw, 108px);
+    padding-right: calc(clamp(20px, 4vw, 48px) + env(safe-area-inset-right, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: calc(clamp(20px, 4vw, 48px) + env(safe-area-inset-left, 0px));
+}
+
+.landing-footnotes {
+    max-width: 1024px;
+    margin: 0 auto;
+    padding-top: var(--space-6);
+    border-top: 1px solid var(--divider-line);
+    color: var(--ink-muted);
+    font-size: var(--text-xs);
+    line-height: 1.62;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 560px;
+}
+
+.footnotes-symbols,
+.footnotes-list {
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.footnotes-symbols {
+    list-style: none;
+    margin-bottom: 14px;
+}
+
+.footnotes-symbols .footnote-item {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    gap: 8px;
+}
+
+.footnote-marker {
+    color: var(--ink-muted);
+    font-weight: 600;
+    text-align: center;
+}
+
+.footnotes-list {
+    padding-left: 20px;
+    margin-bottom: 14px;
+}
+
+.footnotes-list .footnote-item {
+    padding-left: 6px;
+}
+
+.footnote-note {
+    margin: 10px 0 0;
+}
+
+.footnote-link {
+    color: var(--ink-secondary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+@media (hover: hover) {
+    .footnote-link:hover {
+        color: var(--ink-primary);
+    }
+}
+
+.landing-footer {
+    max-width: 1024px;
+    margin: clamp(32px, 5vw, 48px) auto 0;
+    padding-top: var(--space-6);
+    border-top: 1px solid var(--divider-line);
+    display: flex;
+    flex-direction: column;
+    gap: clamp(8px, 2vw, 20px);
+    overflow-x: clip;
+}
+
+.footer-bar {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: var(--space-4);
+}
+
+.footer-meta {
+    margin: 0;
+    justify-self: start;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    color: var(--ink-muted);
+    white-space: nowrap;
+}
+
+.footer-contact {
+    justify-self: center;
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px 10px;
+    font-style: normal;
+}
+
+.footer-contact-separator {
+    color: var(--border-strong);
+    font-size: var(--text-xs);
+    user-select: none;
+}
+
+.footer-contact-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 4px;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    color: var(--ink-secondary);
+    text-decoration: underline;
+    text-decoration-color: transparent;
+    text-underline-offset: 3px;
+    transition:
+        color 160ms ease,
+        text-decoration-color 160ms ease;
+}
+
+@media (hover: hover) {
+    .footer-contact-link:hover {
+        color: var(--ink-primary);
+        text-decoration-color: currentColor;
+    }
+}
+
+.footer-top-button {
+    justify-self: end;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    white-space: nowrap;
+    transition:
+        color 160ms ease,
+        transform 100ms ease-out;
+}
+
+.footer-top-button:active {
+    transform: scale(0.96);
+}
+
+@media (hover: hover) {
+    .footer-top-button:hover {
+        color: var(--ink-primary);
+    }
+}
+
+@media (max-width: 768px) {
+    .footer-bar {
+        grid-template-columns: 1fr auto;
+        row-gap: var(--space-3);
+    }
+
+    .footer-contact {
+        grid-column: 1 / -1;
+        order: -1;
+        justify-self: start;
+        justify-content: flex-start;
+    }
+}
+
+@media (max-width: 640px) {
+    .footer-contact {
+        gap: 4px 16px;
+    }
+
+    .footer-contact-separator {
+        display: none;
+    }
+}
+
+@media print {
+    .landing-bottom {
+        background-image: none;
+        padding-top: 24px;
+    }
+
+    .landing-footnotes {
+        content-visibility: visible;
+    }
+
+    .footer-top-button {
+        display: none;
+    }
+}
