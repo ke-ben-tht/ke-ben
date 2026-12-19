@@ -13,11 +13,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gabriel-vasile/mimetype"
 
@@ -40,6 +43,7 @@ const (
 	maxRedAlertQueueSize         = 256
 	redAlertWorkerCount          = 8
 	multipartInlineLimit         = 64 << 10
+	multipartInitialBufferCap    = 256 << 10
 	attachmentSniffBytes         = 4096
 )
 
@@ -88,6 +92,8 @@ type CaseHandler struct {
 	studentHub          *CaseHub
 	redAlert            *RedAlertDispatcher
 	keepaliveInterval   time.Duration
+	alertShutdownGrace  time.Duration
+	alertShutdownHard   time.Duration
 	resolvedDataDir     string
 	uploadSem           chan struct{}
 	alertCtx            context.Context
@@ -110,19 +116,26 @@ func newCaseHandler(st *store.Store, log *slog.Logger, redWebhookURL string) *Ca
 			resolvedDataDir = realDir
 		}
 	}
+	if resolvedDataDir != "" {
+		sweepOrphanedAttachmentStageFiles(resolvedDataDir, log)
+	} else if st != nil && st.DataDir() != "" {
+		sweepOrphanedAttachmentStageFiles(st.DataDir(), log)
+	}
 	alertCtx, alertCancel := context.WithCancel(context.Background())
 	return &CaseHandler{
-		store:             st,
-		log:               log,
-		hub:               NewCaseHub(),
-		schoolHub:         newCaseHubWithOptions(maxSSEConnectionsTotal, maxCaseReplaySchoolsShard, true),
-		studentHub:        newCaseHubWithOptions(maxFriendSSEConnectionsTotal, maxFriendReplayUsersPerShard, true),
-		redAlert:          NewRedAlertDispatcher(redWebhookURL, log),
-		keepaliveInterval: defaultSSEKeepaliveInterval,
-		resolvedDataDir:   resolvedDataDir,
-		uploadSem:         make(chan struct{}, maxConcurrentUploads),
-		alertCtx:          alertCtx,
-		alertCancel:       alertCancel,
+		store:              st,
+		log:                log,
+		hub:                NewCaseHub(),
+		schoolHub:          newCaseHubWithOptions(maxSSEConnectionsTotal, maxCaseReplaySchoolsShard, true),
+		studentHub:         newCaseHubWithOptions(maxFriendSSEConnectionsTotal, maxFriendReplayUsersPerShard, true),
+		redAlert:           NewRedAlertDispatcher(redWebhookURL, log),
+		keepaliveInterval:  defaultSSEKeepaliveInterval,
+		alertShutdownGrace: alertShutdownGraceTimeout,
+		alertShutdownHard:  alertShutdownHardTimeout,
+		resolvedDataDir:    resolvedDataDir,
+		uploadSem:          make(chan struct{}, maxConcurrentUploads),
+		alertCtx:           alertCtx,
+		alertCancel:        alertCancel,
 	}
 }
 
@@ -166,19 +179,19 @@ func (ch *CaseHandler) publishCaseEvent(c store.Case, ev CaseEvent) {
 	if strings.TrimSpace(ev.SchoolID) == "" {
 		ev.SchoolID = trimmedSchool
 	}
-	bp := borrowJSONByteSlice()
-	*bp = appendCaseEventJSON(*bp, &ev)
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = appendCaseEventJSON(*bufPtr, &ev)
 	safeEventType := sanitizeSSEFieldValue(ev.Type)
 	if sendHub {
-		ch.hub.publishEncoded(trimmedSchool, ev, safeEventType, *bp)
+		ch.hub.publishEncoded(trimmedSchool, ev, safeEventType, *bufPtr)
 	}
 	if sendSchool {
-		ch.schoolHub.publishEncoded(trimmedSchool, ev, safeEventType, *bp)
+		ch.schoolHub.publishEncoded(trimmedSchool, ev, safeEventType, *bufPtr)
 	}
 	if sendStudent {
-		ch.studentHub.publishEncoded(trimmedReporter, ev, safeEventType, *bp)
+		ch.studentHub.publishEncoded(trimmedReporter, ev, safeEventType, *bufPtr)
 	}
-	releaseJSONByteSlice(bp)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func (ch *CaseHandler) handleCreateCase(h *Handler) http.HandlerFunc {
@@ -233,7 +246,7 @@ func (ch *CaseHandler) handleCreateCase(h *Handler) http.HandlerFunc {
 
 func (ch *CaseHandler) handleListStudentCases(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userPtrFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -241,30 +254,30 @@ func (ch *CaseHandler) handleListStudentCases(h *Handler) http.HandlerFunc {
 		userID := user.ID
 		userRole := user.Role
 
-		key := respCacheKey{
-			route:   respRouteStudentCases,
+		key := responseCacheKey{
+			route:   cachedRouteStudentCases,
 			role:    userRole,
 			actorID: userID,
 		}
 		preExt, preStudentVer, cacheable := ch.store.StudentCasesCacheTokenFor(userID)
-		preVer := respCacheVersion{v0: preExt, v1: preStudentVer}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		preVer := responseCacheVersion{v0: preExt, v1: preStudentVer}
+		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			cases, err := ch.store.ListStudentCasesView(ctx, userID)
 			if err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &cases); err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			postExt, postStudentVer, postOK := ch.store.StudentCasesCacheTokenFor(userID)
-			return respCacheVersion{v0: postExt, v1: postStudentVer}, postOK, nil
+			return responseCacheVersion{v0: postExt, v1: postStudentVer}, postOK, nil
 		})
 	}
 }
 
 func (ch *CaseHandler) handleGetStudentCase(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userPtrFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -273,24 +286,24 @@ func (ch *CaseHandler) handleGetStudentCase(h *Handler) http.HandlerFunc {
 		userRole := user.Role
 		caseID := strings.TrimSpace(req.PathValue("id"))
 
-		key := respCacheKey{
-			route:   respRouteStudentCaseDetail,
+		key := responseCacheKey{
+			route:   cachedRouteStudentCaseDetail,
 			role:    userRole,
 			actorID: userID,
 			scopeID: caseID,
 		}
 		preExt, preDetailVer, cacheable := ch.store.CaseDetailCacheTokenFor(caseID)
-		preVer := respCacheVersion{v0: preExt, v1: preDetailVer}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		preVer := responseCacheVersion{v0: preExt, v1: preDetailVer}
+		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			detail, err := ch.store.GetStudentCaseDetailView(ctx, userID, caseID)
 			if err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &detail); err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			postExt, postDetailVer, postOK := ch.store.CaseDetailCacheTokenFor(caseID)
-			return respCacheVersion{v0: postExt, v1: postDetailVer}, postOK, nil
+			return responseCacheVersion{v0: postExt, v1: postDetailVer}, postOK, nil
 		})
 	}
 }
@@ -364,16 +377,16 @@ func (ch *CaseHandler) handleReopenStudentCase(h *Handler) http.HandlerFunc {
 		if !isRedUrgent && strings.TrimSpace(payload.Note) != "" {
 			isRedUrgent = safety.AnalyzeCaseMessageText(payload.Note).Risk == safety.CaseRiskRed
 		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, ceilingKey, ceilingLimit, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
-		}
 		if !isRedUrgent {
 			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseReopenUser, key: user.ID}, attachmentUserAttemptsPerMinute, time.Minute); !allowed {
 				writeRateLimited(w, retryAfter)
 				return
 			}
 		} else if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseReopenRedUser, key: user.ID}, caseReopenRedUserAttemptsPerMinute, time.Minute); !allowed {
+			writeRateLimited(w, retryAfter)
+			return
+		}
+		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, ceilingKey, ceilingLimit, time.Minute); !allowed {
 			writeRateLimited(w, retryAfter)
 			return
 		}
@@ -449,7 +462,7 @@ func (ch *CaseHandler) handleDeleteStudentCase(h *Handler) http.HandlerFunc {
 		}
 		confirmCaseCode := strings.TrimSpace(payload.ConfirmCaseCode)
 		if confirmCaseCode == "" {
-			confirmCaseCode = strings.TrimSpace(queryParamFast(req.URL.RawQuery, "confirm_case_code"))
+			confirmCaseCode = strings.TrimSpace(queryParam(req.URL.RawQuery, "confirm_case_code"))
 		}
 
 		deletedCase, err := ch.store.DeleteStudentCase(req.Context(), user, req.PathValue("id"), confirmCaseCode)
@@ -507,8 +520,8 @@ func (ch *CaseHandler) handleMessageRoute(h *Handler) http.HandlerFunc {
 		isRedCrisis := false
 		hasLatentSignal := false
 		if user.Role == store.RoleStudent {
-			studentCeilingKey = rateKey{scope: rateScopeCaseMsgCeilingUser, key: user.ID}
-			studentCeilingLimit = max(caseMsgStudentAttemptsPerMinute, caseMsgCrisisUserAttemptsPerMinute)
+			studentCeilingKey = rateKey{scope: rateScopeCaseMessageCeilingUser, key: user.ID}
+			studentCeilingLimit = max(caseMessageStudentAttemptsPerMinute, caseMessageCrisisUserAttemptsPerMinute)
 			if limited, retryAfter := h.rateShards.peekWindowAt(now, studentCeilingKey, studentCeilingLimit, time.Minute); limited {
 				writeRateLimited(w, retryAfter)
 				return
@@ -520,10 +533,56 @@ func (ch *CaseHandler) handleMessageRoute(h *Handler) http.HandlerFunc {
 		}
 
 		if !isRedCrisis {
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMsgIP, key: h.rateLimitClientIP(req)}, h.effectiveCaseMsgIPLimit(), time.Minute); !allowed {
+			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMessageIP, key: h.rateLimitClientIP(req)}, h.effectiveCaseMessageIPLimit(), time.Minute); !allowed {
 				writeRateLimited(w, retryAfter)
 				return
 			}
+		}
+
+		msgLimit := caseMessageStaffAttemptsPerMinute
+		burstLimit := caseMessageStaffBurstLimit
+		duplicateWindow := caseMessageStaffDuplicateWindow
+		if user.Role == store.RoleStudent {
+			msgLimit = caseMessageStudentAttemptsPerMinute
+			burstLimit = caseMessageStudentBurstLimit
+			duplicateWindow = caseMessageStudentDuplicateWindow
+		}
+
+		spamScopeKey := rateKey{scope: rateScopeCaseMessageDuplicate, key: user.ID, subKey: caseID}
+		var dupLease chatDuplicateLease
+		dupReserved := false
+		dupCommitted := false
+		defer func() {
+			if dupReserved && !dupCommitted {
+				h.releaseChatDuplicateKeyAt(h.currentTime(), dupLease)
+			}
+		}()
+
+		if !isRedCrisis {
+			var isDuplicate bool
+			var dupRetryAfter int
+			dupLease, _, isDuplicate, dupRetryAfter = h.reserveChatDuplicateKeyAt(now, spamScopeKey, payload.Body, "", "", duplicateWindow)
+			if isDuplicate {
+				writeRateLimitedWithReason(w, dupRetryAfter, "duplicate message")
+				return
+			}
+			dupReserved = dupLease.inFlightToken != 0
+
+			burstKey := rateKey{scope: rateScopeCaseMessageBurstUser, key: user.ID}
+			if hasLatentSignal {
+				burstKey = rateKey{scope: rateScopeCaseMessageLatentBurstUser, key: user.ID}
+			}
+			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, burstKey, burstLimit, caseMessageBurstWindow); !allowed {
+				writeRateLimitedWithReason(w, retryAfter, "sending too fast")
+				return
+			}
+			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMessageUser, key: user.ID}, msgLimit, time.Minute); !allowed {
+				writeRateLimited(w, retryAfter)
+				return
+			}
+		} else if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMessageCrisisUser, key: user.ID}, caseMessageCrisisUserAttemptsPerMinute, time.Minute); !allowed {
+			writeRateLimited(w, retryAfter)
+			return
 		}
 
 		if user.Role == store.RoleStudent {
@@ -532,42 +591,6 @@ func (ch *CaseHandler) handleMessageRoute(h *Handler) http.HandlerFunc {
 				return
 			}
 		}
-		msgLimit := caseMsgStaffAttemptsPerMinute
-		burstLimit := caseMsgStaffBurstLimit
-		duplicateWindow := caseMsgStaffDuplicateWindow
-		if user.Role == store.RoleStudent {
-			msgLimit = caseMsgStudentAttemptsPerMinute
-			burstLimit = caseMsgStudentBurstLimit
-			duplicateWindow = caseMsgStudentDuplicateWindow
-		}
-
-		spamScopeKey := rateKey{scope: rateScopeCaseMsgDup, key: user.ID, subKey: caseID}
-		var digest chatSpamDigest
-		var hasText bool
-		if !isRedCrisis {
-			var isDuplicate bool
-			var dupRetryAfter int
-			digest, hasText, _, isDuplicate, dupRetryAfter = h.checkChatDuplicateKeyAt(now, spamScopeKey, payload.Body, "", "")
-			if isDuplicate {
-				writeRateLimitedWithReason(w, dupRetryAfter, "duplicate message")
-				return
-			}
-			burstKey := rateKey{scope: rateScopeCaseMsgBurstUser, key: user.ID}
-			if hasLatentSignal {
-				burstKey = rateKey{scope: rateScopeCaseMsgLatentBurstUser, key: user.ID}
-			}
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, burstKey, burstLimit, caseMsgBurstWindow); !allowed {
-				writeRateLimitedWithReason(w, retryAfter, "sending too fast")
-				return
-			}
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMsgUser, key: user.ID}, msgLimit, time.Minute); !allowed {
-				writeRateLimited(w, retryAfter)
-				return
-			}
-		} else if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMsgCrisisUser, key: user.ID}, caseMsgCrisisUserAttemptsPerMinute, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
-		}
 
 		msg, updatedCase, escalatedToRed, err := ch.store.AddCaseMessageWithAnalysis(req.Context(), user, caseID, payload.Body, precomputedAssess)
 		if err != nil {
@@ -575,8 +598,9 @@ func (ch *CaseHandler) handleMessageRoute(h *Handler) http.HandlerFunc {
 			return
 		}
 
-		if !isRedCrisis && !escalatedToRed {
-			h.recordChatMessageDigestKeyAt(h.currentTime(), spamScopeKey, digest, hasText, "", "", duplicateWindow)
+		if !isRedCrisis && !escalatedToRed && dupReserved {
+			h.commitChatDuplicateKeyAt(h.currentTime(), dupLease, "", "", duplicateWindow)
+			dupCommitted = true
 		}
 
 		if escalatedToRed {
@@ -616,8 +640,8 @@ func (ch *CaseHandler) handleAddStudentAttachment(h *Handler) http.HandlerFunc {
 			return
 		}
 
-		if allowed, _ := h.allowAttempt(rateKey{scope: rateScopeCaseAttachUser, key: user.ID}, attachmentUserAttemptsPerMinute); !allowed {
-			writeRateLimited(w, 60)
+		if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopeCaseAttachUser, key: user.ID}, attachmentUserAttemptsPerMinute); !allowed {
+			writeRateLimited(w, retryAfter)
 			return
 		}
 
@@ -677,8 +701,12 @@ func (ch *CaseHandler) handleAddStudentAttachment(h *Handler) http.HandlerFunc {
 		caseIsSensitive := preflight.Case.Category == store.CategorySensitiveMedia || caseHasIntimateMedia
 
 		var in store.AddAttachmentInput
+		var releaseMemBuf func()
 		if isMultipart {
-			in, ok = parseMultipartAttachmentResolved(w, req, stageDir, stageDirResolved, caseIsSensitive, caseLatent)
+			in, releaseMemBuf, ok = parseMultipartAttachmentWithLease(w, req, stageDir, stageDirResolved, caseIsSensitive, caseLatent)
+			if releaseMemBuf != nil {
+				defer releaseMemBuf()
+			}
 		} else {
 			ok = decodeJSON(w, req, &in, defaultMaxJSONBytes)
 		}
@@ -688,11 +716,19 @@ func (ch *CaseHandler) handleAddStudentAttachment(h *Handler) http.HandlerFunc {
 		if caseHasIntimateMedia {
 			in.SensitiveUnder18 = true
 		}
+		if !isMultipart {
+			noteAssess := assessAttachmentMetadata(in.MetadataNote, in.FileName)
+			isSensitiveJSON := caseIsSensitive || in.SensitiveUnder18 || isSensitiveMetadataAssessment(noteAssess, caseLatent)
+			in.MIMEType = sanitizeSensitiveMIME(in.MIMEType, isSensitiveJSON)
+		}
 		if in.Streamed != nil {
 			defer in.Streamed.Cleanup()
 		}
 
 		att, updatedCase, escalatedToRed, err := ch.store.AddCaseAttachmentWithPreflight(req.Context(), user, caseID, in, &preflight)
+		if releaseMemBuf != nil {
+			releaseMemBuf()
+		}
 		if err != nil {
 			h.writeStoreError(w, err)
 			return
@@ -748,8 +784,11 @@ func isAllowedEarlyDeclaredMIME(raw string) bool {
 	if trimmed == "" {
 		return true
 	}
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+	if len(trimmed) > 128 && utf8.RuneCountInString(trimmed) > 128 {
+		return false
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
 			return false
 		}
 	}
@@ -785,18 +824,60 @@ func writeMultipartReadError(w http.ResponseWriter, err error, fallbackMsg strin
 	writeError(w, http.StatusBadRequest, fallbackMsg)
 }
 
-func assessMetadataNote(raw string) safety.CaseContextAssessment {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return safety.CaseContextAssessment{}
+func sanitizeSensitiveMIME(raw string, isSensitive bool) string {
+	if !isSensitive {
+		return raw
 	}
-	return safety.AnalyzeCaseMessageText(trimmed)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isAllowedEarlyDeclaredMIME(trimmed) {
+		return raw
+	}
+	return "application/octet-stream"
 }
 
-func isSensitiveMetadataAssessment(assess safety.CaseContextAssessment, caseLatent safety.LatentCrisisFlags) bool {
-	return assess.Risk == safety.CaseRiskRed ||
-		(assess.LatentFlags&safety.FlagIntimateMedia != 0) ||
-		safety.HasCrossTurnCrisis(caseLatent, assess.LatentFlags)
+func normalizeAttachmentFileNameForScan(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	hasCamelBoundary := false
+	prevLower := false
+	for _, r := range trimmed {
+		if prevLower && unicode.IsUpper(r) {
+			hasCamelBoundary = true
+			break
+		}
+		prevLower = unicode.IsLower(r)
+	}
+	if !hasCamelBoundary {
+		return trimmed
+	}
+	var builder strings.Builder
+	builder.Grow(len(trimmed) + 8)
+	prevLower = false
+	for _, r := range trimmed {
+		if prevLower && unicode.IsUpper(r) {
+			builder.WriteByte(' ')
+		}
+		builder.WriteRune(r)
+		prevLower = unicode.IsLower(r)
+	}
+	return builder.String()
+}
+
+func assessAttachmentMetadata(metadataNote, fileName string) safety.CaseContextAssessment {
+	trimmedNote := strings.TrimSpace(metadataNote)
+	scannedFileName := normalizeAttachmentFileNameForScan(fileName)
+	if trimmedNote == "" && scannedFileName == "" {
+		return safety.CaseContextAssessment{}
+	}
+	return safety.AnalyzeCaseContextDetailed(trimmedNote, scannedFileName, "")
+}
+
+func isSensitiveMetadataAssessment(assessment safety.CaseContextAssessment, caseLatent safety.LatentCrisisFlags) bool {
+	return assessment.Risk == safety.CaseRiskRed ||
+		(assessment.LatentFlags&safety.FlagIntimateMedia != 0) ||
+		safety.HasCrossTurnCrisis(caseLatent, assessment.LatentFlags)
 }
 
 func parseMultipartAttachment(w http.ResponseWriter, req *http.Request, dataDir string, caseIsSensitiveMedia bool) (store.AddAttachmentInput, bool) {
@@ -804,14 +885,22 @@ func parseMultipartAttachment(w http.ResponseWriter, req *http.Request, dataDir 
 }
 
 func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, dataDir string, dataDirResolved bool, caseIsSensitiveMedia bool, caseLatent safety.LatentCrisisFlags) (store.AddAttachmentInput, bool) {
+	in, releaseMemBuf, ok := parseMultipartAttachmentWithLease(w, req, dataDir, dataDirResolved, caseIsSensitiveMedia, caseLatent)
+	if releaseMemBuf != nil {
+		releaseMemBuf()
+	}
+	return in, ok
+}
+
+func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request, dataDir string, _ bool, caseIsSensitiveMedia bool, caseLatent safety.LatentCrisisFlags) (store.AddAttachmentInput, func(), bool) {
 	if req.Body == nil {
 		writeError(w, http.StatusBadRequest, "missing multipart body")
-		return store.AddAttachmentInput{}, false
+		return store.AddAttachmentInput{}, nil, false
 	}
 	const maxMultipartBodyBytes = store.MaxAttachmentBytes + maxMultipartOverheadBytes
 	if req.ContentLength > maxMultipartBodyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
-		return store.AddAttachmentInput{}, false
+		return store.AddAttachmentInput{}, nil, false
 	}
 
 	rc := http.NewResponseController(w)
@@ -823,22 +912,23 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 	reader, err := req.MultipartReader()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid multipart form")
-		return store.AddAttachmentInput{}, false
+		return store.AddAttachmentInput{}, nil, false
 	}
 
 	var in store.AddAttachmentInput
-	var fileMimeType string
-	var streamedTempPath string
+	var fileMIMEType string
 	cleanupStreamed := func() {
-		if streamedTempPath != "" {
-			_ = os.Remove(streamedTempPath)
-			streamedTempPath = ""
-		}
 		if in.Streamed != nil {
 			in.Streamed.Cleanup()
 			in.Streamed = nil
 		}
 	}
+	success := false
+	defer func() {
+		if !success {
+			cleanupStreamed()
+		}
+	}()
 	caseIsSensitive := caseIsSensitiveMedia || (caseLatent&safety.FlagIntimateMedia != 0)
 	hasFile := false
 	seenSensitiveField := false
@@ -848,8 +938,9 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 	noteAssessed := false
 	earlyMIMERejected := false
 	hasMemBufSlot := false
+	transferredMemBufSlot := false
 	defer func() {
-		if hasMemBufSlot {
+		if hasMemBufSlot && !transferredMemBufSlot {
 			<-multipartMemoryBufferSem
 		}
 	}()
@@ -863,7 +954,7 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 		if err != nil {
 			cleanupStreamed()
 			writeMultipartReadError(w, err, "invalid multipart form")
-			return store.AddAttachmentInput{}, false
+			return store.AddAttachmentInput{}, nil, false
 		}
 		partCount++
 		if partCount > maxMultipartParts {
@@ -872,7 +963,7 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 			}
 			cleanupStreamed()
 			writeError(w, http.StatusBadRequest, "too many multipart parts")
-			return store.AddAttachmentInput{}, false
+			return store.AddAttachmentInput{}, nil, false
 		}
 
 		name := part.FormName()
@@ -881,19 +972,19 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 				_ = part.Close()
 				cleanupStreamed()
 				writeError(w, http.StatusBadRequest, "multiple file parts are not supported")
-				return store.AddAttachmentInput{}, false
+				return store.AddAttachmentInput{}, nil, false
 			}
 			hasFile = true
-			fileMimeType = strings.TrimSpace(part.Header.Get("Content-Type"))
-			if seenMetadataNote && !noteAssessed {
-				noteAssess = assessMetadataNote(in.MetadataNote)
+			fileMIMEType = strings.TrimSpace(part.Header.Get("Content-Type"))
+			in.FileName = strings.TrimSpace(part.FileName())
+			if (seenMetadataNote || in.FileName != "") && !noteAssessed {
+				noteAssess = assessAttachmentMetadata(in.MetadataNote, in.FileName)
 				noteAssessed = true
 			}
 			noteSensitive := isSensitiveMetadataAssessment(noteAssess, caseLatent)
 			knownSensitive := caseIsSensitive || in.SensitiveUnder18 || noteSensitive
 			streamedKnownSensitive = knownSensitive
-			needFileOnDisk := !knownSensitive && dataDir != ""
-			canSpillDuringRead := !knownSensitive && seenSensitiveField && seenMetadataNote && noteAssess.LatentFlags == 0
+			needInlineBuffer := !knownSensitive && dataDir != ""
 			earlyMIMEChecked := false
 
 			bufPtr := attachmentCopyBufPool.Get().(*[]byte)
@@ -901,7 +992,6 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 			hasher := sha256.New()
 			var sniffHead []byte
 			var inlineBuf []byte
-			var tempFile *os.File
 			var totalSize int64
 
 			var readErr error
@@ -912,12 +1002,9 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 					if totalSize > store.MaxAttachmentBytes {
 						attachmentCopyBufPool.Put(bufPtr)
 						_ = part.Close()
-						if tempFile != nil {
-							_ = tempFile.Close()
-						}
 						cleanupStreamed()
 						writeError(w, http.StatusRequestEntityTooLarge, "attachment exceeds 5MB limit")
-						return store.AddAttachmentInput{}, false
+						return store.AddAttachmentInput{}, nil, false
 					}
 					chunk := buf[:n]
 					_, _ = hasher.Write(chunk)
@@ -932,14 +1019,14 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 						earlyMIMEChecked = true
 						if !isAllowedEarlyAttachmentMIME(sniffHead) {
 							earlyMIMERejected = true
-							needFileOnDisk = false
+							needInlineBuffer = false
 							inlineBuf = nil
 						}
 					}
-					if needFileOnDisk {
-						if tempFile == nil && len(inlineBuf)+n <= multipartInlineLimit {
+					if needInlineBuffer {
+						if len(inlineBuf)+n <= multipartInlineLimit {
 							inlineBuf = append(inlineBuf, chunk...)
-						} else if !canSpillDuringRead {
+						} else {
 							if !hasMemBufSlot {
 								select {
 								case multipartMemoryBufferSem <- struct{}{}:
@@ -949,55 +1036,18 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 									_ = part.Close()
 									cleanupStreamed()
 									writeServiceUnavailable(w, 5, "upload capacity busy")
-									return store.AddAttachmentInput{}, false
+									return store.AddAttachmentInput{}, nil, false
+								}
+								if req.ContentLength > int64(cap(inlineBuf)) {
+									targetCap := min(req.ContentLength, int64(multipartInitialBufferCap))
+									if targetCap > int64(cap(inlineBuf)) {
+										grown := make([]byte, len(inlineBuf), int(targetCap))
+										copy(grown, inlineBuf)
+										inlineBuf = grown
+									}
 								}
 							}
 							inlineBuf = append(inlineBuf, chunk...)
-						} else {
-							if tempFile == nil {
-								realDataDir := dataDir
-								if !dataDirResolved {
-									resolved, evalErr := filepath.EvalSymlinks(dataDir)
-									if evalErr != nil {
-										attachmentCopyBufPool.Put(bufPtr)
-										_ = part.Close()
-										cleanupStreamed()
-										writeError(w, http.StatusInternalServerError, "internal error")
-										return store.AddAttachmentInput{}, false
-									}
-									realDataDir = resolved
-								}
-								tf, createErr := os.CreateTemp(realDataDir, ".att-stage-*")
-								if createErr != nil {
-									attachmentCopyBufPool.Put(bufPtr)
-									_ = part.Close()
-									cleanupStreamed()
-									writeError(w, http.StatusInternalServerError, "internal error")
-									return store.AddAttachmentInput{}, false
-								}
-								_ = tf.Chmod(0o600)
-								tempFile = tf
-								streamedTempPath = tf.Name()
-								if len(inlineBuf) > 0 {
-									if _, writeErr := tempFile.Write(inlineBuf); writeErr != nil {
-										attachmentCopyBufPool.Put(bufPtr)
-										_ = part.Close()
-										_ = tempFile.Close()
-										cleanupStreamed()
-										writeError(w, http.StatusInternalServerError, "internal error")
-										return store.AddAttachmentInput{}, false
-									}
-									inlineBuf = nil
-								}
-							}
-							if _, writeErr := tempFile.Write(chunk); writeErr != nil {
-								attachmentCopyBufPool.Put(bufPtr)
-								_ = part.Close()
-								_ = tempFile.Close()
-								cleanupStreamed()
-								writeError(w, http.StatusInternalServerError, "internal error")
-								return store.AddAttachmentInput{}, false
-							}
 						}
 					}
 				}
@@ -1010,17 +1060,10 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 			}
 			attachmentCopyBufPool.Put(bufPtr)
 			_ = part.Close()
-			if tempFile != nil {
-				if closeErr := tempFile.Close(); closeErr != nil && readErr == nil {
-					cleanupStreamed()
-					writeError(w, http.StatusInternalServerError, "internal error")
-					return store.AddAttachmentInput{}, false
-				}
-			}
 			if readErr != nil {
 				cleanupStreamed()
 				writeMultipartReadError(w, readErr, "failed to read file part")
-				return store.AddAttachmentInput{}, false
+				return store.AddAttachmentInput{}, nil, false
 			}
 			if !knownSensitive && !earlyMIMEChecked && len(sniffHead) > 0 {
 				earlyMIMEChecked = true
@@ -1038,7 +1081,6 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 					Size:       totalSize,
 					SHA256Hash: string(encoded[:]),
 					SniffHead:  sniffHead,
-					TempPath:   streamedTempPath,
 					Inline:     inlineBuf,
 				}
 			}
@@ -1050,12 +1092,12 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 		if readErr != nil {
 			cleanupStreamed()
 			writeMultipartReadError(w, readErr, "failed to read form field")
-			return store.AddAttachmentInput{}, false
+			return store.AddAttachmentInput{}, nil, false
 		}
 		if len(fieldBytes) > maxMultipartFieldBytes {
 			cleanupStreamed()
 			writeError(w, http.StatusBadRequest, "form field too large")
-			return store.AddAttachmentInput{}, false
+			return store.AddAttachmentInput{}, nil, false
 		}
 
 		fieldValue := string(fieldBytes)
@@ -1064,19 +1106,20 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 			if seenMetadataNote {
 				cleanupStreamed()
 				writeError(w, http.StatusBadRequest, "duplicate metadata_note field")
-				return store.AddAttachmentInput{}, false
+				return store.AddAttachmentInput{}, nil, false
 			}
 			seenMetadataNote = true
 			in.MetadataNote = fieldValue
+			noteAssessed = false
 		case "sha256_hash":
 			in.SHA256Hash = fieldValue
 		case "mime_type":
-			in.MimeType = fieldValue
+			in.MIMEType = fieldValue
 		case "sensitive_under_18":
 			if seenSensitiveField {
 				cleanupStreamed()
 				writeError(w, http.StatusBadRequest, "duplicate sensitive_under_18 field")
-				return store.AddAttachmentInput{}, false
+				return store.AddAttachmentInput{}, nil, false
 			}
 			seenSensitiveField = true
 			trimmedBool := strings.TrimSpace(fieldValue)
@@ -1085,7 +1128,7 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 				if parseErr != nil {
 					cleanupStreamed()
 					writeError(w, http.StatusBadRequest, "invalid sensitive_under_18 value")
-					return store.AddAttachmentInput{}, false
+					return store.AddAttachmentInput{}, nil, false
 				}
 				if !(hasFile && streamedKnownSensitive && !parsed) {
 					in.SensitiveUnder18 = parsed
@@ -1094,13 +1137,12 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 		}
 	}
 
-	if seenMetadataNote && !noteAssessed {
-		noteAssess = assessMetadataNote(in.MetadataNote)
+	if (seenMetadataNote || in.FileName != "") && !noteAssessed {
+		noteAssess = assessAttachmentMetadata(in.MetadataNote, in.FileName)
 		noteAssessed = true
 	}
 	noteSensitiveAfter := isSensitiveMetadataAssessment(noteAssess, caseLatent)
 	isSensitiveAfter := caseIsSensitive || in.SensitiveUnder18 || noteSensitiveAfter
-	deferMIMERejectToStore := false
 	if isSensitiveAfter {
 		if in.Streamed != nil {
 			in.Streamed.Cleanup()
@@ -1108,59 +1150,84 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 			in.Streamed.SniffHead = nil
 		}
 	} else if earlyMIMERejected {
-		if noteAssess.LatentFlags != 0 {
-			deferMIMERejectToStore = true
-		} else {
+		if noteAssess.LatentFlags == 0 {
 			cleanupStreamed()
 			writeError(w, http.StatusBadRequest, "validation error: unsupported attachment content type")
-			return store.AddAttachmentInput{}, false
+			return store.AddAttachmentInput{}, nil, false
 		}
-	} else if in.Streamed != nil && in.Streamed.TempPath == "" && len(in.Streamed.Inline) > multipartInlineLimit && dataDir != "" && noteAssess.LatentFlags == 0 {
-		realDataDir := dataDir
-		if !dataDirResolved {
-			resolved, evalErr := filepath.EvalSymlinks(dataDir)
-			if evalErr != nil {
-				cleanupStreamed()
-				writeError(w, http.StatusInternalServerError, "internal error")
-				return store.AddAttachmentInput{}, false
+	} else if in.Streamed != nil && len(in.Streamed.Inline) > 0 {
+		providedHash := strings.ToLower(strings.TrimSpace(in.SHA256Hash))
+		if providedHash == "" || providedHash == in.Streamed.SHA256Hash {
+			if sanitizedBytes, stripped := stripImageMetadata(in.Streamed.Inline); stripped {
+				in.Streamed.Inline = sanitizedBytes
+				in.Streamed.Size = int64(len(sanitizedBytes))
+				sniffLen := min(len(sanitizedBytes), attachmentSniffBytes)
+				in.Streamed.SniffHead = sanitizedBytes[:sniffLen]
+				sanitizedSum := sha256.Sum256(sanitizedBytes)
+				var sanitizedEncoded [sha256.Size * 2]byte
+				hex.Encode(sanitizedEncoded[:], sanitizedSum[:])
+				sanitizedHash := string(sanitizedEncoded[:])
+				in.Streamed.SHA256Hash = sanitizedHash
+				if providedHash != "" {
+					in.SHA256Hash = sanitizedHash
+				}
 			}
-			realDataDir = resolved
-		}
-		stagedFile, createErr := os.CreateTemp(realDataDir, ".att-stage-*")
-		if createErr != nil {
-			cleanupStreamed()
-			writeError(w, http.StatusInternalServerError, "internal error")
-			return store.AddAttachmentInput{}, false
-		}
-		streamedTempPath = stagedFile.Name()
-		_ = stagedFile.Chmod(0o600)
-		if _, writeErr := stagedFile.Write(in.Streamed.Inline); writeErr != nil {
-			_ = stagedFile.Close()
-			cleanupStreamed()
-			writeError(w, http.StatusInternalServerError, "internal error")
-			return store.AddAttachmentInput{}, false
-		}
-		if closeErr := stagedFile.Close(); closeErr != nil {
-			cleanupStreamed()
-			writeError(w, http.StatusInternalServerError, "internal error")
-			return store.AddAttachmentInput{}, false
-		}
-		in.Streamed.TempPath = streamedTempPath
-		in.Streamed.Inline = nil
-	}
-	if strings.TrimSpace(in.MimeType) == "" && fileMimeType != "" {
-		if (isSensitiveAfter || deferMIMERejectToStore) && !isAllowedEarlyDeclaredMIME(fileMimeType) {
-			in.MimeType = "application/octet-stream"
-		} else {
-			in.MimeType = fileMimeType
 		}
 	}
-	return in, true
+	if strings.TrimSpace(in.MIMEType) == "" && fileMIMEType != "" {
+		in.MIMEType = fileMIMEType
+	}
+	in.MIMEType = sanitizeSensitiveMIME(in.MIMEType, isSensitiveAfter)
+	var releaseMemBuf func()
+	if hasMemBufSlot && in.Streamed != nil && len(in.Streamed.Inline) > multipartInlineLimit {
+		transferredMemBufSlot = true
+		var releaseOnce sync.Once
+		releaseMemBuf = func() {
+			releaseOnce.Do(func() {
+				<-multipartMemoryBufferSem
+			})
+		}
+	}
+	success = true
+	return in, releaseMemBuf, true
+}
+
+func sweepOrphanedAttachmentStageFiles(dir string, log *slog.Logger) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return
+	}
+	entries, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".att-stage-") {
+			continue
+		}
+		info, statErr := root.Lstat(name)
+		if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if removeErr := root.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && log != nil {
+			log.Warn("failed to remove orphaned attachment staging file", "name", name, "err", removeErr)
+		}
+	}
 }
 
 func (ch *CaseHandler) handleListCounselorSchools(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userPtrFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -1168,43 +1235,44 @@ func (ch *CaseHandler) handleListCounselorSchools(h *Handler) http.HandlerFunc {
 		userID := user.ID
 		userRole := user.Role
 
-		key := respCacheKey{
-			route:   respRouteCounselorSchools,
+		key := responseCacheKey{
+			route:   cachedRouteCounselorSchools,
 			role:    userRole,
 			actorID: userID,
 		}
 		preExt, preSchool, preAssign, cacheable := ch.store.CounselorSchoolsCacheTokenFor(userID)
-		preVer := respCacheVersion{v0: preExt, v1: preSchool, v2: preAssign}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		preVer := responseCacheVersion{v0: preExt, v1: preSchool, v2: preAssign}
+		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			schools, err := ch.store.ListCounselorSchoolsView(ctx, userID)
 			if err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &schools); err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			postExt, postSchool, postAssign, postOK := ch.store.CounselorSchoolsCacheTokenFor(userID)
-			return respCacheVersion{v0: postExt, v1: postSchool, v2: postAssign}, postOK, nil
+			return responseCacheVersion{v0: postExt, v1: postSchool, v2: postAssign}, postOK, nil
 		})
 	}
 }
 
 func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userPtrFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		actor := *user
+		actorRole := user.Role
+		actorID := user.ID
 
 		var filter store.CounselorCaseFilter
 		if rawQuery := req.URL.RawQuery; rawQuery != "" {
-			limit, ok := parseOptionalIntValue(w, queryParamFast(rawQuery, "limit"), "limit", true)
+			limit, ok := parseOptionalIntValue(w, queryParam(rawQuery, "limit"), "limit", true)
 			if !ok {
 				return
 			}
-			offset, ok := parseOptionalIntValue(w, queryParamFast(rawQuery, "offset"), "offset", false)
+			offset, ok := parseOptionalIntValue(w, queryParam(rawQuery, "offset"), "offset", false)
 			if !ok {
 				return
 			}
@@ -1213,12 +1281,12 @@ func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 				return
 			}
 			filter = store.CounselorCaseFilter{
-				SchoolID: strings.TrimSpace(queryParamFast(rawQuery, "school_id")),
-				Lane:     strings.TrimSpace(queryParamFast(rawQuery, "lane")),
-				Status:   strings.TrimSpace(queryParamFast(rawQuery, "status")),
+				SchoolID: strings.TrimSpace(queryParam(rawQuery, "school_id")),
+				Lane:     strings.TrimSpace(queryParam(rawQuery, "lane")),
+				Status:   strings.TrimSpace(queryParam(rawQuery, "status")),
 				Limit:    limit,
 				Offset:   offset,
-				AfterID:  strings.TrimSpace(queryParamFast(rawQuery, "after_id")),
+				AfterID:  strings.TrimSpace(queryParam(rawQuery, "after_id")),
 			}
 			if filter.AfterID != "" && (filter.Offset != 0 || len(filter.AfterID) > maxCaseCursorIDLen) {
 				writeError(w, http.StatusBadRequest, "invalid after_id")
@@ -1227,33 +1295,34 @@ func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 		}
 		filter.Limit = store.ClampCaseListLimit(filter.Limit)
 
-		route := respRouteCounselorCases
+		route := cachedRouteCounselorCases
 		if filter.SchoolID != "" {
-			route = respRouteCounselorSchoolCases
+			route = cachedRouteCounselorSchoolCases
 		}
-		key := respCacheKey{
-			route:   route,
-			role:    actor.Role,
-			actorID: actor.ID,
-			scopeID: filter.SchoolID,
-			filter1: filter.Lane,
-			filter2: filter.Status,
-			afterID: filter.AfterID,
-			limit:   filter.Limit,
-			offset:  filter.Offset,
+		key := responseCacheKey{
+			route:           route,
+			role:            actorRole,
+			actorID:         actorID,
+			scopeID:         filter.SchoolID,
+			primaryFilter:   filter.Lane,
+			secondaryFilter: filter.Status,
+			afterID:         filter.AfterID,
+			limit:           filter.Limit,
+			offset:          filter.Offset,
 		}
-		preExt, preAuth, preAssign, preCase, cacheable := ch.store.CounselorCasesCacheTokenFor(actor.ID, filter.SchoolID)
-		preVer := respCacheVersion{v0: preExt, v1: preAuth, v2: preAssign, v3: preCase}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		preExt, preAuth, preAssign, preCase, cacheable := ch.store.CounselorCasesCacheTokenFor(actorID, filter.SchoolID)
+		preVer := responseCacheVersion{v0: preExt, v1: preAuth, v2: preAssign, v3: preCase}
+		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			actor := *user
 			cases, err := ch.store.ListCounselorCasesView(ctx, actor, filter)
 			if err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &cases); err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
-			postExt, postAuth, postAssign, postCase, postOK := ch.store.CounselorCasesCacheTokenFor(actor.ID, filter.SchoolID)
-			return respCacheVersion{v0: postExt, v1: postAuth, v2: postAssign, v3: postCase}, postOK, nil
+			postExt, postAuth, postAssign, postCase, postOK := ch.store.CounselorCasesCacheTokenFor(actorID, filter.SchoolID)
+			return responseCacheVersion{v0: postExt, v1: postAuth, v2: postAssign, v3: postCase}, postOK, nil
 		})
 	}
 }
@@ -1275,11 +1344,11 @@ func (ch *CaseHandler) handleGetCounselorCase(h *Handler) http.HandlerFunc {
 		}
 		if preOK {
 			postExt, postCaseVer, postAuthGen, postOK := ch.store.CounselorCaseDetailCacheTokenFor(caseID)
-			preVer := respCacheVersion{v0: preExt, v1: preCaseVer, v2: preAuthGen}
-			postVer := respCacheVersion{v0: postExt, v1: postCaseVer, v2: postAuthGen}
+			preVer := responseCacheVersion{v0: preExt, v1: preCaseVer, v2: preAuthGen}
+			postVer := responseCacheVersion{v0: postExt, v1: postCaseVer, v2: postAuthGen}
 			if postOK && postVer == preVer {
-				key := respCacheKey{
-					route:   respRouteCounselorCaseDetail,
+				key := responseCacheKey{
+					route:   cachedRouteCounselorCaseDetail,
 					scopeID: caseID,
 				}
 				if h.tryServeCachedJSON(w, req, key, preVer) {
@@ -1298,6 +1367,10 @@ func (ch *CaseHandler) handlePatchCounselorCase(h *Handler) http.HandlerFunc {
 		user, ok := userFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopeCasePatchUser, key: user.ID}, casePatchUserAttemptsPerMinute); !allowed {
+			writeRateLimited(w, retryAfter)
 			return
 		}
 
@@ -1435,9 +1508,9 @@ func (ch *CaseHandler) streamCaseEvents(
 
 	rawLastEventID := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
 	if rawLastEventID == "" {
-		rawLastEventID = strings.TrimSpace(queryParamFast(req.URL.RawQuery, "last_event_id"))
+		rawLastEventID = strings.TrimSpace(queryParam(req.URL.RawQuery, "last_event_id"))
 	}
-	eventsCh, replayedEvents, needsResync, resyncFrame, resyncBarrierID, unsubscribe, subErr := targetHub.SubscribeSessionFromRaw(
+	sub, replayedEvents, needsResync, resyncFrame, resyncBarrierID, subErr := targetHub.SubscribeStream(
 		user.ID,
 		tokenHash,
 		subscribedScopes,
@@ -1451,13 +1524,18 @@ func (ch *CaseHandler) streamCaseEvents(
 		writeServiceUnavailable(w, 5, "event stream unavailable")
 		return
 	}
-	defer unsubscribe()
+	defer sub.Unsubscribe()
 
 	if !hasToken {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	snapExt, snapAuthSeq := ch.store.AuthCacheGen()
+	var snapAssignExt, snapAssignVer uint64
+	snapAssignOK := false
+	if allowedRole == store.RoleCounselor {
+		snapAssignExt, _, snapAssignVer, snapAssignOK = ch.store.CounselorSchoolsCacheTokenFor(user.ID)
+	}
 	currentUser, authErr := ch.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
 	if authErr != nil {
 		h.writeStoreError(w, authErr)
@@ -1490,7 +1568,7 @@ func (ch *CaseHandler) streamCaseEvents(
 
 	headers := w.Header()
 	headers.Set("Content-Type", "text/event-stream")
-	headers["Cache-Control"] = headerValCacheControlSSE
+	headers["Cache-Control"] = headerCacheControlSSE
 	if req.ProtoMajor == 1 {
 		headers.Set("Connection", "keep-alive")
 	}
@@ -1541,7 +1619,10 @@ func (ch *CaseHandler) streamCaseEvents(
 	timer := time.NewTimer(jitterKeepalive(keepalive))
 	defer timer.Stop()
 
-	resolveCaseFrame := func(ev CaseEvent) []byte {
+	resolveCaseFrame := func(ev *CaseEvent) []byte {
+		if ev == nil {
+			return nil
+		}
 		if ev.ID > 0 {
 			if resyncBarrierID > 0 && ev.ID <= resyncBarrierID {
 				return nil
@@ -1560,43 +1641,105 @@ func (ch *CaseHandler) streamCaseEvents(
 		return frame
 	}
 
+	verifyStreamAccess := func(forceAuth, checkAccessOnFresh bool) bool {
+		if ch.store == nil {
+			return true
+		}
+		var cachedUser store.User
+		authFresh := false
+		if !forceAuth && ch.store.AuthTokensFresh(snapExt, snapAuthSeq) {
+			if u, ok := ch.store.AuthenticateTokenDigestCachedOnly(tokenDigest); ok &&
+				u.ID == user.ID && u.Status == store.UserStatusActive && u.Role == allowedRole {
+				cachedUser = u
+				authFresh = true
+			}
+		}
+		if !authFresh {
+			nextExt, nextAuthSeq := ch.store.AuthCacheGen()
+			var nextAssignExt, nextAssignVer uint64
+			nextAssignOK := false
+			if allowedRole == store.RoleCounselor {
+				nextAssignExt, _, nextAssignVer, nextAssignOK = ch.store.CounselorSchoolsCacheTokenFor(user.ID)
+			}
+			reauthedUser, reauthErr := ch.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
+			if reauthErr != nil || reauthedUser.ID != user.ID || reauthedUser.Status != store.UserStatusActive || reauthedUser.Role != allowedRole {
+				return false
+			}
+			snapExt = nextExt
+			snapAuthSeq = nextAuthSeq
+			lastAuthVerifiedAt = time.Now()
+			if verifyAccess != nil {
+				if accessOK, accessErr := verifyAccess(reauthedUser); accessErr != nil || !accessOK {
+					return false
+				}
+			}
+			if allowedRole == store.RoleCounselor {
+				snapAssignExt = nextAssignExt
+				snapAssignVer = nextAssignVer
+				snapAssignOK = nextAssignOK
+			}
+			return true
+		}
+		if allowedRole == store.RoleSchoolStaff {
+			return cachedUser.SchoolID == user.SchoolID
+		}
+		if allowedRole == store.RoleCounselor && verifyAccess != nil {
+			curAssignExt, _, curAssignVer, curAssignOK := ch.store.CounselorSchoolsCacheTokenFor(user.ID)
+			if !snapAssignOK || !curAssignOK || curAssignExt != snapAssignExt || curAssignVer != snapAssignVer {
+				if accessOK, accessErr := verifyAccess(cachedUser); accessErr != nil || !accessOK {
+					return false
+				}
+				snapAssignExt = curAssignExt
+				snapAssignVer = curAssignVer
+				snapAssignOK = curAssignOK
+				return true
+			}
+		}
+		if checkAccessOnFresh && verifyAccess != nil {
+			if accessOK, accessErr := verifyAccess(cachedUser); accessErr != nil || !accessOK {
+				return false
+			}
+		}
+		return true
+	}
+
+	var drainBatch [maxSSECoalesceFrames]*CaseEvent
 	for {
 		select {
 		case <-req.Context().Done():
 			return
 		case <-targetHub.Done():
 			return
-		case ev, open := <-eventsCh:
-			if !open {
+		case <-sub.Ready():
+			drainedEvents, stillOpen := sub.Drain(drainBatch[:0], maxSSECoalesceFrames)
+			if len(drainedEvents) == 0 {
+				if !stillOpen {
+					return
+				}
+				continue
+			}
+			if !verifyStreamAccess(false, false) {
 				return
 			}
-			firstFrame := resolveCaseFrame(ev)
-			closedAfterBatch := false
+			var firstFrame []byte
 			var batchBuf *bytes.Buffer
-			for drained := 1; drained < maxSSECoalesceFrames; drained++ {
-				select {
-				case nextEv, nextOpen := <-eventsCh:
-					if !nextOpen {
-						closedAfterBatch = true
-						drained = maxSSECoalesceFrames
-						continue
-					}
-					nextFrame := resolveCaseFrame(nextEv)
-					if len(nextFrame) == 0 {
-						continue
-					}
-					if len(firstFrame) == 0 && batchBuf == nil {
-						firstFrame = nextFrame
-						continue
-					}
-					if batchBuf == nil {
-						batchBuf = borrowSSEBatchBuf()
-						batchBuf.Write(firstFrame)
-					}
-					batchBuf.Write(nextFrame)
-				default:
-					drained = maxSSECoalesceFrames
+			for _, ev := range drainedEvents {
+				frame := resolveCaseFrame(ev)
+				if len(frame) == 0 {
+					continue
 				}
+				if len(firstFrame) == 0 && batchBuf == nil {
+					firstFrame = frame
+					continue
+				}
+				if batchBuf == nil {
+					batchBuf = borrowSSEBatchBuf()
+					batchBuf.Write(firstFrame)
+				}
+				batchBuf.Write(frame)
+			}
+			for index := range drainedEvents {
+				drainBatch[index] = nil
 			}
 			if batchBuf != nil {
 				writeErr := writeAndFlushSSEFrame(w, rc, batchBuf.Bytes())
@@ -1609,28 +1752,12 @@ func (ch *CaseHandler) streamCaseEvents(
 					return
 				}
 			}
-			if closedAfterBatch {
+			if !stillOpen {
 				return
 			}
 		case <-timer.C:
-			if time.Since(lastAuthVerifiedAt) >= sseAuthMaxSkipInterval || !ch.store.AuthTokensFresh(snapExt, snapAuthSeq) {
-				nextExt, nextAuthSeq := ch.store.AuthCacheGen()
-				currentUser, authErr := ch.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
-				if authErr != nil || currentUser.Status != store.UserStatusActive || currentUser.Role != allowedRole {
-					return
-				}
-				snapExt = nextExt
-				snapAuthSeq = nextAuthSeq
-				lastAuthVerifiedAt = time.Now()
-				if verifyAccess != nil {
-					if accessOK, accessErr := verifyAccess(currentUser); accessErr != nil || !accessOK {
-						return
-					}
-				}
-			} else if verifyAccess != nil {
-				if accessOK, accessErr := verifyAccess(user); accessErr != nil || !accessOK {
-					return
-				}
+			if !verifyStreamAccess(time.Since(lastAuthVerifiedAt) >= sseAuthMaxSkipInterval, true) {
+				return
 			}
 			if err := writeAndFlushSSEFrame(w, rc, ssePingFrame); err != nil {
 				return
@@ -1642,40 +1769,42 @@ func (ch *CaseHandler) streamCaseEvents(
 
 func (ch *CaseHandler) handleListSchoolCases(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userPtrFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		actor := *user
+		actorRole := user.Role
+		actorSchoolID := strings.TrimSpace(user.SchoolID)
 
-		schoolID := strings.TrimSpace(queryParamFast(req.URL.RawQuery, "school_id"))
+		schoolID := strings.TrimSpace(queryParam(req.URL.RawQuery, "school_id"))
 		targetSchool := schoolID
 		if targetSchool == "" {
-			targetSchool = strings.TrimSpace(actor.SchoolID)
+			targetSchool = actorSchoolID
 		}
-		route := respRouteSchoolCases
+		route := cachedRouteSchoolCases
 		if targetSchool != "" {
-			route = respRouteSchoolScopedCases
+			route = cachedRouteSchoolScopedCases
 		}
-		key := respCacheKey{
+		key := responseCacheKey{
 			route:   route,
-			role:    actor.Role,
-			actorID: strings.TrimSpace(actor.SchoolID),
+			role:    actorRole,
+			actorID: actorSchoolID,
 			scopeID: schoolID,
 		}
 		preExt, preCase, cacheable := ch.store.SchoolCasesCacheTokenFor(targetSchool)
-		preVer := respCacheVersion{v0: preExt, v1: preCase}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		preVer := responseCacheVersion{v0: preExt, v1: preCase}
+		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			actor := *user
 			cases, err := ch.store.ListSchoolEscalatedCasesForActorView(ctx, actor, schoolID)
 			if err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &cases); err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			postExt, postCase, postOK := ch.store.SchoolCasesCacheTokenFor(targetSchool)
-			return respCacheVersion{v0: postExt, v1: postCase}, postOK, nil
+			return responseCacheVersion{v0: postExt, v1: postCase}, postOK, nil
 		})
 	}
 }
@@ -1697,11 +1826,11 @@ func (ch *CaseHandler) handleGetSchoolCase(h *Handler) http.HandlerFunc {
 		}
 		if preOK {
 			postExt, postCaseVer, postOK := ch.store.CaseDetailCacheTokenFor(caseID)
-			preVer := respCacheVersion{v0: preExt, v1: preCaseVer}
-			postVer := respCacheVersion{v0: postExt, v1: postCaseVer}
+			preVer := responseCacheVersion{v0: preExt, v1: preCaseVer}
+			postVer := responseCacheVersion{v0: postExt, v1: postCaseVer}
 			if postOK && postVer == preVer {
-				key := respCacheKey{
-					route:   respRouteSchoolCaseDetail,
+				key := responseCacheKey{
+					route:   cachedRouteSchoolCaseDetail,
 					scopeID: caseID,
 				}
 				if h.tryServeCachedJSON(w, req, key, preVer) {
@@ -1715,29 +1844,30 @@ func (ch *CaseHandler) handleGetSchoolCase(h *Handler) http.HandlerFunc {
 	}
 }
 
-func (ch *CaseHandler) heatmapCacheToken(targetSchool string) (respCacheVersion, bool) {
+func (ch *CaseHandler) heatmapCacheToken(targetSchool string) (responseCacheVersion, bool) {
 	if ch.store == nil || targetSchool == "" {
-		return respCacheVersion{}, false
+		return responseCacheVersion{}, false
 	}
 	extGen, hVer, sGen, ok := ch.store.HeatmapAndSchoolsCacheToken(targetSchool)
 	if !ok {
-		return respCacheVersion{}, false
+		return responseCacheVersion{}, false
 	}
-	return respCacheVersion{v0: extGen, v1: hVer, v2: sGen}, true
+	return responseCacheVersion{v0: extGen, v1: hVer, v2: sGen}, true
 }
 
 func (ch *CaseHandler) handleSchoolHeatmap(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userPtrFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		actor := *user
+		actorRole := user.Role
+		actorSchoolID := strings.TrimSpace(user.SchoolID)
 
 		days := store.HeatmapDefaultDays
 		rawQuery := req.URL.RawQuery
-		if rawDays := strings.TrimSpace(queryParamFast(rawQuery, "days")); rawDays != "" {
+		if rawDays := strings.TrimSpace(queryParam(rawQuery, "days")); rawDays != "" {
 			parsed, err := strconv.Atoi(rawDays)
 			if err != nil || parsed <= 0 {
 				writeError(w, http.StatusBadRequest, "invalid days parameter")
@@ -1745,28 +1875,29 @@ func (ch *CaseHandler) handleSchoolHeatmap(h *Handler) http.HandlerFunc {
 			}
 			days = parsed
 		}
-		cacheDays := min(days, 365)
+		days = store.NormalizeHeatmapDays(days)
 
-		schoolID := strings.TrimSpace(queryParamFast(rawQuery, "school_id"))
+		schoolID := strings.TrimSpace(queryParam(rawQuery, "school_id"))
 		targetSchool := schoolID
 		if targetSchool == "" {
-			targetSchool = strings.TrimSpace(actor.SchoolID)
+			targetSchool = actorSchoolID
 		}
-		key := respCacheKey{
-			route:   respRouteSchoolHeatmap,
-			role:    actor.Role,
-			actorID: strings.TrimSpace(actor.SchoolID),
+		key := responseCacheKey{
+			route:   cachedRouteSchoolHeatmap,
+			role:    actorRole,
+			actorID: actorSchoolID,
 			scopeID: schoolID,
-			limit:   cacheDays,
+			limit:   days,
 		}
 		preVer, cacheable := ch.heatmapCacheToken(targetSchool)
-		h.serveCachedRoute(w, req, key, preVer, cacheable, analyticsCacheTTL, func(ctx context.Context, buf *bytes.Buffer) (respCacheVersion, bool, error) {
+		h.serveCachedRoute(w, req, key, preVer, cacheable, analyticsCacheTTL, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			actor := *user
 			heatmap, err := ch.store.GetSchoolHeatmapForSchoolView(ctx, actor, schoolID, days)
 			if err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &heatmap); err != nil {
-				return respCacheVersion{}, false, err
+				return responseCacheVersion{}, false, err
 			}
 			postVer, postOK := ch.heatmapCacheToken(targetSchool)
 			return postVer, postOK, nil
@@ -1823,6 +1954,19 @@ func (ch *CaseHandler) runRedAlertWorker() {
 	for c := range ch.alertQueue {
 		func() {
 			defer ch.alertWG.Done()
+			defer func() {
+				if rec := recover(); rec != nil && ch.log != nil {
+					ch.log.Error(
+						"red alert worker panic recovered",
+						"case_code", c.CaseCode,
+						"panic", rec,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
+			if ctx.Err() != nil {
+				return
+			}
 			_ = ch.redAlert.Dispatch(ctx, c)
 		}()
 	}
@@ -1847,7 +1991,16 @@ func (ch *CaseHandler) closeAlerts() {
 		close(done)
 	}()
 
-	timer := time.NewTimer(alertShutdownGraceTimeout)
+	graceTimeout := ch.alertShutdownGrace
+	if graceTimeout <= 0 {
+		graceTimeout = alertShutdownGraceTimeout
+	}
+	hardTimeout := ch.alertShutdownHard
+	if hardTimeout <= 0 {
+		hardTimeout = alertShutdownHardTimeout
+	}
+
+	timer := time.NewTimer(graceTimeout)
 	defer timer.Stop()
 
 	select {
@@ -1859,7 +2012,15 @@ func (ch *CaseHandler) closeAlerts() {
 		if ch.alertCancel != nil {
 			ch.alertCancel()
 		}
-		<-done
+		hardTimer := time.NewTimer(hardTimeout)
+		defer hardTimer.Stop()
+		select {
+		case <-done:
+		case <-hardTimer.C:
+			if ch.log != nil {
+				ch.log.Warn("red alert workers did not exit before shutdown deadline")
+			}
+		}
 	}
 }
 

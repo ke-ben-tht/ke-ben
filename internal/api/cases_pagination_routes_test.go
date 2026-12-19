@@ -22,6 +22,7 @@ func decodeCaseList(t *testing.T, body []byte) []store.Case {
 }
 
 func TestCounselorCasesAfterIDRoute(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	ctx := context.Background()
 

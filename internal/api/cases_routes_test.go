@@ -115,7 +115,7 @@ func seedRouteTestUserAndToken(t *testing.T, st *store.Store, id, username, role
 		t.Fatalf("seed user %s: %v", id, err)
 	}
 
-	user, token, err := st.LoginContext(ctx, username, password)
+	user, token, err := st.Login(ctx, username, password)
 	if err != nil {
 		t.Fatalf("login %s: %v", username, err)
 	}
@@ -166,6 +166,7 @@ func assertNoSensitiveIDKeys(t *testing.T, rawJSON string) {
 }
 
 func TestCaseRoutesCrossRoleRBACAndRedaction(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT 1")
 	seedRouteTestSchool(t, env.store, "sch_2", "THPT 2")
@@ -253,6 +254,7 @@ func TestCaseRoutesCrossRoleRBACAndRedaction(t *testing.T) {
 }
 
 func TestWitnessAndCaseCreateHTTP(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT 1")
 	_, stuToken := seedRouteTestUserAndToken(t, env.store, "stu_1", "stu1", store.RoleStudent, "sch_1", "KB-WIT88888")
@@ -294,6 +296,7 @@ func TestWitnessAndCaseCreateHTTP(t *testing.T) {
 }
 
 func TestAttachmentRoutesMultipartJSONAndUnder18RedAlert(t *testing.T) {
+	t.Parallel()
 	alertsCh := make(chan RedAlertPayload, 4)
 	webhookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		defer req.Body.Close()
@@ -402,6 +405,7 @@ func TestAttachmentRoutesMultipartJSONAndUnder18RedAlert(t *testing.T) {
 }
 
 func TestCounselorRoutesStateMachineAndAuditHTTP(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT 1")
 
@@ -448,6 +452,7 @@ func TestCounselorRoutesStateMachineAndAuditHTTP(t *testing.T) {
 }
 
 func TestSchoolCaseAndHeatmapHTTP(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT 1")
 	_, staffToken := seedRouteTestUserAndToken(t, env.store, "stf_1", "staff1", store.RoleSchoolStaff, "sch_1", "")
@@ -497,6 +502,7 @@ func TestSchoolCaseAndHeatmapHTTP(t *testing.T) {
 }
 
 func TestSSERedAlertAndLiveStream(t *testing.T) {
+	t.Parallel()
 	alertsCh := make(chan RedAlertPayload, 2)
 	webhookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		defer req.Body.Close()
@@ -671,6 +677,7 @@ func TestSSERedAlertAndLiveStream(t *testing.T) {
 }
 
 func TestRedAlertDispatcher(t *testing.T) {
+	t.Parallel()
 	noop := NewRedAlertDispatcher("", nil)
 	if err := noop.Dispatch(context.Background(), store.Case{CaseCode: "KB-NOOP11", Lane: store.LaneRed}); err != nil {
 		t.Fatalf("empty webhookURL should be a no-op, got err=%v", err)
@@ -697,6 +704,7 @@ func TestRedAlertDispatcher(t *testing.T) {
 }
 
 func TestAttachmentPreflightErrors(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT 1")
 
@@ -722,6 +730,7 @@ func TestAttachmentPreflightErrors(t *testing.T) {
 }
 
 func TestCaseHubCloseAndPostCloseSubscribe(t *testing.T) {
+	t.Parallel()
 	hub := NewCaseHub()
 	hub.Close()
 	hub.Close()
@@ -742,6 +751,7 @@ func TestCaseHubCloseAndPostCloseSubscribe(t *testing.T) {
 }
 
 func TestCounselorSSEShutdownCompletesImmediately(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.New(dir)
 	if err != nil {
@@ -833,6 +843,7 @@ func TestCounselorSSEShutdownCompletesImmediately(t *testing.T) {
 }
 
 func TestListCounselorSchoolsRoute(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_b", "THPT Beta")
 	seedRouteTestSchool(t, env.store, "sch_a2", "THPT Alpha")
@@ -901,6 +912,7 @@ func TestListCounselorSchoolsRoute(t *testing.T) {
 }
 
 func TestCounselorPatchRedEscalationWebhookAndSSE(t *testing.T) {
+	t.Parallel()
 	alertsCh := make(chan RedAlertPayload, 4)
 	webhookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		defer req.Body.Close()
@@ -1018,6 +1030,7 @@ func TestCounselorPatchRedEscalationWebhookAndSSE(t *testing.T) {
 }
 
 func TestRedAlertDispatcherRetriesAndShutdown(t *testing.T) {
+	t.Parallel()
 
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1074,16 +1087,19 @@ func TestRedAlertDispatcherRetriesAndShutdown(t *testing.T) {
 	})
 
 	h := NewWithConfig(st, nil, Config{RedAlertWebhookURL: hungSrv.URL})
+	h.cases.alertShutdownGrace = 50 * time.Millisecond
+	h.cases.alertShutdownHard = 200 * time.Millisecond
 	h.cases.dispatchRedAlert(store.Case{CaseCode: "KB-SHUT1", Lane: store.LaneRed})
 
 	start := time.Now()
 	h.Close()
-	if elapsed := time.Since(start); elapsed > alertShutdownGraceTimeout+2*time.Second {
+	if elapsed := time.Since(start); elapsed > h.cases.alertShutdownGrace+500*time.Millisecond {
 		t.Fatalf("Handler.Close() took %v, expected bounded grace shutdown", elapsed)
 	}
 }
 
 func TestAttachmentRateLimitAndCaseMessageRateLimit(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_1", "THPT 1")
 	_, stuToken := seedRouteTestUserAndToken(t, env.store, "stu_1", "stu1", store.RoleStudent, "sch_1", "KB-RL11111")
@@ -1140,7 +1156,7 @@ func TestAttachmentRateLimitAndCaseMessageRateLimit(t *testing.T) {
 	if !strings.Contains(dupMsg429.Body.String(), "duplicate message") {
 		t.Fatalf("expected duplicate message 429, got %s", dupMsg429.Body.String())
 	}
-	for i := 1; i < caseMsgStudentBurstLimit; i++ {
+	for i := 1; i < caseMessageStudentBurstLimit; i++ {
 		doCaseJSONRequest(t, env.mux, "POST", "/api/cases/"+c.ID+"/messages", stuToken, fmt.Sprintf(`{"body":"ping %d"}`, i), http.StatusCreated)
 	}
 	burstMsg429 := doCaseJSONRequest(t, env.mux, "POST", "/api/cases/"+c.ID+"/messages", stuToken, `{"body":"ping burst"}`, http.StatusTooManyRequests)
@@ -1148,8 +1164,8 @@ func TestAttachmentRateLimitAndCaseMessageRateLimit(t *testing.T) {
 		t.Fatalf("expected burst 429 with Retry-After=6, got Retry-After=%q body=%s", burstMsg429.Header().Get("Retry-After"), burstMsg429.Body.String())
 	}
 
-	now = now.Add(caseMsgBurstWindow)
-	for i := caseMsgStudentBurstLimit; i < caseMsgStudentAttemptsPerMinute; i++ {
+	now = now.Add(caseMessageBurstWindow)
+	for i := caseMessageStudentBurstLimit; i < caseMessageStudentAttemptsPerMinute; i++ {
 		now = now.Add(2 * time.Second)
 		doCaseJSONRequest(t, env.mux, "POST", "/api/cases/"+c.ID+"/messages", stuToken, fmt.Sprintf(`{"body":"ping %d"}`, i), http.StatusCreated)
 	}
@@ -1162,6 +1178,7 @@ func TestAttachmentRateLimitAndCaseMessageRateLimit(t *testing.T) {
 }
 
 func TestAssignedToNameScopedToCounselorEndpointsOnly(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	ctx := context.Background()
 	seedRouteTestSchool(t, env.store, "sch_name", "THPT Tên TVV")
@@ -1173,9 +1190,9 @@ func TestAssignedToNameScopedToCounselorEndpointsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCounselorForSchool(c1) error = %v", err)
 	}
-	_, c1Token, err := env.store.LoginContext(ctx, c1.Username, "pass-123456")
+	_, c1Token, err := env.store.Login(ctx, c1.Username, "pass-123456")
 	if err != nil {
-		t.Fatalf("LoginContext(c1) error = %v", err)
+		t.Fatalf("Login(c1) error = %v", err)
 	}
 
 	c2, err := env.store.CreateCounselorForSchool(ctx, "coun.fallback", "   ", "pass-123456", "sch_name")
@@ -1251,6 +1268,7 @@ func TestAssignedToNameScopedToCounselorEndpointsOnly(t *testing.T) {
 }
 
 func TestStudentCloseCaseRoute(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_close", "THPT Đóng Hồ Sơ")
 	_, ownerToken := seedRouteTestUserAndToken(t, env.store, "stu_owner", "stu.owner", store.RoleStudent, "sch_close", "HS-OWN1")
@@ -1312,6 +1330,7 @@ func TestStudentCloseCaseRoute(t *testing.T) {
 }
 
 func TestStudentDeleteClosedCaseRoute(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_del", "THPT Xóa Hồ Sơ")
 	_, ownerToken := seedRouteTestUserAndToken(t, env.store, "stu_del_owner", "stu.del.owner", store.RoleStudent, "sch_del", "HS-DEL1")
@@ -1425,6 +1444,7 @@ func TestStudentDeleteClosedCaseRoute(t *testing.T) {
 }
 
 func TestFollowUpCrisisCaseMessageAutoEscalatesRedAndBypassesSpam(t *testing.T) {
+	t.Parallel()
 	var webhookCalls atomic.Int32
 	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		webhookCalls.Add(1)
@@ -1453,7 +1473,7 @@ func TestFollowUpCrisisCaseMessageAutoEscalatesRedAndBypassesSpam(t *testing.T) 
 		t.Fatalf("initial lane = %q, want %q", created.Lane, store.LaneGreen)
 	}
 
-	for i := range caseMsgStudentBurstLimit {
+	for i := range caseMessageStudentBurstLimit {
 		doCaseJSONRequest(t, env.mux, "POST", "/api/cases/"+created.ID+"/messages", stuToken, fmt.Sprintf(`{"body":"Cập nhật %d"}`, i), http.StatusCreated)
 	}
 	doCaseJSONRequest(t, env.mux, "POST", "/api/cases/"+created.ID+"/messages", stuToken, `{"body":"Tin bị chặn burst"}`, http.StatusTooManyRequests)
@@ -1493,6 +1513,7 @@ func TestFollowUpCrisisCaseMessageAutoEscalatesRedAndBypassesSpam(t *testing.T) 
 }
 
 func TestCaseHubReplayPriorityEvictionAndSpamNormalization(t *testing.T) {
+	t.Parallel()
 	hub := NewCaseHub()
 	now := time.Now().UTC()
 	hub.now = func() time.Time { return now }
@@ -1601,6 +1622,7 @@ func TestCaseHubReplayPriorityEvictionAndSpamNormalization(t *testing.T) {
 }
 
 func TestETagConditionalRequestsPaginationAndLargeStreamingAttachment(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	routes := env.handler.Routes()
 	ctx := context.Background()
@@ -1814,10 +1836,11 @@ func TestETagConditionalRequestsPaginationAndLargeStreamingAttachment(t *testing
 }
 
 func TestMultipartSensitiveAuditAndMultiSchoolSSEReconnect(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	schA := "sch_ms_a"
 	schB := "sch_ms_b_0"
-	for i := 0; casePubShardIndex(schB) == casePubShardIndex(schA); i++ {
+	for i := 0; caseReplayShardIndex(schB) == caseReplayShardIndex(schA); i++ {
 		schB = fmt.Sprintf("sch_ms_b_%d", i)
 	}
 	seedRouteTestSchool(t, env.store, schA, "THPT Multi A")
@@ -1898,7 +1921,7 @@ func TestMultipartSensitiveAuditAndMultiSchoolSSEReconnect(t *testing.T) {
 	c1EventID := fmt.Sprintf("%d", hub.nextEventID.Load())
 	hub.Publish(schA, CaseEvent{Type: "case_updated", CaseID: "c2", SchoolID: schA, Lane: store.LaneYellow})
 
-	shardB := &hub.pubShards[casePubShardIndex(schB)]
+	shardB := &hub.replayShards[caseReplayShardIndex(schB)]
 	shardB.mu.Lock()
 	sseCtx, sseCancel := context.WithCancel(context.Background())
 	defer sseCancel()
@@ -2002,8 +2025,9 @@ func TestMultipartSensitiveAuditAndMultiSchoolSSEReconnect(t *testing.T) {
 }
 
 func TestCaseResilienceLimitsRedCrisisExemptionAndCaseHubResync(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
-	env.handler.caseMsgIPLimit = 4
+	env.handler.caseMessageIPLimit = 4
 	seedRouteTestSchool(t, env.store, "sch_res", "THPT Resilience")
 
 	_, stuFloodToken := seedRouteTestUserAndToken(t, env.store, "stu_flood", "stuflood", store.RoleStudent, "sch_res", "KB-FL11111")
@@ -2156,6 +2180,7 @@ func (r *fixedChunkReader) Read(p []byte) (int, error) {
 }
 
 func TestAttachmentEarlySniffPDFOffsetAndBootNonceFallback(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	schID := "sch_early_sniff"
 	seedRouteTestSchool(t, env.store, schID, "THPT Early Sniff")
@@ -2217,8 +2242,8 @@ func TestAttachmentEarlySniffPDFOffsetAndBootNonceFallback(t *testing.T) {
 		if att.FilePath == "" {
 			t.Fatalf("chunked=%v expected non-empty file_path for offset PDF, got %+v", chunked, att)
 		}
-		if att.MimeType != "application/pdf" {
-			t.Fatalf("chunked=%v mime_type=%q, want application/pdf", chunked, att.MimeType)
+		if att.MIMEType != "application/pdf" {
+			t.Fatalf("chunked=%v mime_type=%q, want application/pdf", chunked, att.MIMEType)
 		}
 		if att.SHA256Hash != wantHash {
 			t.Fatalf("chunked=%v sha256=%q, want %q", chunked, att.SHA256Hash, wantHash)
@@ -2286,6 +2311,7 @@ func TestAttachmentEarlySniffPDFOffsetAndBootNonceFallback(t *testing.T) {
 }
 
 func TestMultipartLateSensitiveCrossTurnAndTrimmedCaseID(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	t.Cleanup(env.caseHandler.hub.Close)
 	t.Cleanup(env.handler.Close)
@@ -2493,6 +2519,7 @@ func TestMultipartLateSensitiveCrossTurnAndTrimmedCaseID(t *testing.T) {
 }
 
 func TestCaseHubConcurrentMultiSchoolOrderingAndReconnect(t *testing.T) {
+	t.Parallel()
 	hub := NewCaseHub()
 	defer hub.Close()
 
@@ -2500,7 +2527,7 @@ func TestCaseHubConcurrentMultiSchoolOrderingAndReconnect(t *testing.T) {
 	usedShards := make(map[uint32]bool, 4)
 	for i := 0; len(schools) < 4; i++ {
 		candidate := fmt.Sprintf("sch_ord_%d", i)
-		shardIdx := casePubShardIndex(candidate)
+		shardIdx := caseReplayShardIndex(candidate)
 		if !usedShards[shardIdx] {
 			usedShards[shardIdx] = true
 			schools = append(schools, candidate)
@@ -2537,7 +2564,7 @@ func TestCaseHubConcurrentMultiSchoolOrderingAndReconnect(t *testing.T) {
 
 	seen := make(map[string]int, totalEvents)
 	var lastSeenID uint64
-	connect := func(cursor uint64) (<-chan CaseEvent, map[string]uint64, func()) {
+	connect := func(cursor uint64) (<-chan *CaseEvent, map[string]uint64, func()) {
 		t.Helper()
 		rawCursor := ""
 		if cursor > 0 {
@@ -2566,7 +2593,7 @@ func TestCaseHubConcurrentMultiSchoolOrderingAndReconnect(t *testing.T) {
 		return ch, replayedBySchool, unsub
 	}
 
-	readUntil := func(ch <-chan CaseEvent, replayedBySchool map[string]uint64, targetCount int) {
+	readUntil := func(ch <-chan *CaseEvent, replayedBySchool map[string]uint64, targetCount int) {
 		t.Helper()
 		deadline := time.After(5 * time.Second)
 		for len(seen) < targetCount {
@@ -2619,6 +2646,7 @@ func TestCaseHubConcurrentMultiSchoolOrderingAndReconnect(t *testing.T) {
 }
 
 func TestStudentReopenClosedCaseRoute(t *testing.T) {
+	t.Parallel()
 	var webhookMu sync.Mutex
 	var webhookHits []string
 	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2776,6 +2804,7 @@ func TestStudentReopenClosedCaseRoute(t *testing.T) {
 }
 
 func TestCaseSSEPublishesNonRedCreateAttachmentAndDeescalation(t *testing.T) {
+	t.Parallel()
 	env := setupCaseRouteTestEnv(t, "")
 	seedRouteTestSchool(t, env.store, "sch_sse_ux", "THPT SSE UX")
 	_, stuToken := seedRouteTestUserAndToken(t, env.store, "stu_sse_ux", "stusseux", store.RoleStudent, "sch_sse_ux", "KB-SSE01")
