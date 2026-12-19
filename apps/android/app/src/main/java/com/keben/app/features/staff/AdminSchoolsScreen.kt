@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -106,10 +107,12 @@ import com.keben.app.core.design.IconBadge
 import com.keben.app.core.design.KeBenColors
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalKeBenColors
+import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.RunningShield
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.design.StatusToastHost
 import com.keben.app.core.design.StatusToastTone
@@ -146,8 +149,8 @@ private const val SCHOOLS_MAX_CODE_SCALARS = 64
 private const val SCHOOLS_MAX_CONTENT_WIDTH_DP = 960
 private const val SCHOOLS_ACCESSIBILITY_FONT_SCALE = 1.5f
 
-private val SCHOOLS_ORANGE_SLA_PRESETS = listOf(120, 240, 360)
-private val SCHOOLS_YELLOW_SLA_PRESETS = listOf(720, 1440, 2880)
+private val SCHOOLS_ORANGE_SLA_PRESETS = StableList(listOf(120, 240, 360))
+private val SCHOOLS_YELLOW_SLA_PRESETS = StableList(listOf(720, 1440, 2880))
 private val schoolsWhitespaceRegex = Regex("\\s")
 private val schoolsDigitsOnlyRegex = Regex("^\\d+$")
 private val schoolsExpiryDateFormatter: DateTimeFormatter =
@@ -200,7 +203,7 @@ private sealed class ParsedInviteValidation {
 internal fun AdminSchoolsScreen(
     session: AuthSession,
     appState: AppState,
-    schools: List<School>,
+    schools: StableList<School>,
     onSchoolsChanged: (List<School>) -> Unit,
     refreshNonce: Int,
     modifier: Modifier = Modifier,
@@ -315,7 +318,7 @@ internal fun AdminSchoolsScreen(
             )
             grouped.getOrPut(invite.schoolId) { ArrayList() }.add(entry)
         }
-        grouped
+        grouped.mapValues { (_, items) -> StableList(items) }
     }
 
     val normalizedQuery = remember(searchQuery) {
@@ -552,6 +555,18 @@ internal fun AdminSchoolsScreen(
 
     val hasActiveFilters = levelFilter.isNotEmpty() || searchQuery.isNotBlank() || hideInactiveInvites
     val pullToRefreshState = rememberPullToRefreshState()
+    val listState = rememberLazyListState()
+    val reduceMotion = LocalReduceMotion.current
+
+    LaunchedEffect(createdBanner) {
+        if (createdBanner != null) {
+            if (reduceMotion) {
+                listState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -574,6 +589,7 @@ internal fun AdminSchoolsScreen(
             },
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = AppLayout.compactHorizontal,
@@ -899,8 +915,9 @@ internal fun AdminSchoolsScreen(
                     items(
                         items = displayedSchools,
                         key = { school -> school.id },
+                        contentType = { "admin_school_card" },
                     ) { school ->
-                        val allSchoolInvites = invitesBySchool[school.id].orEmpty()
+                        val allSchoolInvites = invitesBySchool[school.id] ?: StableList()
                         AdminSchoolDirectoryCard(
                             school = school,
                             allSchoolInvites = allSchoolInvites,
@@ -1101,7 +1118,7 @@ private fun OneTimeInviteBannerCard(
 @Composable
 private fun AdminSchoolDirectoryCard(
     school: School,
-    allSchoolInvites: List<IndexedSchoolInvite>,
+    allSchoolInvites: StableList<IndexedSchoolInvite>,
     normalizedQuery: String,
     hideInactiveInvites: Boolean,
     loadingInvites: Boolean,
@@ -2061,7 +2078,7 @@ private fun IssueInviteModalSheet(
 private fun SlaMinutesInputSection(
     label: String,
     value: String,
-    presets: List<Int>,
+    presets: StableList<Int>,
     enabled: Boolean,
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -2261,6 +2278,7 @@ private fun AdminSchoolModalScaffold(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val isSubmittingState = rememberUpdatedState(isSubmitting)
     val elevatedColors = keBenColors(
         darkTheme = KeBenTheme.isDark,
         highContrast = KeBenTheme.isHighContrast,
@@ -2269,7 +2287,7 @@ private fun AdminSchoolModalScaffold(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !isSubmitting
+            targetValue != SheetValue.Hidden || !isSubmittingState.value
         },
     )
 

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -122,6 +123,8 @@ import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.RunningShield
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
+import com.keben.app.core.design.StableMap
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.design.StatusToastHost
 import com.keben.app.core.design.StatusToastTone
@@ -207,7 +210,7 @@ private data class PendingStatusChangeDialog(
 internal fun AdminUsersScreen(
     session: AuthSession,
     appState: AppState,
-    schools: List<School>,
+    schools: StableList<School>,
     refreshNonce: Int,
     modifier: Modifier = Modifier,
     onLoadingChanged: (Boolean) -> Unit = {},
@@ -305,7 +308,7 @@ internal fun AdminUsersScreen(
         for (school in schools) {
             map[school.id] = school
         }
-        map
+        StableMap(map)
     }
 
     val normalizedQuery = remember(searchQuery) {
@@ -599,6 +602,17 @@ internal fun AdminUsersScreen(
             shrinkVertically(animationSpec = AppMotion.gentleSpring())
     }
     val pullToRefreshState = rememberPullToRefreshState()
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(credentialBanner) {
+        if (credentialBanner != null) {
+            if (reduceMotion) {
+                listState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -627,6 +641,7 @@ internal fun AdminUsersScreen(
             },
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = AppLayout.compactHorizontal,
@@ -1143,6 +1158,7 @@ internal fun AdminUsersScreen(
                     items(
                         items = filteredUsers,
                         key = { user -> user.id },
+                        contentType = { "admin_user_card" },
                     ) { user ->
                         val isSelf = user.id == session.userId
                         val isStatusBusy = statusSubmittingUserId == user.id
@@ -1316,11 +1332,7 @@ private fun OneTimeCredentialBannerCard(
     val typography = KeBenTheme.typography
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .semantics {
-                liveRegion = LiveRegionMode.Polite
-            },
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = colors.laneGreen.copy(alpha = 0.11f),
         border = BorderStroke(1.dp, colors.laneGreen.copy(alpha = 0.35f)),
@@ -1352,6 +1364,9 @@ private fun OneTimeCredentialBannerCard(
                         text = credential.summary,
                         style = typography.detailSemibold,
                         color = colors.textPrimary,
+                        modifier = Modifier.semantics {
+                            liveRegion = LiveRegionMode.Polite
+                        },
                     )
                     Text(
                         text = "Mật khẩu chỉ hiển thị một lần. Hãy sao chép và gửi qua kênh riêng.",
@@ -1423,7 +1438,7 @@ private fun OneTimeCredentialBannerCard(
 @Composable
 private fun AdminUserDirectoryCard(
     user: AdminManagedUser,
-    schoolsById: Map<String, School>,
+    schoolsById: StableMap<String, School>,
     isGlobalAdmin: Boolean,
     isSelf: Boolean,
     isStatusBusy: Boolean,
@@ -1678,7 +1693,7 @@ private fun AdminUserFilterChip(
 @Composable
 private fun CreateAdminUserModalSheet(
     session: AuthSession,
-    schools: List<School>,
+    schools: StableList<School>,
     scopedSchoolId: String,
     isSubmitting: Boolean,
     errorMessage: String?,
@@ -1917,10 +1932,13 @@ private fun CreateAdminUserModalSheet(
         )
 
         if (selectedRole == "counselor") {
+            val stableCounselorSchoolIds = remember(counselorSchoolIds) {
+                StableList(counselorSchoolIds)
+            }
             CounselorMultiSchoolPicker(
                 title = "Trường phụ trách",
                 schools = schools,
-                selectedIds = counselorSchoolIds,
+                selectedIds = stableCounselorSchoolIds,
                 lockedSchoolId = scopedSchoolId.ifEmpty { null },
                 lockedSchoolLabel = lockedSchoolLabel,
                 searchQuery = schoolSearchQuery,
@@ -2091,7 +2109,7 @@ private fun CreateAdminUserModalSheet(
 @Composable
 private fun AssignCounselorSchoolsModalSheet(
     user: AdminManagedUser,
-    schools: List<School>,
+    schools: StableList<School>,
     isSubmitting: Boolean,
     errorMessage: String?,
     onClearError: () -> Unit,
@@ -2151,10 +2169,13 @@ private fun AssignCounselorSchoolsModalSheet(
             )
         }
 
+        val stableSelectedSchoolIds = remember(selectedSchoolIds) {
+            StableList(selectedSchoolIds)
+        }
         CounselorMultiSchoolPicker(
             title = "Danh sách trường (${selectedSchoolIds.size} đã chọn)",
             schools = schools,
-            selectedIds = selectedSchoolIds,
+            selectedIds = stableSelectedSchoolIds,
             lockedSchoolId = null,
             lockedSchoolLabel = "",
             searchQuery = searchQuery,
@@ -2371,8 +2392,8 @@ private fun PasswordEditorSection(
 @Composable
 private fun CounselorMultiSchoolPicker(
     title: String,
-    schools: List<School>,
-    selectedIds: List<String>,
+    schools: StableList<School>,
+    selectedIds: StableList<String>,
     lockedSchoolId: String?,
     lockedSchoolLabel: String,
     searchQuery: String,
@@ -2594,6 +2615,7 @@ private fun AdminUsersModalScaffold(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val isSubmittingState = rememberUpdatedState(isSubmitting)
     val elevatedColors = keBenColors(
         darkTheme = KeBenTheme.isDark,
         highContrast = KeBenTheme.isHighContrast,
@@ -2602,7 +2624,7 @@ private fun AdminUsersModalScaffold(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { targetValue ->
-            targetValue != SheetValue.Hidden || !isSubmitting
+            targetValue != SheetValue.Hidden || !isSubmittingState.value
         },
     )
 

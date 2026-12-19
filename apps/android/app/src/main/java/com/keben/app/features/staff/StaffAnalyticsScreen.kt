@@ -14,6 +14,7 @@ import android.graphics.pdf.PdfDocument
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import androidx.core.graphics.withTranslation
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -114,10 +115,12 @@ import com.keben.app.core.design.AppMotion
 import com.keben.app.core.design.IconBadge
 import com.keben.app.core.design.KeBenColors
 import com.keben.app.core.design.KeBenTheme
+import com.keben.app.core.design.LabeledValue
 import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
 import com.keben.app.core.design.RunningShield
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.design.StatusToastHost
 import com.keben.app.core.design.StatusToastTone
@@ -139,6 +142,7 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -199,7 +203,7 @@ private data class MoodLegendEntry(
 internal fun StaffAnalyticsScreen(
     session: AuthSession,
     appState: AppState,
-    schools: List<School>,
+    schools: StableList<School>,
     selectedSchoolId: String,
     refreshNonce: Int,
     modifier: Modifier = Modifier,
@@ -244,12 +248,19 @@ internal fun StaffAnalyticsScreen(
             ?: effectiveSchoolId.ifEmpty { "Trường hiện tại" }
     }
 
-    val initialSnapshot = remember(tabMemory, effectiveSchoolId, selectedDays) {
+    val currentScopeKey = "$effectiveSchoolId:$selectedDays"
+    val initialSnapshot = remember(tabMemory, effectiveSchoolId, selectedDays, canViewHeatmap) {
         tabMemory?.analyticsSnapshot?.takeIf { snapshot ->
-            snapshot.schoolId == effectiveSchoolId && snapshot.days == selectedDays
+            snapshot.schoolId == effectiveSchoolId &&
+                snapshot.days == selectedDays &&
+                snapshot.moodSummary != null &&
+                (!canViewHeatmap || snapshot.heatmap != null)
         }
     }
 
+    var loadedScopeKey by remember {
+        mutableStateOf(if (initialSnapshot != null) currentScopeKey else null)
+    }
     var moodSummary by remember { mutableStateOf(initialSnapshot?.moodSummary) }
     var moodLoading by remember { mutableStateOf(false) }
     var moodError by remember { mutableStateOf<String?>(null) }
@@ -273,6 +284,7 @@ internal fun StaffAnalyticsScreen(
         combinedRefreshNonce,
     ) {
         if (usesSchoolPicker && effectiveSchoolId.isEmpty()) {
+            loadedScopeKey = null
             moodSummary = null
             moodError = null
             moodLoading = false
@@ -289,8 +301,10 @@ internal fun StaffAnalyticsScreen(
             cachedSnapshot.schoolId == effectiveSchoolId &&
             cachedSnapshot.days == selectedDays &&
             cachedSnapshot.refreshNonce == combinedRefreshNonce &&
-            (cachedSnapshot.moodSummary != null || (canViewHeatmap && cachedSnapshot.heatmap != null))
+            cachedSnapshot.moodSummary != null &&
+            (!canViewHeatmap || cachedSnapshot.heatmap != null)
         ) {
+            loadedScopeKey = currentScopeKey
             moodSummary = cachedSnapshot.moodSummary
             heatmap = if (canViewHeatmap) cachedSnapshot.heatmap else null
             moodError = null
@@ -301,6 +315,11 @@ internal fun StaffAnalyticsScreen(
             return@LaunchedEffect
         }
 
+        if (loadedScopeKey != currentScopeKey) {
+            moodSummary = null
+            heatmap = null
+            loadedScopeKey = currentScopeKey
+        }
         moodLoading = true
         moodError = null
         if (canViewHeatmap) {
@@ -388,7 +407,8 @@ internal fun StaffAnalyticsScreen(
                 }
             }
 
-            if (loadedMood != null || loadedHeatmap != null) {
+            val isCompleteSnapshot = loadedMood != null && (!canViewHeatmap || loadedHeatmap != null)
+            if (isCompleteSnapshot) {
                 tabMemory?.analyticsSnapshot = StaffAnalyticsSnapshot(
                     schoolId = effectiveSchoolId,
                     days = selectedDays,
@@ -396,11 +416,19 @@ internal fun StaffAnalyticsScreen(
                     moodSummary = loadedMood,
                     heatmap = loadedHeatmap,
                 )
+            } else if (
+                tabMemory?.analyticsSnapshot?.let { existing ->
+                    existing.schoolId == effectiveSchoolId && existing.days == selectedDays
+                } == true
+            ) {
+                tabMemory.analyticsSnapshot = null
             }
             isPullRefreshing = false
         }
     }
 
+    val scopedMoodSummary = if (loadedScopeKey == currentScopeKey) moodSummary else null
+    val scopedHeatmap = if (loadedScopeKey == currentScopeKey) heatmap else null
     val isLoadingAny = moodLoading || heatmapLoading
 
     LaunchedEffect(isLoadingAny) {
@@ -416,9 +444,9 @@ internal fun StaffAnalyticsScreen(
         }
     }
 
-    val dailyMood = moodSummary?.daily.orEmpty()
-    val moodTotals = remember(moodSummary, dailyMood) {
-        if (moodSummary?.sufficientSample != true) {
+    val dailyMood = scopedMoodSummary?.daily.orEmpty()
+    val moodTotals = remember(scopedMoodSummary, dailyMood) {
+        if (scopedMoodSummary?.sufficientSample != true) {
             MoodTotalsSummary(weightedAverage = null, totalCheckins = 0)
         } else {
             var weightedSum = 0.0
@@ -434,13 +462,15 @@ internal fun StaffAnalyticsScreen(
         }
     }
 
-    val hasExportableData = moodSummary?.sufficientSample == true ||
-        (canViewHeatmap && heatmap?.sufficientSample == true)
+    val hasExportableData = scopedMoodSummary?.sufficientSample == true ||
+        (canViewHeatmap && scopedHeatmap?.sufficientSample == true)
 
     fun triggerCsvExport() {
         if (isExportingCsv || isLoadingAny || !hasExportableData) {
             return
         }
+        val exportMood = scopedMoodSummary
+        val exportHeatmap = if (canViewHeatmap) scopedHeatmap else null
         isExportingCsv = true
         coroutineScope.launch {
             try {
@@ -448,14 +478,15 @@ internal fun StaffAnalyticsScreen(
                     val csvContent = StaffPortalHelpers.buildAnalyticsCsv(
                         schoolName = reportSchoolLabel,
                         days = selectedDays,
-                        moodSummary = moodSummary,
-                        heatmap = if (canViewHeatmap) heatmap else null,
+                        moodSummary = exportMood,
+                        heatmap = exportHeatmap,
                     )
                     val exportDir = File(context.cacheDir, ANALYTICS_EXPORT_DIRECTORY)
                     if (!exportDir.exists()) {
                         exportDir.mkdirs()
                     }
-                    val targetFile = File(exportDir, "thong-ke-ke-ben-${selectedDays}ngay.csv")
+                    val randomSuffix = UUID.randomUUID().toString().substring(0, 8)
+                    val targetFile = File(exportDir, "thong-ke-ke-ben-${selectedDays}ngay-$randomSuffix.csv")
                     targetFile.writeBytes(csvContent.toByteArray(Charsets.UTF_8))
                     targetFile
                 }
@@ -495,6 +526,8 @@ internal fun StaffAnalyticsScreen(
         if (isExportingPdf || isLoadingAny || !hasExportableData) {
             return
         }
+        val exportMood = scopedMoodSummary
+        val exportHeatmap = if (canViewHeatmap) scopedHeatmap else null
         isExportingPdf = true
         coroutineScope.launch {
             try {
@@ -503,15 +536,16 @@ internal fun StaffAnalyticsScreen(
                     if (!exportDir.exists()) {
                         exportDir.mkdirs()
                     }
-                    val targetFile = File(exportDir, "bao-cao-ke-ben-${selectedDays}ngay.pdf")
+                    val randomSuffix = UUID.randomUUID().toString().substring(0, 8)
+                    val targetFile = File(exportDir, "bao-cao-ke-ben-${selectedDays}ngay-$randomSuffix.pdf")
                     writeAnalyticsSummaryPdf(
                         context = context,
                         targetFile = targetFile,
                         schoolLabel = reportSchoolLabel,
                         days = selectedDays,
-                        moodSummary = moodSummary,
+                        moodSummary = exportMood,
                         moodTotals = moodTotals,
-                        heatmap = if (canViewHeatmap) heatmap else null,
+                        heatmap = exportHeatmap,
                         includeHeatmap = canViewHeatmap,
                     )
                     targetFile
@@ -725,7 +759,7 @@ internal fun StaffAnalyticsScreen(
                             }
 
                             when {
-                                moodLoading && moodSummary == null -> {
+                                moodLoading && scopedMoodSummary == null -> {
                                     AnalyticsLoadingCardContent(
                                         label = "Đang tải dữ liệu cảm xúc…",
                                     )
@@ -755,8 +789,8 @@ internal fun StaffAnalyticsScreen(
                                     )
                                 }
 
-                                moodSummary != null && !moodSummary!!.sufficientSample -> {
-                                    val minStudents = moodSummary!!.minStudents.coerceAtLeast(1)
+                                scopedMoodSummary != null && !scopedMoodSummary.sufficientSample -> {
+                                    val minStudents = scopedMoodSummary.minStudents.coerceAtLeast(1)
                                     AnalyticsPrivacyGateCard(
                                         title = "Chưa đủ dữ liệu cảm xúc",
                                         thresholdMessage = "Cần tối thiểu $minStudents học sinh tham gia để bảo vệ ẩn danh",
@@ -769,16 +803,24 @@ internal fun StaffAnalyticsScreen(
                                     )
                                 }
 
-                                moodSummary != null && moodSummary!!.sufficientSample -> {
-                                    val summary = moodSummary!!
+                                scopedMoodSummary != null && scopedMoodSummary.sufficientSample -> {
+                                    val summary = scopedMoodSummary
+                                    val moodMetrics = remember(summary, moodTotals) {
+                                        StableList(
+                                            listOf(
+                                                LabeledValue("Học sinh tham gia", (summary.uniqueStudents ?: 0).toString()),
+                                                LabeledValue(
+                                                    "Điểm trung bình",
+                                                    moodTotals.weightedAverage?.let { avg ->
+                                                        "${formatVietnameseDecimal(avg)} / 5"
+                                                    } ?: "—",
+                                                ),
+                                                LabeledValue("Lượt ghi nhận", moodTotals.totalCheckins.toString()),
+                                            ),
+                                        )
+                                    }
                                     AnalyticsKpiGrid(
-                                        metrics = listOf(
-                                            "Học sinh tham gia" to (summary.uniqueStudents ?: 0).toString(),
-                                            "Điểm trung bình" to (moodTotals.weightedAverage?.let { avg ->
-                                                "${formatVietnameseDecimal(avg)} / 5"
-                                            } ?: "—"),
-                                            "Lượt ghi nhận" to moodTotals.totalCheckins.toString(),
-                                        ),
+                                        metrics = moodMetrics,
                                         paneWidth = paneWidth,
                                         fontScale = fontScale,
                                         isAccessibilityFontScale = isAccessibilityFontScale,
@@ -791,11 +833,25 @@ internal fun StaffAnalyticsScreen(
                                             color = colors.textSecondary,
                                         )
                                     } else {
+                                        val stableDailyMood = remember(dailyMood) { StableList(dailyMood) }
                                         SchoolMoodTrendSection(
-                                            daily = dailyMood,
+                                            daily = stableDailyMood,
                                             isAccessibilityFontScale = isAccessibilityFontScale,
                                         )
                                     }
+                                }
+
+                                else -> {
+                                    NoticeBanner(
+                                        message = "Chưa có dữ liệu cảm xúc cho lựa chọn hiện tại.",
+                                        tint = colors.statusInfo,
+                                        iconRes = R.drawable.ic_keben_warning,
+                                        actionLabel = "Thử lại",
+                                        onAction = {
+                                            AppHaptics.selection(view)
+                                            localReloadNonce += 1
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -842,7 +898,7 @@ internal fun StaffAnalyticsScreen(
                                 }
 
                                 when {
-                                    heatmapLoading && heatmap == null -> {
+                                    heatmapLoading && scopedHeatmap == null -> {
                                         AnalyticsLoadingCardContent(
                                             label = "Đang tải thống kê sự việc…",
                                         )
@@ -872,8 +928,8 @@ internal fun StaffAnalyticsScreen(
                                         )
                                     }
 
-                                    heatmap != null && !heatmap!!.sufficientSample -> {
-                                        val minReporters = heatmap!!.minReporters.coerceAtLeast(1)
+                                    scopedHeatmap != null && !scopedHeatmap.sufficientSample -> {
+                                        val minReporters = scopedHeatmap.minReporters.coerceAtLeast(1)
                                         AnalyticsPrivacyGateCard(
                                             title = "Chưa đủ dữ liệu điểm nóng",
                                             thresholdMessage = "Cần tối thiểu $minReporters người gửi báo cáo khác nhau để hiển thị bản đồ điểm nóng",
@@ -886,13 +942,24 @@ internal fun StaffAnalyticsScreen(
                                         )
                                     }
 
-                                    heatmap != null && heatmap!!.sufficientSample -> {
-                                        val currentHeatmap = heatmap!!
+                                    scopedHeatmap != null && scopedHeatmap.sufficientSample -> {
+                                        val currentHeatmap = scopedHeatmap
+                                        val heatmapMetrics = remember(currentHeatmap) {
+                                            StableList(
+                                                listOf(
+                                                    LabeledValue(
+                                                        "Người gửi báo cáo",
+                                                        currentHeatmap.distinctReporters.toString(),
+                                                    ),
+                                                    LabeledValue(
+                                                        "Tổng số vụ việc",
+                                                        currentHeatmap.totalCases.toString(),
+                                                    ),
+                                                ),
+                                            )
+                                        }
                                         AnalyticsKpiGrid(
-                                            metrics = listOf(
-                                                "Người gửi báo cáo" to currentHeatmap.distinctReporters.toString(),
-                                                "Tổng số vụ việc" to currentHeatmap.totalCases.toString(),
-                                            ),
+                                            metrics = heatmapMetrics,
                                             paneWidth = paneWidth,
                                             fontScale = fontScale,
                                             isAccessibilityFontScale = isAccessibilityFontScale,
@@ -923,6 +990,19 @@ internal fun StaffAnalyticsScreen(
                                         HeatmapBreakdownCollection(
                                             heatmap = currentHeatmap,
                                             isWideLayout = isWideLayout && !isAccessibilityFontScale,
+                                        )
+                                    }
+
+                                    else -> {
+                                        NoticeBanner(
+                                            message = "Chưa có dữ liệu điểm nóng sự việc cho lựa chọn hiện tại.",
+                                            tint = colors.statusInfo,
+                                            iconRes = R.drawable.ic_keben_warning,
+                                            actionLabel = "Thử lại",
+                                            onAction = {
+                                                AppHaptics.selection(view)
+                                                localReloadNonce += 1
+                                            },
                                         )
                                     }
                                 }
@@ -1213,7 +1293,7 @@ private fun AnalyticsPrivacyGateCard(
 
 @Composable
 private fun AnalyticsKpiGrid(
-    metrics: List<Pair<String, String>>,
+    metrics: StableList<LabeledValue>,
     paneWidth: Dp,
     fontScale: Float,
     isAccessibilityFontScale: Boolean,
@@ -1378,7 +1458,7 @@ private fun AnalyticsKpiTile(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SchoolMoodTrendSection(
-    daily: List<DailyMoodStat>,
+    daily: StableList<DailyMoodStat>,
     isAccessibilityFontScale: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -1388,16 +1468,18 @@ private fun SchoolMoodTrendSection(
     val view = LocalView.current
 
     val computedDays = remember(daily) {
-        daily.map { stat ->
-            val clamped = stat.avgMood.coerceIn(1.0, 5.0)
-            ComputedMoodDay(
-                stat = stat,
-                formattedDate = formatAnalyticsDateFull(stat.date),
-                shortDateLabel = formatAnalyticsDateShort(stat.date),
-                dateEpochMillis = parseAnalyticsDateEpochMillis(stat.date),
-                fillFraction = (clamped / 5.0).toFloat(),
-            )
-        }
+        StableList(
+            daily.map { stat ->
+                val clamped = stat.avgMood.coerceIn(1.0, 5.0)
+                ComputedMoodDay(
+                    stat = stat,
+                    formattedDate = formatAnalyticsDateFull(stat.date),
+                    shortDateLabel = formatAnalyticsDateShort(stat.date),
+                    dateEpochMillis = parseAnalyticsDateEpochMillis(stat.date),
+                    fillFraction = (clamped / 5.0).toFloat(),
+                )
+            },
+        )
     }
 
     var selectedDate by remember(daily) {
@@ -1416,12 +1498,12 @@ private fun SchoolMoodTrendSection(
     val hasDateGaps = remember(computedDays) {
         var foundGap = false
         for (index in 1 until computedDays.size) {
-            val prevMillis = computedDays[index - 1].dateEpochMillis
-            val curMillis = computedDays[index].dateEpochMillis
+            val previousEpochMillis = computedDays[index - 1].dateEpochMillis
+            val currentEpochMillis = computedDays[index].dateEpochMillis
             if (
-                prevMillis != null &&
-                curMillis != null &&
-                curMillis - prevMillis > (ANALYTICS_ONE_DAY_MILLIS * 1.5).toLong()
+                previousEpochMillis != null &&
+                currentEpochMillis != null &&
+                currentEpochMillis - previousEpochMillis > (ANALYTICS_ONE_DAY_MILLIS * 1.5).toLong()
             ) {
                 foundGap = true
                 break
@@ -1688,7 +1770,7 @@ private fun SchoolMoodTrendSection(
 
 @Composable
 private fun MoodTrendLineCanvas(
-    days: List<ComputedMoodDay>,
+    days: StableList<ComputedMoodDay>,
     selectedDate: String?,
     onSelectDate: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -1723,13 +1805,13 @@ private fun MoodTrendLineCanvas(
 
     val chartDrawModifier = remember(days, colors, temporalMeta) {
         Modifier.drawWithCache {
-            val padH = 12.dp.toPx()
-            val padV = 14.dp.toPx()
-            val plotLeft = padH
-            val plotRight = (size.width - padH).coerceAtLeast(plotLeft + 1f)
+            val horizontalPadding = 12.dp.toPx()
+            val verticalPadding = 14.dp.toPx()
+            val plotLeft = horizontalPadding
+            val plotRight = (size.width - horizontalPadding).coerceAtLeast(plotLeft + 1f)
             val plotWidth = (plotRight - plotLeft).coerceAtLeast(1f)
-            val plotTop = padV
-            val plotBottom = (size.height - padV).coerceAtLeast(plotTop + 1f)
+            val plotTop = verticalPadding
+            val plotBottom = (size.height - verticalPadding).coerceAtLeast(plotTop + 1f)
             val plotHeight = (plotBottom - plotTop).coerceAtLeast(1f)
 
             fun yForMood(avgMood: Double): Float {
@@ -1758,11 +1840,11 @@ private fun MoodTrendLineCanvas(
                 if (index == 0) {
                     segments.add(mutableListOf(index))
                 } else {
-                    val prevMillis = days[index - 1].dateEpochMillis
-                    val curMillis = days[index].dateEpochMillis
-                    val hasGap = prevMillis != null &&
-                        curMillis != null &&
-                        curMillis - prevMillis > (ANALYTICS_ONE_DAY_MILLIS * 1.5).toLong()
+                    val previousEpochMillis = days[index - 1].dateEpochMillis
+                    val currentEpochMillis = days[index].dateEpochMillis
+                    val hasGap = previousEpochMillis != null &&
+                        currentEpochMillis != null &&
+                        currentEpochMillis - previousEpochMillis > (ANALYTICS_ONE_DAY_MILLIS * 1.5).toLong()
                     if (hasGap) {
                         gapBridges.add(pointOffsets[index - 1] to pointOffsets[index])
                         segments.add(mutableListOf(index))
@@ -1824,7 +1906,7 @@ private fun MoodTrendLineCanvas(
                 else -> 5.dp.toPx()
             }
             val strokeRingWidth = if (days.size > 45) 1.25.dp.toPx() else 2.dp.toPx()
-            val activeHaloRadius = baseRadius + 6.dp.toPx()
+            val selectedPointRingRadius = baseRadius + 6.dp.toPx()
             val activeOuterRadius = baseRadius + 2.dp.toPx()
             val selectionLineStrokeWidth = 1.5.dp.toPx()
 
@@ -1876,7 +1958,7 @@ private fun MoodTrendLineCanvas(
                         )
                         drawCircle(
                             color = pointColor.copy(alpha = 0.24f),
-                            radius = activeHaloRadius,
+                            radius = selectedPointRingRadius,
                             center = point,
                         )
                     }
@@ -1943,13 +2025,13 @@ private fun MoodTrendLineCanvas(
                                 if (list.isEmpty()) {
                                     return@detectTapGestures
                                 }
-                                val padH = 12.dp.toPx()
-                                val plotW = (size.width - padH * 2f).coerceAtLeast(1f)
+                                val horizontalPadding = 12.dp.toPx()
+                                val plotWidth = (size.width - horizontalPadding * 2f).coerceAtLeast(1f)
                                 var nearestDay = list.first()
                                 var bestDistance = Float.MAX_VALUE
                                 for (index in list.indices) {
-                                    val px = padH + normalizedXForIndex(index, list) * plotW
-                                    val distance = abs(tapOffset.x - px)
+                                    val pointX = horizontalPadding + normalizedXForIndex(index, list) * plotWidth
+                                    val distance = abs(tapOffset.x - pointX)
                                     if (distance < bestDistance) {
                                         bestDistance = distance
                                         nearestDay = list[index]
@@ -2142,6 +2224,9 @@ private fun HeatmapBreakdownCollection(
     isWideLayout: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val locationBuckets = remember(heatmap.byLocation) { StableList(heatmap.byLocation) }
+    val timeBuckets = remember(heatmap.byTimeBucket) { StableList(heatmap.byTimeBucket) }
+    val categoryBuckets = remember(heatmap.byCategory) { StableList(heatmap.byCategory) }
     if (isWideLayout) {
         Column(
             modifier = modifier.fillMaxWidth(),
@@ -2154,7 +2239,7 @@ private fun HeatmapBreakdownCollection(
                 HeatmapDimensionCard(
                     title = "Theo địa điểm",
                     iconRes = R.drawable.ic_keben_info,
-                    buckets = heatmap.byLocation,
+                    buckets = locationBuckets,
                     totalCases = heatmap.totalCases,
                     formatLabel = StaffPortalHelpers::heatmapLocationLabel,
                     emptyText = "Chưa có địa điểm đạt ngưỡng (≥ 3 vụ việc và ≥ 3 người gửi).",
@@ -2163,7 +2248,7 @@ private fun HeatmapBreakdownCollection(
                 HeatmapDimensionCard(
                     title = "Theo khung giờ",
                     iconRes = R.drawable.ic_keben_clock,
-                    buckets = heatmap.byTimeBucket,
+                    buckets = timeBuckets,
                     totalCases = heatmap.totalCases,
                     formatLabel = StaffPortalHelpers::heatmapTimeBucketLabel,
                     emptyText = "Chưa có khung giờ đạt ngưỡng (≥ 3 vụ việc và ≥ 3 người gửi).",
@@ -2173,7 +2258,7 @@ private fun HeatmapBreakdownCollection(
             HeatmapDimensionCard(
                 title = "Theo loại sự việc",
                 iconRes = R.drawable.ic_keben_warning,
-                buckets = heatmap.byCategory,
+                buckets = categoryBuckets,
                 totalCases = heatmap.totalCases,
                 formatLabel = StaffPortalHelpers::staffCategoryLabel,
                 emptyText = "Chưa có loại sự việc đạt ngưỡng (≥ 3 vụ việc và ≥ 3 người gửi).",
@@ -2188,7 +2273,7 @@ private fun HeatmapBreakdownCollection(
             HeatmapDimensionCard(
                 title = "Theo địa điểm",
                 iconRes = R.drawable.ic_keben_info,
-                buckets = heatmap.byLocation,
+                buckets = locationBuckets,
                 totalCases = heatmap.totalCases,
                 formatLabel = StaffPortalHelpers::heatmapLocationLabel,
                 emptyText = "Chưa có địa điểm đạt ngưỡng (≥ 3 vụ việc và ≥ 3 người gửi).",
@@ -2196,7 +2281,7 @@ private fun HeatmapBreakdownCollection(
             HeatmapDimensionCard(
                 title = "Theo khung giờ",
                 iconRes = R.drawable.ic_keben_clock,
-                buckets = heatmap.byTimeBucket,
+                buckets = timeBuckets,
                 totalCases = heatmap.totalCases,
                 formatLabel = StaffPortalHelpers::heatmapTimeBucketLabel,
                 emptyText = "Chưa có khung giờ đạt ngưỡng (≥ 3 vụ việc và ≥ 3 người gửi).",
@@ -2204,7 +2289,7 @@ private fun HeatmapBreakdownCollection(
             HeatmapDimensionCard(
                 title = "Theo loại sự việc",
                 iconRes = R.drawable.ic_keben_warning,
-                buckets = heatmap.byCategory,
+                buckets = categoryBuckets,
                 totalCases = heatmap.totalCases,
                 formatLabel = StaffPortalHelpers::staffCategoryLabel,
                 emptyText = "Chưa có loại sự việc đạt ngưỡng (≥ 3 vụ việc và ≥ 3 người gửi).",
@@ -2217,7 +2302,7 @@ private fun HeatmapBreakdownCollection(
 private fun HeatmapDimensionCard(
     title: String,
     iconRes: Int,
-    buckets: List<HeatmapBucket>,
+    buckets: StableList<HeatmapBucket>,
     totalCases: Int,
     formatLabel: (String) -> String,
     emptyText: String,
@@ -2554,10 +2639,9 @@ private fun writeAnalyticsSummaryPdf(
         val height = layout.height.toFloat()
         ensureSpace(height + spacingAfter)
         val canvas = currentCanvas ?: return
-        canvas.save()
-        canvas.translate(ANALYTICS_PDF_MARGIN, cursorY)
-        layout.draw(canvas)
-        canvas.restore()
+        canvas.withTranslation(x = ANALYTICS_PDF_MARGIN, y = cursorY) {
+            layout.draw(this)
+        }
         cursorY += height + spacingAfter
     }
 
