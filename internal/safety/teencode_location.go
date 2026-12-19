@@ -26,7 +26,7 @@ const (
 	teencodeKeyMun  uint64 = 'm' | 'u'<<8 | 'n'<<16
 )
 
-func canonicalizeTeencodeASCIIWithHashKey(strTok string, tokHash uint32, tokKey64 uint64) (string, uint32, uint64) {
+func canonicalizeTeencodeASCIIWithHashKey(strippedToken string, tokHash uint32, tokKey64 uint64) (string, uint32, uint64) {
 	switch tokKey64 {
 	case teencodeKeyKo, teencodeKeyKhg, teencodeKeyKh, teencodeKeyHok, teencodeKeyK0:
 		return "khong", teencodeHashKhong, teencodeKeyKhong
@@ -41,12 +41,7 @@ func canonicalizeTeencodeASCIIWithHashKey(strTok string, tokHash uint32, tokKey6
 	case teencodeKeyMun:
 		return "muon", teencodeHashMuon, teencodeKeyMuon
 	}
-	return strTok, tokHash, tokKey64
-}
-
-func canonicalizeTeencodeASCIIWithHash(strTok string, tokHash uint32) (string, uint32) {
-	tok, hash, _ := canonicalizeTeencodeASCIIWithHashKey(strTok, tokHash, packTokenKey64(strTok))
-	return tok, hash
+	return strippedToken, tokHash, tokKey64
 }
 
 var locationLeadingPrepositions = [11]string{
@@ -93,8 +88,8 @@ func CanonicalLocationKey(raw string) string {
 }
 
 func canonicalLocationKeyNormalized(raw string, alreadyNormalized bool) string {
-	var stackBuf [128]byte
-	buf := stackBuf[:0]
+	var inlineBuf [128]byte
+	buf := inlineBuf[:0]
 	lastSpace := true
 
 	for bytePos := 0; bytePos < len(raw); {
@@ -127,7 +122,7 @@ func canonicalLocationKeyNormalized(raw string, alreadyNormalized bool) string {
 			lastSpace = false
 			continue
 		}
-		if !alreadyNormalized && !isFastNFKCNormalNonVNRune(r) {
+		if !alreadyNormalized && !isKnownNFKCNormalNonVNRune(r) {
 			if !norm.NFKC.IsNormalString(raw) {
 				return canonicalLocationKeyNormalized(norm.NFKC.String(raw), true)
 			}
@@ -207,7 +202,7 @@ func canonicalizeLocationAliases(normalized string) string {
 	return normalized
 }
 
-func isAccentedMunToken(raw string, span uint64, accTok string, hasAccented, lazyAccented bool) bool {
+func isAccentedMunToken(raw string, span uint64, accentedToken string, hasAccented, lazyAccented bool) bool {
 	if lazyAccented {
 		if span&tokSpanNonASCII != 0 {
 			var decBuf [128]byte
@@ -215,10 +210,10 @@ func isAccentedMunToken(raw string, span uint64, accTok string, hasAccented, laz
 		}
 		return false
 	}
-	return hasAccented && accTok == "mụn"
+	return hasAccented && accentedToken == "mụn"
 }
 
-func canonicalizeTeencodeTokenWithHashKey(raw string, span uint64, accTok, strTok string, tokHash uint32, tokKey64 uint64, hasAccented, lazyAccented bool) (string, uint32, uint64) {
+func canonicalizeTeencodeTokenWithHashKey(raw string, span uint64, accentedToken, strippedToken string, tokHash uint32, tokKey64 uint64, hasAccented, lazyAccented bool) (string, uint32, uint64) {
 	switch tokKey64 {
 	case teencodeKeyKo, teencodeKeyKhg, teencodeKeyKh, teencodeKeyHok, teencodeKeyK0:
 		return "khong", teencodeHashKhong, teencodeKeyKhong
@@ -231,20 +226,20 @@ func canonicalizeTeencodeTokenWithHashKey(raw string, span uint64, accTok, strTo
 	case teencodeKeyBjt, teencodeKeyBik:
 		return "biet", teencodeHashBiet, teencodeKeyBiet
 	case teencodeKeyMun:
-		if !isAccentedMunToken(raw, span, accTok, hasAccented, lazyAccented) {
+		if !isAccentedMunToken(raw, span, accentedToken, hasAccented, lazyAccented) {
 			return "muon", teencodeHashMuon, teencodeKeyMuon
 		}
 	}
-	return strTok, tokHash, tokKey64
+	return strippedToken, tokHash, tokKey64
 }
 
-func canonicalizeTeencodeTokenWithHash(raw string, span uint64, accTok, strTok string, tokHash uint32, hasAccented, lazyAccented bool) (string, uint32) {
-	tok, hash, _ := canonicalizeTeencodeTokenWithHashKey(raw, span, accTok, strTok, tokHash, packTokenKey64(strTok), hasAccented, lazyAccented)
+func canonicalizeTeencodeTokenWithHash(raw string, span uint64, accentedToken, strippedToken string, tokHash uint32, hasAccented, lazyAccented bool) (string, uint32) {
+	tok, hash, _ := canonicalizeTeencodeTokenWithHashKey(raw, span, accentedToken, strippedToken, tokHash, packTokenKey64(strippedToken), hasAccented, lazyAccented)
 	return tok, hash
 }
 
-func canonicalizeTeencodeToken(accTok, strTok string, hasAccented bool) string {
-	switch strTok {
+func canonicalizeTeencodeToken(accentedToken, strippedToken string, hasAccented bool) string {
+	switch strippedToken {
 	case "ko", "khg", "kh", "hok", "k0":
 		return "khong"
 	case "dc", "dk", "duok":
@@ -256,11 +251,11 @@ func canonicalizeTeencodeToken(accTok, strTok string, hasAccented bool) string {
 	case "bjt", "bik":
 		return "biet"
 	case "mun":
-		if !hasAccented || accTok != "mụn" {
+		if !hasAccented || accentedToken != "mụn" {
 			return "muon"
 		}
 	}
-	return strTok
+	return strippedToken
 }
 
 func canonicalizeTeencodeInPlace(accented, tokens []string, hashes []uint32) {

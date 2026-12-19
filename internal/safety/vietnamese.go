@@ -1,8 +1,6 @@
 package safety
 
 import (
-	"encoding/binary"
-	"math/bits"
 	"slices"
 	"unicode"
 	"unicode/utf8"
@@ -148,16 +146,16 @@ type vnToneEntry struct {
 }
 
 var (
-	vnLatinTable    [0x01B1 - 0x00C0]vnRuneEntry
-	vnExtTable      [0x1EFA - 0x1EA0]vnRuneEntry
-	vnLatinStripped [0x01B1 - 0x00C0]byte
-	vnExtStripped   [0x1EFA - 0x1EA0]byte
-	vnLatinTone     [0x01B1 - 0x00C0]vnToneEntry
-	vnExtTone       [0x1EFA - 0x1EA0]vnToneEntry
-	vnUTF8_2B       [4 * 64]byte
-	vnUTF8_3B       [2 * 64]byte
-	vnUTF8_2BEntry  [4 * 64]vnRuneEntry
-	vnUTF8_3BEntry  [2 * 64]vnRuneEntry
+	vnLatinTable         [0x01B1 - 0x00C0]vnRuneEntry
+	vnExtTable           [0x1EFA - 0x1EA0]vnRuneEntry
+	vnLatinStripped      [0x01B1 - 0x00C0]byte
+	vnExtStripped        [0x1EFA - 0x1EA0]byte
+	vnLatinTone          [0x01B1 - 0x00C0]vnToneEntry
+	vnExtTone            [0x1EFA - 0x1EA0]vnToneEntry
+	vnUTF8TwoByte        [4 * 64]byte
+	vnUTF8ThreeByte      [2 * 64]byte
+	vnUTF8TwoByteEntry   [4 * 64]vnRuneEntry
+	vnUTF8ThreeByteEntry [2 * 64]vnRuneEntry
 )
 
 var vnTablesInitialized = initVietnameseTables()
@@ -185,12 +183,12 @@ func initVietnameseTables() bool {
 			utf8Len := utf8.EncodeRune(utf8Buf[:], r)
 			if utf8Len == 2 && utf8Buf[0] >= 0xC3 && utf8Buf[0] <= 0xC6 {
 				slotIdx := (int(utf8Buf[0]-0xC3) << 6) | int(utf8Buf[1]&0x3F)
-				vnUTF8_2B[slotIdx] = strippedFlag
-				vnUTF8_2BEntry[slotIdx] = entry
+				vnUTF8TwoByte[slotIdx] = strippedFlag
+				vnUTF8TwoByteEntry[slotIdx] = entry
 			} else if utf8Len == 3 && utf8Buf[0] == 0xE1 && (utf8Buf[1] == 0xBA || utf8Buf[1] == 0xBB) {
 				slotIdx := (int(utf8Buf[1]-0xBA) << 6) | int(utf8Buf[2]&0x3F)
-				vnUTF8_3B[slotIdx] = strippedFlag
-				vnUTF8_3BEntry[slotIdx] = entry
+				vnUTF8ThreeByte[slotIdx] = strippedFlag
+				vnUTF8ThreeByteEntry[slotIdx] = entry
 			}
 		}
 	}
@@ -282,8 +280,8 @@ func lookupVietnameseUTF8(s string, pos int) (byte, bool, int) {
 	if uint8(b0-0xC3) <= 3 && pos+1 < len(s) {
 		b1 := s[pos+1]
 		if b1&0xC0 == 0x80 {
-			if val := vnUTF8_2B[(uint(b0-0xC3)<<6)|uint(b1&0x3F)]; val != 0 {
-				return val & 0x7f, val >= 0x80, 2
+			if packed := vnUTF8TwoByte[(uint(b0-0xC3)<<6)|uint(b1&0x3F)]; packed != 0 {
+				return packed & 0x7f, packed >= 0x80, 2
 			}
 		}
 		return 0, false, 0
@@ -292,8 +290,8 @@ func lookupVietnameseUTF8(s string, pos int) (byte, bool, int) {
 		b1 := s[pos+1]
 		b2 := s[pos+2]
 		if uint8(b1-0xBA) <= 1 && b2&0xC0 == 0x80 {
-			if val := vnUTF8_3B[(uint(b1-0xBA)<<6)|uint(b2&0x3F)]; val != 0 {
-				return val & 0x7f, val >= 0x80, 3
+			if packed := vnUTF8ThreeByte[(uint(b1-0xBA)<<6)|uint(b2&0x3F)]; packed != 0 {
+				return packed & 0x7f, packed >= 0x80, 3
 			}
 		}
 	}
@@ -305,7 +303,7 @@ func lookupVietnameseUTF8Entry(s string, pos int) (vnRuneEntry, int) {
 	if uint8(b0-0xC3) <= 3 && pos+1 < len(s) {
 		b1 := s[pos+1]
 		if b1&0xC0 == 0x80 {
-			entry := vnUTF8_2BEntry[(uint(b0-0xC3)<<6)|uint(b1&0x3F)]
+			entry := vnUTF8TwoByteEntry[(uint(b0-0xC3)<<6)|uint(b1&0x3F)]
 			if entry.stripped != 0 {
 				return entry, 2
 			}
@@ -313,7 +311,7 @@ func lookupVietnameseUTF8Entry(s string, pos int) (vnRuneEntry, int) {
 	} else if b0 == 0xE1 && pos+2 < len(s) {
 		b1 := s[pos+1]
 		if uint8(b1-0xBA) <= 1 && s[pos+2]&0xC0 == 0x80 {
-			entry := vnUTF8_3BEntry[(uint(b1-0xBA)<<6)|uint(s[pos+2]&0x3F)]
+			entry := vnUTF8ThreeByteEntry[(uint(b1-0xBA)<<6)|uint(s[pos+2]&0x3F)]
 			if entry.stripped != 0 {
 				return entry, 3
 			}
@@ -322,28 +320,7 @@ func lookupVietnameseUTF8Entry(s string, pos int) (vnRuneEntry, int) {
 	return vnRuneEntry{}, 0
 }
 
-func scanASCIILowerRun(raw string, start int) int {
-	pos := start
-	n := len(raw)
-	for pos+8 <= n {
-		word := binary.LittleEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(raw)), pos)), 8))
-		bad := (word | (word + 0x0505050505050505) | (((word | 0x8080808080808080) - 0x6161616161616161) ^ 0x8080808080808080)) & 0x8080808080808080
-		if bad != 0 {
-			return pos + (bits.TrailingZeros64(bad) >> 3)
-		}
-		pos += 8
-	}
-	for pos < n {
-		c := raw[pos]
-		if c < 'a' || c > 'z' {
-			break
-		}
-		pos++
-	}
-	return pos
-}
-
-func isFastNFKCNormalNonVNRune(r rune) bool {
+func isKnownNFKCNormalNonVNRune(r rune) bool {
 	if (r >= 0x1F300 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0x1F1E6 && r <= 0x1F1FF) {
 		return true
 	}
@@ -355,11 +332,11 @@ func isFastNFKCNormalNonVNRune(r rune) bool {
 	}
 }
 
-func isFastNFKCNormalRune(r rune) bool {
+func isKnownNFKCNormalRune(r rune) bool {
 	if _, _, ok := lookupVietnameseRune(r); ok {
 		return true
 	}
-	return isFastNFKCNormalNonVNRune(r)
+	return isKnownNFKCNormalNonVNRune(r)
 }
 
 func normalizeCompatibilityText(raw string) string {
@@ -372,7 +349,7 @@ func normalizeCompatibilityText(raw string) string {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(raw[i:])
-		if isFastNFKCNormalRune(r) {
+		if isKnownNFKCNormalRune(r) {
 			i += size
 			continue
 		}
@@ -414,13 +391,31 @@ func IsVisuallyBlankText(raw string) bool {
 	return true
 }
 
-func isVietnameseCombiningMark(r rune) bool {
+func vietnameseCombiningMarkBit(r rune) uint8 {
 	switch r {
-	case '\u0300', '\u0301', '\u0302', '\u0303', '\u0306', '\u0309', '\u031b', '\u0323':
-		return true
+	case '\u0300':
+		return 1 << 0
+	case '\u0301':
+		return 1 << 1
+	case '\u0302':
+		return 1 << 2
+	case '\u0303':
+		return 1 << 3
+	case '\u0306':
+		return 1 << 4
+	case '\u0309':
+		return 1 << 5
+	case '\u031b':
+		return 1 << 6
+	case '\u0323':
+		return 1 << 7
 	default:
-		return false
+		return 0
 	}
+}
+
+func isVietnameseCombiningMark(r rune) bool {
+	return vietnameseCombiningMarkBit(r) != 0
 }
 
 func stripCombiningMarksPreserveCase(r rune) (rune, bool) {
@@ -585,38 +580,69 @@ func composeVietnameseNFCInto(ws *scanWorkspace, s string) string {
 }
 
 func composeVietnameseNFCBytes(s string, buf []byte) []byte {
-	var runeStack [32]rune
-	runes := runeStack[:0]
-	for _, r := range s {
-		runes = append(runes, r)
-	}
-
-	for idx := 0; idx < len(runes); {
-		base := runes[idx]
-		idx++
+	for i := 0; i < len(s); {
+		base, size := utf8.DecodeRuneInString(s[i:])
+		i += size
 		if unicode.Is(unicode.Mn, base) {
 			continue
 		}
-		if idx >= len(runes) || !unicode.Is(unicode.Mn, runes[idx]) {
+		if i >= len(s) || s[i] < utf8.RuneSelf {
+			buf = utf8.AppendRune(buf, base)
+			continue
+		}
+		firstMark, firstSize := utf8.DecodeRuneInString(s[i:])
+		if !unicode.Is(unicode.Mn, firstMark) {
 			buf = utf8.AppendRune(buf, base)
 			continue
 		}
 
-		markEnd := idx
-		for markEnd < len(runes) && unicode.Is(unicode.Mn, runes[markEnd]) {
-			markEnd++
+		stem, shape, tone := splitVietnameseBase(base)
+		i += firstSize
+		if stem != 0 {
+			switch firstMark {
+			case '\u0302':
+				if shape == 0 && (stem == 'a' || stem == 'e' || stem == 'o') {
+					shape = '^'
+				}
+			case '\u0306':
+				if shape == 0 && stem == 'a' {
+					shape = '('
+				}
+			case '\u031b':
+				if shape == 0 && (stem == 'o' || stem == 'u') {
+					shape = '+'
+				}
+			case '\u0300':
+				if tone == 0 {
+					tone = 1
+				}
+			case '\u0301':
+				if tone == 0 {
+					tone = 2
+				}
+			case '\u0309':
+				if tone == 0 {
+					tone = 3
+				}
+			case '\u0303':
+				if tone == 0 {
+					tone = 4
+				}
+			case '\u0323':
+				if tone == 0 {
+					tone = 5
+				}
+			}
 		}
-		marks := runes[idx:markEnd]
-		idx = markEnd
-
-		stem, shape, existingTone := splitVietnameseBase(base)
-		if stem == 0 {
-			buf = utf8.AppendRune(buf, base)
-			continue
-		}
-
-		tone := existingTone
-		for _, m := range marks {
+		for i < len(s) && s[i] >= utf8.RuneSelf {
+			m, mSize := utf8.DecodeRuneInString(s[i:])
+			if !unicode.Is(unicode.Mn, m) {
+				break
+			}
+			i += mSize
+			if stem == 0 {
+				continue
+			}
 			switch m {
 			case '\u0302':
 				if shape == 0 && (stem == 'a' || stem == 'e' || stem == 'o') {
@@ -653,6 +679,10 @@ func composeVietnameseNFCBytes(s string, buf []byte) []byte {
 			}
 		}
 
+		if stem == 0 {
+			buf = utf8.AppendRune(buf, base)
+			continue
+		}
 		shaped := applyVietnameseShape(stem, shape)
 		if toned, ok := applyVietnameseTone(shaped, tone); ok {
 			buf = utf8.AppendRune(buf, toned)

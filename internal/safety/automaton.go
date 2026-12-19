@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	minOovFilterWords        = 32
-	maxOovFilterWords        = 512
+	minOOVFilterWords        = 32
+	maxOOVFilterWords        = 512
 	fnvOffset32       uint32 = 2166136261
 	fnvPrime32        uint32 = 16777619
 )
@@ -24,13 +24,13 @@ type MatchPayload struct {
 type vocabSlot struct {
 	key64    uint64
 	hashLen  uint32
-	tokID    uint16
+	tokenID  uint16
 	rootNext uint16
 }
 
 type compactEdge struct {
-	tokID uint16
-	next  uint16
+	tokenID uint16
+	next    uint16
 }
 
 type acState struct {
@@ -45,7 +45,7 @@ type acState struct {
 }
 
 type TokenAutomaton struct {
-	rootOovFilter []uint64
+	rootOOVFilter []uint64
 	oovFilter     []uint64
 	oovMask       uint32
 	vocabMask     uint32
@@ -141,11 +141,11 @@ func (automaton *TokenAutomaton) lookupVocabSlotKey64(hash uint32, key64 uint64)
 	_ = vocabTable[vocabMask]
 	for idx := hash & vocabMask; ; idx = (idx + 1) & vocabMask {
 		slot := vocabTable[idx]
-		if slot.tokID == 0 {
+		if slot.tokenID == 0 {
 			return 0, 0
 		}
 		if slot.key64 == key64 && uint8(slot.hashLen) <= 8 {
-			return slot.tokID, slot.rootNext
+			return slot.tokenID, slot.rootNext
 		}
 	}
 }
@@ -162,11 +162,11 @@ func (automaton *TokenAutomaton) lookupVocabSlot(token string, hash uint32, key6
 		wantLen := uint8(tokenLen)
 		for idx := hash & vocabMask; ; idx = (idx + 1) & vocabMask {
 			slot := vocabTable[idx]
-			if slot.tokID == 0 {
+			if slot.tokenID == 0 {
 				return 0, 0
 			}
 			if uint8(slot.hashLen) == wantLen && slot.key64 == key64 {
-				return slot.tokID, slot.rootNext
+				return slot.tokenID, slot.rootNext
 			}
 		}
 	}
@@ -174,13 +174,13 @@ func (automaton *TokenAutomaton) lookupVocabSlot(token string, hash uint32, key6
 	arena := automaton.vocabArena
 	for idx := hash & vocabMask; ; idx = (idx + 1) & vocabMask {
 		slot := vocabTable[idx]
-		if slot.tokID == 0 {
+		if slot.tokenID == 0 {
 			return 0, 0
 		}
 		if slot.hashLen == wantHashLen {
 			start := int(slot.key64)
 			if arena[start:start+tokenLen] == token {
-				return slot.tokID, slot.rootNext
+				return slot.tokenID, slot.rootNext
 			}
 		}
 	}
@@ -191,7 +191,7 @@ func lookupCompactEdgeBinary(edges []compactEdge, off, count, tokenID uint16) (u
 	hi := lo + int(count)
 	for lo < hi {
 		mid := lo + (hi-lo)>>1
-		midID := edges[mid].tokID
+		midID := edges[mid].tokenID
 		if midID == tokenID {
 			return edges[mid].next, true
 		}
@@ -301,15 +301,15 @@ func (builder *AutomatonBuilder) Build() *TokenAutomaton {
 
 	rootEdges := make([]compactEdge, 0, len(builder.states[0].transitions))
 	for tokenID, nextState := range builder.states[0].transitions {
-		rootEdges = append(rootEdges, compactEdge{tokID: tokenID, next: nextState})
+		rootEdges = append(rootEdges, compactEdge{tokenID: tokenID, next: nextState})
 	}
 	slices.SortFunc(rootEdges, func(left, right compactEdge) int {
-		return cmp.Compare(left.tokID, right.tokID)
+		return cmp.Compare(left.tokenID, right.tokenID)
 	})
 
 	rootNext := make([]uint16, len(builder.vocabList)+1)
 	for _, edge := range rootEdges {
-		rootNext[edge.tokID] = edge.next
+		rootNext[edge.tokenID] = edge.next
 		fails[edge.next] = 0
 		dictLinks[edge.next] = 0
 		queue = append(queue, edge.next)
@@ -324,13 +324,13 @@ func (builder *AutomatonBuilder) Build() *TokenAutomaton {
 		}
 		sortedEdges = sortedEdges[:0]
 		for tokenID, nextState := range transitions {
-			sortedEdges = append(sortedEdges, compactEdge{tokID: tokenID, next: nextState})
+			sortedEdges = append(sortedEdges, compactEdge{tokenID: tokenID, next: nextState})
 		}
 		slices.SortFunc(sortedEdges, func(left, right compactEdge) int {
-			return cmp.Compare(left.tokID, right.tokID)
+			return cmp.Compare(left.tokenID, right.tokenID)
 		})
 		for _, edge := range sortedEdges {
-			tokenID := edge.tokID
+			tokenID := edge.tokenID
 			nextState := edge.next
 			failState := fails[curr]
 			for failState != 0 {
@@ -398,10 +398,10 @@ func (builder *AutomatonBuilder) Build() *TokenAutomaton {
 		} else if len(transitions) > 1 {
 			edgeStart := uint16(len(edges))
 			for tokenID, nextState := range transitions {
-				edges = append(edges, compactEdge{tokID: tokenID, next: nextState})
+				edges = append(edges, compactEdge{tokenID: tokenID, next: nextState})
 			}
 			slices.SortFunc(edges[edgeStart:], func(left, right compactEdge) int {
-				return cmp.Compare(left.tokID, right.tokID)
+				return cmp.Compare(left.tokenID, right.tokenID)
 			})
 			compiledState.edgeOff = edgeStart
 			compiledState.edgeCount = uint16(len(transitions))
@@ -433,7 +433,7 @@ func (builder *AutomatonBuilder) Build() *TokenAutomaton {
 				} else if cur.edgeCount > 1 {
 					endEdge := int(cur.edgeOff) + int(cur.edgeCount)
 					for edgeIdx := int(cur.edgeOff); edgeIdx < endEdge; edgeIdx++ {
-						hintMask |= uint16(1) << (tokenHashes[edges[edgeIdx].tokID] & 15)
+						hintMask |= uint16(1) << (tokenHashes[edges[edgeIdx].tokenID] & 15)
 					}
 				}
 			}
@@ -461,13 +461,13 @@ func (builder *AutomatonBuilder) Build() *TokenAutomaton {
 	vocabMask := uint32(tableSize - 1)
 	vocabTable := make([]vocabSlot, tableSize)
 
-	oovWords := minOovFilterWords
-	for oovWords < maxOovFilterWords && oovWords*64 < len(builder.vocabList)*10 {
+	oovWords := minOOVFilterWords
+	for oovWords < maxOOVFilterWords && oovWords*64 < len(builder.vocabList)*10 {
 		oovWords <<= 1
 	}
 	oovMask := uint32(oovWords - 1)
 	filterBuf := make([]uint64, oovWords*2)
-	rootOovFilter := filterBuf[:oovWords:oovWords]
+	rootOOVFilter := filterBuf[:oovWords:oovWords]
 	oovFilter := filterBuf[oovWords : oovWords*2 : oovWords*2]
 
 	for idx, token := range builder.vocabList {
@@ -484,22 +484,22 @@ func (builder *AutomatonBuilder) Build() *TokenAutomaton {
 		wordIdx, bitMask := oovFilterWordAndMask(hash, oovMask)
 		oovFilter[wordIdx] |= bitMask
 		if rootNext[tokenID] != 0 {
-			rootOovFilter[wordIdx] |= bitMask
+			rootOOVFilter[wordIdx] |= bitMask
 		}
 		slotIdx := hash & vocabMask
-		for vocabTable[slotIdx].tokID != 0 {
+		for vocabTable[slotIdx].tokenID != 0 {
 			slotIdx = (slotIdx + 1) & vocabMask
 		}
 		vocabTable[slotIdx] = vocabSlot{
 			key64:    key64,
 			hashLen:  (hash &^ 0xff) | uint32(tokenLen),
-			tokID:    tokenID,
+			tokenID:  tokenID,
 			rootNext: rootNext[tokenID],
 		}
 	}
 
 	return &TokenAutomaton{
-		rootOovFilter: rootOovFilter,
+		rootOOVFilter: rootOOVFilter,
 		oovFilter:     oovFilter,
 		oovMask:       oovMask,
 		vocabArena:    arenaBuilder.String(),
@@ -539,13 +539,13 @@ func (automaton *TokenAutomaton) HasTokenHashedKey(token string, hash uint32, ke
 	if automaton.oovFilter[wordIdx]&mask != mask {
 		return false
 	}
-	var tokID uint16
+	var tokenID uint16
 	if key64 != 0 {
-		tokID, _ = automaton.lookupVocabSlotKey64(hash, key64)
+		tokenID, _ = automaton.lookupVocabSlotKey64(hash, key64)
 	} else {
-		tokID, _ = automaton.lookupVocabSlot(token, hash, 0)
+		tokenID, _ = automaton.lookupVocabSlot(token, hash, 0)
 	}
-	return tokID != 0
+	return tokenID != 0
 }
 
 func (automaton *TokenAutomaton) stepNonRoot(state, tokenID, rootNextState uint16) uint16 {
@@ -564,7 +564,7 @@ func (automaton *TokenAutomaton) stepNonRoot(state, tokenID, rootNextState uint1
 		if edgeCount <= 8 {
 			endEdge := int(currState.edgeOff) + int(edgeCount)
 			for edgeIdx := int(currState.edgeOff); edgeIdx < endEdge; edgeIdx++ {
-				if edges[edgeIdx].tokID == tokenID {
+				if edges[edgeIdx].tokenID == tokenID {
 					return edges[edgeIdx].next
 				}
 			}
@@ -610,10 +610,10 @@ func (automaton *TokenAutomaton) Scan(tokens []string, visit func(startPos, endP
 	}
 
 	states := automaton.states
-	rootOovFilter := automaton.rootOovFilter
+	rootOOVFilter := automaton.rootOOVFilter
 	oovFilter := automaton.oovFilter
 	oovMask := automaton.oovMask
-	_ = rootOovFilter[oovMask]
+	_ = rootOOVFilter[oovMask]
 	_ = oovFilter[oovMask]
 	state := uint16(0)
 
@@ -621,7 +621,7 @@ func (automaton *TokenAutomaton) Scan(tokens []string, visit func(startPos, endP
 		hash, key64 := hashAndKeyToken(token)
 		wordIdx, mask := oovFilterWordAndMask(hash, oovMask)
 		if state == 0 {
-			if rootOovFilter[wordIdx]&mask != mask {
+			if rootOOVFilter[wordIdx]&mask != mask {
 				continue
 			}
 			if key64 != 0 {
@@ -642,7 +642,7 @@ func (automaton *TokenAutomaton) Scan(tokens []string, visit func(startPos, endP
 				hintMatch = (prevState.edgeHint & (uint16(1) << (hash & 15))) != 0
 			}
 			if !hintMatch {
-				if rootOovFilter[wordIdx]&mask != mask {
+				if rootOOVFilter[wordIdx]&mask != mask {
 					state = 0
 					continue
 				}
@@ -708,10 +708,10 @@ func (automaton *TokenAutomaton) ScanHashed(tokens []string, hashes []uint32, vi
 	hashes = hashes[:len(tokens)]
 	_ = tokens[len(hashes)-1]
 	states := automaton.states
-	rootOovFilter := automaton.rootOovFilter
+	rootOOVFilter := automaton.rootOOVFilter
 	oovFilter := automaton.oovFilter
 	oovMask := automaton.oovMask
-	_ = rootOovFilter[oovMask]
+	_ = rootOOVFilter[oovMask]
 	_ = oovFilter[oovMask]
 	state := uint16(0)
 
@@ -722,7 +722,7 @@ func (automaton *TokenAutomaton) ScanHashed(tokens []string, hashes []uint32, vi
 		}
 		wordIdx, mask := oovFilterWordAndMask(hash, oovMask)
 		if state == 0 {
-			if rootOovFilter[wordIdx]&mask != mask {
+			if rootOOVFilter[wordIdx]&mask != mask {
 				continue
 			}
 			token := tokens[idx]
@@ -744,7 +744,7 @@ func (automaton *TokenAutomaton) ScanHashed(tokens []string, hashes []uint32, vi
 				hintMatch = (prevState.edgeHint & (uint16(1) << (hash & 15))) != 0
 			}
 			if !hintMatch {
-				if rootOovFilter[wordIdx]&mask != mask {
+				if rootOOVFilter[wordIdx]&mask != mask {
 					state = 0
 					continue
 				}
@@ -813,10 +813,10 @@ func (automaton *TokenAutomaton) ScanHashedKeys(tokens []string, hashes []uint32
 	keys = keys[:len(tokens)]
 	_ = tokens[len(hashes)-1]
 	states := automaton.states
-	rootOovFilter := automaton.rootOovFilter
+	rootOOVFilter := automaton.rootOOVFilter
 	oovFilter := automaton.oovFilter
 	oovMask := automaton.oovMask
-	_ = rootOovFilter[oovMask]
+	_ = rootOOVFilter[oovMask]
 	_ = oovFilter[oovMask]
 	state := uint16(0)
 
@@ -827,7 +827,7 @@ func (automaton *TokenAutomaton) ScanHashedKeys(tokens []string, hashes []uint32
 		}
 		wordIdx, mask := oovFilterWordAndMask(hash, oovMask)
 		if state == 0 {
-			if rootOovFilter[wordIdx]&mask != mask {
+			if rootOOVFilter[wordIdx]&mask != mask {
 				continue
 			}
 			if key := keys[idx]; key != 0 {
@@ -848,7 +848,7 @@ func (automaton *TokenAutomaton) ScanHashedKeys(tokens []string, hashes []uint32
 				hintMatch = (prevState.edgeHint & (uint16(1) << (hash & 15))) != 0
 			}
 			if !hintMatch {
-				if rootOovFilter[wordIdx]&mask != mask {
+				if rootOOVFilter[wordIdx]&mask != mask {
 					state = 0
 					continue
 				}
@@ -911,10 +911,10 @@ func (automaton *TokenAutomaton) HasAnyMatchHashedKeys(tokens []string, hashes [
 	keys = keys[:n]
 	_ = tokens[n-1]
 	states := automaton.states
-	rootOovFilter := automaton.rootOovFilter
+	rootOOVFilter := automaton.rootOOVFilter
 	oovFilter := automaton.oovFilter
 	oovMask := automaton.oovMask
-	_ = rootOovFilter[oovMask]
+	_ = rootOOVFilter[oovMask]
 	_ = oovFilter[oovMask]
 	state := uint16(0)
 
@@ -925,7 +925,7 @@ func (automaton *TokenAutomaton) HasAnyMatchHashedKeys(tokens []string, hashes [
 		}
 		wordIdx, mask := oovFilterWordAndMask(hash, oovMask)
 		if state == 0 {
-			if rootOovFilter[wordIdx]&mask != mask {
+			if rootOOVFilter[wordIdx]&mask != mask {
 				continue
 			}
 			if key := keys[idx]; key != 0 {
@@ -946,7 +946,7 @@ func (automaton *TokenAutomaton) HasAnyMatchHashedKeys(tokens []string, hashes [
 				hintMatch = (prevState.edgeHint & (uint16(1) << (hash & 15))) != 0
 			}
 			if !hintMatch {
-				if rootOovFilter[wordIdx]&mask != mask {
+				if rootOOVFilter[wordIdx]&mask != mask {
 					state = 0
 					continue
 				}
