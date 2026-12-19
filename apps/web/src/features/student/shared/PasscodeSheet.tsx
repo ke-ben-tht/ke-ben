@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Delete, KeyRound } from 'lucide-react';
 import { ApiError, apiClient } from '../../../shared/api/client';
 import { passkeyErrorMessage, supportsPasskeys, unlockWithPasskey } from '../../../shared/api/passkeys';
-import { Disclosure } from '../../../shared/components/arc/Disclosure';
+import { Disclosure } from '../../../shared/components/ui/Disclosure';
 import type { UserProfile } from '../../../shared/types/api';
 import { Sheet } from './ui';
 import './PasscodeSheet.css';
@@ -17,6 +17,7 @@ interface PasscodeSheetProps {
     onUnlocked?: () => void;
     onUserUpdated?: (user: UserProfile) => void;
     verifyCode?: (code: string, signal: AbortSignal) => Promise<boolean>;
+    formatVerifyError?: (error: unknown) => string;
     onUsePasskey?: ((signal: AbortSignal) => Promise<boolean>) | null;
 }
 
@@ -67,6 +68,7 @@ export function PasscodeSheet({
     onUnlocked,
     onUserUpdated,
     verifyCode,
+    formatVerifyError,
     onUsePasskey,
 }: PasscodeSheetProps) {
     const [step, setStep] = useState<PasscodeStep>(() => initialStep(mode));
@@ -78,6 +80,7 @@ export function PasscodeSheet({
     const [shakeNonce, setShakeNonce] = useState(0);
     const [showForgotHint, setShowForgotHint] = useState(false);
 
+    const containerRef = useRef<HTMLDivElement>(null);
     const digitsRef = useRef('');
     const submittingRef = useRef(false);
     const mountedRef = useRef(true);
@@ -213,7 +216,9 @@ export function PasscodeSheet({
             } catch (error) {
                 if (!mountedRef.current || closedRef.current) return;
                 if (verifyCode) {
-                    triggerError(passkeyErrorMessage(error));
+                    triggerError(
+                        formatVerifyError ? formatVerifyError(error) : passkeyErrorMessage(error),
+                    );
                     return;
                 }
                 if (error instanceof ApiError && error.status === 404) {
@@ -231,10 +236,20 @@ export function PasscodeSheet({
                 }
             }
         },
-        [currentPasscode, draftPasscode, handleClose, onUnlocked, onUserUpdated, step, triggerError, verifyCode],
+        [
+            currentPasscode,
+            draftPasscode,
+            formatVerifyError,
+            handleClose,
+            onUnlocked,
+            onUserUpdated,
+            step,
+            triggerError,
+            verifyCode,
+        ],
     );
 
-    async function usePasskey() {
+    async function handleUnlockWithPasskey() {
         if (!passkeyUnlock || submittingRef.current || closedRef.current) return;
         const controller = new AbortController();
         passkeyAbortRef.current = controller;
@@ -284,8 +299,36 @@ export function PasscodeSheet({
     }, []);
 
     useEffect(() => {
+        function isEditableTarget(target: EventTarget | null): boolean {
+            if (!(target instanceof HTMLElement)) return false;
+            return (
+                target instanceof HTMLInputElement ||
+                target instanceof HTMLTextAreaElement ||
+                target instanceof HTMLSelectElement ||
+                target.isContentEditable
+            );
+        }
+
         function handleKeyDown(event: KeyboardEvent) {
             if (event.metaKey || event.ctrlKey || event.altKey) return;
+            const dialog = containerRef.current?.closest('dialog');
+            if (!dialog || !dialog.open) return;
+            const openSheets = document.querySelectorAll('dialog.st-sheet[open]');
+            if (openSheets.length > 0 && openSheets[openSheets.length - 1] !== dialog) {
+                return;
+            }
+            const target = event.target;
+            if (
+                target instanceof Node &&
+                target !== document.body &&
+                target !== document.documentElement &&
+                !dialog.contains(target)
+            ) {
+                return;
+            }
+            if (isEditableTarget(target) || isEditableTarget(document.activeElement)) {
+                return;
+            }
             if (event.key >= '0' && event.key <= '9') {
                 event.preventDefault();
                 if (!event.repeat) {
@@ -323,7 +366,7 @@ export function PasscodeSheet({
             closeLabel="Hủy"
             preventClose={isSubmitting && step === 'confirm'}
         >
-            <div className="st-passcode">
+            <div ref={containerRef} className="st-passcode">
                 <div className="st-passcode-head">
                     <ShieldPose pose="privacy" size={64} />
                     {stepIndicator ? <span className="st-passcode-step">{stepIndicator}</span> : null}
@@ -379,7 +422,7 @@ export function PasscodeSheet({
                             disabled={isSubmitting}
                             aria-label="Dùng passkey"
                             title="Dùng passkey"
-                            onClick={() => void usePasskey()}
+                            onClick={() => void handleUnlockWithPasskey()}
                         >
                             <KeyRound size={24} aria-hidden="true" />
                         </button>

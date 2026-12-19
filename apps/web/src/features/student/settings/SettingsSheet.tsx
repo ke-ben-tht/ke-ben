@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import { Bell, BellOff, CheckCircle2, KeyRound, Lock, LogOut, TriangleAlert, Volume2 } from 'lucide-react';
+import { Bell, BellOff, CheckCircle2, KeyRound, Lock, LogOut, Trash2, TriangleAlert, Volume2 } from 'lucide-react';
 import { ApiError, apiClient } from '../../../shared/api/client';
-import { registerPasskey, supportsPasskeys } from '../../../shared/api/passkeys';
-import { ConfirmMorph } from '../../../shared/components/arc/ConfirmMorph';
-import { Switch } from '../../../shared/components/arc/Switch';
+import { registerPasskey, revokePasskeys, supportsPasskeys } from '../../../shared/api/passkeys';
+import { InlineConfirmButton } from '../../../shared/components/ui/InlineConfirmButton';
+import { Switch } from '../../../shared/components/ui/Switch';
 import {
     playNotificationSound,
     syncActiveSoundPreferences,
@@ -15,6 +15,7 @@ import {
     type WebPushPermissionState,
 } from '../../../shared/notifications/webPush';
 import type { UserProfile } from '../../../shared/types/api';
+import { SectionErrorBoundary } from '../../errors/AppErrorBoundary';
 import { DEFAULT_QUICK_REPORT_LABEL } from '../shared/meta';
 import { Notice, Sheet } from '../shared/ui';
 import './SettingsSheet.css';
@@ -55,14 +56,17 @@ export function SettingsSheet({
     const [pushPermission, setPushPermission] = useState<WebPushPermissionState>(() =>
         getWebNotificationPermission(),
     );
+    const [pushSyncState, setPushSyncState] = useState<'unknown' | 'active' | 'desktop_only' | 'failed'>('unknown');
     const [pushBusy, setPushBusy] = useState(false);
     const [pushFeedback, setPushFeedback] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
     const [savedMessage, setSavedMessage] = useState<string | null>(null);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
-    const [securityAction, setSecurityAction] = useState<'unlock' | 'passcode' | 'passkey' | null>(null);
+    const [securityAction, setSecurityAction] = useState<'unlock' | 'passcode' | 'passkey' | 'revoke-passkeys' | null>(null);
     const [securityMessage, setSecurityMessage] = useState<string | null>(null);
-    const [savingNotifyPrefs, setSavingNotifyPrefs] = useState(false);
+    const [securityError, setSecurityError] = useState<string | null>(null);
+    const [revokingPasskeys, setRevokingPasskeys] = useState(false);
+    const [savingNotificationPreferences, setSavingNotificationPreferences] = useState(false);
     const [notifyError, setNotifyError] = useState<string | null>(null);
     const notifyHeadingId = useId();
     const securityHeadingId = useId();
@@ -73,15 +77,16 @@ export function SettingsSheet({
     const discreetLabelId = useId();
     const discreetHintId = useId();
     const savingRef = useRef(false);
-    const savingNotifyPrefsRef = useRef(false);
-    const notifyPrefsSeqRef = useRef(0);
+    const savingNotificationPreferencesRef = useRef(false);
+    const revokingPasskeysRef = useRef(false);
+    const notificationPreferencesSequenceRef = useRef(0);
     const isMountedRef = useRef(true);
 
     useEffect(() => {
         isMountedRef.current = true;
         return () => {
             isMountedRef.current = false;
-            notifyPrefsSeqRef.current += 1;
+            notificationPreferencesSequenceRef.current += 1;
         };
     }, []);
 
@@ -91,7 +96,7 @@ export function SettingsSheet({
     const hasUnsavedPreferences =
         !passcodeLocked &&
         (quickReportLabel.trim() !== savedQuickLabel || silentVibrate !== savedSilentVibrate);
-    const isBusy = saving || loggingOut || savingNotifyPrefs || pushBusy;
+    const isBusy = saving || loggingOut || savingNotificationPreferences || pushBusy || revokingPasskeys;
     const displayName = user.name?.trim() || user.username || '';
     const passkeyHint = !supportsPasskeys()
         ? 'Passkey không khả dụng trên trang này.'
@@ -132,10 +137,26 @@ export function SettingsSheet({
             if (!isMountedRef.current) return;
             setPushPermission(res.permission);
             if (res.ok) {
-                setPushFeedback('Đã bật thông báo trình duyệt cho thiết bị này.');
+                setPushSyncState(res.reason === 'desktop_only' ? 'desktop_only' : 'active');
+                setPushFeedback(
+                    res.reason === 'desktop_only'
+                        ? 'Đã bật thông báo trình duyệt cho thiết bị này.'
+                        : 'Đã bật thông báo đẩy cho thiết bị này.',
+                );
             } else if (res.permission === 'denied') {
+                setPushSyncState('failed');
                 setPushFeedback('Trình duyệt đang chặn thông báo. Hãy mở Cài đặt trang web để cấp quyền.');
+            } else if (res.permission === 'granted') {
+                setPushSyncState('failed');
+                if (res.reason === 'vapid_unconfigured') {
+                    setPushFeedback('Đã cấp quyền thông báo trình duyệt, nhưng máy chủ chưa cấu hình thông báo nền.');
+                } else if (res.reason === 'session_changed') {
+                    setPushFeedback('Phiên đăng nhập vừa thay đổi. Hãy thử bật lại thông báo.');
+                } else {
+                    setPushFeedback('Đã cấp quyền thông báo trình duyệt, nhưng chưa đăng ký được thông báo nền trên máy chủ. Thử lại sau.');
+                }
             } else {
+                setPushSyncState('unknown');
                 setPushFeedback('Chưa cấp quyền thông báo.');
             }
         } finally {
@@ -146,59 +167,95 @@ export function SettingsSheet({
     };
 
     const handleToggleNotificationSound = async (enabled: boolean) => {
-        if (passcodeLocked || savingNotifyPrefsRef.current) return;
-        const requestSeq = notifyPrefsSeqRef.current + 1;
-        notifyPrefsSeqRef.current = requestSeq;
-        savingNotifyPrefsRef.current = true;
+        if (passcodeLocked || savingNotificationPreferencesRef.current) return;
+        const requestSequence = notificationPreferencesSequenceRef.current + 1;
+        notificationPreferencesSequenceRef.current = requestSequence;
+        savingNotificationPreferencesRef.current = true;
         const previous = notificationSoundEnabled;
         setNotificationSoundEnabled(enabled);
         setNotifyError(null);
-        setSavingNotifyPrefs(true);
+        setSavingNotificationPreferences(true);
         syncActiveSoundPreferences(user.id, !enabled);
         if (enabled) {
             playNotificationSound('pop', { force: true });
         }
         try {
             const updated = await apiClient.updatePreferences({ notification_sound_off: !enabled });
-            if (!isMountedRef.current || notifyPrefsSeqRef.current !== requestSeq) return;
+            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
             onUserUpdated(updated);
         } catch (error) {
-            if (!isMountedRef.current || notifyPrefsSeqRef.current !== requestSeq) return;
+            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
             setNotificationSoundEnabled(previous);
             syncActiveSoundPreferences(user.id, !previous);
             setNotifyError(error instanceof ApiError ? error.message : 'Không cập nhật được âm thanh.');
         } finally {
-            if (notifyPrefsSeqRef.current === requestSeq) {
-                savingNotifyPrefsRef.current = false;
+            if (notificationPreferencesSequenceRef.current === requestSequence) {
+                savingNotificationPreferencesRef.current = false;
                 if (isMountedRef.current) {
-                    setSavingNotifyPrefs(false);
+                    setSavingNotificationPreferences(false);
                 }
             }
         }
     };
 
+    const formatRevokePasskeysError = (error: unknown): string => {
+        if (error instanceof ApiError && error.message) {
+            return error.message;
+        }
+        return 'Không xóa được passkey. Hãy kiểm tra kết nối và thử lại.';
+    };
+
+    const handleRevokePasskeysConfirm = async () => {
+        if (revokingPasskeysRef.current) return;
+        setSecurityMessage(null);
+        setSecurityError(null);
+        if (user.has_passcode) {
+            setSecurityAction('revoke-passkeys');
+            return;
+        }
+        revokingPasskeysRef.current = true;
+        setRevokingPasskeys(true);
+        try {
+            await apiClient.deletePasskeys();
+            if (!isMountedRef.current) return;
+            setSecurityMessage('Đã xóa tất cả passkey đã lưu.');
+        } catch (error) {
+            if (!isMountedRef.current) return;
+            if (error instanceof ApiError && error.status === 422) {
+                setSecurityAction('revoke-passkeys');
+                return;
+            }
+            setSecurityError(formatRevokePasskeysError(error));
+        } finally {
+            revokingPasskeysRef.current = false;
+            if (isMountedRef.current) {
+                setRevokingPasskeys(false);
+            }
+        }
+    };
+
     const handleToggleDiscreetNotifications = async (discreet: boolean) => {
-        if (passcodeLocked || savingNotifyPrefsRef.current) return;
-        const requestSeq = notifyPrefsSeqRef.current + 1;
-        notifyPrefsSeqRef.current = requestSeq;
-        savingNotifyPrefsRef.current = true;
+        if (passcodeLocked || savingNotificationPreferencesRef.current) return;
+        const requestSequence = notificationPreferencesSequenceRef.current + 1;
+        notificationPreferencesSequenceRef.current = requestSequence;
+        savingNotificationPreferencesRef.current = true;
         const previous = discreetNotifications;
         setDiscreetNotifications(discreet);
         setNotifyError(null);
-        setSavingNotifyPrefs(true);
+        setSavingNotificationPreferences(true);
         try {
             const updated = await apiClient.updatePreferences({ discreet_notifications: discreet });
-            if (!isMountedRef.current || notifyPrefsSeqRef.current !== requestSeq) return;
+            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
             onUserUpdated(updated);
         } catch (error) {
-            if (!isMountedRef.current || notifyPrefsSeqRef.current !== requestSeq) return;
+            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
             setDiscreetNotifications(previous);
             setNotifyError(error instanceof ApiError ? error.message : 'Không cập nhật được tùy chọn kín đáo.');
         } finally {
-            if (notifyPrefsSeqRef.current === requestSeq) {
-                savingNotifyPrefsRef.current = false;
+            if (notificationPreferencesSequenceRef.current === requestSequence) {
+                savingNotificationPreferencesRef.current = false;
                 if (isMountedRef.current) {
-                    setSavingNotifyPrefs(false);
+                    setSavingNotificationPreferences(false);
                 }
             }
         }
@@ -308,7 +365,7 @@ export function SettingsSheet({
                             </span>
                             <Switch
                                 checked={notificationSoundEnabled}
-                                disabled={passcodeLocked || savingNotifyPrefs}
+                                disabled={passcodeLocked || savingNotificationPreferences}
                                 ariaLabelledBy={soundLabelId}
                                 ariaDescribedBy={soundHintId}
                                 onCheckedChange={(checked) => void handleToggleNotificationSound(checked)}
@@ -326,7 +383,7 @@ export function SettingsSheet({
                             </span>
                             <Switch
                                 checked={discreetNotifications}
-                                disabled={passcodeLocked || savingNotifyPrefs}
+                                disabled={passcodeLocked || savingNotificationPreferences}
                                 ariaLabelledBy={discreetLabelId}
                                 ariaDescribedBy={discreetHintId}
                                 onCheckedChange={(checked) => void handleToggleDiscreetNotifications(checked)}
@@ -355,12 +412,16 @@ export function SettingsSheet({
                                 ) : (
                                     <Bell size={15} aria-hidden="true" />
                                 )}
-                                {pushPermission === 'granted'
-                                    ? 'Thông báo đẩy: Đã bật'
+                                {pushBusy
+                                    ? 'Đang bật…'
                                     : pushPermission === 'denied'
                                       ? 'Đã chặn thông báo'
-                                      : pushBusy
-                                        ? 'Đang bật…'
+                                      : pushPermission === 'granted'
+                                        ? pushSyncState === 'failed'
+                                            ? 'Thử đăng ký lại thông báo nền'
+                                            : pushSyncState === 'desktop_only'
+                                              ? 'Thông báo trình duyệt: Đã bật'
+                                              : 'Thông báo đẩy: Đã bật'
                                         : 'Bật thông báo đẩy'}
                             </button>
                         ) : null}
@@ -388,11 +449,17 @@ export function SettingsSheet({
                             <p>{securityMessage}</p>
                         </Notice>
                     ) : null}
+                    {securityError ? (
+                        <Notice tone="red" icon={TriangleAlert} role="alert">
+                            <p>{securityError}</p>
+                        </Notice>
+                    ) : null}
                     <button
                         type="button"
                         className="st-btn st-btn--block"
                         onClick={() => {
                             setSecurityMessage(null);
+                            setSecurityError(null);
                             setSecurityAction('passcode');
                         }}
                     >
@@ -407,6 +474,7 @@ export function SettingsSheet({
                             aria-describedby={passkeyHint ? passkeyHintId : undefined}
                             onClick={() => {
                                 setSecurityMessage(null);
+                                setSecurityError(null);
                                 setSecurityAction('passkey');
                             }}
                         >
@@ -415,6 +483,19 @@ export function SettingsSheet({
                         </button>
                         {passkeyHint ? <p id={passkeyHintId} className="st-hint">{passkeyHint}</p> : null}
                     </div>
+                    {user.has_passcode ? (
+                        <InlineConfirmButton
+                            fullWidth
+                            label="Xóa tất cả passkey đã lưu"
+                            icon={<Trash2 size={16} aria-hidden="true" />}
+                            prompt="Xóa tất cả passkey đã lưu trên tài khoản này?"
+                            confirmLabel="Xóa passkey"
+                            cancelLabel="Hủy"
+                            pendingLabel="Đang xóa passkey…"
+                            pending={revokingPasskeys}
+                            onConfirm={handleRevokePasskeysConfirm}
+                        />
+                    ) : null}
                 </section>
 
                 <div className="st-settings-group">
@@ -426,7 +507,7 @@ export function SettingsSheet({
                         </div>
                     </dl>
 
-                    <ConfirmMorph
+                    <InlineConfirmButton
                         fullWidth
                         label="Đăng xuất"
                         icon={<LogOut size={16} aria-hidden="true" />}
@@ -440,40 +521,79 @@ export function SettingsSheet({
                 </div>
             </div>
             {securityAction === 'unlock' ? (
-                <Suspense fallback={null}>
-                    <PasscodeSheet
-                        mode="unlock"
-                        reason="Nhập mã 4 số để thay đổi cài đặt."
-                        onClose={() => setSecurityAction(null)}
-                        onUnlocked={() => {
-                            onPasscodeUnlocked?.();
-                        }}
-                    />
-                </Suspense>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="settings-passcode-unlock"
+                    label="mã khóa"
+                    onDismiss={() => setSecurityAction(null)}
+                >
+                    <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tải mã khóa…</div>}>
+                        <PasscodeSheet
+                            mode="unlock"
+                            reason="Nhập mã 4 số để thay đổi cài đặt."
+                            onClose={() => setSecurityAction(null)}
+                            onUnlocked={() => {
+                                onPasscodeUnlocked?.();
+                            }}
+                        />
+                    </Suspense>
+                </SectionErrorBoundary>
             ) : securityAction === 'passcode' ? (
-                <Suspense fallback={null}>
-                    <PasscodeSheet
-                        mode={user.has_passcode ? 'change' : 'setup'}
-                        onClose={() => setSecurityAction(null)}
-                        onUnlocked={onPasscodeUnlocked}
-                        onUserUpdated={(updated) => {
-                            onUserUpdated(updated);
-                            setSecurityMessage(
-                                user.has_passcode ? 'Đã cập nhật mã khóa 4 chữ số.' : 'Đã tạo mã khóa 4 chữ số.',
-                            );
-                        }}
-                    />
-                </Suspense>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="settings-passcode-manage"
+                    label="mã khóa"
+                    onDismiss={() => setSecurityAction(null)}
+                >
+                    <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tải mã khóa…</div>}>
+                        <PasscodeSheet
+                            mode={user.has_passcode ? 'change' : 'setup'}
+                            onClose={() => setSecurityAction(null)}
+                            onUnlocked={onPasscodeUnlocked}
+                            onUserUpdated={(updated) => {
+                                onUserUpdated(updated);
+                                setSecurityMessage(
+                                    user.has_passcode ? 'Đã cập nhật mã khóa 4 chữ số.' : 'Đã tạo mã khóa 4 chữ số.',
+                                );
+                            }}
+                        />
+                    </Suspense>
+                </SectionErrorBoundary>
             ) : securityAction === 'passkey' ? (
-                <Suspense fallback={null}>
-                    <PasscodeSheet
-                        mode="unlock"
-                        reason="Nhập mã 4 số để thiết lập passkey."
-                        verifyCode={registerPasskey}
-                        onClose={() => setSecurityAction(null)}
-                        onUnlocked={() => setSecurityMessage('Đã thiết lập passkey.')}
-                    />
-                </Suspense>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="settings-passcode-passkey"
+                    label="mã khóa"
+                    onDismiss={() => setSecurityAction(null)}
+                >
+                    <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tải mã khóa…</div>}>
+                        <PasscodeSheet
+                            mode="unlock"
+                            reason="Nhập mã 4 số để thiết lập passkey."
+                            verifyCode={registerPasskey}
+                            onClose={() => setSecurityAction(null)}
+                            onUnlocked={() => setSecurityMessage('Đã thiết lập passkey.')}
+                        />
+                    </Suspense>
+                </SectionErrorBoundary>
+            ) : securityAction === 'revoke-passkeys' ? (
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="settings-passcode-revoke-passkeys"
+                    label="mã khóa"
+                    onDismiss={() => setSecurityAction(null)}
+                >
+                    <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tải mã khóa…</div>}>
+                        <PasscodeSheet
+                            mode="unlock"
+                            reason="Nhập mã 4 số để xóa tất cả passkey đã lưu."
+                            verifyCode={revokePasskeys}
+                            formatVerifyError={formatRevokePasskeysError}
+                            onClose={() => setSecurityAction(null)}
+                            onUnlocked={() => setSecurityMessage('Đã xóa tất cả passkey đã lưu.')}
+                        />
+                    </Suspense>
+                </SectionErrorBoundary>
             ) : null}
         </Sheet>
     );
