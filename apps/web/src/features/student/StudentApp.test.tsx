@@ -1,16 +1,18 @@
 import '@testing-library/jest-dom/vitest';
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient, apiClient, type TokenStorage } from '../../shared/api/client';
+import { ApiClient, ApiError, apiClient, type TokenStorage } from '../../shared/api/client';
 import * as passkeys from '../../shared/api/passkeys';
 import * as sse from '../../shared/api/sse';
+import * as webPush from '../../shared/notifications/webPush';
 import { HoldButton } from '../../shared/components/HoldButton';
 import type { CaseItem, CaseSSEEvent, FriendSSEEvent, UserProfile } from '../../shared/types/api';
 import { StudentApp } from './StudentApp';
 import { StudentCaseView } from './cases/StudentCaseView';
 import { SettingsSheet } from './settings/SettingsSheet';
 import { PasscodeSheet } from './shared/PasscodeSheet';
-import { Sheet } from './shared/ui';
+import { Sheet, useVisualViewportSync } from './shared/ui';
 import { StudentHome } from './home/StudentHome';
 import { StudentRegisterView } from '../auth/StudentRegisterView';
 
@@ -76,7 +78,7 @@ describe('StudentRegisterView', () => {
                 headers: { 'Content-Type': 'application/json' },
             });
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage: new MemoryStorage() });
+        const client = new ApiClient({ fetch: fetchMock, storage: new MemoryStorage() });
         const onAuthenticated = vi.fn();
 
         render(
@@ -348,7 +350,7 @@ describe('HoldButton', () => {
             fireEvent.keyDown(button, { key: 'Enter' });
             expect(button).toHaveAttribute('data-phase', 'holding');
             expect(button).toHaveAttribute('data-reduced-holding', 'true');
-            expect(clip?.style.getPropertyValue('--hb-p')).not.toBe('1');
+            expect(clip?.style.getPropertyValue('--hold-progress')).not.toBe('1');
             expect(fill?.style.transform).toBe('');
             expect(labelFill?.style.transform).toBe('');
             expect(button).toHaveTextContent('Đang giữ · 1s');
@@ -357,20 +359,20 @@ describe('HoldButton', () => {
             act(() => {
                 vi.advanceTimersByTime(250);
             });
-            expect(clip?.style.getPropertyValue('--hb-p')).toBe('0.25');
+            expect(clip?.style.getPropertyValue('--hold-progress')).toBe('0.25');
             expect(onHold).not.toHaveBeenCalled();
 
             act(() => {
                 vi.advanceTimersByTime(250);
             });
-            expect(clip?.style.getPropertyValue('--hb-p')).toBe('0.5');
+            expect(clip?.style.getPropertyValue('--hold-progress')).toBe('0.5');
             expect(button).toHaveTextContent('Đang giữ · 0,5s');
             expect(onHold).not.toHaveBeenCalled();
 
             act(() => {
                 vi.advanceTimersByTime(250);
             });
-            expect(clip?.style.getPropertyValue('--hb-p')).toBe('0.75');
+            expect(clip?.style.getPropertyValue('--hold-progress')).toBe('0.75');
             expect(onHold).not.toHaveBeenCalled();
 
             act(() => {
@@ -386,7 +388,7 @@ describe('HoldButton', () => {
             act(() => {
                 vi.advanceTimersByTime(500);
             });
-            expect(clip?.style.getPropertyValue('--hb-p')).toBe('0.5');
+            expect(clip?.style.getPropertyValue('--hold-progress')).toBe('0.5');
             expect(fill?.style.transform).toBe('');
             expect(labelFill?.style.transform).toBe('');
             fireEvent.keyUp(button, { key: 'Enter' });
@@ -653,7 +655,7 @@ describe('StudentCaseView delete closed case', () => {
                 headers: { 'Content-Type': 'application/json' },
             });
         });
-        const client = new ApiClient({ fetchFn: fetchMock, storage });
+        const client = new ApiClient({ fetch: fetchMock, storage });
         client.setToken('tok_student');
 
         const { unmount } = render(
@@ -689,20 +691,20 @@ describe('StudentCaseView delete closed case', () => {
         fireEvent.click(deleteTrigger);
 
         const dialog = screen.getByRole('dialog', { name: 'Xóa hồ sơ đã đóng?' });
-        const confirmBtn = within(dialog).getByRole('button', { name: 'Xóa vĩnh viễn' });
+        const confirmButton = within(dialog).getByRole('button', { name: 'Xóa vĩnh viễn' });
         const codeInput = within(dialog).getByLabelText('Nhập lại mã hồ sơ để xác nhận');
 
-        expect(confirmBtn).toBeDisabled();
+        expect(confirmButton).toBeDisabled();
 
         fireEvent.change(codeInput, { target: { value: 'KB-9999' } });
-        expect(confirmBtn).toBeDisabled();
+        expect(confirmButton).toBeDisabled();
         expect(within(dialog).getByText('Chưa khớp mã KB-2048.')).toBeInTheDocument();
 
         fireEvent.change(codeInput, { target: { value: ' kb-2048 ' } });
-        expect(confirmBtn).not.toBeDisabled();
+        expect(confirmButton).not.toBeDisabled();
         expect(within(dialog).getByRole('status')).toHaveTextContent('Mã hồ sơ khớp');
 
-        fireEvent.click(confirmBtn);
+        fireEvent.click(confirmButton);
 
         await waitFor(() => {
             expect(onCaseDeleted).toHaveBeenCalledWith('cas_closed_1');
@@ -818,7 +820,7 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         }
     });
 
-    it('keeps student SSE streams connected across passcode unlock/lock, enforces discreet locked friend previews, and clears active toast on lock', async () => {
+    it('pauses plaintext friend SSE while passcode-locked, reconnects and refreshes unread counts on unlock, and disconnects on lock', async () => {
         const studentWithPasscode: UserProfile = {
             ...sampleStudent,
             has_passcode: true,
@@ -829,6 +831,19 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         vi.spyOn(apiClient, 'listMoodCheckins').mockResolvedValue([]);
         vi.spyOn(apiClient, 'listWHO5').mockResolvedValue([]);
         vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
+        const futureMessageAt = new Date(Date.now() + 60_000).toISOString();
+        const listFriendsSpy = vi.spyOn(apiClient, 'listFriends').mockResolvedValue([
+            {
+                friendship_id: 'fr_1',
+                friend_code: 'FR-LAN1',
+                display_name: 'Lan Chi',
+                status: 'accepted',
+                last_message_body: 'Tin gửi lúc đang khóa',
+                last_message_at: futureMessageAt,
+                created_at: '2026-12-08T07:00:00Z',
+                updated_at: futureMessageAt,
+            },
+        ]);
 
         let emitFriendEvent: ((event: FriendSSEEvent) => void) | null = null;
         const friendDisconnect = vi.fn();
@@ -853,29 +868,9 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         );
 
         await waitFor(() => {
-            expect(connectFriendsSpy).toHaveBeenCalledTimes(1);
             expect(connectCasesSpy).toHaveBeenCalledTimes(1);
         });
-
-        act(() => {
-            emitFriendEvent?.({
-                type: 'friend_message',
-                friendship_id: 'fr_1',
-                message: {
-                    id: 'fmsg_locked',
-                    friendship_id: 'fr_1',
-                    is_mine: false,
-                    sender_name: 'Lan Chi',
-                    body: 'Nội dung bí mật khi khóa',
-                    created_at: '2026-12-08T08:00:00Z',
-                },
-                created_at: '2026-12-08T08:00:00Z',
-            });
-        });
-
-        expect(await screen.findByText('Bạn có tin nhắn mới.')).toBeInTheDocument();
-        expect(screen.queryByText('Lan Chi')).not.toBeInTheDocument();
-        expect(screen.queryByText('Nội dung bí mật khi khóa')).not.toBeInTheDocument();
+        expect(connectFriendsSpy).not.toHaveBeenCalled();
 
         fireEvent.click(screen.getAllByRole('button', { name: 'Cảm xúc' })[0]);
         fireEvent.click(await screen.findByRole('button', { name: /Lịch sử/ }));
@@ -885,7 +880,11 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         }
         const lockButton = await screen.findByRole('button', { name: 'Khóa' });
 
-        expect(connectFriendsSpy).toHaveBeenCalledTimes(1);
+        await waitFor(() => {
+            expect(connectFriendsSpy).toHaveBeenCalledTimes(1);
+            expect(listFriendsSpy).toHaveBeenCalledTimes(1);
+            expect(document.title).toBe('(1) Kề Bên');
+        });
         expect(connectCasesSpy).toHaveBeenCalledTimes(1);
         expect(friendDisconnect).not.toHaveBeenCalled();
         expect(caseDisconnect).not.toHaveBeenCalled();
@@ -911,10 +910,10 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         fireEvent.click(lockButton);
 
         expect(screen.queryByText('Nội dung khi mở khóa')).not.toBeInTheDocument();
-        expect(connectFriendsSpy).toHaveBeenCalledTimes(1);
+        expect(friendDisconnect).toHaveBeenCalledTimes(1);
         expect(connectCasesSpy).toHaveBeenCalledTimes(1);
-        expect(friendDisconnect).not.toHaveBeenCalled();
         expect(caseDisconnect).not.toHaveBeenCalled();
+        expect(document.title).toBe('Kề Bên');
     });
 
     it('resyncs active student case on case SSE resync/reconnect and expires session on unauthorized status', async () => {
@@ -1013,17 +1012,26 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
             attachments: [],
         });
         vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
+        const unreadFriendTime = new Date(Date.now() + 60_000).toISOString();
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([
+            {
+                friendship_id: 'fr_1',
+                friend_code: 'FR-LAN1',
+                display_name: 'Lan Chi',
+                status: 'accepted',
+                last_message_body: 'Chào cậu',
+                last_message_at: unreadFriendTime,
+                created_at: '2026-12-08T07:00:00Z',
+                updated_at: unreadFriendTime,
+            },
+        ]);
         const updatePrefsSpy = vi.spyOn(apiClient, 'updatePreferences').mockResolvedValue({
             ...studentWithPasscode,
             prefs: { ...studentWithPasscode.prefs, discreet_notifications: false },
         });
 
-        let emitFriendEvent: ((event: FriendSSEEvent) => void) | null = null;
         let emitCaseEvent: ((event: CaseSSEEvent) => void) | null = null;
-        vi.spyOn(sse, 'connectFriendEvents').mockImplementation((_token, onEvent) => {
-            emitFriendEvent = onEvent;
-            return () => {};
-        });
+        const connectFriendsSpy = vi.spyOn(sse, 'connectFriendEvents').mockImplementation(() => () => {});
         vi.spyOn(sse, 'connectStudentCaseEvents').mockImplementation((_token, onEvent) => {
             emitCaseEvent = onEvent;
             return () => {};
@@ -1039,24 +1047,11 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         );
 
         await waitFor(() => {
-            expect(emitFriendEvent).not.toBeNull();
             expect(emitCaseEvent).not.toBeNull();
         });
+        expect(connectFriendsSpy).not.toHaveBeenCalled();
 
         act(() => {
-            emitFriendEvent?.({
-                type: 'friend_message',
-                friendship_id: 'fr_1',
-                message: {
-                    id: 'fmsg_1',
-                    friendship_id: 'fr_1',
-                    is_mine: false,
-                    sender_name: 'Lan Chi',
-                    body: 'Chào cậu',
-                    created_at: '2026-12-08T08:00:00Z',
-                },
-                created_at: '2026-12-08T08:00:00Z',
-            });
             emitCaseEvent?.({
                 type: 'case_message',
                 case_id: 'cas_1',
@@ -1285,7 +1280,7 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         });
     });
 
-    it('closes ReportFlow on passcode lock, gates SettingsSheet web push on passcodeLocked, and unlocks after creating passcode', async () => {
+    it('preserves active ReportFlow draft on hidden auto-lock while locking private cases, gates SettingsSheet web push on passcodeLocked, and unlocks after creating passcode', async () => {
         const originalNotification = Object.getOwnPropertyDescriptor(window, 'Notification');
         const requestPermissionSpy = vi.fn().mockResolvedValue('granted');
         Object.defineProperty(window, 'Notification', {
@@ -1381,7 +1376,9 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
                 await act(async () => {
                     await vi.advanceTimersByTimeAsync(30_100);
                 });
-                expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+                expect(screen.getByRole('dialog')).toBeInTheDocument();
+                fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Đóng' }));
+                expect(screen.getByRole('button', { name: 'Mở khóa hồ sơ' })).toBeInTheDocument();
             } finally {
                 if (originalVisibility) {
                     Object.defineProperty(document, 'visibilityState', originalVisibility);
@@ -1478,5 +1475,584 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         fireEvent(outerDialog, outerCancelEvent);
         expect(outerCancelEvent.defaultPrevented).toBe(true);
         expect(onOuterClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('auto-locks via wall-clock elapsed time on visibilitychange and focus even when timers are suspended', async () => {
+        let nowMs = 1_765_000_000_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+        vi.spyOn(apiClient, 'listStudentCases').mockResolvedValue([sampleCase]);
+        vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
+
+        const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+        let currentVisibility: DocumentVisibilityState = 'visible';
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => currentVisibility,
+        });
+
+        try {
+            render(
+                <StudentApp
+                    user={{ ...sampleStudent, has_passcode: true }}
+                    onUserUpdated={vi.fn()}
+                    onLogout={vi.fn()}
+                    loggingOut={false}
+                />,
+            );
+
+            const unlockWithPasscode = async () => {
+                fireEvent.click(screen.getByRole('button', { name: 'Mở khóa hồ sơ' }));
+                const dialog = await screen.findByRole('dialog');
+                for (const digit of ['1', '2', '3', '4']) {
+                    fireEvent.click(within(dialog).getByRole('button', { name: digit }));
+                }
+                await screen.findByText('KB-01');
+            };
+
+            await unlockWithPasscode();
+
+            currentVisibility = 'hidden';
+            act(() => {
+                document.dispatchEvent(new Event('visibilitychange'));
+            });
+            nowMs += 31_000;
+            currentVisibility = 'visible';
+            act(() => {
+                document.dispatchEvent(new Event('visibilitychange'));
+            });
+
+            expect(await screen.findByRole('button', { name: 'Mở khóa hồ sơ' })).toBeInTheDocument();
+            expect(screen.queryByText('KB-01')).not.toBeInTheDocument();
+
+            await unlockWithPasscode();
+
+            nowMs += 10 * 60_000 + 500;
+            act(() => {
+                window.dispatchEvent(new Event('focus'));
+            });
+
+            expect(await screen.findByRole('button', { name: 'Mở khóa hồ sơ' })).toBeInTheDocument();
+            expect(screen.queryByText('KB-01')).not.toBeInTheDocument();
+        } finally {
+            if (originalVisibility) {
+                Object.defineProperty(document, 'visibilityState', originalVisibility);
+            } else {
+                Reflect.deleteProperty(document, 'visibilityState');
+            }
+        }
+    });
+
+    it('defers background case SSE resync during foreground load and replaces history state on passcode lock', async () => {
+        vi.spyOn(apiClient, 'getToken').mockReturnValue('tok_cases_resync');
+        vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
+        vi.spyOn(apiClient, 'getStudentCase').mockResolvedValue({
+            case: sampleCase,
+            messages: [],
+            attachments: [],
+        });
+
+        let emitCaseEvent: ((event: CaseSSEEvent) => void) | null = null;
+        vi.spyOn(sse, 'connectFriendEvents').mockReturnValue(() => {});
+        vi.spyOn(sse, 'connectStudentCaseEvents').mockImplementation((_token, onEvent) => {
+            emitCaseEvent = onEvent;
+            return () => {};
+        });
+
+        let rejectFirstCases!: (error: Error) => void;
+        const caseSignals: Array<AbortSignal | undefined> = [];
+        const listCasesSpy = vi
+            .spyOn(apiClient, 'listStudentCases')
+            .mockImplementationOnce((signal) => {
+                caseSignals.push(signal);
+                return new Promise<CaseItem[]>((_resolve, reject) => {
+                    rejectFirstCases = reject;
+                });
+            })
+            .mockResolvedValue([sampleCase]);
+
+        render(
+            <StudentApp
+                user={{ ...sampleStudent, has_passcode: true }}
+                onUserUpdated={vi.fn()}
+                onLogout={vi.fn()}
+                loggingOut={false}
+            />,
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: 'Mở khóa hồ sơ' }));
+        const dialog = await screen.findByRole('dialog');
+        for (const digit of ['1', '2', '3', '4']) {
+            fireEvent.click(within(dialog).getByRole('button', { name: digit }));
+        }
+
+        await waitFor(() => expect(listCasesSpy).toHaveBeenCalledTimes(1));
+
+        act(() => {
+            emitCaseEvent?.({
+                type: 'resync',
+                case_id: '',
+                case_code: '',
+                school_id: 'sch_1',
+                lane: 'yellow',
+                created_at: '2026-12-08T00:00:00Z',
+            });
+        });
+        expect(listCasesSpy).toHaveBeenCalledTimes(1);
+        expect(caseSignals[0]?.aborted).toBe(false);
+
+        act(() => {
+            rejectFirstCases(new Error('Mạng không ổn định'));
+        });
+        expect(await screen.findByText('Không tải được hồ sơ.')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thử lại' }));
+        const caseButton = await screen.findByRole('button', { name: /KB-01/ });
+        fireEvent.click(caseButton);
+        await screen.findByLabelText('Nhắn tư vấn viên');
+
+        const pushStateSpy = vi.spyOn(window.history, 'pushState');
+        const replaceStateSpy = vi.spyOn(window.history, 'replaceState');
+
+        const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+        let nowMs = Date.now();
+        vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => 'visible',
+        });
+        try {
+            nowMs += 10 * 60_000 + 500;
+            act(() => {
+                window.dispatchEvent(new Event('focus'));
+            });
+            await screen.findByRole('button', { name: 'Mở khóa hồ sơ' });
+            expect(pushStateSpy).not.toHaveBeenCalled();
+            expect(replaceStateSpy).toHaveBeenCalled();
+            expect(window.history.state).toEqual({
+                kebenStudent: { userId: 'stu_1', tab: 'home', caseId: null },
+            });
+
+            replaceStateSpy.mockClear();
+            act(() => {
+                window.dispatchEvent(
+                    new PopStateEvent('popstate', {
+                        state: { kebenStudent: { userId: 'stu_1', tab: 'home', caseId: 'cas_1' } },
+                    }),
+                );
+            });
+            const relockDialog = await screen.findByRole('dialog');
+            window.history.replaceState(
+                { kebenStudent: { userId: 'stu_1', tab: 'home', caseId: 'cas_1' } },
+                '',
+            );
+            replaceStateSpy.mockClear();
+            fireEvent.click(within(relockDialog).getByRole('button', { name: 'Hủy' }));
+            await waitFor(() => {
+                expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+            });
+            expect(replaceStateSpy).toHaveBeenCalledWith(
+                { kebenStudent: { userId: 'stu_1', tab: 'home', caseId: null } },
+                '',
+            );
+        } finally {
+            if (originalVisibility) {
+                Object.defineProperty(document, 'visibilityState', originalVisibility);
+            } else {
+                Reflect.deleteProperty(document, 'visibilityState');
+            }
+        }
+    });
+
+    it('guards native dialog close on Sheet without bypassing preventClose or leaking body scroll lock', () => {
+        const onClose = vi.fn();
+        const { rerender, unmount } = render(
+            <Sheet title="Kiểm tra đóng" preventClose={true} onClose={onClose}>
+                <p>Nội dung hộp thoại</p>
+            </Sheet>,
+        );
+
+        const dialog = screen.getByRole('dialog', { name: 'Kiểm tra đóng' }) as HTMLDialogElement;
+        expect(document.body.style.overflow).toBe('hidden');
+
+        dialog.removeAttribute('open');
+        fireEvent(dialog, new Event('close', { bubbles: false }));
+        expect(onClose).not.toHaveBeenCalled();
+        expect(dialog.hasAttribute('open')).toBe(true);
+
+        rerender(
+            <Sheet title="Kiểm tra đóng" preventClose={false} onClose={onClose}>
+                <p>Nội dung hộp thoại</p>
+            </Sheet>,
+        );
+
+        dialog.removeAttribute('open');
+        fireEvent(dialog, new Event('close', { bubbles: false }));
+        expect(onClose).toHaveBeenCalledTimes(1);
+
+        unmount();
+        expect(document.body.style.overflow).toBe('');
+    });
+
+    it('ignores stale queued close events after StrictMode remount and triggers confirmBeforeClose on native dialog close', async () => {
+        const originalShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal');
+        const originalClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close');
+        const queuedCloseTasks: Array<() => void> = [];
+
+        Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+            configurable: true,
+            value(this: HTMLDialogElement) {
+                this.setAttribute('open', '');
+            },
+        });
+        Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+            configurable: true,
+            value(this: HTMLDialogElement) {
+                this.removeAttribute('open');
+                queuedCloseTasks.push(() => {
+                    this.dispatchEvent(new Event('close', { bubbles: false }));
+                });
+            },
+        });
+
+        try {
+            const onClose = vi.fn();
+            const view = render(
+                <StrictMode>
+                    <Sheet title="Báo cáo nháp" confirmBeforeClose={true} onClose={onClose}>
+                        <p>Nội dung đang nhập</p>
+                    </Sheet>
+                </StrictMode>,
+            );
+
+            expect(queuedCloseTasks.length).toBeGreaterThanOrEqual(1);
+            act(() => {
+                while (queuedCloseTasks.length > 0) {
+                    queuedCloseTasks.shift()?.();
+                }
+            });
+            expect(onClose).not.toHaveBeenCalled();
+
+            const dialog = screen.getByRole('dialog', { name: 'Báo cáo nháp' }) as HTMLDialogElement;
+            expect(dialog.open).toBe(true);
+
+            dialog.removeAttribute('open');
+            fireEvent(dialog, new Event('close', { bubbles: false }));
+            expect(onClose).not.toHaveBeenCalled();
+            expect(dialog.open).toBe(true);
+            expect(screen.getByRole('alertdialog', { name: 'Xác nhận bỏ bản nháp' })).toBeInTheDocument();
+
+            fireEvent.click(screen.getByRole('button', { name: 'Bỏ và đóng' }));
+            expect(onClose).toHaveBeenCalledTimes(1);
+            view.unmount();
+        } finally {
+            if (originalShowModal) {
+                Object.defineProperty(HTMLDialogElement.prototype, 'showModal', originalShowModal);
+            } else {
+                Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
+            }
+            if (originalClose) {
+                Object.defineProperty(HTMLDialogElement.prototype, 'close', originalClose);
+            } else {
+                Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
+            }
+        }
+    });
+
+    it('shows accurate non-contradictory feedback in SettingsSheet when notification permission is granted but push subscription fails', async () => {
+        const originalNotification = Object.getOwnPropertyDescriptor(window, 'Notification');
+        Object.defineProperty(window, 'Notification', {
+            configurable: true,
+            value: { permission: 'default', requestPermission: vi.fn().mockResolvedValue('granted') },
+        });
+        vi.spyOn(webPush, 'ensureWebPushSubscribed').mockResolvedValue({
+            ok: false,
+            permission: 'granted',
+            reason: 'subscribe_failed',
+        });
+
+        try {
+            render(
+                <SettingsSheet
+                    user={{ ...sampleStudent, has_passcode: true }}
+                    passcodeLocked={false}
+                    onClose={vi.fn()}
+                    onUserUpdated={vi.fn()}
+                    onLogout={vi.fn()}
+                    loggingOut={false}
+                />,
+            );
+            fireEvent.click(screen.getByRole('button', { name: 'Bật thông báo đẩy' }));
+
+            expect(
+                await screen.findByText(/chưa đăng ký được thông báo nền trên máy chủ/i),
+            ).toBeInTheDocument();
+            expect(screen.queryByText('Chưa cấp quyền thông báo.')).not.toBeInTheDocument();
+            expect(
+                screen.getByRole('button', { name: 'Thử đăng ký lại thông báo nền' }),
+            ).toBeInTheDocument();
+        } finally {
+            if (originalNotification) {
+                Object.defineProperty(window, 'Notification', originalNotification);
+            } else {
+                Reflect.deleteProperty(window, 'Notification');
+            }
+        }
+    });
+
+    it('captures stopped-propagation activity for idle lock and avoids duplicate pushState on popstate passcode unlock', async () => {
+        let nowMs = 1_765_000_000_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+        vi.spyOn(apiClient, 'listStudentCases').mockResolvedValue([sampleCase]);
+        vi.spyOn(apiClient, 'getStudentCase').mockResolvedValue({
+            case: sampleCase,
+            messages: [],
+            attachments: [],
+        });
+        vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
+
+        const pushStateSpy = vi.spyOn(window.history, 'pushState');
+        const replaceStateSpy = vi.spyOn(window.history, 'replaceState');
+
+        const stopHost = document.createElement('button');
+        stopHost.addEventListener('pointerdown', (event) => event.stopPropagation());
+        document.body.appendChild(stopHost);
+
+        try {
+            render(
+                <StudentApp
+                    user={{ ...sampleStudent, has_passcode: true }}
+                    onUserUpdated={vi.fn()}
+                    onLogout={vi.fn()}
+                    loggingOut={false}
+                />,
+            );
+
+            window.history.replaceState(
+                { kebenStudent: { userId: sampleStudent.id, tab: 'home', caseId: sampleCase.id } },
+                '',
+            );
+            act(() => {
+                window.dispatchEvent(
+                    new PopStateEvent('popstate', {
+                        state: {
+                            kebenStudent: { userId: sampleStudent.id, tab: 'home', caseId: sampleCase.id },
+                        },
+                    }),
+                );
+            });
+
+            const unlockDialog = await screen.findByRole('dialog');
+            pushStateSpy.mockClear();
+            replaceStateSpy.mockClear();
+
+            for (const digit of ['1', '2', '3', '4']) {
+                fireEvent.click(within(unlockDialog).getByRole('button', { name: digit }));
+            }
+
+            await waitFor(() => {
+                expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+            });
+            expect(replaceStateSpy).not.toHaveBeenCalled();
+            expect(pushStateSpy).not.toHaveBeenCalled();
+
+            nowMs += 9 * 60_000;
+            act(() => {
+                stopHost.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+            });
+            nowMs += 2 * 60_000;
+            act(() => {
+                window.dispatchEvent(new Event('focus'));
+            });
+            expect(screen.queryByRole('button', { name: 'Mở khóa hồ sơ' })).not.toBeInTheDocument();
+        } finally {
+            stopHost.remove();
+            window.history.replaceState(null, '', '/');
+        }
+    });
+
+    it('revokes saved passkeys from Security settings with passcode confirmation and handles 422 wrong passcode', async () => {
+        const deletePasskeys = vi
+            .spyOn(apiClient, 'deletePasskeys')
+            .mockRejectedValueOnce(
+                new ApiError(
+                    422,
+                    'validation',
+                    'Mã khóa không đúng. Không thể xóa passkey.',
+                    'invalid passcode for passkey revocation',
+                ),
+            )
+            .mockResolvedValueOnce({ status: 'deleted' });
+
+        render(
+            <StudentApp
+                user={{ ...sampleStudent, has_passcode: true }}
+                onUserUpdated={vi.fn()}
+                onLogout={vi.fn()}
+                loggingOut={false}
+            />,
+        );
+
+        fireEvent.click(screen.getAllByRole('button', { name: 'Cài đặt' })[0]);
+        const settings = await screen.findByRole('dialog', { name: 'Cài đặt' });
+        const security = within(settings).getByRole('region', { name: 'Bảo mật' });
+
+        fireEvent.click(within(security).getByRole('button', { name: 'Xóa tất cả passkey đã lưu' }));
+        fireEvent.click(within(security).getByRole('button', { name: 'Xóa passkey' }));
+
+        const confirmation = await screen.findByRole('dialog', { name: 'Mã khóa riêng tư' });
+        for (const digit of ['0', '0', '0', '0']) {
+            fireEvent.click(within(confirmation).getByRole('button', { name: digit }));
+        }
+
+        expect(await within(confirmation).findByText('Mã khóa không đúng. Thử lại.')).toBeInTheDocument();
+        expect(deletePasskeys).toHaveBeenNthCalledWith(1, '0000', expect.any(AbortSignal));
+
+        for (const digit of ['1', '2', '3', '4']) {
+            fireEvent.click(within(confirmation).getByRole('button', { name: digit }));
+        }
+
+        expect(await within(security).findByText('Đã xóa tất cả passkey đã lưu.')).toBeInTheDocument();
+        expect(deletePasskeys).toHaveBeenNthCalledWith(2, '1234', expect.any(AbortSignal));
+    });
+
+    it('hides passkey revoke control without a passcode and shows accurate error on 500 failure during passkey revocation', async () => {
+        const noPasscodeView = render(
+            <SettingsSheet
+                user={{ ...sampleStudent, has_passcode: false }}
+                onClose={vi.fn()}
+                onUserUpdated={vi.fn()}
+                onLogout={vi.fn()}
+                loggingOut={false}
+            />,
+        );
+        expect(
+            screen.queryByRole('button', { name: 'Xóa tất cả passkey đã lưu' }),
+        ).not.toBeInTheDocument();
+        noPasscodeView.unmount();
+
+        vi.spyOn(apiClient, 'deletePasskeys').mockRejectedValueOnce(new Error('network down'));
+        render(
+            <SettingsSheet
+                user={{ ...sampleStudent, has_passcode: true }}
+                onClose={vi.fn()}
+                onUserUpdated={vi.fn()}
+                onLogout={vi.fn()}
+                loggingOut={false}
+            />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Xóa tất cả passkey đã lưu' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Xóa passkey' }));
+        const passcodeDialog = await screen.findByRole('dialog', { name: 'Mã khóa riêng tư' });
+        for (const digit of ['1', '2', '3', '4']) {
+            fireEvent.click(within(passcodeDialog).getByRole('button', { name: digit }));
+        }
+        expect(
+            await within(passcodeDialog).findByText(
+                'Không xóa được passkey. Hãy kiểm tra kết nối và thử lại.',
+            ),
+        ).toBeInTheDocument();
+        expect(
+            within(passcodeDialog).queryByText(/Không xác thực được bằng passkey/),
+        ).not.toBeInTheDocument();
+    });
+
+    it('keeps unsaved Sheet open when non-cancelable CloseWatcher cancel/close fires while discard bar is already open', () => {
+        const onClose = vi.fn();
+        render(
+            <Sheet title="Báo cáo nháp" confirmBeforeClose onClose={onClose}>
+                <textarea aria-label="Nội dung nháp" defaultValue="Bản nháp quan trọng" />
+            </Sheet>,
+        );
+
+        const dialog = screen.getByRole('dialog', { name: 'Báo cáo nháp' }) as HTMLDialogElement;
+        Object.defineProperty(dialog, 'open', { configurable: true, writable: true, value: true });
+        dialog.showModal = vi.fn(() => {
+            Object.defineProperty(dialog, 'open', { configurable: true, writable: true, value: true });
+        });
+
+        fireEvent(dialog, new Event('cancel', { bubbles: false, cancelable: true }));
+        expect(screen.getByRole('alertdialog', { name: 'Xác nhận bỏ bản nháp' })).toBeInTheDocument();
+        expect(onClose).not.toHaveBeenCalled();
+
+        fireEvent(dialog, new Event('cancel', { bubbles: false, cancelable: false }));
+        Object.defineProperty(dialog, 'open', { configurable: true, writable: true, value: false });
+        fireEvent(dialog, new Event('close', { bubbles: false }));
+
+        expect(onClose).not.toHaveBeenCalled();
+        expect(dialog.open).toBe(true);
+        expect(
+            screen.queryByRole('alertdialog', { name: 'Xác nhận bỏ bản nháp' }),
+        ).not.toBeInTheDocument();
+
+        fireEvent(dialog, new Event('cancel', { bubbles: false, cancelable: true }));
+        fireEvent.click(screen.getByRole('button', { name: 'Bỏ và đóng' }));
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('detects Android soft keyboard when interactive-widget=resizes-content shrinks innerHeight and visualViewport together', () => {
+        const listeners = new Map<string, Set<EventListener>>();
+        const mockViewport = {
+            width: 390,
+            height: 844,
+            addEventListener: (type: string, cb: EventListener) => {
+                const set = listeners.get(type) ?? new Set<EventListener>();
+                set.add(cb);
+                listeners.set(type, set);
+            },
+            removeEventListener: (type: string, cb: EventListener) => {
+                listeners.get(type)?.delete(cb);
+            },
+        };
+        const originalInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        const originalInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+        const originalVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+
+        Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+        Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 844 });
+        Object.defineProperty(window, 'visualViewport', {
+            configurable: true,
+            value: mockViewport,
+        });
+
+        function ViewportHost() {
+            useVisualViewportSync(true);
+            return <textarea aria-label="Ghi chú cảm xúc" />;
+        }
+
+        try {
+            const view = render(<ViewportHost />);
+            expect(document.documentElement.getAttribute('data-keyboard-open')).toBeNull();
+
+            const input = screen.getByLabelText('Ghi chú cảm xúc');
+            input.focus();
+            fireEvent.focusIn(input);
+            Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 480 });
+            mockViewport.height = 480;
+            act(() => {
+                for (const cb of listeners.get('resize') ?? []) {
+                    cb(new Event('resize'));
+                }
+            });
+            expect(document.documentElement.getAttribute('data-keyboard-open')).toBe('true');
+
+            Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 844 });
+            mockViewport.height = 844;
+            act(() => {
+                for (const cb of listeners.get('resize') ?? []) {
+                    cb(new Event('resize'));
+                }
+            });
+            expect(document.documentElement.getAttribute('data-keyboard-open')).toBeNull();
+
+            view.unmount();
+        } finally {
+            if (originalInnerWidth) Object.defineProperty(window, 'innerWidth', originalInnerWidth);
+            if (originalInnerHeight) Object.defineProperty(window, 'innerHeight', originalInnerHeight);
+            if (originalVisualViewport) {
+                Object.defineProperty(window, 'visualViewport', originalVisualViewport);
+            } else {
+                Reflect.deleteProperty(window, 'visualViewport');
+            }
+        }
     });
 });

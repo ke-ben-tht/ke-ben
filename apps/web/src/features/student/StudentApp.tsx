@@ -47,12 +47,12 @@ import {
 import {
     areCaseListsEqual,
     type CaseItem,
+    type FriendEntry,
     type FriendSSEEvent,
     type UserProfile,
 } from '../../shared/types/api';
-import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import { KeBenBrandIcon } from '../../shared/components/KeBenBrandIcon';
-import { motionTokens } from '../../shared/components/arc/motionTokens';
+import { useSlidingIndicator } from '../../shared/components/ui/useSlidingIndicator';
 import { scrollWorkspaceToTop, usePageEntrance } from '../../shared/motion';
 import { SectionErrorBoundary } from '../errors/AppErrorBoundary';
 import {
@@ -61,9 +61,11 @@ import {
     isCaseOpen,
     type CompanionSessionSnapshot,
     type ReportLaunch,
+    type WHO5ChatHandoff,
 } from './shared/meta';
-import { Spinner } from './shared/ui';
+import { Spinner, useVisualViewportSync } from './shared/ui';
 import { parseFriendCodeInput } from './shared/friendCode';
+import { clearQRCodeCache, terminateSharedQRWorker } from './friends/qrCleanup';
 import './shared/primitives.css';
 import './shared/shell.css';
 import { StudentHome } from './home/StudentHome';
@@ -248,8 +250,11 @@ export function StudentApp({
     themeToggle,
 }: StudentAppProps) {
     const { supportsQRScanning } = useDeviceCapabilities();
-    const reduceMotion = Boolean(useReducedMotion());
     const [tab, setTab] = useState<StudentTab>('home');
+    const desktopNavRef = useRef<HTMLElement>(null);
+    const mobileTabbarRef = useRef<HTMLElement>(null);
+    const desktopNavIndicator = useSlidingIndicator(desktopNavRef, tab);
+    const mobileTabIndicator = useSlidingIndicator(mobileTabbarRef, tab);
     const [cases, setCases] = useState<CaseItem[]>([]);
     const [casesLoading, setCasesLoading] = useState(true);
     const [casesError, setCasesError] = useState<string | null>(null);
@@ -265,6 +270,7 @@ export function StudentApp({
     const [casesPasscodeOpen, setCasesPasscodeOpen] = useState(false);
     const [activeFriendChatId, setActiveFriendChatId] = useState<string | null>(null);
     const [activeFriendChatNonce, setActiveFriendChatNonce] = useState(0);
+    const [activeWHO5Handoff, setActiveWHO5Handoff] = useState<WHO5ChatHandoff | null>(null);
     const [friendsRefreshNonce, setFriendsRefreshNonce] = useState(0);
     const [mobileFriendsThreadOpen, setMobileFriendsThreadOpen] = useState(false);
     const mobileFriendsThreadOpenRef = useRef(false);
@@ -277,16 +283,22 @@ export function StudentApp({
     const [toastNotification, setToastNotification] = useState<InAppToastNotification | null>(null);
     const [friendSseConnected, setFriendSseConnected] = useState(false);
     const [friendSseReconnecting, setFriendSseReconnecting] = useState(false);
-    const [friendSseGracePending, setFriendSseGracePending] = useState(() => Boolean(apiClient.getToken()));
+    const [friendSseGracePending, setFriendSseGracePending] = useState(
+        () => Boolean(apiClient.getToken()) && !user.has_passcode,
+    );
     const [caseSseConnected, setCaseSseConnected] = useState(false);
     const [caseSseGracePending, setCaseSseGracePending] = useState(() => Boolean(apiClient.getToken()));
     const previousUserIdRef = useRef(user.id);
     const passcodeUnlockedRef = useRef(false);
     const pendingFriendChatIdRef = useRef<string | null>(null);
+    const pendingWHO5HandoffRef = useRef<WHO5ChatHandoff | null>(null);
     const pendingLookupCodeRef = useRef<string | null>(null);
     const pendingScannerOpenRef = useRef(false);
+    const pendingProfileOpenRef = useRef<'profile' | 'qr' | null>(null);
     const pendingCaseRef = useRef<OpenCaseState | null>(null);
     const activeViewedFriendIdRef = useRef<string | null>(null);
+    const seenFriendLastMessageAtRef = useRef<Map<string, string>>(new Map());
+    const friendSsePausedAtRef = useRef<number | null>(user.has_passcode ? Date.now() : null);
     const externalFriendSseListenerRef = useRef<{
         onEvent: (event: FriendSSEEvent) => void;
         onResync?: () => void;
@@ -294,6 +306,8 @@ export function StudentApp({
     const userPrefsRef = useRef(user.prefs);
     userPrefsRef.current = user.prefs;
     const casesAbortRef = useRef<AbortController | null>(null);
+    const casesForegroundPendingRef = useRef(false);
+    const casesDeferredRefreshRef = useRef(false);
     const casesMutationEpochRef = useRef(0);
     const casesRef = useRef<CaseItem[]>(cases);
     casesRef.current = cases;
@@ -306,15 +320,31 @@ export function StudentApp({
     const lastFetchedAtRef = useRef(0);
     const unchangedPollsRef = useRef(0);
     const applyingHistoryStateRef = useRef(false);
+    const replaceNextHistoryRef = useRef(false);
 
     usePageEntrance(`${tab}:${openCase?.id ?? ''}`);
 
+    const abortCasesLoad = useCallback(() => {
+        const active = casesAbortRef.current;
+        casesAbortRef.current = null;
+        casesForegroundPendingRef.current = false;
+        casesDeferredRefreshRef.current = false;
+        active?.abort();
+    }, []);
+
     const loadCases = useCallback(async (mode: 'foreground' | 'background' = 'foreground'): Promise<boolean> => {
+        if (mode === 'background' && casesForegroundPendingRef.current) {
+            casesDeferredRefreshRef.current = true;
+            return false;
+        }
         casesAbortRef.current?.abort();
         const controller = new AbortController();
         casesAbortRef.current = controller;
         const epochAtStart = casesMutationEpochRef.current;
+        let shouldRunDeferredRefresh = false;
         if (mode === 'foreground') {
+            casesForegroundPendingRef.current = true;
+            casesDeferredRefreshRef.current = false;
             setCasesLoading(true);
             setCasesError(null);
             unchangedPollsRef.current = 0;
@@ -332,6 +362,9 @@ export function StudentApp({
                 unchangedPollsRef.current += 1;
             }
             setCasesError(null);
+            if (mode === 'foreground' && casesDeferredRefreshRef.current) {
+                shouldRunDeferredRefresh = true;
+            }
             return !unchanged;
         } catch (error) {
             if (controller.signal.aborted) return false;
@@ -344,7 +377,14 @@ export function StudentApp({
         } finally {
             if (casesAbortRef.current === controller) {
                 casesAbortRef.current = null;
+                if (mode === 'foreground') {
+                    casesForegroundPendingRef.current = false;
+                    casesDeferredRefreshRef.current = false;
+                }
                 setCasesLoading(false);
+                if (shouldRunDeferredRefresh && passcodeUnlockedRef.current) {
+                    void loadCases('background');
+                }
             }
         }
     }, []);
@@ -353,23 +393,29 @@ export function StudentApp({
         if (previousUserIdRef.current !== user.id) {
             previousUserIdRef.current = user.id;
             casesMutationEpochRef.current += 1;
-            casesAbortRef.current?.abort();
+            abortCasesLoad();
+            clearQRCodeCache();
+            terminateSharedQRWorker();
             setTab('home');
             casesRef.current = [];
             setCases([]);
             setCasesError(null);
             setOpenCase(null);
+            setCaseSyncNonce(0);
             setReportLaunch(null);
             setSettingsOpen(false);
             passcodeUnlockedRef.current = false;
             setPasscodeUnlocked(false);
             setFriendsPasscodeOpen(false);
             pendingFriendChatIdRef.current = null;
+            pendingWHO5HandoffRef.current = null;
             pendingLookupCodeRef.current = null;
             pendingScannerOpenRef.current = false;
+            pendingProfileOpenRef.current = null;
             setCasesPasscodeOpen(false);
             pendingCaseRef.current = null;
             setActiveFriendChatId(null);
+            setActiveWHO5Handoff(null);
             setProfileOpen(false);
             setProfileInitialShowQR(false);
             setScannerOpen(false);
@@ -380,18 +426,20 @@ export function StudentApp({
             setUnreadCaseIds(new Set());
             setToastNotification(null);
             activeViewedFriendIdRef.current = null;
+            seenFriendLastMessageAtRef.current.clear();
+            friendSsePausedAtRef.current = user.has_passcode ? Date.now() : null;
             caseDraftsRef.current.clear();
             unchangedPollsRef.current = 0;
             lastFetchedAtRef.current = 0;
         }
-    }, [user.id]);
+    }, [abortCasesLoad, user.has_passcode, user.id]);
 
     const canViewCases = passcodeUnlocked && previousUserIdRef.current === user.id;
     useEffect(() => {
         if (!canViewCases) return;
         void loadCases();
-        return () => casesAbortRef.current?.abort();
-    }, [canViewCases, loadCases, user.id]);
+        return () => abortCasesLoad();
+    }, [abortCasesLoad, canViewCases, loadCases, user.id]);
 
     const openCaseCount = useMemo(() => canViewCases ? cases.filter(isCaseOpen).length : 0, [canViewCases, cases]);
     const hasOpenCases = openCaseCount > 0;
@@ -482,12 +530,14 @@ export function StudentApp({
                 pendingFriendChatIdRef.current = null;
                 pendingLookupCodeRef.current = null;
                 pendingScannerOpenRef.current = false;
+                pendingProfileOpenRef.current = null;
                 setFriendsPasscodeOpen(true);
                 return;
             }
             if (next !== 'friends') {
                 pendingLookupCodeRef.current = null;
                 pendingScannerOpenRef.current = false;
+                pendingProfileOpenRef.current = null;
                 setFriendsPasscodeOpen(false);
                 setActiveFriendChatId(null);
             }
@@ -505,6 +555,7 @@ export function StudentApp({
         if (!passcodeUnlockedRef.current) {
             pendingFriendChatIdRef.current = null;
             pendingScannerOpenRef.current = false;
+            pendingProfileOpenRef.current = null;
             pendingLookupCodeRef.current = parsed;
             setLookupCode(null);
             setFriendsPasscodeOpen(true);
@@ -516,6 +567,16 @@ export function StudentApp({
     const openProfile = useCallback(() => {
         setScannerOpen(false);
         setLookupCode(null);
+        if (!passcodeUnlockedRef.current) {
+            pendingFriendChatIdRef.current = null;
+            pendingLookupCodeRef.current = null;
+            pendingScannerOpenRef.current = false;
+            pendingProfileOpenRef.current = 'profile';
+            setProfileOpen(false);
+            setProfileInitialShowQR(false);
+            setFriendsPasscodeOpen(true);
+            return;
+        }
         setProfileInitialShowQR(false);
         setProfileOpen(true);
     }, []);
@@ -523,6 +584,16 @@ export function StudentApp({
     const openMyQR = useCallback(() => {
         setScannerOpen(false);
         setLookupCode(null);
+        if (!passcodeUnlockedRef.current) {
+            pendingFriendChatIdRef.current = null;
+            pendingLookupCodeRef.current = null;
+            pendingScannerOpenRef.current = false;
+            pendingProfileOpenRef.current = 'qr';
+            setProfileOpen(false);
+            setProfileInitialShowQR(false);
+            setFriendsPasscodeOpen(true);
+            return;
+        }
         setProfileInitialShowQR(true);
         setProfileOpen(true);
     }, []);
@@ -535,6 +606,7 @@ export function StudentApp({
         if (!passcodeUnlockedRef.current) {
             pendingFriendChatIdRef.current = null;
             pendingLookupCodeRef.current = null;
+            pendingProfileOpenRef.current = null;
             pendingScannerOpenRef.current = true;
             setProfileOpen(false);
             setProfileInitialShowQR(false);
@@ -553,6 +625,7 @@ export function StudentApp({
         if (!passcodeUnlockedRef.current) {
             pendingFriendChatIdRef.current = null;
             pendingScannerOpenRef.current = false;
+            pendingProfileOpenRef.current = null;
             pendingLookupCodeRef.current = code;
             setLookupCode(null);
             setFriendsPasscodeOpen(true);
@@ -590,16 +663,18 @@ export function StudentApp({
         }
         pendingLookupCodeRef.current = null;
         pendingScannerOpenRef.current = false;
+        pendingProfileOpenRef.current = null;
         pendingFriendChatIdRef.current = friendshipId;
         setFriendsPasscodeOpen(true);
     }, []);
 
-    const handleOpenCompanion = useCallback(() => {
+    const handleOpenCompanion = useCallback((handoff?: WHO5ChatHandoff) => {
         setLookupCode(null);
         setProfileOpen(false);
         setProfileInitialShowQR(false);
         setScannerOpen(false);
         if (passcodeUnlockedRef.current) {
+            setActiveWHO5Handoff(handoff ?? null);
             setActiveFriendChatId(AI_COMPANION_THREAD_ID);
             setActiveFriendChatNonce((count) => count + 1);
             setTab('friends');
@@ -608,20 +683,35 @@ export function StudentApp({
         }
         pendingLookupCodeRef.current = null;
         pendingScannerOpenRef.current = false;
+        pendingProfileOpenRef.current = null;
         pendingFriendChatIdRef.current = AI_COMPANION_THREAD_ID;
+        pendingWHO5HandoffRef.current = handoff ?? null;
         setFriendsPasscodeOpen(true);
+    }, []);
+
+    const handleWHO5HandoffConsumed = useCallback(() => {
+        setActiveWHO5Handoff(null);
     }, []);
 
     const handleFriendsUnlocked = useCallback(() => {
         const targetFriendId = pendingFriendChatIdRef.current;
+        const targetWHO5Handoff = pendingWHO5HandoffRef.current;
         const targetLookupCode = pendingLookupCodeRef.current;
         const shouldOpenScanner = pendingScannerOpenRef.current;
+        const targetProfileOpen = pendingProfileOpenRef.current;
         pendingFriendChatIdRef.current = null;
+        pendingWHO5HandoffRef.current = null;
         pendingLookupCodeRef.current = null;
         pendingScannerOpenRef.current = false;
+        pendingProfileOpenRef.current = null;
         passcodeUnlockedRef.current = true;
         setPasscodeUnlocked(true);
         setFriendsPasscodeOpen(false);
+        if (targetProfileOpen) {
+            setProfileInitialShowQR(targetProfileOpen === 'qr');
+            setProfileOpen(true);
+            return;
+        }
         if (targetLookupCode) {
             setLookupCode(targetLookupCode);
             return;
@@ -644,6 +734,9 @@ export function StudentApp({
             });
             setActiveFriendChatId(targetFriendId);
             setActiveFriendChatNonce((count) => count + 1);
+            if (targetFriendId === AI_COMPANION_THREAD_ID && targetWHO5Handoff) {
+                setActiveWHO5Handoff(targetWHO5Handoff);
+            }
         }
         setTab('friends');
         scrollWorkspaceToTop();
@@ -656,22 +749,30 @@ export function StudentApp({
 
     const handleLockPasscode = useCallback(() => {
         apiClient.clearResponseCache();
-        casesAbortRef.current?.abort();
+        clearQRCodeCache();
+        terminateSharedQRWorker();
+        abortCasesLoad();
+        replaceNextHistoryRef.current = true;
         casesRef.current = [];
         setCases([]);
         setCasesError(null);
         setCasesLoading(true);
         setOpenCase(null);
-        setReportLaunch(null);
+        openCaseRef.current = null;
+        setCaseSyncNonce(0);
         pendingCaseRef.current = null;
         pendingFriendChatIdRef.current = null;
+        pendingWHO5HandoffRef.current = null;
         pendingLookupCodeRef.current = null;
         pendingScannerOpenRef.current = false;
+        pendingProfileOpenRef.current = null;
         setCasesPasscodeOpen(false);
         passcodeUnlockedRef.current = false;
+        friendSsePausedAtRef.current = Date.now();
         setPasscodeUnlocked(false);
         setFriendsPasscodeOpen(false);
         setActiveFriendChatId(null);
+        setActiveWHO5Handoff(null);
         setMobileFriendsThreadOpen(false);
         setLookupCode(null);
         setScannerOpen(false);
@@ -681,13 +782,17 @@ export function StudentApp({
         caseDraftsRef.current.clear();
         companionSessionRef.current = EMPTY_COMPANION_SESSION;
         setToastNotification(null);
-    }, []);
+    }, [abortCasesLoad]);
 
     useEffect(() => {
         if (!passcodeUnlocked) return;
+        let locked = false;
         let hiddenTimer: number | null = null;
         let idleTimer: number | null = null;
-        let lastIdleResetAt = 0;
+        let hiddenAt: number | null =
+            document.visibilityState !== 'visible' ? Date.now() : null;
+        let lastActivityAt = Date.now();
+        let lastIdleTimerScheduledAt = 0;
 
         const clearHiddenTimer = () => {
             if (hiddenTimer !== null) {
@@ -696,71 +801,207 @@ export function StudentApp({
             }
         };
 
-        const resetIdleTimer = (force = false) => {
-            const now = Date.now();
-            if (!force && lastIdleResetAt > 0 && now - lastIdleResetAt < PASSCODE_IDLE_RESET_THROTTLE_MS) {
-                return;
-            }
-            lastIdleResetAt = now;
+        const clearIdleTimer = () => {
             if (idleTimer !== null) {
                 window.clearTimeout(idleTimer);
+                idleTimer = null;
             }
+        };
+
+        const triggerAutoLock = () => {
+            if (locked) return;
+            locked = true;
+            clearHiddenTimer();
+            clearIdleTimer();
+            handleLockPasscode();
+        };
+
+        const checkAutoLockElapsed = (now: number): boolean => {
+            if (locked) return true;
+            if (hiddenAt !== null && now - hiddenAt >= PASSCODE_HIDDEN_AUTOLOCK_MS) {
+                triggerAutoLock();
+                return true;
+            }
+            if (now - lastActivityAt >= PASSCODE_IDLE_AUTOLOCK_MS) {
+                triggerAutoLock();
+                return true;
+            }
+            return false;
+        };
+
+        const scheduleIdleTimer = (now: number) => {
+            clearIdleTimer();
+            const remaining = Math.max(0, PASSCODE_IDLE_AUTOLOCK_MS - (now - lastActivityAt));
+            lastIdleTimerScheduledAt = now;
             idleTimer = window.setTimeout(() => {
                 idleTimer = null;
-                handleLockPasscode();
-            }, PASSCODE_IDLE_AUTOLOCK_MS);
+                const fireNow = Date.now();
+                if (!checkAutoLockElapsed(fireNow)) {
+                    scheduleIdleTimer(fireNow);
+                }
+            }, remaining);
+        };
+
+        const scheduleHiddenTimer = (now: number) => {
+            clearHiddenTimer();
+            if (hiddenAt === null) {
+                hiddenAt = now;
+            }
+            const remaining = Math.max(0, PASSCODE_HIDDEN_AUTOLOCK_MS - (now - hiddenAt));
+            hiddenTimer = window.setTimeout(() => {
+                hiddenTimer = null;
+                const fireNow = Date.now();
+                if (checkAutoLockElapsed(fireNow)) {
+                    return;
+                }
+                if (document.visibilityState !== 'visible' && hiddenAt !== null) {
+                    scheduleHiddenTimer(fireNow);
+                }
+            }, remaining);
+        };
+
+        const resetIdleTimer = (force = false) => {
+            const now = Date.now();
+            if (checkAutoLockElapsed(now)) {
+                return;
+            }
+            lastActivityAt = now;
+            if (
+                !force &&
+                lastIdleTimerScheduledAt > 0 &&
+                now - lastIdleTimerScheduledAt < PASSCODE_IDLE_RESET_THROTTLE_MS
+            ) {
+                return;
+            }
+            scheduleIdleTimer(now);
         };
 
         const handleUserActivity = () => {
             resetIdleTimer(false);
         };
 
-        const handleVisibilityChange = () => {
-            if (document.visibilityState !== 'visible') {
+        const handlePageHide = () => {
+            const now = Date.now();
+            if (checkAutoLockElapsed(now)) {
+                return;
+            }
+            if (hiddenAt === null) {
+                hiddenAt = now;
+            }
+            scheduleHiddenTimer(now);
+        };
+
+        const handleWakeCheck = () => {
+            const now = Date.now();
+            if (checkAutoLockElapsed(now)) {
+                return;
+            }
+            if (document.visibilityState === 'visible') {
+                const wasHidden = hiddenAt !== null;
+                hiddenAt = null;
                 clearHiddenTimer();
-                hiddenTimer = window.setTimeout(() => {
-                    hiddenTimer = null;
-                    if (document.visibilityState !== 'visible') {
-                        handleLockPasscode();
-                    }
-                }, PASSCODE_HIDDEN_AUTOLOCK_MS);
+                if (wasHidden) {
+                    resetIdleTimer(true);
+                } else {
+                    scheduleIdleTimer(now);
+                }
+            }
+        };
+
+        const handleVisibilityChange = () => {
+            const now = Date.now();
+            if (document.visibilityState !== 'visible') {
+                if (checkAutoLockElapsed(now)) {
+                    return;
+                }
+                if (hiddenAt === null) {
+                    hiddenAt = now;
+                }
+                scheduleHiddenTimer(now);
             } else {
+                if (checkAutoLockElapsed(now)) {
+                    return;
+                }
+                hiddenAt = null;
                 clearHiddenTimer();
                 resetIdleTimer(true);
             }
         };
 
         document.addEventListener('visibilitychange', handleVisibilityChange);
-        window.addEventListener('pointerdown', handleUserActivity, { passive: true });
-        window.addEventListener('keydown', handleUserActivity);
+        window.addEventListener('focus', handleWakeCheck);
+        window.addEventListener('pageshow', handleWakeCheck);
+        window.addEventListener('pagehide', handlePageHide);
+        window.addEventListener('pointerdown', handleUserActivity, { capture: true, passive: true });
+        window.addEventListener('keydown', handleUserActivity, { capture: true });
+        if (hiddenAt !== null) {
+            scheduleHiddenTimer(Date.now());
+        }
         resetIdleTimer(true);
 
         return () => {
+            locked = true;
             clearHiddenTimer();
-            if (idleTimer !== null) {
-                window.clearTimeout(idleTimer);
-            }
+            clearIdleTimer();
             document.removeEventListener('visibilitychange', handleVisibilityChange);
-            window.removeEventListener('pointerdown', handleUserActivity);
-            window.removeEventListener('keydown', handleUserActivity);
+            window.removeEventListener('focus', handleWakeCheck);
+            window.removeEventListener('pageshow', handleWakeCheck);
+            window.removeEventListener('pagehide', handlePageHide);
+            window.removeEventListener('pointerdown', handleUserActivity, { capture: true });
+            window.removeEventListener('keydown', handleUserActivity, { capture: true });
         };
     }, [handleLockPasscode, passcodeUnlocked]);
 
-    const handleCloseCasesPasscode = useCallback(() => {
+    const casesUnlockSucceededRef = useRef(false);
+
+    const clearCasesPasscodePrompt = useCallback(() => {
         pendingCaseRef.current = null;
         setCasesPasscodeOpen(false);
     }, []);
 
+    const handleCloseCasesPasscode = useCallback(() => {
+        const unlocked = casesUnlockSucceededRef.current;
+        casesUnlockSucceededRef.current = false;
+        clearCasesPasscodePrompt();
+        if (unlocked || typeof window === 'undefined' || !window.history?.replaceState) {
+            return;
+        }
+        const currentState = window.history.state as {
+            kebenStudent?: Partial<StudentHistoryNavState>;
+        } | null;
+        const prevNav = currentState?.kebenStudent;
+        const visibleTab = tabRef.current;
+        const visibleCaseId = visibleTab === 'home' ? (openCaseRef.current?.id ?? null) : null;
+        const visibleMobileThreadOpen =
+            visibleTab === 'friends' && passcodeUnlockedRef.current && mobileFriendsThreadOpenRef.current;
+        if (
+            prevNav &&
+            prevNav.userId === user.id &&
+            (prevNav.tab !== visibleTab ||
+                prevNav.caseId !== visibleCaseId ||
+                Boolean(prevNav.mobileThreadOpen) !== visibleMobileThreadOpen)
+        ) {
+            const syncedNav: StudentHistoryNavState = {
+                userId: user.id,
+                tab: visibleTab,
+                caseId: visibleCaseId,
+                ...(visibleMobileThreadOpen ? { mobileThreadOpen: true } : {}),
+            };
+            window.history.replaceState({ kebenStudent: syncedNav }, '');
+        }
+    }, [clearCasesPasscodePrompt, user.id]);
+
     const handleCaseDeleted = useCallback((deletedId: string) => {
         casesMutationEpochRef.current += 1;
-        casesAbortRef.current?.abort();
+        abortCasesLoad();
+        setCasesLoading(false);
         setCases((prev) => {
             const next = prev.filter((item) => item.id !== deletedId);
             casesRef.current = next;
             return next;
         });
         setOpenCase((current) => (current?.id === deletedId ? null : current));
-    }, []);
+    }, [abortCasesLoad]);
 
     const openCaseOrUnlock = useCallback((target: OpenCaseState) => {
         if (passcodeUnlockedRef.current) {
@@ -770,6 +1011,7 @@ export function StudentApp({
                 next.delete(target.id);
                 return next;
             });
+            openCaseRef.current = target;
             setOpenCase(target);
             scrollWorkspaceToTop();
         } else {
@@ -821,9 +1063,19 @@ export function StudentApp({
         [handleOpenFriendChat, openCaseOrUnlock],
     );
 
+    const handleLogout = useCallback(() => {
+        clearQRCodeCache();
+        terminateSharedQRWorker();
+        onLogout();
+    }, [onLogout]);
+
     useEffect(() => {
         const detachUnlock = initSoundUnlockListeners();
-        return () => detachUnlock();
+        return () => {
+            detachUnlock();
+            clearQRCodeCache();
+            terminateSharedQRWorker();
+        };
     }, []);
 
     useEffect(() => {
@@ -890,30 +1142,83 @@ export function StudentApp({
         };
     }, [handleOpenFriendChat, openCaseOrUnlock]);
 
+    const reconcileFriendsUnread = useCallback((friends: FriendEntry[]) => {
+        const acceptedIds = new Set<string>();
+        const newlyUnread: string[] = [];
+        const pausedAt = friendSsePausedAtRef.current;
+        for (const entry of friends) {
+            if (entry.status !== 'accepted') {
+                continue;
+            }
+            acceptedIds.add(entry.friendship_id);
+            const lastAt = entry.last_message_at;
+            if (!lastAt) {
+                continue;
+            }
+            const prevSeen = seenFriendLastMessageAtRef.current.get(entry.friendship_id);
+            seenFriendLastMessageAtRef.current.set(entry.friendship_id, lastAt);
+            if (
+                entry.last_message_recalled ||
+                activeViewedFriendIdRef.current === entry.friendship_id
+            ) {
+                continue;
+            }
+            const lastMs = Date.parse(lastAt);
+            if (prevSeen !== undefined) {
+                const prevMs = Date.parse(prevSeen);
+                if (
+                    lastAt !== prevSeen &&
+                    (Number.isNaN(prevMs) || Number.isNaN(lastMs) || lastMs > prevMs)
+                ) {
+                    newlyUnread.push(entry.friendship_id);
+                }
+            } else if (pausedAt !== null && !Number.isNaN(lastMs) && lastMs > pausedAt) {
+                newlyUnread.push(entry.friendship_id);
+            }
+        }
+        friendSsePausedAtRef.current = null;
+        setUnreadFriendIds((current) => {
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of current) {
+                if (acceptedIds.has(id)) {
+                    next.add(id);
+                } else {
+                    changed = true;
+                }
+            }
+            for (const id of newlyUnread) {
+                if (!next.has(id)) {
+                    next.add(id);
+                    changed = true;
+                }
+            }
+            return changed ? next : current;
+        });
+    }, []);
+
+    const shouldConnectFriendSse = !user.has_passcode || passcodeUnlocked;
+
     useEffect(() => {
         const token = apiClient.getToken();
-        if (!token) {
+        if (!token || !shouldConnectFriendSse) {
+            if (user.has_passcode && !passcodeUnlocked && friendSsePausedAtRef.current === null) {
+                friendSsePausedAtRef.current = Date.now();
+            }
             setFriendSseConnected(false);
+            setFriendSseReconnecting(false);
             setFriendSseGracePending(false);
-            setCaseSseConnected(false);
-            setCaseSseGracePending(false);
             return;
         }
         let disposed = false;
         let hasConnectedOnce = false;
         let sawDisruption = false;
+        const refreshAbortController = new AbortController();
         setFriendSseGracePending(true);
-        setCaseSseGracePending(true);
         let graceTimerId: number | null = window.setTimeout(() => {
             graceTimerId = null;
             if (!disposed) {
                 setFriendSseGracePending(false);
-            }
-        }, 2500);
-        let caseGraceTimerId: number | null = window.setTimeout(() => {
-            caseGraceTimerId = null;
-            if (!disposed) {
-                setCaseSseGracePending(false);
             }
         }, 2500);
 
@@ -924,65 +1229,78 @@ export function StudentApp({
             }
         };
 
-        const clearCaseGrace = () => {
-            if (caseGraceTimerId !== null) {
-                window.clearTimeout(caseGraceTimerId);
-                caseGraceTimerId = null;
-            }
-        };
+        if (passcodeUnlocked && tabRef.current !== 'friends') {
+            void apiClient
+                .listFriends(refreshAbortController.signal, { skipCache: true })
+                .then((loaded) => {
+                    if (!disposed && !refreshAbortController.signal.aborted) {
+                        reconcileFriendsUnread(loaded);
+                    }
+                })
+                .catch(() => {});
+        }
 
         const disconnectFriends = connectFriendEvents(
             token,
             (event) => {
                 if (disposed) return;
                 externalFriendSseListenerRef.current?.onEvent(event);
-                if (event.type === 'friend_message' && !event.message.is_mine && !event.message.recalled) {
-                    const targetId = event.friendship_id;
-                    const isVisible =
-                        typeof document === 'undefined' || document.visibilityState === 'visible';
-                    const isViewingThisThread =
-                        isVisible &&
-                        tabRef.current === 'friends' &&
-                        passcodeUnlockedRef.current &&
-                        activeViewedFriendIdRef.current === targetId;
-                    if (isViewingThisThread) {
-                        playNotificationSound('pop');
-                        return;
+                if (event.type === 'friend_message') {
+                    if (event.message.created_at) {
+                        seenFriendLastMessageAtRef.current.set(
+                            event.friendship_id,
+                            event.message.created_at,
+                        );
                     }
-                    setUnreadFriendIds((current) => {
-                        if (current.has(targetId)) return current;
-                        const next = new Set(current);
-                        next.add(targetId);
-                        return next;
-                    });
-                    const discreet =
-                        !passcodeUnlockedRef.current ||
-                        userPrefsRef.current?.discreet_notifications === true;
-                    const sender = event.message.sender_name?.trim() || 'Bạn bè';
-                    const bodyPreview = event.message.body?.trim() || 'Đã gửi một tin nhắn mới.';
-                    const toastTitle = discreet ? 'Kề Bên' : sender;
-                    const toastBody = discreet ? 'Bạn có tin nhắn mới.' : bodyPreview;
-                    playNotificationSound('notify');
-                    if (isVisible) {
-                        setToastNotification({
-                            id: `friend-${event.message.id}`,
-                            kind: 'friend',
-                            targetId,
-                            title: toastTitle,
-                            body: toastBody,
-                            avatarInitial: discreet ? '' : Array.from(sender)[0] || '',
+                    if (!event.message.is_mine && !event.message.recalled) {
+                        const targetId = event.friendship_id;
+                        const isVisible =
+                            typeof document === 'undefined' || document.visibilityState === 'visible';
+                        const isViewingThisThread =
+                            isVisible &&
+                            tabRef.current === 'friends' &&
+                            passcodeUnlockedRef.current &&
+                            activeViewedFriendIdRef.current === targetId;
+                        if (isViewingThisThread) {
+                            playNotificationSound('pop');
+                            return;
+                        }
+                        setUnreadFriendIds((current) => {
+                            if (current.has(targetId)) return current;
+                            const next = new Set(current);
+                            next.add(targetId);
+                            return next;
                         });
-                    } else {
-                        showDesktopNotification(toastTitle, {
-                            body: toastBody,
-                            tag: `keben-friend-${targetId}`,
-                            onClick: () => {
-                                if (disposed) return;
-                                handleOpenFriendChat(targetId);
-                            },
-                        });
+                        const discreet =
+                            !passcodeUnlockedRef.current ||
+                            userPrefsRef.current?.discreet_notifications === true;
+                        const sender = event.message.sender_name?.trim() || 'Bạn bè';
+                        const bodyPreview = event.message.body?.trim() || 'Đã gửi một tin nhắn mới.';
+                        const toastTitle = discreet ? 'Kề Bên' : sender;
+                        const toastBody = discreet ? 'Bạn có tin nhắn mới.' : bodyPreview;
+                        playNotificationSound('notify');
+                        if (isVisible) {
+                            setToastNotification({
+                                id: `friend-${event.message.id}`,
+                                kind: 'friend',
+                                targetId,
+                                title: toastTitle,
+                                body: toastBody,
+                                avatarInitial: discreet ? '' : Array.from(sender)[0] || '',
+                            });
+                        } else {
+                            showDesktopNotification(toastTitle, {
+                                body: toastBody,
+                                tag: `keben-friend-${targetId}`,
+                                onClick: () => {
+                                    if (disposed) return;
+                                    handleOpenFriendChat(targetId);
+                                },
+                            });
+                        }
                     }
                 } else if (event.type === 'friendship_updated' && event.action === 'removed') {
+                    seenFriendLastMessageAtRef.current.delete(event.friendship_id);
                     setUnreadFriendIds((current) => {
                         if (!current.has(event.friendship_id)) return current;
                         const next = new Set(current);
@@ -1017,6 +1335,47 @@ export function StudentApp({
                 }
             },
         );
+
+        return () => {
+            disposed = true;
+            refreshAbortController.abort();
+            clearGrace();
+            setFriendSseConnected(false);
+            setFriendSseReconnecting(false);
+            setFriendSseGracePending(false);
+            disconnectFriends();
+        };
+    }, [
+        handleOpenFriendChat,
+        passcodeUnlocked,
+        reconcileFriendsUnread,
+        shouldConnectFriendSse,
+        user.has_passcode,
+        user.id,
+    ]);
+
+    useEffect(() => {
+        const token = apiClient.getToken();
+        if (!token) {
+            setCaseSseConnected(false);
+            setCaseSseGracePending(false);
+            return;
+        }
+        let disposed = false;
+        setCaseSseGracePending(true);
+        let caseGraceTimerId: number | null = window.setTimeout(() => {
+            caseGraceTimerId = null;
+            if (!disposed) {
+                setCaseSseGracePending(false);
+            }
+        }, 2500);
+
+        const clearCaseGrace = () => {
+            if (caseGraceTimerId !== null) {
+                window.clearTimeout(caseGraceTimerId);
+                caseGraceTimerId = null;
+            }
+        };
 
         let hasCasesConnectedOnce = false;
         let sawCasesDisruption = false;
@@ -1124,17 +1483,12 @@ export function StudentApp({
 
         return () => {
             disposed = true;
-            clearGrace();
             clearCaseGrace();
-            setFriendSseConnected(false);
-            setFriendSseReconnecting(false);
-            setFriendSseGracePending(false);
             setCaseSseConnected(false);
             setCaseSseGracePending(false);
-            disconnectFriends();
             disconnectCases();
         };
-    }, [handleCaseDeleted, handleOpenFriendChat, loadCases, openCaseOrUnlock, user.id]);
+    }, [handleCaseDeleted, loadCases, openCaseOrUnlock, user.id]);
 
     useEffect(() => {
         if (typeof window === 'undefined' || !window.history?.pushState) {
@@ -1146,7 +1500,7 @@ export function StudentApp({
             } | null;
             const nav = state?.kebenStudent;
             if (!nav || nav.userId !== user.id) {
-                handleCloseCasesPasscode();
+                clearCasesPasscodePrompt();
                 if (tabRef.current !== 'home' || openCaseRef.current !== null) {
                     applyingHistoryStateRef.current = true;
                     setTab('home');
@@ -1161,7 +1515,7 @@ export function StudentApp({
             const nextCaseId = nextTab === 'home' && nav.caseId ? nav.caseId : null;
             const nextMobileThreadOpen = nextTab === 'friends' && Boolean(nav.mobileThreadOpen);
             const currentCaseId = openCaseRef.current?.id ?? null;
-            if (!nextCaseId) handleCloseCasesPasscode();
+            if (!nextCaseId) clearCasesPasscodePrompt();
             if (
                 tabRef.current === nextTab &&
                 currentCaseId === nextCaseId &&
@@ -1192,7 +1546,7 @@ export function StudentApp({
         };
         window.addEventListener('popstate', handlePopState);
         return () => window.removeEventListener('popstate', handlePopState);
-    }, [handleCloseCasesPasscode, openCaseOrUnlock, user.id]);
+    }, [clearCasesPasscodePrompt, openCaseOrUnlock, user.id]);
 
     useEffect(() => {
         if (typeof window === 'undefined' || !window.history?.pushState) {
@@ -1200,8 +1554,11 @@ export function StudentApp({
         }
         if (applyingHistoryStateRef.current) {
             applyingHistoryStateRef.current = false;
+            replaceNextHistoryRef.current = false;
             return;
         }
+        const shouldReplace = replaceNextHistoryRef.current;
+        replaceNextHistoryRef.current = false;
         const currentState = window.history.state as {
             kebenStudent?: Partial<StudentHistoryNavState>;
         } | null;
@@ -1222,6 +1579,10 @@ export function StudentApp({
             prevNav.caseId === nextNav.caseId &&
             Boolean(prevNav.mobileThreadOpen) === nextMobileThreadOpen
         ) {
+            return;
+        }
+        if (shouldReplace) {
+            window.history.replaceState({ kebenStudent: nextNav }, '');
             return;
         }
         window.history.pushState({ kebenStudent: nextNav }, '');
@@ -1248,27 +1609,30 @@ export function StudentApp({
 
     const handleCaseCreated = useCallback((created: CaseItem) => {
         casesMutationEpochRef.current += 1;
-        casesAbortRef.current?.abort();
+        abortCasesLoad();
+        setCasesLoading(false);
         setCases((prev) => {
             const next = upsertCase(prev, created);
             casesRef.current = next;
             return next;
         });
-    }, []);
+    }, [abortCasesLoad]);
 
     const handleCaseUpdated = useCallback((updated: CaseItem) => {
         casesMutationEpochRef.current += 1;
-        casesAbortRef.current?.abort();
+        abortCasesLoad();
+        setCasesLoading(false);
         setCases((prev) => {
             const next = upsertCase(prev, updated);
             casesRef.current = next;
             return next;
         });
-    }, []);
+    }, [abortCasesLoad]);
 
     const openCaseFromReport = useCallback((created: CaseItem) => {
         casesMutationEpochRef.current += 1;
-        casesAbortRef.current?.abort();
+        abortCasesLoad();
+        setCasesLoading(false);
         setCases((prev) => {
             const next = upsertCase(prev, created);
             casesRef.current = next;
@@ -1277,7 +1641,7 @@ export function StudentApp({
         setReportLaunch(null);
         setTab('home');
         openCaseOrUnlock({ id: created.id, initial: created });
-    }, [openCaseOrUnlock]);
+    }, [abortCasesLoad, openCaseOrUnlock]);
 
     const handleOpenCase = useCallback((item: CaseItem) => {
         openCaseOrUnlock({ id: item.id, initial: item });
@@ -1342,11 +1706,14 @@ export function StudentApp({
     const handleCloseFriendsPasscode = useCallback(() => {
         setFriendsPasscodeOpen(false);
         pendingFriendChatIdRef.current = null;
+        pendingWHO5HandoffRef.current = null;
         pendingLookupCodeRef.current = null;
         pendingScannerOpenRef.current = false;
+        pendingProfileOpenRef.current = null;
     }, []);
 
     const handleCasesUnlocked = useCallback(() => {
+        casesUnlockSucceededRef.current = true;
         handlePasscodeUnlocked();
         const target = pendingCaseRef.current;
         if (target) openCaseOrUnlock(target);
@@ -1360,38 +1727,7 @@ export function StudentApp({
     const isFullBleedChat = (tab === 'friends' && passcodeUnlocked) || isCaseOpenView;
     const qrActionHandler = supportsQRScanning ? openScanner : openMyQR;
 
-    useEffect(() => {
-        if (typeof window === 'undefined' || !isFullBleedChat) {
-            document.documentElement.style.removeProperty('--st-viewport-height');
-            document.documentElement.removeAttribute('data-keyboard-open');
-            return;
-        }
-        const viewport = window.visualViewport;
-        if (!viewport) {
-            return;
-        }
-        const syncViewport = () => {
-            const heightPx = Math.round(viewport.height);
-            if (heightPx > 0) {
-                document.documentElement.style.setProperty('--st-viewport-height', `${heightPx}px`);
-            }
-            const keyboardOpen = window.innerHeight - viewport.height > 120;
-            if (keyboardOpen) {
-                document.documentElement.setAttribute('data-keyboard-open', 'true');
-            } else {
-                document.documentElement.removeAttribute('data-keyboard-open');
-            }
-        };
-        syncViewport();
-        viewport.addEventListener('resize', syncViewport);
-        viewport.addEventListener('scroll', syncViewport);
-        return () => {
-            viewport.removeEventListener('resize', syncViewport);
-            viewport.removeEventListener('scroll', syncViewport);
-            document.documentElement.style.removeProperty('--st-viewport-height');
-            document.documentElement.removeAttribute('data-keyboard-open');
-        };
-    }, [isFullBleedChat]);
+    useVisualViewportSync(true);
 
     const handleCaseDraftChange = useCallback((caseId: string, draft: string) => {
         if (draft) {
@@ -1463,6 +1799,8 @@ export function StudentApp({
                         refreshNonce={friendsRefreshNonce}
                         companionSession={companionSessionRef.current}
                         onCompanionSessionChange={handleCompanionSessionChange}
+                        who5Handoff={activeWHO5Handoff}
+                        onWHO5HandoffConsumed={handleWHO5HandoffConsumed}
                         onLock={handleLockPasscode}
                         onOpenProfile={openProfile}
                         onShowMyQR={openMyQR}
@@ -1483,6 +1821,7 @@ export function StudentApp({
                         onMobileThreadOpenChange={handleMobileThreadOpenChange}
                         closeMobileThreadNonce={closeMobileThreadNonce}
                         onFriendRead={handleMarkFriendRead}
+                        onFriendsLoaded={reconcileFriendsUnread}
                     />
                 </Suspense>
             </SectionErrorBoundary>
@@ -1544,55 +1883,53 @@ export function StudentApp({
                         onQrAction={qrActionHandler}
                     />
 
-                    <LayoutGroup id="st-desktop-nav">
-                        <nav className="st-nav" aria-label="Danh mục chính">
-                            {TABS.map((item) => {
-                                const isActive = tab === item.id;
-                                const descId =
-                                    item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0)
-                                        ? 'st-nav-home-desc'
-                                        : item.id === 'friends' && (!passcodeUnlocked || visibleUnreadFriendCount > 0)
-                                          ? 'st-nav-friends-desc'
-                                          : undefined;
-                                return (
-                                    <button
-                                        key={item.id}
-                                        type="button"
-                                        className="st-nav-item"
-                                        aria-current={isActive ? 'page' : undefined}
-                                        aria-describedby={descId}
-                                        onClick={() => selectTab(item.id)}
-                                    >
-                                        {isActive ? (
-                                            <motion.span
-                                                layoutId="st-desktop-nav-pill"
-                                                className="st-nav-indicator"
-                                                transition={reduceMotion ? { duration: 0 } : motionTokens.spring.morph}
-                                                aria-hidden="true"
-                                            />
-                                        ) : null}
-                                        <span className="st-nav-icon">
-                                            <item.icon size={19} strokeWidth={1.85} aria-hidden="true" />
+                    <nav ref={desktopNavRef} className="st-nav" aria-label="Danh mục chính">
+                        <span
+                            className="sliding-indicator st-nav-indicator"
+                            style={desktopNavIndicator.style}
+                            data-ready={desktopNavIndicator.ready ? 'true' : undefined}
+                            data-animated={desktopNavIndicator.animated ? 'true' : undefined}
+                            aria-hidden="true"
+                        />
+                        {TABS.map((item) => {
+                            const isActive = tab === item.id;
+                            const descId =
+                                item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0)
+                                    ? 'st-nav-home-desc'
+                                    : item.id === 'friends' && (!passcodeUnlocked || visibleUnreadFriendCount > 0)
+                                      ? 'st-nav-friends-desc'
+                                      : undefined;
+                            return (
+                                <button
+                                    key={item.id}
+                                    type="button"
+                                    data-indicator-key={item.id}
+                                    className="st-nav-item"
+                                    aria-current={isActive ? 'page' : undefined}
+                                    aria-describedby={descId}
+                                    onClick={() => selectTab(item.id)}
+                                >
+                                    <span className="st-nav-icon">
+                                        <item.icon size={19} strokeWidth={1.85} aria-hidden="true" />
+                                    </span>
+                                    <span className="st-nav-label">{item.label}</span>
+                                    {item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0) ? (
+                                        <span className="st-nav-badge st-mono" aria-hidden="true">
+                                            {visibleUnreadCaseCount > 0 ? visibleUnreadCaseCount : openCaseCount}
                                         </span>
-                                        <span className="st-nav-label">{item.label}</span>
-                                        {item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0) ? (
-                                            <span className="st-nav-badge st-mono" aria-hidden="true">
-                                                {visibleUnreadCaseCount > 0 ? visibleUnreadCaseCount : openCaseCount}
-                                            </span>
-                                        ) : item.id === 'friends' && visibleUnreadFriendCount > 0 ? (
-                                            <span className="st-nav-badge st-mono" aria-hidden="true">
-                                                {visibleUnreadFriendCount}
-                                            </span>
-                                        ) : item.id === 'friends' && !passcodeUnlocked ? (
-                                            <span className="st-nav-lock" aria-hidden="true">
-                                                <Lock size={14} />
-                                            </span>
-                                        ) : null}
-                                    </button>
-                                );
-                            })}
-                        </nav>
-                    </LayoutGroup>
+                                    ) : item.id === 'friends' && visibleUnreadFriendCount > 0 ? (
+                                        <span className="st-nav-badge st-mono" aria-hidden="true">
+                                            {visibleUnreadFriendCount}
+                                        </span>
+                                    ) : item.id === 'friends' && !passcodeUnlocked ? (
+                                        <span className="st-nav-lock" aria-hidden="true">
+                                            <Lock size={14} />
+                                        </span>
+                                    ) : null}
+                                </button>
+                            );
+                        })}
+                    </nav>
 
                     <div className="st-sidebar-footer">
                         <button type="button" className="st-account" onClick={openProfile}>
@@ -1690,53 +2027,51 @@ export function StudentApp({
                     .join(', ')}
             </span>
 
-            <LayoutGroup id="st-mobile-tabbar">
-                <nav className="st-tabbar" aria-label="Thanh điều hướng nhanh" data-covers-scroll-end>
-                    {TABS.map((item) => {
-                        const isActive = tab === item.id;
-                        const descId =
-                            item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0)
-                                ? 'st-nav-home-desc'
-                                : item.id === 'friends' && (!passcodeUnlocked || visibleUnreadFriendCount > 0)
-                                  ? 'st-nav-friends-desc'
-                                  : undefined;
-                        return (
-                            <button
-                                key={item.id}
-                                type="button"
-                                className="st-tab"
-                                aria-current={isActive ? 'page' : undefined}
-                                aria-describedby={descId}
-                                onClick={() => selectTab(item.id)}
-                            >
-                                {isActive ? (
-                                    <motion.span
-                                        layoutId="st-mobile-tab-pill"
-                                        className="st-tab-indicator"
-                                        transition={reduceMotion ? { duration: 0 } : motionTokens.spring.morph}
-                                        aria-hidden="true"
-                                    />
+            <nav ref={mobileTabbarRef} className="st-tabbar" aria-label="Thanh điều hướng nhanh" data-covers-scroll-end>
+                <span
+                    className="sliding-indicator st-tab-indicator"
+                    style={mobileTabIndicator.style}
+                    data-ready={mobileTabIndicator.ready ? 'true' : undefined}
+                    data-animated={mobileTabIndicator.animated ? 'true' : undefined}
+                    aria-hidden="true"
+                />
+                {TABS.map((item) => {
+                    const isActive = tab === item.id;
+                    const descId =
+                        item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0)
+                            ? 'st-nav-home-desc'
+                            : item.id === 'friends' && (!passcodeUnlocked || visibleUnreadFriendCount > 0)
+                              ? 'st-nav-friends-desc'
+                              : undefined;
+                    return (
+                        <button
+                            key={item.id}
+                            type="button"
+                            data-indicator-key={item.id}
+                            className="st-tab"
+                            aria-current={isActive ? 'page' : undefined}
+                            aria-describedby={descId}
+                            onClick={() => selectTab(item.id)}
+                        >
+                            <span className="st-tab-icon-wrap" aria-hidden="true">
+                                <item.icon size={21} strokeWidth={1.85} />
+                                {item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0) ? (
+                                    <span className="st-tab-badge st-mono">
+                                        {visibleUnreadCaseCount > 0 ? visibleUnreadCaseCount : openCaseCount}
+                                    </span>
+                                ) : item.id === 'friends' && visibleUnreadFriendCount > 0 ? (
+                                    <span className="st-tab-badge st-mono">{visibleUnreadFriendCount}</span>
+                                ) : item.id === 'friends' && !passcodeUnlocked ? (
+                                    <span className="st-tab-lock">
+                                        <Lock size={10} />
+                                    </span>
                                 ) : null}
-                                <span className="st-tab-icon-wrap" aria-hidden="true">
-                                    <item.icon size={21} strokeWidth={1.85} />
-                                    {item.id === 'home' && (visibleUnreadCaseCount > 0 || openCaseCount > 0) ? (
-                                        <span className="st-tab-badge st-mono">
-                                            {visibleUnreadCaseCount > 0 ? visibleUnreadCaseCount : openCaseCount}
-                                        </span>
-                                    ) : item.id === 'friends' && visibleUnreadFriendCount > 0 ? (
-                                        <span className="st-tab-badge st-mono">{visibleUnreadFriendCount}</span>
-                                    ) : item.id === 'friends' && !passcodeUnlocked ? (
-                                        <span className="st-tab-lock">
-                                            <Lock size={10} />
-                                        </span>
-                                    ) : null}
-                                </span>
-                                {item.label}
-                            </button>
-                        );
-                    })}
-                </nav>
-            </LayoutGroup>
+                            </span>
+                            {item.label}
+                        </button>
+                    );
+                })}
+            </nav>
 
             <NotificationBanner
                 item={toastNotification}
@@ -1745,7 +2080,12 @@ export function StudentApp({
             />
 
             {reportLaunch ? (
-                <SectionErrorBoundary resetKey="report" label="biểu mẫu báo cáo" onDismiss={handleCloseReport}>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="report"
+                    label="biểu mẫu báo cáo"
+                    onDismiss={handleCloseReport}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang mở báo cáo…</div>}>
                         <ReportFlow
                             launch={reportLaunch}
@@ -1758,7 +2098,12 @@ export function StudentApp({
             ) : null}
 
             {settingsOpen ? (
-                <SectionErrorBoundary resetKey="settings" label="cài đặt" onDismiss={handleCloseSettings}>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="settings"
+                    label="cài đặt"
+                    onDismiss={handleCloseSettings}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang mở cài đặt…</div>}>
                         <SettingsSheet
                             user={user}
@@ -1766,15 +2111,20 @@ export function StudentApp({
                             onPasscodeUnlocked={handlePasscodeUnlocked}
                             onClose={handleCloseSettings}
                             onUserUpdated={onUserUpdated}
-                            onLogout={onLogout}
+                            onLogout={handleLogout}
                             loggingOut={loggingOut}
                         />
                     </Suspense>
                 </SectionErrorBoundary>
             ) : null}
 
-            {profileOpen ? (
-                <SectionErrorBoundary resetKey="profile" label="hồ sơ" onDismiss={handleCloseProfile}>
+            {profileOpen && passcodeUnlocked ? (
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="profile"
+                    label="hồ sơ"
+                    onDismiss={handleCloseProfile}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang mở hồ sơ…</div>}>
                         <ProfileSheet
                             user={user}
@@ -1788,7 +2138,12 @@ export function StudentApp({
             ) : null}
 
             {scannerOpen && supportsQRScanning && passcodeUnlocked ? (
-                <SectionErrorBoundary resetKey="scanner" label="máy quét QR" onDismiss={handleCloseScanner}>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="scanner"
+                    label="máy quét QR"
+                    onDismiss={handleCloseScanner}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang mở máy quét…</div>}>
                         <QRScannerSheet
                             canScanQR={supportsQRScanning}
@@ -1801,7 +2156,12 @@ export function StudentApp({
             ) : null}
 
             {lookupCode && passcodeUnlocked ? (
-                <SectionErrorBoundary resetKey={lookupCode} label="tìm bạn bè" onDismiss={handleCloseLookup}>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey={lookupCode}
+                    label="tìm bạn bè"
+                    onDismiss={handleCloseLookup}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tìm kiếm…</div>}>
                         <FriendLookupSheet
                             key={lookupCode}
@@ -1818,7 +2178,12 @@ export function StudentApp({
             ) : null}
 
             {friendsPasscodeOpen ? (
-                <SectionErrorBoundary resetKey="passcode" label="mã khóa" onDismiss={handleCloseFriendsPasscode}>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="passcode"
+                    label="mã khóa"
+                    onDismiss={handleCloseFriendsPasscode}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang mở khóa…</div>}>
                         <PasscodeSheet
                             mode={user.has_passcode ? 'unlock' : 'setup'}
@@ -1832,7 +2197,12 @@ export function StudentApp({
             ) : null}
 
             {casesPasscodeOpen ? (
-                <SectionErrorBoundary resetKey="cases-passcode" label="mã khóa hồ sơ" onDismiss={handleCloseCasesPasscode}>
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey="cases-passcode"
+                    label="mã khóa hồ sơ"
+                    onDismiss={handleCloseCasesPasscode}
+                >
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tải…</div>}>
                         <PasscodeSheet
                             mode={user.has_passcode ? 'unlock' : 'setup'}
