@@ -3,11 +3,15 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
+
+var staticEmptyJSONObject = json.RawMessage{'{', '}'}[:2:2]
 
 func InsertAuditLogTx(ctx context.Context, tx *sql.Tx, actorID, actorRole, action, targetType, targetID string, detail any) error {
 	detailJSON, err := encodeAuditDetail(detail)
@@ -36,30 +40,11 @@ func InsertAuditLogTx(ctx context.Context, tx *sql.Tx, actorID, actorRole, actio
 }
 
 func (s *Store) insertAuditLogTx(ctx context.Context, tx *sql.Tx, actorID, actorRole, action, targetType, targetID string, detail any) error {
-	if s == nil || s.stmts == nil || s.stmts.insertAuditLog == nil {
-		return InsertAuditLogTx(ctx, tx, actorID, actorRole, action, targetType, targetID, detail)
+	if s != nil {
+		s.localWritingMask.Or(uint32(cacheDomainAudit))
+		s.txWroteAudit = true
 	}
-	detailJSON, err := encodeAuditDetail(detail)
-	if err != nil {
-		return err
-	}
-
-	var nullableActor sql.NullString
-	if trimmedActor := strings.TrimSpace(actorID); trimmedActor != "" {
-		nullableActor = sql.NullString{String: trimmedActor, Valid: true}
-	}
-
-	_, err = tx.StmtContext(ctx, s.stmts.insertAuditLog).ExecContext(
-		ctx,
-		nullableActor,
-		actorRole,
-		action,
-		targetType,
-		targetID,
-		detailJSON,
-		FormatTime(time.Now()),
-	)
-	return err
+	return InsertAuditLogTx(ctx, tx, actorID, actorRole, action, targetType, targetID, detail)
 }
 
 func (s *Store) insertAuditLogConn(ctx context.Context, actorID, actorRole, action, targetType, targetID string, detail any) error {
@@ -74,7 +59,42 @@ func (s *Store) insertAuditLogConnRaw(ctx context.Context, actorID, actorRole, a
 	return s.insertAuditLogConnRawAt(ctx, actorID, actorRole, action, targetType, targetID, detailJSON, FormatTime(time.Now()))
 }
 
+func (s *Store) insertAuditLogConnValuesAt(
+	ctx context.Context,
+	actorIDVal, actorRoleVal, actionVal, targetTypeVal, targetIDVal, detailVal, createdAtVal driver.Value,
+) error {
+	if s != nil {
+		s.localWritingMask.Or(uint32(cacheDomainAudit))
+		s.txWroteAudit = true
+	}
+	if s != nil && s.stmts != nil && s.stmts.rawInsertAuditLogConn != nil {
+		raw := s.stmts.rawInsertAuditLogConn
+		raw.args[0].Value = actorIDVal
+		raw.args[1].Value = actorRoleVal
+		raw.args[2].Value = actionVal
+		raw.args[3].Value = targetTypeVal
+		raw.args[4].Value = targetIDVal
+		raw.args[5].Value = detailVal
+		raw.args[6].Value = createdAtVal
+		return raw.execArgs(ctx, 7)
+	}
+	return s.insertAuditLogConnRawAt(
+		ctx,
+		driverValueString(actorIDVal),
+		driverValueString(actorRoleVal),
+		driverValueString(actionVal),
+		driverValueString(targetTypeVal),
+		driverValueString(targetIDVal),
+		driverValueString(detailVal),
+		driverValueString(createdAtVal),
+	)
+}
+
 func (s *Store) insertAuditLogConnRawAt(ctx context.Context, actorID, actorRole, action, targetType, targetID, detailJSON, createdAt string) error {
+	if s != nil {
+		s.localWritingMask.Or(uint32(cacheDomainAudit))
+		s.txWroteAudit = true
+	}
 	trimmedActor := strings.TrimSpace(actorID)
 	if createdAt == "" {
 		createdAt = FormatTime(time.Now())
@@ -86,11 +106,11 @@ func (s *Store) insertAuditLogConnRawAt(ctx context.Context, actorID, actorRole,
 		} else {
 			raw.args[0].Value = nil
 		}
-		raw.args[1].Value = actorRole
-		raw.args[2].Value = action
-		raw.args[3].Value = targetType
+		raw.args[1].Value = driverValueForRole(actorRole)
+		raw.args[2].Value = driverValueForAuditAction(action)
+		raw.args[3].Value = driverValueForAuditTarget(targetType)
 		raw.args[4].Value = targetID
-		raw.args[5].Value = detailJSON
+		raw.args[5].Value = driverValueForDetailJSON(detailJSON)
 		raw.args[6].Value = createdAt
 		return raw.execArgs(ctx, 7)
 	}
@@ -229,7 +249,49 @@ func appendAuditCaseSchoolJSON(dst []byte, caseCode, schoolID string) []byte {
 
 const maxAuditLogLimit = 500
 
+func estimateAuditLogsBytes(items []AuditLog) int {
+	total := 64
+	for i := range items {
+		item := &items[i]
+		total += int(unsafe.Sizeof(*item)) +
+			len(item.ActorID) + len(item.ActorRole) + len(item.Action) +
+			len(item.TargetType) + len(item.TargetID) + len(item.Detail) + len(item.CreatedAt)
+	}
+	return total
+}
+
+func cloneAuditLogs(src []AuditLog) []AuditLog {
+	out := cloneSliceNonNil(src)
+	totalDetailBytes := 0
+	for i := range out {
+		totalDetailBytes += len(out[i].Detail)
+	}
+	if totalDetailBytes == 0 {
+		return out
+	}
+	arena := make([]byte, totalDetailBytes)
+	offset := 0
+	for i := range out {
+		detailLen := len(out[i].Detail)
+		if detailLen == 0 {
+			continue
+		}
+		copy(arena[offset:offset+detailLen], out[i].Detail)
+		out[i].Detail = arena[offset : offset+detailLen : offset+detailLen]
+		offset += detailLen
+	}
+	return out
+}
+
 func (s *Store) ListAuditLogs(ctx context.Context, targetType, targetID string, limit int) ([]AuditLog, error) {
+	return s.listAuditLogs(ctx, targetType, targetID, limit, false)
+}
+
+func (s *Store) ListAuditLogsView(ctx context.Context, targetType, targetID string, limit int) ([]AuditLog, error) {
+	return s.listAuditLogs(ctx, targetType, targetID, limit, true)
+}
+
+func (s *Store) listAuditLogs(ctx context.Context, targetType, targetID string, limit int, readOnlyView bool) ([]AuditLog, error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -237,15 +299,37 @@ func (s *Store) ListAuditLogs(ctx context.Context, targetType, targetID string, 
 		limit = maxAuditLogLimit
 	}
 
+	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainAudit)
+	var snapAuditGen uint64
+	cacheKey := auditLogsCacheKey{
+		targetType: targetType,
+		targetID:   targetID,
+		limit:      limit,
+	}
+	if cacheAllowed && s.readCache != nil {
+		snapAuditGen = s.auditGen.Load()
+		cached, ok := s.readCache.auditLogsCache.getView(cacheKey, extGen, snapAuditGen, 0, 0)
+		if ok {
+			if readOnlyView {
+				return cached, nil
+			}
+			return cloneAuditLogs(cached), nil
+		}
+	}
+
 	var rows *sql.Rows
 	var err error
+	scanMode := uint8(0)
 	if s.stmts != nil {
 		switch {
 		case targetType != "" && targetID != "":
+			scanMode = 3
 			rows, err = s.stmts.listAuditLogsByTypeAndID.QueryContext(ctx, targetType, targetID, limit)
 		case targetType != "":
+			scanMode = 1
 			rows, err = s.stmts.listAuditLogsByType.QueryContext(ctx, targetType, limit)
 		case targetID != "":
+			scanMode = 2
 			rows, err = s.stmts.listAuditLogsByTargetID.QueryContext(ctx, targetID, limit)
 		default:
 			rows, err = s.stmts.listAuditLogsAll.QueryContext(ctx, limit)
@@ -253,11 +337,13 @@ func (s *Store) ListAuditLogs(ctx context.Context, targetType, targetID string, 
 	} else {
 		conditions := make([]string, 0, 2)
 		args := make([]any, 0, 3)
-		if targetType != "" {
+		if targetType != "" && targetID != "" {
+			conditions = append(conditions, `+target_type = ?`, `target_id = ?`)
+			args = append(args, targetType, targetID)
+		} else if targetType != "" {
 			conditions = append(conditions, `target_type = ?`)
 			args = append(args, targetType)
-		}
-		if targetID != "" {
+		} else if targetID != "" {
 			conditions = append(conditions, `target_id = ?`)
 			args = append(args, targetID)
 		}
@@ -274,12 +360,51 @@ func (s *Store) ListAuditLogs(ctx context.Context, targetType, targetID string, 
 	}
 	defer rows.Close()
 
-	logs := make([]AuditLog, 0)
-	for rows.Next() {
-		var entry AuditLog
-		var actorID sql.NullString
-		var detailRaw string
-		if err := rows.Scan(
+	logs := make([]AuditLog, 0, min(limit, 128))
+	var entry AuditLog
+	var actorID sql.NullString
+	var detailRaw string
+	var destBuf [8]any
+	var destSlice []any
+	switch scanMode {
+	case 1:
+		entry.TargetType = targetType
+		destBuf = [8]any{
+			&entry.ID,
+			&actorID,
+			&entry.ActorRole,
+			&entry.Action,
+			&entry.TargetID,
+			&detailRaw,
+			&entry.CreatedAt,
+		}
+		destSlice = destBuf[:7]
+	case 2:
+		entry.TargetID = targetID
+		destBuf = [8]any{
+			&entry.ID,
+			&actorID,
+			&entry.ActorRole,
+			&entry.Action,
+			&entry.TargetType,
+			&detailRaw,
+			&entry.CreatedAt,
+		}
+		destSlice = destBuf[:7]
+	case 3:
+		entry.TargetType = targetType
+		entry.TargetID = targetID
+		destBuf = [8]any{
+			&entry.ID,
+			&actorID,
+			&entry.ActorRole,
+			&entry.Action,
+			&detailRaw,
+			&entry.CreatedAt,
+		}
+		destSlice = destBuf[:6]
+	default:
+		destBuf = [8]any{
 			&entry.ID,
 			&actorID,
 			&entry.ActorRole,
@@ -288,20 +413,87 @@ func (s *Store) ListAuditLogs(ctx context.Context, targetType, targetID string, 
 			&entry.TargetID,
 			&detailRaw,
 			&entry.CreatedAt,
-		); err != nil {
+		}
+		destSlice = destBuf[:8]
+	}
+
+	for rows.Next() {
+		actorID = sql.NullString{}
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		if actorID.Valid {
 			entry.ActorID = actorID.String
+		} else {
+			entry.ActorID = ""
 		}
-		if strings.TrimSpace(detailRaw) == "" {
-			detailRaw = "{}"
+		if detailRaw == "" || detailRaw == "{}" || strings.TrimSpace(detailRaw) == "" {
+			entry.Detail = staticEmptyJSONObject
+		} else {
+			entry.Detail = json.RawMessage(detailRaw)
 		}
-		entry.Detail = json.RawMessage(detailRaw)
 		logs = append(logs, entry)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return logs, nil
+
+	if cacheAllowed && s.readCache != nil && estimateAuditLogsBytes(logs) <= maxAuditLogsEntryBytes {
+		canCommit := func() bool {
+			return s.canCommitCacheWrite(cacheDomainAudit, extGen, snapAuditGen, &s.auditGen)
+		}
+		s.readCache.auditLogsCache.putOwned(cacheKey, extGen, snapAuditGen, 0, 0, logs, canCommit)
+	}
+	if readOnlyView {
+		return logs, nil
+	}
+	return cloneAuditLogs(logs), nil
+}
+
+func (s *Store) PruneViewCaseAuditLogsBefore(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error) {
+	if batchLimit <= 0 {
+		batchLimit = 500
+	}
+	if batchLimit > 5000 {
+		batchLimit = 5000
+	}
+	cutoffStr := FormatTime(cutoff.UTC())
+	var deleted int64
+	err := s.withWriteConn(ctx, cacheDomainAudit, func(ctx context.Context, conn *sql.Conn) error {
+		deleted = 0
+		var res sql.Result
+		var execErr error
+		if s.stmts != nil && s.stmts.pruneViewCaseAuditLogsTx != nil {
+			res, execErr = s.stmts.pruneViewCaseAuditLogsTx.ExecContext(ctx, cutoffStr, batchLimit)
+		} else {
+			res, execErr = conn.ExecContext(
+				ctx,
+				`DELETE FROM audit_logs
+				 WHERE id IN (
+				     SELECT id FROM audit_logs
+				     WHERE action = 'view_case' AND created_at < ?
+				     ORDER BY created_at ASC, id ASC
+				     LIMIT ?
+				 )`,
+				cutoffStr,
+				batchLimit,
+			)
+		}
+		if execErr != nil {
+			return execErr
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		if affected == 0 {
+			return errNoOpTx
+		}
+		deleted = affected
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
