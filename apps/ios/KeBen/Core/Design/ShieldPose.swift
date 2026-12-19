@@ -167,6 +167,7 @@ enum ShieldReaction: Equatable, Sendable {
     case nod
     case breathe
     case mood(Int?)
+    case speak(tone: WHO5AnalysisTone, isSpeaking: Bool)
 
     var pose: ShieldFacePose {
         switch self {
@@ -179,6 +180,34 @@ enum ShieldReaction: Equatable, Sendable {
                 smileScaleX: 0.8 + CGFloat(level) * 0.05,
                 smileCurve: CGFloat(level - 3) / 2,
                 bodyTiltDegrees: level <= 2 ? -5 : 0
+            )
+        case .speak(let tone, _):
+            return Self.speakingRestPose(for: tone)
+        }
+    }
+
+    static func speakingRestPose(for tone: WHO5AnalysisTone) -> ShieldFacePose {
+        switch tone {
+        case .positive:
+            return ShieldFacePose(
+                eyeOffset: CGSize(width: 12.0 / 1024.0, height: -4.0 / 1024.0),
+                smileScaleX: 0.96,
+                smileCurve: 0.78,
+                bodyTiltDegrees: 2.4
+            )
+        case .balanced:
+            return ShieldFacePose(
+                eyeOffset: CGSize(width: 14.0 / 1024.0, height: 0.0),
+                smileScaleX: 0.88,
+                smileCurve: 0.34,
+                bodyTiltDegrees: 1.2
+            )
+        case .supportive:
+            return ShieldFacePose(
+                eyeOffset: CGSize(width: 10.0 / 1024.0, height: 8.0 / 1024.0),
+                smileScaleX: 0.84,
+                smileCurve: -0.14,
+                bodyTiltDegrees: -3.4
             )
         }
     }
@@ -253,11 +282,117 @@ struct ReactionShield: View {
                                 CubicKeyframe(0, duration: 0.34, endVelocity: 0)
                             }
                         }
+                case .speak(let tone, let isSpeaking):
+                    SpeakingShieldAnimator(
+                        strokeColor: color,
+                        tone: tone,
+                        isSpeaking: isSpeaking
+                    )
                 }
             }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
         .allowsHitTesting(false)
+    }
+}
+
+private struct SpeakingShieldAnimator: View {
+    let strokeColor: Color
+    let tone: WHO5AnalysisTone
+    let isSpeaking: Bool
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appearDate = Date()
+    @State private var speechStartDate: Date?
+    @State private var speechStopDate: Date?
+
+    init(strokeColor: Color, tone: WHO5AnalysisTone, isSpeaking: Bool) {
+        self.strokeColor = strokeColor
+        self.tone = tone
+        self.isSpeaking = isSpeaking
+        _speechStartDate = State(initialValue: isSpeaking ? Date() : nil)
+    }
+
+    private var frameInterval: TimeInterval {
+        if SystemPerformanceMonitor.shared.isConstrained {
+            return 1.0 / 24.0
+        }
+        return isSpeaking ? (1.0 / 60.0) : (1.0 / 30.0)
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: frameInterval, paused: scenePhase != .active)) { context in
+            let evaluated = evaluatePose(at: context.date)
+            KeBenVectorMark(strokeColor: strokeColor, externalPose: evaluated.pose, strokeScale: 0.039)
+                .scaleEffect(evaluated.breathScale)
+        }
+        .onChange(of: isSpeaking) { _, speaking in
+            if speaking {
+                speechStartDate = Date()
+                speechStopDate = nil
+            } else {
+                speechStopDate = Date()
+            }
+        }
+    }
+
+    private func evaluatePose(at date: Date) -> (pose: ShieldFacePose, breathScale: CGFloat) {
+        let basePose = ShieldReaction.speakingRestPose(for: tone)
+        let elapsed = max(0.0, date.timeIntervalSince(appearDate))
+        let speechOrigin = speechStartDate ?? appearDate
+        let speechElapsed = max(0.0, date.timeIntervalSince(speechOrigin))
+
+        let speakEnvelope: Double
+        if isSpeaking {
+            speakEnvelope = min(1.0, speechElapsed / 0.16)
+        } else if let stopDate = speechStopDate {
+            let sinceStop = max(0.0, date.timeIntervalSince(stopDate))
+            let remaining = max(0.0, 1.0 - sinceStop / 0.28)
+            speakEnvelope = remaining * remaining * (3.0 - 2.0 * remaining)
+        } else {
+            speakEnvelope = 0.0
+        }
+
+        let cadence = 0.52
+            + 0.34 * sin(speechElapsed * 13.5 + 0.8 * sin(speechElapsed * 4.2))
+            + 0.18 * sin(speechElapsed * 21.0)
+        let phrasePause = sin(speechElapsed * 2.15) > -0.62 ? 1.0 : 0.14
+        let mouthOpenness = min(max(cadence * phrasePause, 0.0), 1.0) * speakEnvelope
+
+        let blinkCycle = elapsed.truncatingRemainder(dividingBy: 4.2)
+        let blinkAmount: Double = (blinkCycle >= 3.45 && blinkCycle < 3.64)
+            ? sin(((blinkCycle - 3.45) / 0.19) * .pi)
+            : 0.0
+
+        let breathWave = sin(elapsed * 1.65)
+        let breathY = breathWave * (6.5 / 1024.0)
+        let breathScale = CGFloat(1.0 + breathWave * 0.012)
+        let speakBobY = -abs(sin(speechElapsed * 6.2)) * (8.5 / 1024.0) * speakEnvelope
+        let toneLiftY: Double = switch tone {
+        case .positive: -3.5 / 1024.0 * speakEnvelope
+        case .balanced: 0.0
+        case .supportive: 3.0 / 1024.0 * speakEnvelope
+        }
+        let speakTilt = sin(speechElapsed * 2.4) * 2.1 * speakEnvelope
+            + sin(elapsed * 0.9) * 0.7 * (1.0 - speakEnvelope)
+
+        let eyeOffsetX = basePose.eyeOffset.width + CGFloat(sin(elapsed * 1.1) * (4.0 / 1024.0))
+        let eyeOffsetY = basePose.eyeOffset.height - CGFloat((3.0 / 1024.0) * speakEnvelope)
+        let eyeScaleY = CGFloat(max(0.12, 1.0 - 0.88 * blinkAmount))
+
+        let pose = ShieldFacePose(
+            eyeOffset: CGSize(width: eyeOffsetX, height: eyeOffsetY),
+            eyeScaleX: 1.0,
+            eyeScaleY: eyeScaleY,
+            smileOffset: .zero,
+            smileScaleX: basePose.smileScaleX,
+            smileScaleY: 1.0,
+            smileCurve: basePose.smileCurve,
+            bodyTiltDegrees: basePose.bodyTiltDegrees + speakTilt,
+            bodyOffset: CGSize(width: 0, height: CGFloat(breathY + speakBobY + toneLiftY)),
+            mouthOpenness: CGFloat(mouthOpenness)
+        )
+        return (pose, breathScale)
     }
 }

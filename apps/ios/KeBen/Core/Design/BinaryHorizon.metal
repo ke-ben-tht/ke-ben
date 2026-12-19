@@ -2,13 +2,13 @@
 using namespace metal;
 
 struct HorizonUniforms {
-    float4 geomA;
-    float4 geomB;
+    float4 viewportGeometry;
+    float4 skyGeometry;
     float4 gridGeom;
     float4 cellParams;
     float4 animParams;
-    float4 styleA;
-    float4 styleB;
+    float4 renderStyle;
+    float4 effectStyle;
     float4 canvasColor;
     float4 viewportInfo;
     float4 touchInfo;
@@ -24,14 +24,14 @@ struct HorizonFieldOut {
     half4 reveal [[color(1)]];
 };
 
-constant half LIGHT_RAMP_LUMA[4] = {
+constant half lightRampLuma[4] = {
     0.262866h,
     0.972863h,
     0.815581h,
     0.646996h
 };
 
-constant half DARK_RAMP_LUMA[4] = {
+constant half darkRampLuma[4] = {
     0.108682h,
     0.228582h,
     0.342802h,
@@ -73,8 +73,8 @@ static inline half valueNoise(float2 point) {
     return 0.5h + 0.5h * mix(mix(corner00, corner10, smooth.x), mix(corner01, corner11, smooth.x), smooth.y);
 }
 
-static inline half lengthSquared(half2 v) {
-    return dot(v, v);
+static inline half lengthSquared(half2 vector) {
+    return dot(vector, vector);
 }
 
 static inline half fastApproxSqrtSpread(half spreadSq) {
@@ -84,11 +84,11 @@ static inline half fastApproxSqrtSpread(half spreadSq) {
 
 static inline half2 sampleRampLuma(half param, bool isLight) {
     half scaled = clamp(smoothstep(0.3h, 1.0h, param) * 3.0h, 0.0h, 2.999h);
-    int idx = min(int(floor(scaled)), 2);
-    half fracPart = clamp(scaled - half(idx), 0.0h, 1.0h);
+    int stopIndex = min(int(floor(scaled)), 2);
+    half fracPart = clamp(scaled - half(stopIndex), 0.0h, 1.0h);
     half luma = isLight
-        ? mix(LIGHT_RAMP_LUMA[idx], LIGHT_RAMP_LUMA[idx + 1], fracPart)
-        : mix(DARK_RAMP_LUMA[idx], DARK_RAMP_LUMA[idx + 1], fracPart);
+        ? mix(lightRampLuma[stopIndex], lightRampLuma[stopIndex + 1], fracPart)
+        : mix(darkRampLuma[stopIndex], darkRampLuma[stopIndex + 1], fracPart);
     return half2(luma, smoothstep(0.0h, 0.38h, param));
 }
 
@@ -152,13 +152,13 @@ static inline CellFieldSample evaluateCellField(
     return result;
 }
 
-static inline half sdDigitZero(half2 glyphCoord) {
+static inline half digitZeroSignedDistance(half2 glyphCoord) {
     half2 boxDelta = abs(glyphCoord) - half2(0.056h, 0.132h);
     half outer = length(max(boxDelta, 0.0h)) + min(max(boxDelta.x, boxDelta.y), 0.0h) - 0.100h;
     return abs(outer) - 0.024h;
 }
 
-static inline half sdDigitOne(half2 glyphCoord) {
+static inline half digitOneSignedDistance(half2 glyphCoord) {
     half2 stemDelta = half2(glyphCoord.x - 0.015h, max(abs(glyphCoord.y) - 0.238h, 0.0h));
     half stemSq = lengthSquared(stemDelta);
     half2 footDelta = half2(max(abs(glyphCoord.x - 0.011h) - 0.095h, 0.0h), glyphCoord.y - 0.238h);
@@ -178,7 +178,7 @@ static inline half evaluateDigitCoverage(
     half glow
 ) {
     half2 glyphPos = half2(local.x * 0.60h, local.y);
-    half dist = isOne ? sdDigitOne(glyphPos) : sdDigitZero(glyphPos);
+    half dist = isOne ? digitOneSignedDistance(glyphPos) : digitZeroSignedDistance(glyphPos);
     half edgeFade = 0.0h;
     if (focus > 0.0h || glow > 0.001h) {
         half2 absLocal = abs(local);
@@ -193,8 +193,8 @@ static inline half evaluateDigitCoverage(
             half sigma = mix(0.032h, 0.108h, focus);
             half centerDist = max(dist + 0.024h, 0.0h);
             half normDist = centerDist / sigma;
-            half bokeh = exp2(-0.7213475h * normDist * normDist);
-            core = bokeh * mix(1.0h, 0.72h, focus) * edgeFade;
+            half gaussianBlur = exp2(-0.7213475h * normDist * normDist);
+            core = gaussianBlur * mix(1.0h, 0.72h, focus) * edgeFade;
         } else {
             core = 0.0h;
         }
@@ -205,19 +205,19 @@ static inline half evaluateDigitCoverage(
             half sigma = mix(0.032h, 0.108h, focus);
             half centerDist = max(dist + 0.024h, 0.0h);
             half normDist = centerDist / sigma;
-            half bokeh = exp2(-0.7213475h * normDist * normDist);
-            softDigit = bokeh * mix(1.0h, 0.72h, focus) * edgeFade;
+            half gaussianBlur = exp2(-0.7213475h * normDist * normDist);
+            softDigit = gaussianBlur * mix(1.0h, 0.72h, focus) * edgeFade;
         }
         half focusWeight = smoothstep(0.0h, 0.45h, focus);
         core = mix(sharpCore, softDigit, focusWeight);
     }
 
-    half aura = 0.0h;
+    half outerGlow = 0.0h;
     if (glow > 0.001h && edgeFade > 0.0h) {
-        half auraDecay = mix(21.640426h, 12.262908h, focus);
-        aura = exp2(-max(dist, 0.0h) * auraDecay) * edgeFade * glow * 0.38h;
+        half glowDecay = mix(21.640426h, 12.262908h, focus);
+        outerGlow = exp2(-max(dist, 0.0h) * glowDecay) * edgeFade * glow * 0.38h;
     }
-    return clamp(core + aura, 0.0h, 1.0h);
+    return clamp(core + outerGlow, 0.0h, 1.0h);
 }
 
 vertex FullscreenVertexOut horizonFullscreenVertex(uint vertexId [[vertex_id]]) {
@@ -231,22 +231,23 @@ vertex FullscreenVertexOut horizonFullscreenVertex(uint vertexId [[vertex_id]]) 
         float2(2.0, 1.0),
         float2(0.0, -1.0)
     };
-    FullscreenVertexOut out;
-    out.position = float4(positions[vertexId], 0.0, 1.0);
-    out.texCoord = texCoords[vertexId];
-    return out;
+    FullscreenVertexOut output;
+    output.position = float4(positions[vertexId], 0.0, 1.0);
+    output.texCoord = texCoords[vertexId];
+    return output;
 }
 
-fragment HorizonFieldOut horizonFieldFragment(
-    FullscreenVertexOut in [[stage_in]],
-    constant HorizonUniforms& uniforms [[buffer(0)]],
-    texture1d<half, access::sample> rampLut [[texture(0)]]
+static inline HorizonFieldOut evaluateHorizonField(
+    FullscreenVertexOut input,
+    constant HorizonUniforms& uniforms,
+    texture1d<half, access::sample> rampLut,
+    bool isSteadyState
 ) {
-    float2 uv = float2(in.texCoord.x, 1.0 - in.texCoord.y);
-    float aspect = uniforms.geomA.z;
-    half invSpan = half(uniforms.geomA.w);
-    half2 invSkyScale = half2(uniforms.geomB.xy);
-    half2 sun = half2(uniforms.geomB.zw);
+    float2 uv = float2(input.texCoord.x, 1.0 - input.texCoord.y);
+    float aspect = uniforms.viewportGeometry.z;
+    half invSpan = half(uniforms.viewportGeometry.w);
+    half2 invSkyScale = half2(uniforms.skyGeometry.xy);
+    half2 sun = half2(uniforms.skyGeometry.zw);
     float2 warpOffsetY = uniforms.animParams.xy;
     half archBase = half(uniforms.animParams.z);
     half intro = half(uniforms.animParams.w);
@@ -262,10 +263,10 @@ fragment HorizonFieldOut horizonFieldFragment(
     half arch = archBase - 0.20h * normalizedX * normalizedX;
     half edge = warped.y - arch;
     if (edge <= -0.135h) {
-        HorizonFieldOut emptyOut;
-        emptyOut.color = half4(0.0h);
-        emptyOut.reveal = half4(0.0h);
-        return emptyOut;
+        HorizonFieldOut emptyOutput;
+        emptyOutput.color = half4(0.0h);
+        emptyOutput.reveal = half4(0.0h);
+        return emptyOutput;
     }
 
     half rim = 0.38h * smoothstep(-0.135h, 0.42h, edge);
@@ -279,12 +280,19 @@ fragment HorizonFieldOut horizonFieldFragment(
         sky = mix(0.55h, 1.0h, smoothstep(0.2h, 0.95h, fastApproxSqrtSpread(spreadSq)));
     }
     half blendSky = smoothstep(0.18h, 0.62h, edge);
-    half order = clamp(edge * 1.3h, 0.0h, 1.0h);
 
-    half reveal = intro >= 0.999h ? 1.0h : clamp((intro * 1.45h - order) * 2.222222h, 0.0h, 1.0h);
-    reveal = reveal * reveal * (3.0h - 2.0h * reveal);
+    half reveal;
+    if (isSteadyState) {
+        reveal = 1.0h;
+    } else {
+        half order = clamp(edge * 1.3h, 0.0h, 1.0h);
+        reveal = intro >= 0.999h ? 1.0h : clamp((intro * 1.45h - order) * 2.222222h, 0.0h, 1.0h);
+        reveal = reveal * reveal * (3.0h - 2.0h * reveal);
+    }
 
-    half2 rampParams = clamp(half2(rim, sky) * mix(0.7h, 1.0h, reveal), 0.0h, 1.0h);
+    half2 rampParams = isSteadyState
+        ? clamp(half2(rim, sky), 0.0h, 1.0h)
+        : clamp(half2(rim, sky) * mix(0.7h, 1.0h, reveal), 0.0h, 1.0h);
     half4 mixed;
     if (blendSky <= 0.0001h) {
         mixed = rampLut.sample(linearClampSampler, float(rampParams.x));
@@ -297,10 +305,26 @@ fragment HorizonFieldOut horizonFieldFragment(
     }
 
     half fieldAlpha = mixed.a * reveal;
-    HorizonFieldOut out;
-    out.color = clamp(half4(mixed.rgb * fieldAlpha, fieldAlpha), 0.0h, 1.0h);
-    out.reveal = half4(reveal, 0.0h, 0.0h, 1.0h);
-    return out;
+    HorizonFieldOut output;
+    output.color = clamp(half4(mixed.rgb * fieldAlpha, fieldAlpha), 0.0h, 1.0h);
+    output.reveal = half4(reveal, 0.0h, 0.0h, 1.0h);
+    return output;
+}
+
+fragment HorizonFieldOut horizonFieldFragment(
+    FullscreenVertexOut input [[stage_in]],
+    constant HorizonUniforms& uniforms [[buffer(0)]],
+    texture1d<half, access::sample> rampLut [[texture(0)]]
+) {
+    return evaluateHorizonField(input, uniforms, rampLut, false);
+}
+
+fragment half4 horizonFieldSteadyFragment(
+    FullscreenVertexOut input [[stage_in]],
+    constant HorizonUniforms& uniforms [[buffer(0)]],
+    texture1d<half, access::sample> rampLut [[texture(0)]]
+) {
+    return evaluateHorizonField(input, uniforms, rampLut, true).color;
 }
 
 kernel void horizonCellGridKernel(
@@ -314,8 +338,8 @@ kernel void horizonCellGridKernel(
         return;
     }
 
-    half glyphOpacity = half(uniforms.styleA.z);
-    half density = half(uniforms.styleA.w);
+    half glyphOpacity = half(uniforms.renderStyle.z);
+    half density = half(uniforms.renderStyle.w);
     if (glyphOpacity <= 0.001h || density <= 0.001h) {
         cellGrid.write(half4(0.0h), gid);
         return;
@@ -328,19 +352,19 @@ kernel void horizonCellGridKernel(
         return;
     }
 
-    float2 invSafeSize = uniforms.geomA.xy;
-    float aspect = uniforms.geomA.z;
-    half invSpan = half(uniforms.geomA.w);
-    half2 invSkyScale = half2(uniforms.geomB.xy);
-    half2 sun = half2(uniforms.geomB.zw);
+    float2 invSafeSize = uniforms.viewportGeometry.xy;
+    float aspect = uniforms.viewportGeometry.z;
+    half invSpan = half(uniforms.viewportGeometry.w);
+    half2 invSkyScale = half2(uniforms.skyGeometry.xy);
+    half2 sun = half2(uniforms.skyGeometry.zw);
     float2 gridOffset = uniforms.gridGeom.xy;
     float2 cellSize = uniforms.cellParams.xy;
     float decodeFrame = uniforms.cellParams.w;
     half archBase = half(uniforms.animParams.z);
     half intro = half(uniforms.animParams.w);
-    bool isLight = uniforms.styleA.x > 0.5;
-    half depthOfField = half(uniforms.styleB.x);
-    half touchStrength = half(uniforms.styleB.z);
+    bool isLight = uniforms.renderStyle.x > 0.5;
+    half depthOfField = half(uniforms.effectStyle.x);
+    half touchStrength = half(uniforms.effectStyle.z);
     half2 touchPos = half2(uniforms.touchInfo.xy);
 
     float2 cellCenterPos = (cell + 0.5) * cellSize + gridOffset;
@@ -407,46 +431,44 @@ kernel void horizonCellGridKernel(
     }
 
     half cutoff = smoothstep(0.03h, 0.1h, cellValue);
-    half cellAlpha = glyphOpacity * cutoff * mix(1.0h, 0.35h + 0.65h * level, 0.55h) * (1.0h - focus * 0.32h);
-    half digitSign = isOne ? 1.0h : -1.0h;
-    cellGrid.write(half4(digitSign, focus, cellAlpha, 1.0h), gid);
+    half cellAlpha = clamp(
+        glyphOpacity * cutoff * mix(1.0h, 0.35h + 0.65h * level, 0.55h) * (1.0h - focus * 0.32h),
+        0.0h,
+        1.0h
+    );
+    half digitFlag = isOne ? 1.0h : 0.0h;
+    cellGrid.write(half4(digitFlag, clamp(focus, 0.0h, 1.0h), cellAlpha, 1.0h), gid);
 }
 
-fragment half4 horizonCompositeFragment(
-    FullscreenVertexOut in [[stage_in]],
-    constant HorizonUniforms& uniforms [[buffer(0)]],
-    texture2d<half, access::sample> horizonColorTex [[texture(0)]],
-    texture2d<half, access::sample> horizonRevealTex [[texture(1)]],
-    texture2d<half, access::read> cellGridTex [[texture(2)]]
+static inline half4 evaluateHorizonComposite(
+    FullscreenVertexOut input,
+    constant HorizonUniforms& uniforms,
+    half4 pixelColor,
+    half reveal,
+    texture2d<half, access::read> cellGridTex
 ) {
     half3 canvasRgb = half3(uniforms.canvasColor.rgb);
-    half4 pixelColor = horizonColorTex.sample(linearClampSampler, in.texCoord);
-    if (pixelColor.a <= 0.004h) {
-        return half4(canvasRgb, 1.0h);
-    }
-
-    half reveal = horizonRevealTex.sample(linearClampSampler, in.texCoord).r;
-    bool isLight = uniforms.styleA.x > 0.5;
-    half gradientOpacity = half(uniforms.styleA.y);
+    bool isLight = uniforms.renderStyle.x > 0.5;
+    half gradientOpacity = half(uniforms.renderStyle.y);
     half antiAlias = half(uniforms.cellParams.z);
-    half glow = half(uniforms.styleB.y);
+    half glow = half(uniforms.effectStyle.y);
 
-    half dither = half((hash12(in.position.xy) - 0.5) * 0.0039215686);
+    half dither = half((hash12(input.position.xy) - 0.5) * 0.0039215686);
     half4 base = clamp(pixelColor + dither, 0.0h, 1.0h) * gradientOpacity;
 
     half4 glyph = half4(0.0h);
-    float2 logicalPos = in.texCoord * uniforms.viewportInfo.xy;
+    float2 logicalPos = input.texCoord * uniforms.viewportInfo.xy;
     float2 coord = (logicalPos - uniforms.gridGeom.xy) * uniforms.gridGeom.zw;
-    int2 cellIdx = int2(floor(coord));
+    int2 cellIndex = int2(floor(coord));
     int cols = int(uniforms.viewportInfo.z);
     int rows = int(uniforms.viewportInfo.w);
 
-    if (cellIdx.x >= 0 && cellIdx.y >= 0 && cellIdx.x < cols && cellIdx.y < rows) {
-        half4 cellData = cellGridTex.read(uint2(cellIdx));
+    if (cellIndex.x >= 0 && cellIndex.y >= 0 && cellIndex.x < cols && cellIndex.y < rows) {
+        half4 cellData = cellGridTex.read(uint2(cellIndex));
         half cellAlpha = cellData.b;
         if (cellAlpha > 0.001h) {
-            half2 local = half2(coord - float2(cellIdx) - 0.5);
-            half coverage = evaluateDigitCoverage(local, cellData.r > 0.0h, antiAlias, cellData.g, glow);
+            half2 local = half2(coord - float2(cellIndex) - 0.5);
+            half coverage = evaluateDigitCoverage(local, cellData.r > 0.5h, antiAlias, cellData.g, glow);
             if (coverage > 0.002h) {
                 half alpha = cellAlpha * coverage;
                 if (!isLight) {
@@ -468,7 +490,7 @@ fragment half4 horizonCompositeFragment(
     half3 composed = layerColor.rgb + canvasRgb * (1.0h - layerColor.a);
 
     if (reveal > 0.001h) {
-        float2 uv = float2(in.texCoord.x, 1.0 - in.texCoord.y);
+        float2 uv = float2(input.texCoord.x, 1.0 - input.texCoord.y);
         half2 scrimDelta = (half2(uv) - half2(0.5h, 0.53h)) * half2(1.785714h, 2.941176h);
         half scrimDistSq = dot(scrimDelta, scrimDelta);
         if (scrimDistSq < 4.5h) {
@@ -480,4 +502,34 @@ fragment half4 horizonCompositeFragment(
     }
 
     return half4(clamp(composed, 0.0h, 1.0h), 1.0h);
+}
+
+fragment half4 horizonCompositeFragment(
+    FullscreenVertexOut input [[stage_in]],
+    constant HorizonUniforms& uniforms [[buffer(0)]],
+    texture2d<half, access::sample> horizonColorTex [[texture(0)]],
+    texture2d<half, access::sample> horizonRevealTex [[texture(1)]],
+    texture2d<half, access::read> cellGridTex [[texture(2)]]
+) {
+    half4 pixelColor = horizonColorTex.sample(linearClampSampler, input.texCoord);
+    if (pixelColor.a <= 0.004h) {
+        return half4(half3(uniforms.canvasColor.rgb), 1.0h);
+    }
+    half reveal = uniforms.animParams.w >= 0.999
+        ? 1.0h
+        : horizonRevealTex.sample(linearClampSampler, input.texCoord).r;
+    return evaluateHorizonComposite(input, uniforms, pixelColor, reveal, cellGridTex);
+}
+
+fragment half4 horizonCompositeSteadyFragment(
+    FullscreenVertexOut input [[stage_in]],
+    constant HorizonUniforms& uniforms [[buffer(0)]],
+    texture2d<half, access::sample> horizonColorTex [[texture(0)]],
+    texture2d<half, access::read> cellGridTex [[texture(1)]]
+) {
+    half4 pixelColor = horizonColorTex.sample(linearClampSampler, input.texCoord);
+    if (pixelColor.a <= 0.004h) {
+        return half4(half3(uniforms.canvasColor.rgb), 1.0h);
+    }
+    return evaluateHorizonComposite(input, uniforms, pixelColor, 1.0h, cellGridTex);
 }

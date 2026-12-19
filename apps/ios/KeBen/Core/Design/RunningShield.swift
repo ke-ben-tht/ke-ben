@@ -68,7 +68,10 @@ struct RunningShield: View {
         let ink = GraphicsContext.Shading.color(strokeColor)
         let distantInk = GraphicsContext.Shading.color(strokeColor.opacity(0.64))
 
-        TimelineView(.animation(paused: !isVisible || reduceMotion || scenePhase != .active)) { frame in
+        let performanceMonitor = SystemPerformanceMonitor.shared
+        let frameInterval: TimeInterval = performanceMonitor.isConstrained ? (1.0 / 24.0) : (1.0 / 30.0)
+
+        TimelineView(.animation(minimumInterval: frameInterval, paused: !isVisible || reduceMotion || scenePhase != .active)) { frame in
             let phase = reduceMotion ? 0 : frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.64) / 0.64
             let bounce = (1 + cos(4 * .pi * phase)) / 2
             let swing = cos(2 * .pi * phase)
@@ -123,12 +126,12 @@ struct RunningShield: View {
             CGFloat((values[index] + (values[nextIndex] - values[index]) * fraction) * .pi / 180.0)
         }
 
-        let hipRad = angleRadians(hipAngles)
-        let kneeRad = angleRadians(kneeAngles)
-        let ankleRad = angleRadians(ankleAngles)
-        let ankleLocal = CGPoint(x: -168 * sin(kneeRad), y: 168 + 168 * cos(kneeRad))
+        let hipRadians = angleRadians(hipAngles)
+        let kneeRadians = angleRadians(kneeAngles)
+        let ankleRadians = angleRadians(ankleAngles)
+        let ankleLocal = CGPoint(x: -168 * sin(kneeRadians), y: 168 + 168 * cos(kneeRadians))
 
-        let legTransform = CGAffineTransform(translationX: 534, y: 575).rotated(by: hipRad)
+        let legTransform = CGAffineTransform(translationX: 534, y: 575).rotated(by: hipRadians)
         var combinedLimbs = Path()
         combinedLimbs.move(to: CGPoint.zero.applying(legTransform))
         combinedLimbs.addLine(to: CGPoint(x: 0, y: 168).applying(legTransform))
@@ -142,7 +145,7 @@ struct RunningShield: View {
 
         let footTransform = legTransform
             .translatedBy(x: ankleLocal.x, y: ankleLocal.y)
-            .rotated(by: kneeRad + ankleRad)
+            .rotated(by: kneeRadians + ankleRadians)
         context.stroke(footPath.applying(footTransform), with: distantInk, style: footStroke)
         context.fill(farHandPath.applying(armTransform), with: distantInk)
     }

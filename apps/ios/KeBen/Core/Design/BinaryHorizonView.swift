@@ -37,13 +37,13 @@ private struct BinaryHorizonStyle {
 }
 
 private struct BinaryHorizonUniformsBuffer {
-    var geomA: SIMD4<Float>
-    var geomB: SIMD4<Float>
+    var viewportGeometry: SIMD4<Float>
+    var skyGeometry: SIMD4<Float>
     var gridGeom: SIMD4<Float>
     var cellParams: SIMD4<Float>
     var animParams: SIMD4<Float>
-    var styleA: SIMD4<Float>
-    var styleB: SIMD4<Float>
+    var renderStyle: SIMD4<Float>
+    var effectStyle: SIMD4<Float>
     var canvasColor: SIMD4<Float>
     var viewportInfo: SIMD4<Float>
     var touchInfo: SIMD4<Float>
@@ -58,9 +58,9 @@ private struct BinaryHorizonUniformsBuffer {
         scheme: ColorScheme,
         increasedContrast: Bool
     ) {
-        let safeW = Float(max(size.width, 1))
-        let safeH = Float(max(size.height, 1))
-        let aspect = safeW / safeH
+        let safeWidth = Float(max(size.width, 1))
+        let safeHeight = Float(max(size.height, 1))
+        let aspect = safeWidth / safeHeight
         let span = 0.5 * max(aspect, 0.54)
         let currentTime = Float(frame.time)
         let smoothAspect = Self.smoothstep(edge0: 0.6, edge1: 1.2, value: aspect)
@@ -73,10 +73,10 @@ private struct BinaryHorizonUniformsBuffer {
         let style = BinaryHorizonStyle(scheme: scheme, increasedContrast: increasedContrast, width: size.width)
         let cellHeight = style.cellHeight
         let cellWidth = cellHeight * 0.60
-        let colsFloat = max(ceil(safeW / cellWidth), 1.0)
-        let rowsFloat = max(ceil(safeH / cellHeight), 1.0)
-        let gridOffsetX = (safeW - colsFloat * cellWidth) * 0.5
-        let gridOffsetY = (safeH - rowsFloat * cellHeight) * 0.5
+        let colsFloat = max(ceil(safeWidth / cellWidth), 1.0)
+        let rowsFloat = max(ceil(safeHeight / cellHeight), 1.0)
+        let gridOffsetX = (safeWidth - colsFloat * cellWidth) * 0.5
+        let gridOffsetY = (safeHeight - rowsFloat * cellHeight) * 0.5
 
         let touchX = (Float(frame.touchPoint.x) - 0.5) * aspect
         let touchY = (1.0 - Float(frame.touchPoint.y)) - 0.5
@@ -92,15 +92,15 @@ private struct BinaryHorizonUniformsBuffer {
                 : SIMD4<Float>(0.059, 0.067, 0.090, 1.0)
         }
 
-        self.geomA = SIMD4<Float>(1.0 / safeW, 1.0 / safeH, aspect, 1.0 / span)
-        self.geomB = SIMD4<Float>(1.0 / max(skySpanX, 0.18), 1.0 / 0.72, sunX, sunY)
+        self.viewportGeometry = SIMD4<Float>(1.0 / safeWidth, 1.0 / safeHeight, aspect, 1.0 / span)
+        self.skyGeometry = SIMD4<Float>(1.0 / max(skySpanX, 0.18), 1.0 / 0.72, sunX, sunY)
         self.gridGeom = SIMD4<Float>(gridOffsetX, gridOffsetY, 1.0 / cellWidth, 1.0 / cellHeight)
         self.cellParams = SIMD4<Float>(cellWidth, cellHeight, 0.75 / max(cellHeight, 1.0), floor(currentTime * 10.0))
         self.animParams = SIMD4<Float>(currentTime * 0.3, -currentTime * 0.24, -0.52 + 0.018 * archWaveA, Float(frame.intro))
-        self.styleA = SIMD4<Float>(style.isLight ? 1.0 : 0.0, style.gradientOpacity, style.glyphOpacity, style.density)
-        self.styleB = SIMD4<Float>(style.depthOfField, style.glow, Float(frame.touchStrength), 0.0)
+        self.renderStyle = SIMD4<Float>(style.isLight ? 1.0 : 0.0, style.gradientOpacity, style.glyphOpacity, style.density)
+        self.effectStyle = SIMD4<Float>(style.depthOfField, style.glow, Float(frame.touchStrength), 0.0)
         self.canvasColor = canvasRgb
-        self.viewportInfo = SIMD4<Float>(safeW, safeH, colsFloat, rowsFloat)
+        self.viewportInfo = SIMD4<Float>(safeWidth, safeHeight, colsFloat, rowsFloat)
         self.touchInfo = SIMD4<Float>(touchX, touchY, 0.0, 0.0)
         self.cols = Int(colsFloat)
         self.rows = Int(rowsFloat)
@@ -114,25 +114,25 @@ private struct BinaryHorizonUniformsBuffer {
 }
 
 private struct BinaryHorizonShaderUniforms {
-    var geomA: SIMD4<Float>
-    var geomB: SIMD4<Float>
+    var viewportGeometry: SIMD4<Float>
+    var skyGeometry: SIMD4<Float>
     var gridGeom: SIMD4<Float>
     var cellParams: SIMD4<Float>
     var animParams: SIMD4<Float>
-    var styleA: SIMD4<Float>
-    var styleB: SIMD4<Float>
+    var renderStyle: SIMD4<Float>
+    var effectStyle: SIMD4<Float>
     var canvasColor: SIMD4<Float>
     var viewportInfo: SIMD4<Float>
     var touchInfo: SIMD4<Float>
 
     init(from buffer: BinaryHorizonUniformsBuffer) {
-        self.geomA = buffer.geomA
-        self.geomB = buffer.geomB
+        self.viewportGeometry = buffer.viewportGeometry
+        self.skyGeometry = buffer.skyGeometry
         self.gridGeom = buffer.gridGeom
         self.cellParams = buffer.cellParams
         self.animParams = buffer.animParams
-        self.styleA = buffer.styleA
-        self.styleB = buffer.styleB
+        self.renderStyle = buffer.renderStyle
+        self.effectStyle = buffer.effectStyle
         self.canvasColor = buffer.canvasColor
         self.viewportInfo = buffer.viewportInfo
         self.touchInfo = buffer.touchInfo
@@ -200,21 +200,21 @@ private enum BinaryHorizonRampLUTBuilder {
     }
 
     private static func smoothstep(_ edge0: Float, _ edge1: Float, _ value: Float) -> Float {
-        let t = min(max((value - edge0) / (edge1 - edge0), 0.0), 1.0)
-        return t * t * (3.0 - 2.0 * t)
+        let clamped = min(max((value - edge0) / (edge1 - edge0), 0.0), 1.0)
+        return clamped * clamped * (3.0 - 2.0 * clamped)
     }
 
     private static func oklabToLinearRgb(_ lab: SIMD3<Float>) -> SIMD3<Float> {
-        var l = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z
-        var m = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z
-        var s = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z
-        l = l * l * l
-        m = m * m * m
-        s = s * s * s
+        var coneL = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z
+        var coneM = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z
+        var coneS = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z
+        coneL = coneL * coneL * coneL
+        coneM = coneM * coneM * coneM
+        coneS = coneS * coneS * coneS
         return SIMD3<Float>(
-            4.07674166 * l - 3.30771159 * m + 0.23096993 * s,
-            -1.26843800 * l + 2.60975740 * m - 0.34131940 * s,
-            -0.00419609 * l - 0.70341861 * m + 1.70761470 * s
+            4.07674166 * coneL - 3.30771159 * coneM + 0.23096993 * coneS,
+            -1.26843800 * coneL + 2.60975740 * coneM - 0.34131940 * coneS,
+            -0.00419609 * coneL - 0.70341861 * coneM + 1.70761470 * coneS
         )
     }
 
@@ -244,35 +244,42 @@ private enum BinaryHorizonMetalShared {
     @MainActor static let resources: BinaryHorizonMetalResources? = BinaryHorizonMetalResources()
 }
 
+private struct ParabolicBlurShaderUniforms {
+    var stepOffsets: SIMD4<Float>
+    var mipParams: SIMD4<Float>
+}
+
 @MainActor
 private final class BinaryHorizonMetalResources {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let horizonFieldPipeline: MTLRenderPipelineState
+    let horizonFieldSteadyPipeline: MTLRenderPipelineState
     let cellGridPipeline: MTLComputePipelineState
     let compositePipeline: MTLRenderPipelineState
+    let compositeSteadyPipeline: MTLRenderPipelineState
     let parabolicBlurPipeline: MTLRenderPipelineState?
     let parabolicPassthroughPipeline: MTLRenderPipelineState?
-    let parabolicStage1Pipeline: MTLRenderPipelineState?
-    let parabolicStage2Pipeline: MTLRenderPipelineState?
+    let parabolicDomeOnlyPipeline: MTLRenderPipelineState?
+    let parabolicCircleOnlyPipeline: MTLRenderPipelineState?
     let parabolicMorphPipeline: MTLRenderPipelineState?
     let lightRampLUT: MTLTexture
     let darkRampLUT: MTLTexture
 
     var supportsParabolicDome: Bool {
         parabolicPassthroughPipeline != nil
-            && parabolicStage1Pipeline != nil
-            && parabolicStage2Pipeline != nil
+            && parabolicDomeOnlyPipeline != nil
+            && parabolicCircleOnlyPipeline != nil
             && parabolicMorphPipeline != nil
     }
 
-    func parabolicGlassPipeline(for mode: ParabolicGlassPipelineMode) -> MTLRenderPipelineState? {
+    func parabolicDomePipeline(for mode: ParabolicDomePipelineMode) -> MTLRenderPipelineState? {
         switch mode {
-        case .stage1Parabola:
-            return parabolicStage1Pipeline
-        case .stage2Circle:
-            return parabolicStage2Pipeline
-        case .morphFull:
+        case .parabola:
+            return parabolicDomeOnlyPipeline
+        case .circle:
+            return parabolicCircleOnlyPipeline
+        case .morphing:
             return parabolicMorphPipeline
         }
     }
@@ -283,99 +290,115 @@ private final class BinaryHorizonMetalResources {
               let library = device.makeDefaultLibrary(),
               let vertexFunc = library.makeFunction(name: "horizonFullscreenVertex"),
               let fieldFragFunc = library.makeFunction(name: "horizonFieldFragment"),
+              let fieldSteadyFragFunc = library.makeFunction(name: "horizonFieldSteadyFragment"),
               let cellKernelFunc = library.makeFunction(name: "horizonCellGridKernel"),
               let compositeFragFunc = library.makeFunction(name: "horizonCompositeFragment"),
+              let compositeSteadyFragFunc = library.makeFunction(name: "horizonCompositeSteadyFragment"),
               let lightLUT = BinaryHorizonRampLUTBuilder.makeTexture(device: device, isLight: true),
               let darkLUT = BinaryHorizonRampLUTBuilder.makeTexture(device: device, isLight: false)
         else {
             return nil
         }
 
-        let fieldDesc = MTLRenderPipelineDescriptor()
-        fieldDesc.vertexFunction = vertexFunc
-        fieldDesc.fragmentFunction = fieldFragFunc
-        fieldDesc.colorAttachments[0].pixelFormat = .rgba16Float
-        fieldDesc.colorAttachments[1].pixelFormat = .r8Unorm
+        let fieldDescriptor = MTLRenderPipelineDescriptor()
+        fieldDescriptor.vertexFunction = vertexFunc
+        fieldDescriptor.fragmentFunction = fieldFragFunc
+        fieldDescriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+        fieldDescriptor.colorAttachments[1].pixelFormat = .r8Unorm
 
-        let compositeDesc = MTLRenderPipelineDescriptor()
-        compositeDesc.vertexFunction = vertexFunc
-        compositeDesc.fragmentFunction = compositeFragFunc
-        compositeDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let fieldSteadyDescriptor = MTLRenderPipelineDescriptor()
+        fieldSteadyDescriptor.vertexFunction = vertexFunc
+        fieldSteadyDescriptor.fragmentFunction = fieldSteadyFragFunc
+        fieldSteadyDescriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
 
-        guard let fieldPipeline = try? device.makeRenderPipelineState(descriptor: fieldDesc),
+        let compositeDescriptor = MTLRenderPipelineDescriptor()
+        compositeDescriptor.vertexFunction = vertexFunc
+        compositeDescriptor.fragmentFunction = compositeFragFunc
+        compositeDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+
+        let compositeSteadyDescriptor = MTLRenderPipelineDescriptor()
+        compositeSteadyDescriptor.vertexFunction = vertexFunc
+        compositeSteadyDescriptor.fragmentFunction = compositeSteadyFragFunc
+        compositeSteadyDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+
+        guard let fieldPipeline = try? device.makeRenderPipelineState(descriptor: fieldDescriptor),
+              let fieldSteadyPipeline = try? device.makeRenderPipelineState(descriptor: fieldSteadyDescriptor),
               let gridPipeline = try? device.makeComputePipelineState(function: cellKernelFunc),
-              let compPipeline = try? device.makeRenderPipelineState(descriptor: compositeDesc)
+              let builtCompositePipeline = try? device.makeRenderPipelineState(descriptor: compositeDescriptor),
+              let builtCompositeSteadyPipeline = try? device.makeRenderPipelineState(descriptor: compositeSteadyDescriptor)
         else {
             return nil
         }
 
         var parabolicBlur: MTLRenderPipelineState? = nil
-        if let parabolicGlassVert = library.makeFunction(name: "parabolicGlassVertex"),
-           let blurFrag = library.makeFunction(name: "parabolicAppleBlurFragment") {
-            let blurDesc = MTLRenderPipelineDescriptor()
-            blurDesc.vertexFunction = parabolicGlassVert
-            blurDesc.fragmentFunction = blurFrag
-            blurDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            parabolicBlur = try? device.makeRenderPipelineState(descriptor: blurDesc)
+        if let parabolicDomeVertex = library.makeFunction(name: "parabolicDomeVertex"),
+           let blurFragment = library.makeFunction(name: "parabolicDomeBlurFragment") {
+            let blurDescriptor = MTLRenderPipelineDescriptor()
+            blurDescriptor.vertexFunction = parabolicDomeVertex
+            blurDescriptor.fragmentFunction = blurFragment
+            blurDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            parabolicBlur = try? device.makeRenderPipelineState(descriptor: blurDescriptor)
         }
 
         var parabolicPassthrough: MTLRenderPipelineState? = nil
-        var parabolicStage1: MTLRenderPipelineState? = nil
-        var parabolicStage2: MTLRenderPipelineState? = nil
+        var parabolicDomeOnly: MTLRenderPipelineState? = nil
+        var parabolicCircleOnly: MTLRenderPipelineState? = nil
         var parabolicMorph: MTLRenderPipelineState? = nil
-        if let parabolicRectVert = library.makeFunction(name: "parabolicRectVertex") {
-            if let passthroughFrag = library.makeFunction(name: "parabolicPassthroughFragment") {
-                let passthroughDesc = MTLRenderPipelineDescriptor()
-                passthroughDesc.vertexFunction = parabolicRectVert
-                passthroughDesc.fragmentFunction = passthroughFrag
-                passthroughDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-                parabolicPassthrough = try? device.makeRenderPipelineState(descriptor: passthroughDesc)
+        if let parabolicRectVertex = library.makeFunction(name: "parabolicRectVertex") {
+            if let passthroughFragment = library.makeFunction(name: "parabolicPassthroughFragment") {
+                let passthroughDescriptor = MTLRenderPipelineDescriptor()
+                passthroughDescriptor.vertexFunction = parabolicRectVertex
+                passthroughDescriptor.fragmentFunction = passthroughFragment
+                passthroughDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                parabolicPassthrough = try? device.makeRenderPipelineState(descriptor: passthroughDescriptor)
             }
-            parabolicStage1 = Self.makeParabolicGlassPipeline(
+            parabolicDomeOnly = Self.makeParabolicDomePipeline(
                 device: device,
                 library: library,
-                vertexFunction: parabolicRectVert,
-                mode: .stage1Parabola
+                vertexFunction: parabolicRectVertex,
+                mode: .parabola
             )
-            parabolicStage2 = Self.makeParabolicGlassPipeline(
+            parabolicCircleOnly = Self.makeParabolicDomePipeline(
                 device: device,
                 library: library,
-                vertexFunction: parabolicRectVert,
-                mode: .stage2Circle
+                vertexFunction: parabolicRectVertex,
+                mode: .circle
             )
-            parabolicMorph = Self.makeParabolicGlassPipeline(
+            parabolicMorph = Self.makeParabolicDomePipeline(
                 device: device,
                 library: library,
-                vertexFunction: parabolicRectVert,
-                mode: .morphFull
+                vertexFunction: parabolicRectVertex,
+                mode: .morphing
             )
         }
 
         self.device = device
         self.commandQueue = commandQueue
         self.horizonFieldPipeline = fieldPipeline
+        self.horizonFieldSteadyPipeline = fieldSteadyPipeline
         self.cellGridPipeline = gridPipeline
-        self.compositePipeline = compPipeline
+        self.compositePipeline = builtCompositePipeline
+        self.compositeSteadyPipeline = builtCompositeSteadyPipeline
         self.parabolicBlurPipeline = parabolicBlur
         self.parabolicPassthroughPipeline = parabolicPassthrough
-        self.parabolicStage1Pipeline = parabolicStage1
-        self.parabolicStage2Pipeline = parabolicStage2
+        self.parabolicDomeOnlyPipeline = parabolicDomeOnly
+        self.parabolicCircleOnlyPipeline = parabolicCircleOnly
         self.parabolicMorphPipeline = parabolicMorph
         self.lightRampLUT = lightLUT
         self.darkRampLUT = darkLUT
     }
 
-    private static func makeParabolicGlassPipeline(
+    private static func makeParabolicDomePipeline(
         device: MTLDevice,
         library: MTLLibrary,
         vertexFunction: MTLFunction,
-        mode: ParabolicGlassPipelineMode
+        mode: ParabolicDomePipelineMode
     ) -> MTLRenderPipelineState? {
         var modeRawValue = mode.rawValue
         let constantValues = MTLFunctionConstantValues()
         constantValues.setConstantValue(&modeRawValue, type: .int, index: 0)
         guard let fragmentFunction = try? library.makeFunction(
-            name: "parabolicLiquidGlassFragment",
+            name: "parabolicDomeFragment",
             constantValues: constantValues
         ) else {
             return nil
@@ -400,7 +423,7 @@ private struct HorizonBackdropCacheKey: Equatable {
 private struct PresentedFrameKey: Equatable {
     let backdropKey: HorizonBackdropCacheKey
     let useParabolicPass: Bool
-    let domeUniforms: ParabolicLiquidGlassShaderUniforms?
+    let domeUniforms: ParabolicDomeShaderUniforms?
 }
 
 private struct IntermediateTextureLayout: Equatable {
@@ -408,6 +431,7 @@ private struct IntermediateTextureLayout: Equatable {
     let drawableHeight: Int
     let cols: Int
     let rows: Int
+    let needsRevealTex: Bool
     let needsCompositeTex: Bool
     let needsBlurTex: Bool
 }
@@ -416,11 +440,12 @@ private struct IntermediateTextureLayout: Equatable {
 private final class BinaryHorizonMetalRenderer {
     private let resources: BinaryHorizonMetalResources
     private weak var metalLayer: CAMetalLayer?
-    private let fieldPassDesc: MTLRenderPassDescriptor
-    private let compositePassDesc: MTLRenderPassDescriptor
-    private let blurPassADesc: MTLRenderPassDescriptor
-    private let blurPassBDesc: MTLRenderPassDescriptor
-    private let domePassDesc: MTLRenderPassDescriptor
+    private let fieldPassDescriptor: MTLRenderPassDescriptor
+    private let fieldSteadyPassDescriptor: MTLRenderPassDescriptor
+    private let compositePassDescriptor: MTLRenderPassDescriptor
+    private let blurPassADescriptor: MTLRenderPassDescriptor
+    private let blurPassBDescriptor: MTLRenderPassDescriptor
+    private let domePassDescriptor: MTLRenderPassDescriptor
     private var horizonColorTex: MTLTexture?
     private var horizonRevealTex: MTLTexture?
     private var cellGridTex: MTLTexture?
@@ -429,13 +454,43 @@ private final class BinaryHorizonMetalRenderer {
     private var horizonBlurTexB: MTLTexture?
     private var cachedBackdropKey: HorizonBackdropCacheKey?
     private var cachedBlurValidRect: ParabolicPixelRect?
+    private var cachedCompositeMipmapsValid = false
     private var lastPresentedKey: PresentedFrameKey?
     private var lastTextureLayout: IntermediateTextureLayout?
+    private struct UncheckedCommandBufferBox: @unchecked Sendable {
+        let buffer: MTLCommandBuffer
+    }
+
+    private final class InFlightCommandBufferTracker: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<[ObjectIdentifier: UncheckedCommandBufferBox]>(initialState: [:])
+
+        func track(_ commandBuffer: MTLCommandBuffer) -> ObjectIdentifier {
+            let identifier = ObjectIdentifier(commandBuffer)
+            let box = UncheckedCommandBufferBox(buffer: commandBuffer)
+            lock.withLock { $0[identifier] = box }
+            return identifier
+        }
+
+        func remove(_ identifier: ObjectIdentifier) {
+            lock.withLock { _ = $0.removeValue(forKey: identifier) }
+        }
+
+        func waitUntilAllCompleted() {
+            let pending = lock.withLock { Array($0.values) }
+            for box in pending {
+                box.buffer.waitUntilCompleted()
+            }
+        }
+    }
+
     private let inFlightSemaphore = DispatchSemaphore(value: 3)
     private let slotWaiterPending = OSAllocatedUnfairLock(initialState: false)
+    private let inFlightCommandBuffers = InFlightCommandBufferTracker()
+    private var isBackgrounded = false
 
     var scheme: ColorScheme = .light
     var increasedContrast = false
+    var isCriticallyThrottled = false
     var domeInput = ParabolicDomeInput()
     var onFrameSlotAvailable: (() -> Void)?
 
@@ -443,17 +498,18 @@ private final class BinaryHorizonMetalRenderer {
         self.resources = resources
         self.metalLayer = layer
 
-        let fieldPassDesc = MTLRenderPassDescriptor()
-        fieldPassDesc.colorAttachments[0].loadAction = .dontCare
-        fieldPassDesc.colorAttachments[0].storeAction = .store
-        fieldPassDesc.colorAttachments[1].loadAction = .dontCare
-        fieldPassDesc.colorAttachments[1].storeAction = .store
-        self.fieldPassDesc = fieldPassDesc
+        let fieldPassDescriptor = MTLRenderPassDescriptor()
+        fieldPassDescriptor.colorAttachments[0].loadAction = .dontCare
+        fieldPassDescriptor.colorAttachments[0].storeAction = .store
+        fieldPassDescriptor.colorAttachments[1].loadAction = .dontCare
+        fieldPassDescriptor.colorAttachments[1].storeAction = .store
+        self.fieldPassDescriptor = fieldPassDescriptor
+        self.fieldSteadyPassDescriptor = Self.makeSingleAttachmentPassDescriptor()
 
-        self.compositePassDesc = Self.makeSingleAttachmentPassDescriptor()
-        self.blurPassADesc = Self.makeSingleAttachmentPassDescriptor()
-        self.blurPassBDesc = Self.makeSingleAttachmentPassDescriptor()
-        self.domePassDesc = Self.makeSingleAttachmentPassDescriptor()
+        self.compositePassDescriptor = Self.makeSingleAttachmentPassDescriptor()
+        self.blurPassADescriptor = Self.makeSingleAttachmentPassDescriptor()
+        self.blurPassBDescriptor = Self.makeSingleAttachmentPassDescriptor()
+        self.domePassDescriptor = Self.makeSingleAttachmentPassDescriptor()
 
         layer.device = resources.device
         layer.pixelFormat = .bgra8Unorm
@@ -476,14 +532,22 @@ private final class BinaryHorizonMetalRenderer {
         height: Int
     ) -> MTLScissorRect? {
         guard !rect.isEmpty, width > 0, height > 0 else { return nil }
-        let x0 = min(max(rect.minX, 0), width)
-        let y0 = min(max(rect.minY, 0), height)
-        let x1 = min(max(rect.maxX, x0), width)
-        let y1 = min(max(rect.maxY, y0), height)
-        let scissorWidth = x1 - x0
-        let scissorHeight = y1 - y0
+        let minX = min(max(rect.minX, 0), width)
+        let minY = min(max(rect.minY, 0), height)
+        let maxX = min(max(rect.maxX, minX), width)
+        let maxY = min(max(rect.maxY, minY), height)
+        let scissorWidth = maxX - minX
+        let scissorHeight = maxY - minY
         guard scissorWidth > 0, scissorHeight > 0 else { return nil }
-        return MTLScissorRect(x: x0, y: y0, width: scissorWidth, height: scissorHeight)
+        return MTLScissorRect(x: minX, y: minY, width: scissorWidth, height: scissorHeight)
+    }
+
+    func setBackgrounded(_ backgrounded: Bool) {
+        isBackgrounded = backgrounded
+    }
+
+    func drainInFlightCommandBuffers() {
+        inFlightCommandBuffers.waitUntilAllCompleted()
     }
 
     func invalidatePresentationCache() {
@@ -496,13 +560,21 @@ private final class BinaryHorizonMetalRenderer {
         horizonBlurTexB = nil
         cachedBackdropKey = nil
         cachedBlurValidRect = nil
+        cachedCompositeMipmapsValid = false
         lastPresentedKey = nil
         lastTextureLayout = nil
     }
 
+    func releaseAllIntermediateTextures() {
+        horizonColorTex = nil
+        horizonRevealTex = nil
+        cellGridTex = nil
+        releaseTransientBackdropTextures()
+    }
+
     @discardableResult
     func render(frame: BinaryHorizonFrame) -> Bool {
-        guard UIApplication.shared.applicationState != .background else {
+        guard !isBackgrounded, UIApplication.shared.applicationState != .background else {
             return false
         }
         guard let metalLayer else { return false }
@@ -517,8 +589,8 @@ private final class BinaryHorizonMetalRenderer {
         )
 
         let wantsParabolicPass = domeInput.enabled && resources.supportsParabolicDome
-        let domeUniforms: ParabolicLiquidGlassShaderUniforms? = wantsParabolicPass
-            ? ParabolicLiquidGlassShaderUniforms(
+        let domeUniforms: ParabolicDomeShaderUniforms? = wantsParabolicPass
+            ? ParabolicDomeShaderUniforms(
                 logicalSize: targetSize,
                 drawableWidth: drawableWidth,
                 drawableHeight: drawableHeight,
@@ -536,8 +608,19 @@ private final class BinaryHorizonMetalRenderer {
             drawableHeight: drawableHeight,
             scale: scale
         )
-        let hasRequiredBlurTextures = resources.parabolicBlurPipeline == nil
-            || (horizonBlurTexA != nil && horizonBlurTexB != nil)
+        let needsRevealTex = frame.intro < 0.999
+        let needsBlur = wantsParabolicPass && !isCriticallyThrottled && resources.parabolicBlurPipeline != nil
+        if !needsBlur && (horizonBlurTexA != nil || horizonBlurTexB != nil) {
+            horizonBlurTexA = nil
+            horizonBlurTexB = nil
+            cachedBlurValidRect = nil
+            lastTextureLayout = nil
+        }
+        if !needsRevealTex && horizonRevealTex != nil {
+            horizonRevealTex = nil
+            lastTextureLayout = nil
+        }
+        let hasRequiredBlurTextures = !needsBlur || (horizonBlurTexA != nil && horizonBlurTexB != nil)
         let canReuseHorizonBackdrop = wantsParabolicPass
             && cachedBackdropKey == backdropKey
             && horizonCompositeTex != nil
@@ -572,10 +655,12 @@ private final class BinaryHorizonMetalRenderer {
                 drawableHeight: drawableHeight,
                 cols: builtUniforms.cols,
                 rows: builtUniforms.rows,
-                needsCompositeTex: wantsParabolicPass
+                needsRevealTex: needsRevealTex,
+                needsCompositeTex: wantsParabolicPass,
+                needsBlurTex: needsBlur
             )
             guard horizonColorTex != nil,
-                  horizonRevealTex != nil,
+                  (!needsRevealTex || horizonRevealTex != nil),
                   cellGridTex != nil
             else {
                 inFlightSemaphore.signal()
@@ -595,7 +680,10 @@ private final class BinaryHorizonMetalRenderer {
 
         let semaphore = inFlightSemaphore
         let waiterFlag = slotWaiterPending
+        let bufferTracker = inFlightCommandBuffers
+        let bufferID = bufferTracker.track(commandBuffer)
         commandBuffer.addCompletedHandler { [weak self] _ in
+            bufferTracker.remove(bufferID)
             semaphore.signal()
             let shouldNotify = waiterFlag.withLock { pending -> Bool in
                 let wasPending = pending
@@ -611,25 +699,40 @@ private final class BinaryHorizonMetalRenderer {
         if !canReuseHorizonBackdrop,
            let uniformsBuffer,
            let horizonColorTex,
-           let horizonRevealTex,
            let cellGridTex {
             var shaderUniforms = BinaryHorizonShaderUniforms(from: uniformsBuffer)
             let uniformsLength = MemoryLayout<BinaryHorizonShaderUniforms>.stride
 
-            fieldPassDesc.colorAttachments[0].texture = horizonColorTex
-            fieldPassDesc.colorAttachments[1].texture = horizonRevealTex
-            let fieldEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: fieldPassDesc)
-            fieldPassDesc.colorAttachments[0].texture = nil
-            fieldPassDesc.colorAttachments[1].texture = nil
-            if let fieldEncoder {
-                fieldEncoder.setRenderPipelineState(resources.horizonFieldPipeline)
-                fieldEncoder.setFragmentBytes(&shaderUniforms, length: uniformsLength, index: 0)
-                fieldEncoder.setFragmentTexture(
-                    uniformsBuffer.isLight ? resources.lightRampLUT : resources.darkRampLUT,
-                    index: 0
-                )
-                fieldEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                fieldEncoder.endEncoding()
+            if needsRevealTex, let horizonRevealTex {
+                fieldPassDescriptor.colorAttachments[0].texture = horizonColorTex
+                fieldPassDescriptor.colorAttachments[1].texture = horizonRevealTex
+                let fieldEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: fieldPassDescriptor)
+                fieldPassDescriptor.colorAttachments[0].texture = nil
+                fieldPassDescriptor.colorAttachments[1].texture = nil
+                if let fieldEncoder {
+                    fieldEncoder.setRenderPipelineState(resources.horizonFieldPipeline)
+                    fieldEncoder.setFragmentBytes(&shaderUniforms, length: uniformsLength, index: 0)
+                    fieldEncoder.setFragmentTexture(
+                        uniformsBuffer.isLight ? resources.lightRampLUT : resources.darkRampLUT,
+                        index: 0
+                    )
+                    fieldEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    fieldEncoder.endEncoding()
+                }
+            } else {
+                fieldSteadyPassDescriptor.colorAttachments[0].texture = horizonColorTex
+                let fieldEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: fieldSteadyPassDescriptor)
+                fieldSteadyPassDescriptor.colorAttachments[0].texture = nil
+                if let fieldEncoder {
+                    fieldEncoder.setRenderPipelineState(resources.horizonFieldSteadyPipeline)
+                    fieldEncoder.setFragmentBytes(&shaderUniforms, length: uniformsLength, index: 0)
+                    fieldEncoder.setFragmentTexture(
+                        uniformsBuffer.isLight ? resources.lightRampLUT : resources.darkRampLUT,
+                        index: 0
+                    )
+                    fieldEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    fieldEncoder.endEncoding()
+                }
             }
 
             if let computeEncoder = commandBuffer.makeComputeCommandEncoder() {
@@ -646,17 +749,27 @@ private final class BinaryHorizonMetalRenderer {
                 computeEncoder.endEncoding()
             }
 
-            compositePassDesc.colorAttachments[0].texture = useParabolicPass ? horizonCompositeTex : drawable.texture
-            let compositeEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: compositePassDesc)
-            compositePassDesc.colorAttachments[0].texture = nil
+            compositePassDescriptor.colorAttachments[0].texture = useParabolicPass ? horizonCompositeTex : drawable.texture
+            let compositeEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: compositePassDescriptor)
+            compositePassDescriptor.colorAttachments[0].texture = nil
             if let compositeEncoder {
-                compositeEncoder.setRenderPipelineState(resources.compositePipeline)
-                compositeEncoder.setFragmentBytes(&shaderUniforms, length: uniformsLength, index: 0)
-                compositeEncoder.setFragmentTexture(horizonColorTex, index: 0)
-                compositeEncoder.setFragmentTexture(horizonRevealTex, index: 1)
-                compositeEncoder.setFragmentTexture(cellGridTex, index: 2)
+                if needsRevealTex, let horizonRevealTex {
+                    compositeEncoder.setRenderPipelineState(resources.compositePipeline)
+                    compositeEncoder.setFragmentBytes(&shaderUniforms, length: uniformsLength, index: 0)
+                    compositeEncoder.setFragmentTexture(horizonColorTex, index: 0)
+                    compositeEncoder.setFragmentTexture(horizonRevealTex, index: 1)
+                    compositeEncoder.setFragmentTexture(cellGridTex, index: 2)
+                } else {
+                    compositeEncoder.setRenderPipelineState(resources.compositeSteadyPipeline)
+                    compositeEncoder.setFragmentBytes(&shaderUniforms, length: uniformsLength, index: 0)
+                    compositeEncoder.setFragmentTexture(horizonColorTex, index: 0)
+                    compositeEncoder.setFragmentTexture(cellGridTex, index: 1)
+                }
                 compositeEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 compositeEncoder.endEncoding()
+            }
+            if useParabolicPass {
+                cachedCompositeMipmapsValid = false
             }
         }
 
@@ -668,7 +781,8 @@ private final class BinaryHorizonMetalRenderer {
                 drawableHeight: drawableHeight
             )
             var blurredBackdropTex: MTLTexture = horizonCompositeTex
-            if let blurPipeline = resources.parabolicBlurPipeline,
+            if !isCriticallyThrottled,
+               let blurPipeline = resources.parabolicBlurPipeline,
                let blurTexA = horizonBlurTexA,
                let blurTexB = horizonBlurTexB {
                 let blurRects = activeDomeUniforms.conservativeBlurRects(
@@ -709,6 +823,8 @@ private final class BinaryHorizonMetalRenderer {
                     cachedBlurValidRect = fullBlurRect
                 }
                 blurredBackdropTex = blurTexB
+            } else {
+                cachedBlurValidRect = nil
             }
             cachedBackdropKey = backdropKey
 
@@ -717,9 +833,9 @@ private final class BinaryHorizonMetalRenderer {
                 drawableWidth: drawableWidth,
                 drawableHeight: drawableHeight
             )
-            domePassDesc.colorAttachments[0].texture = drawable.texture
-            let domeEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: domePassDesc)
-            domePassDesc.colorAttachments[0].texture = nil
+            domePassDescriptor.colorAttachments[0].texture = drawable.texture
+            let domeEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: domePassDescriptor)
+            domePassDescriptor.colorAttachments[0].texture = nil
             if let domeEncoder {
                 if stripCount > 0, let passthroughPipeline = resources.parabolicPassthroughPipeline {
                     var stripUniforms = stripUniformsValue
@@ -739,13 +855,13 @@ private final class BinaryHorizonMetalRenderer {
                 }
 
                 if !domeRect.isEmpty,
-                   let glassPipeline = resources.parabolicGlassPipeline(for: activeDomeUniforms.pipelineMode) {
+                   let domePipeline = resources.parabolicDomePipeline(for: activeDomeUniforms.pipelineMode) {
                     var domeRectUniforms = activeDomeUniforms.singleRectUniforms(
                         rect: domeRect,
                         drawableWidth: drawableWidth,
                         drawableHeight: drawableHeight
                     )
-                    domeEncoder.setRenderPipelineState(glassPipeline)
+                    domeEncoder.setRenderPipelineState(domePipeline)
                     domeEncoder.setVertexBytes(
                         &domeRectUniforms,
                         length: MemoryLayout<ParabolicRectsUniforms>.stride,
@@ -753,7 +869,7 @@ private final class BinaryHorizonMetalRenderer {
                     )
                     domeEncoder.setFragmentBytes(
                         &activeDomeUniforms,
-                        length: MemoryLayout<ParabolicLiquidGlassShaderUniforms>.stride,
+                        length: MemoryLayout<ParabolicDomeShaderUniforms>.stride,
                         index: 0
                     )
                     domeEncoder.setFragmentTexture(horizonCompositeTex, index: 0)
@@ -788,28 +904,39 @@ private final class BinaryHorizonMetalRenderer {
         passARect: ParabolicPixelRect,
         passBRect: ParabolicPixelRect
     ) {
+        if !cachedCompositeMipmapsValid && compositeTex.mipmapLevelCount > 1 {
+            if let blitEncoder = commandBuffer.makeBlitCommandEncoder() {
+                blitEncoder.generateMipmaps(for: compositeTex)
+                blitEncoder.endEncoding()
+                cachedCompositeMipmapsValid = true
+            }
+        }
+
+        let sourceMipLevel = Float(max(0, compositeTex.mipmapLevelCount - 1))
         if let scissorA = Self.clampedScissorRect(
             for: passARect,
             width: blurTexA.width,
             height: blurTexA.height
         ) {
-            let compW = Float(max(compositeTex.width, 1))
-            let compH = Float(max(compositeTex.height, 1))
-            var downsampleParams = SIMD4<Float>(
-                1.960085 / compW,
-                1.960085 / compH,
-                3.920676 / compW,
-                3.920676 / compH
+            let blurWidth = Float(max(blurTexA.width, 1))
+            var horizontalUniforms = ParabolicBlurShaderUniforms(
+                stepOffsets: SIMD4<Float>(
+                    1.317495 / blurWidth,
+                    0.0,
+                    3.143600 / blurWidth,
+                    0.0
+                ),
+                mipParams: SIMD4<Float>(sourceMipLevel, 0.0, 0.0, 0.0)
             )
-            blurPassADesc.colorAttachments[0].texture = blurTexA
-            let blurEncoderA = commandBuffer.makeRenderCommandEncoder(descriptor: blurPassADesc)
-            blurPassADesc.colorAttachments[0].texture = nil
+            blurPassADescriptor.colorAttachments[0].texture = blurTexA
+            let blurEncoderA = commandBuffer.makeRenderCommandEncoder(descriptor: blurPassADescriptor)
+            blurPassADescriptor.colorAttachments[0].texture = nil
             if let blurEncoderA {
                 blurEncoderA.setScissorRect(scissorA)
                 blurEncoderA.setRenderPipelineState(blurPipeline)
                 blurEncoderA.setFragmentBytes(
-                    &downsampleParams,
-                    length: MemoryLayout<SIMD4<Float>>.stride,
+                    &horizontalUniforms,
+                    length: MemoryLayout<ParabolicBlurShaderUniforms>.stride,
                     index: 0
                 )
                 blurEncoderA.setFragmentTexture(compositeTex, index: 0)
@@ -823,23 +950,25 @@ private final class BinaryHorizonMetalRenderer {
             width: blurTexB.width,
             height: blurTexB.height
         ) {
-            let blurW = Float(max(blurTexA.width, 1))
-            let blurH = Float(max(blurTexA.height, 1))
-            var refineParams = SIMD4<Float>(
-                1.35 / blurW,
-                1.35 / blurH,
-                2.70 / blurW,
-                2.70 / blurH
+            let blurHeight = Float(max(blurTexA.height, 1))
+            var verticalUniforms = ParabolicBlurShaderUniforms(
+                stepOffsets: SIMD4<Float>(
+                    0.0,
+                    1.317495 / blurHeight,
+                    0.0,
+                    3.143600 / blurHeight
+                ),
+                mipParams: .zero
             )
-            blurPassBDesc.colorAttachments[0].texture = blurTexB
-            let blurEncoderB = commandBuffer.makeRenderCommandEncoder(descriptor: blurPassBDesc)
-            blurPassBDesc.colorAttachments[0].texture = nil
+            blurPassBDescriptor.colorAttachments[0].texture = blurTexB
+            let blurEncoderB = commandBuffer.makeRenderCommandEncoder(descriptor: blurPassBDescriptor)
+            blurPassBDescriptor.colorAttachments[0].texture = nil
             if let blurEncoderB {
                 blurEncoderB.setScissorRect(scissorB)
                 blurEncoderB.setRenderPipelineState(blurPipeline)
                 blurEncoderB.setFragmentBytes(
-                    &refineParams,
-                    length: MemoryLayout<SIMD4<Float>>.stride,
+                    &verticalUniforms,
+                    length: MemoryLayout<ParabolicBlurShaderUniforms>.stride,
                     index: 0
                 )
                 blurEncoderB.setFragmentTexture(blurTexA, index: 0)
@@ -854,16 +983,18 @@ private final class BinaryHorizonMetalRenderer {
         drawableHeight: Int,
         cols: Int,
         rows: Int,
-        needsCompositeTex: Bool
+        needsRevealTex: Bool,
+        needsCompositeTex: Bool,
+        needsBlurTex: Bool
     ) {
         let safeCols = max(1, cols)
         let safeRows = max(1, rows)
-        let needsBlurTex = needsCompositeTex && resources.parabolicBlurPipeline != nil
         let layout = IntermediateTextureLayout(
             drawableWidth: drawableWidth,
             drawableHeight: drawableHeight,
             cols: safeCols,
             rows: safeRows,
+            needsRevealTex: needsRevealTex,
             needsCompositeTex: needsCompositeTex,
             needsBlurTex: needsBlurTex
         )
@@ -875,52 +1006,66 @@ private final class BinaryHorizonMetalRenderer {
         let lowResHeight = max(1, Int((Double(drawableHeight) * 0.3).rounded()))
 
         if horizonColorTex?.width != lowResWidth || horizonColorTex?.height != lowResHeight {
-            let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
+            let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
                 width: lowResWidth,
                 height: lowResHeight,
                 mipmapped: false
             )
-            colorDesc.storageMode = .private
-            colorDesc.usage = [.renderTarget, .shaderRead]
-            horizonColorTex = resources.device.makeTexture(descriptor: colorDesc)
+            colorDescriptor.storageMode = .private
+            colorDescriptor.usage = [.renderTarget, .shaderRead]
+            horizonColorTex = resources.device.makeTexture(descriptor: colorDescriptor)
+        }
 
-            let revealDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r8Unorm,
-                width: lowResWidth,
-                height: lowResHeight,
-                mipmapped: false
-            )
-            revealDesc.storageMode = .private
-            revealDesc.usage = [.renderTarget, .shaderRead]
-            horizonRevealTex = resources.device.makeTexture(descriptor: revealDesc)
+        if needsRevealTex {
+            if horizonRevealTex?.width != lowResWidth || horizonRevealTex?.height != lowResHeight {
+                let revealDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .r8Unorm,
+                    width: lowResWidth,
+                    height: lowResHeight,
+                    mipmapped: false
+                )
+                revealDescriptor.storageMode = .private
+                revealDescriptor.usage = [.renderTarget, .shaderRead]
+                horizonRevealTex = resources.device.makeTexture(descriptor: revealDescriptor)
+            }
+        } else {
+            horizonRevealTex = nil
         }
 
         if cellGridTex?.width != safeCols || cellGridTex?.height != safeRows {
-            let gridDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
+            let gridDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
                 width: safeCols,
                 height: safeRows,
                 mipmapped: false
             )
-            gridDesc.storageMode = .private
-            gridDesc.usage = [.shaderWrite, .shaderRead]
-            cellGridTex = resources.device.makeTexture(descriptor: gridDesc)
+            gridDescriptor.storageMode = .private
+            gridDescriptor.usage = [.shaderWrite, .shaderRead]
+            cellGridTex = resources.device.makeTexture(descriptor: gridDescriptor)
         }
 
         if needsCompositeTex {
-            if horizonCompositeTex?.width != drawableWidth || horizonCompositeTex?.height != drawableHeight {
+            let targetWidth = max(1, drawableWidth)
+            let targetHeight = max(1, drawableHeight)
+            let maxPossibleMips = max(1, Int(floor(log2(Double(max(targetWidth, targetHeight))))) + 1)
+            let targetMipLevels = min(3, maxPossibleMips)
+            if horizonCompositeTex?.width != targetWidth
+                || horizonCompositeTex?.height != targetHeight
+                || horizonCompositeTex?.mipmapLevelCount != targetMipLevels {
                 cachedBackdropKey = nil
                 cachedBlurValidRect = nil
-                let compDesc = MTLTextureDescriptor.texture2DDescriptor(
+                cachedCompositeMipmapsValid = false
+                let compositeDescriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .bgra8Unorm,
-                    width: max(1, drawableWidth),
-                    height: max(1, drawableHeight),
+                    width: targetWidth,
+                    height: targetHeight,
                     mipmapped: false
                 )
-                compDesc.storageMode = .private
-                compDesc.usage = [.renderTarget, .shaderRead]
-                horizonCompositeTex = resources.device.makeTexture(descriptor: compDesc)
+                compositeDescriptor.mipmapLevelCount = targetMipLevels
+                compositeDescriptor.storageMode = .private
+                compositeDescriptor.usage = [.renderTarget, .shaderRead]
+                horizonCompositeTex = resources.device.makeTexture(descriptor: compositeDescriptor)
             }
             if needsBlurTex {
                 let blurWidth = max(1, (drawableWidth + 3) / 4)
@@ -930,16 +1075,16 @@ private final class BinaryHorizonMetalRenderer {
                     || horizonBlurTexB == nil {
                     cachedBackdropKey = nil
                     cachedBlurValidRect = nil
-                    let blurDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    let blurDescriptor = MTLTextureDescriptor.texture2DDescriptor(
                         pixelFormat: .bgra8Unorm,
                         width: blurWidth,
                         height: blurHeight,
                         mipmapped: false
                     )
-                    blurDesc.storageMode = .private
-                    blurDesc.usage = [.renderTarget, .shaderRead]
-                    horizonBlurTexA = resources.device.makeTexture(descriptor: blurDesc)
-                    horizonBlurTexB = resources.device.makeTexture(descriptor: blurDesc)
+                    blurDescriptor.storageMode = .private
+                    blurDescriptor.usage = [.renderTarget, .shaderRead]
+                    horizonBlurTexA = resources.device.makeTexture(descriptor: blurDescriptor)
+                    horizonBlurTexB = resources.device.makeTexture(descriptor: blurDescriptor)
                 }
             } else {
                 cachedBlurValidRect = nil
@@ -949,13 +1094,14 @@ private final class BinaryHorizonMetalRenderer {
         } else {
             cachedBackdropKey = nil
             cachedBlurValidRect = nil
+            cachedCompositeMipmapsValid = false
             horizonCompositeTex = nil
             horizonBlurTexA = nil
             horizonBlurTexB = nil
         }
 
         let allAllocated = horizonColorTex != nil
-            && horizonRevealTex != nil
+            && (!needsRevealTex || horizonRevealTex != nil)
             && cellGridTex != nil
             && (!needsCompositeTex || horizonCompositeTex != nil)
             && (!needsBlurTex || (horizonBlurTexA != nil && horizonBlurTexB != nil))
@@ -1036,8 +1182,11 @@ final class BinaryHorizonDriver {
     private var lastTimestamp: TimeInterval = 0
     private var idleElapsed: TimeInterval = 0
     private var isActive = false
+    private var isAppBackgroundOrResigning = false
     private var reduceMotion = false
     private var isHighRateMode = false
+    private var isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var thermalState = ProcessInfo.processInfo.thermalState
     private var needsRenderOnActive = false
     private var renderCoalescedPending = false
     private var wakeBlockScheduled = false
@@ -1045,19 +1194,107 @@ final class BinaryHorizonDriver {
     private var pendingRetryCount = 0
     private var pendingTouchPoint: CGPoint?
     private var pendingTouchStrength: Double?
+    nonisolated(unsafe) private var lifecycleObserverTokens: [NSObjectProtocol] = []
 
     private static let introDuration: TimeInterval = 1.7
     private static let idleCoastDuration: TimeInterval = 2.0
     private static let touchDecayDuration: TimeInterval = 0.7
     private static let activeFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+    private static let constrainedActiveFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    private static let criticalActiveFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
     private static let idleFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+    private static let constrainedIdleFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)
 
     private struct UncheckedRunLoopCleanup: @unchecked Sendable {
         let link: CADisplayLink?
         let observer: CFRunLoopObserver?
     }
 
+    init() {
+        let center = NotificationCenter.default
+        let willResignToken = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAppWillResignActive()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleAppWillResignActive()
+                    }
+                }
+            }
+        }
+        let didEnterBackgroundToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAppDidEnterBackground()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleAppDidEnterBackground()
+                    }
+                }
+            }
+        }
+        let didBecomeActiveToken = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAppDidBecomeActive()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleAppDidBecomeActive()
+                    }
+                }
+            }
+        }
+        let powerToken = center.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPowerAndThermalBudget()
+            }
+        }
+        let thermalToken = center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPowerAndThermalBudget()
+            }
+        }
+        lifecycleObserverTokens = [
+            willResignToken,
+            didEnterBackgroundToken,
+            didBecomeActiveToken,
+            powerToken,
+            thermalToken
+        ]
+    }
+
     deinit {
+        let tokens = lifecycleObserverTokens
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
         let link = displayLink
         let observer = runLoopObserver
         guard link != nil || observer != nil else { return }
@@ -1083,13 +1320,80 @@ final class BinaryHorizonDriver {
         BinaryHorizonMetalShared.resources?.supportsParabolicDome ?? false
     }
 
+    private func effectiveFrameRateRange(highRate: Bool) -> CAFrameRateRange {
+        if thermalState == .critical {
+            return highRate ? Self.criticalActiveFrameRateRange : Self.constrainedIdleFrameRateRange
+        }
+        if isLowPowerModeEnabled || thermalState == .serious {
+            return highRate ? Self.constrainedActiveFrameRateRange : Self.constrainedIdleFrameRateRange
+        }
+        return highRate ? Self.activeFrameRateRange : Self.idleFrameRateRange
+    }
+
+    private func refreshPowerAndThermalBudget() {
+        let wasCriticallyThrottled = (thermalState == .critical)
+        isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+        thermalState = ProcessInfo.processInfo.thermalState
+        let isNowCriticallyThrottled = (thermalState == .critical)
+        renderer?.isCriticallyThrottled = isNowCriticallyThrottled
+        if let link = displayLink {
+            link.preferredFrameRateRange = effectiveFrameRateRange(highRate: isHighRateMode)
+        }
+        if wasCriticallyThrottled != isNowCriticallyThrottled && domeInput.enabled {
+            renderer?.invalidatePresentationCache()
+            scheduleCoalescedRender(ensureWake: true)
+        }
+    }
+
+    private func handleAppWillResignActive() {
+        isAppBackgroundOrResigning = true
+        needsRenderOnActive = true
+        renderer?.setBackgrounded(true)
+        renderCoalescedPending = false
+        stopDisplayLink()
+        removeRunLoopObserver()
+    }
+
+    private func handleAppDidEnterBackground() {
+        isAppBackgroundOrResigning = true
+        needsRenderOnActive = true
+        renderer?.setBackgrounded(true)
+        releaseResourcesForInactiveState(drainGPU: true)
+    }
+
+    private func handleAppDidBecomeActive() {
+        isAppBackgroundOrResigning = false
+        renderer?.setBackgrounded(false)
+        refreshPowerAndThermalBudget()
+        guard isActive else { return }
+        if reduceMotion {
+            setReduceMotion(true)
+        } else if frame.intro < 1.0 || frame.touchStrength > 0.001 || pendingTouchStrength != nil {
+            scheduleCoalescedRender(ensureWake: true)
+            wake(highRate: true)
+        } else if needsRenderOnActive {
+            scheduleCoalescedRender(ensureWake: true)
+        }
+    }
+
     fileprivate func attach(renderer: BinaryHorizonMetalRenderer) {
         self.renderer = renderer
         renderer.domeInput = domeInput
+        renderer.setBackgrounded(isAppBackgroundOrResigning || UIApplication.shared.applicationState == .background)
+        renderer.isCriticallyThrottled = (thermalState == .critical)
         renderer.onFrameSlotAvailable = { [weak self] in
             self?.flushPendingRenderIfNeeded()
         }
         scheduleCoalescedRender(ensureWake: true)
+    }
+
+    fileprivate func detach(renderer: BinaryHorizonMetalRenderer) {
+        guard self.renderer === renderer else { return }
+        self.renderer = nil
+        renderCoalescedPending = false
+        pendingRetryCount = 0
+        stopDisplayLink()
+        removeRunLoopObserver()
     }
 
     func updateDome(_ next: ParabolicDomeInput) {
@@ -1130,7 +1434,7 @@ final class BinaryHorizonDriver {
             return false
         }
         return abs(current.progress - next.progress) < 0.0001
-            && abs(current.charge - next.charge) < 0.001
+            && abs(current.innerGlowIntensity - next.innerGlowIntensity) < 0.001
             && abs(current.offsetX - next.offsetX) < 0.05
             && abs(current.offsetY - next.offsetY) < 0.05
             && abs(current.apexBounce - next.apexBounce) < 0.05
@@ -1162,19 +1466,24 @@ final class BinaryHorizonDriver {
         runLoopObserver = nil
     }
 
-    private func releaseResourcesForInactiveState() {
+    private func releaseResourcesForInactiveState(drainGPU: Bool = false) {
         renderCoalescedPending = false
         pendingRetryCount = 0
         stopDisplayLink()
         removeRunLoopObserver()
         renderer?.invalidatePresentationCache()
-        renderer?.releaseTransientBackdropTextures()
+        if drainGPU {
+            renderer?.drainInFlightCommandBuffers()
+            renderer?.releaseAllIntermediateTextures()
+        } else {
+            renderer?.releaseTransientBackdropTextures()
+        }
     }
 
     private func scheduleCoalescedRender(ensureWake: Bool = false) {
-        if UIApplication.shared.applicationState == .background {
+        if isAppBackgroundOrResigning || UIApplication.shared.applicationState == .background {
             needsRenderOnActive = true
-            releaseResourcesForInactiveState()
+            releaseResourcesForInactiveState(drainGPU: UIApplication.shared.applicationState == .background)
             return
         }
         guard isActive, renderer != nil else {
@@ -1219,6 +1528,7 @@ final class BinaryHorizonDriver {
     private func flushPendingRenderIfNeeded() {
         guard isActive,
               needsRenderOnActive,
+              !isAppBackgroundOrResigning,
               UIApplication.shared.applicationState != .background else {
             return
         }
@@ -1230,9 +1540,9 @@ final class BinaryHorizonDriver {
     }
 
     private func renderOrDefer(_ targetFrame: BinaryHorizonFrame) {
-        if UIApplication.shared.applicationState == .background {
+        if isAppBackgroundOrResigning || UIApplication.shared.applicationState == .background {
             needsRenderOnActive = true
-            releaseResourcesForInactiveState()
+            releaseResourcesForInactiveState(drainGPU: UIApplication.shared.applicationState == .background)
             return
         }
         guard isActive, let renderer else {
@@ -1254,6 +1564,7 @@ final class BinaryHorizonDriver {
               !runningDisplayLink,
               !pendingRetryScheduled,
               pendingRetryCount < 8,
+              !isAppBackgroundOrResigning,
               UIApplication.shared.applicationState != .background else {
             return
         }
@@ -1286,9 +1597,9 @@ final class BinaryHorizonDriver {
         let stateChanged = isActive != active
         isActive = active
         if active {
-            guard UIApplication.shared.applicationState != .background else {
+            guard !isAppBackgroundOrResigning, UIApplication.shared.applicationState != .background else {
                 needsRenderOnActive = true
-                releaseResourcesForInactiveState()
+                releaseResourcesForInactiveState(drainGPU: UIApplication.shared.applicationState == .background)
                 return
             }
             if reduceMotion {
@@ -1307,7 +1618,7 @@ final class BinaryHorizonDriver {
             guard stateChanged else { return }
             pendingTouchPoint = nil
             pendingTouchStrength = nil
-            releaseResourcesForInactiveState()
+            releaseResourcesForInactiveState(drainGPU: true)
         }
     }
 
@@ -1324,9 +1635,9 @@ final class BinaryHorizonDriver {
 
     private func wake(highRate: Bool) {
         guard isActive, !reduceMotion else { return }
-        guard UIApplication.shared.applicationState != .background else {
+        guard !isAppBackgroundOrResigning, UIApplication.shared.applicationState != .background else {
             needsRenderOnActive = true
-            releaseResourcesForInactiveState()
+            releaseResourcesForInactiveState(drainGPU: UIApplication.shared.applicationState == .background)
             return
         }
         if displayLink == nil {
@@ -1340,7 +1651,7 @@ final class BinaryHorizonDriver {
             }
             let createdLink = CADisplayLink(target: linkProxy, selector: #selector(HorizonDisplayLinkProxy.handleFrame(_:)))
             isHighRateMode = highRate
-            createdLink.preferredFrameRateRange = highRate ? Self.activeFrameRateRange : Self.idleFrameRateRange
+            createdLink.preferredFrameRateRange = effectiveFrameRateRange(highRate: highRate)
             createdLink.add(to: .main, forMode: .common)
             displayLink = createdLink
             proxy = linkProxy
@@ -1348,7 +1659,7 @@ final class BinaryHorizonDriver {
         } else if let link = displayLink {
             if isHighRateMode != highRate {
                 isHighRateMode = highRate
-                link.preferredFrameRateRange = highRate ? Self.activeFrameRateRange : Self.idleFrameRateRange
+                link.preferredFrameRateRange = effectiveFrameRateRange(highRate: highRate)
             }
             if link.isPaused {
                 lastTimestamp = 0
@@ -1401,19 +1712,17 @@ final class BinaryHorizonDriver {
 
         if let link = displayLink, isHighRateMode != isActivelyAnimating {
             isHighRateMode = isActivelyAnimating
-            link.preferredFrameRateRange = isActivelyAnimating
-                ? Self.activeFrameRateRange
-                : Self.idleFrameRateRange
+            link.preferredFrameRateRange = effectiveFrameRateRange(highRate: isActivelyAnimating)
         }
 
         frame = next
     }
 
     private func step(timestamp: TimeInterval) {
-        guard isActive, UIApplication.shared.applicationState != .background else {
-            if UIApplication.shared.applicationState == .background {
+        guard isActive, !isAppBackgroundOrResigning, UIApplication.shared.applicationState != .background else {
+            if isAppBackgroundOrResigning || UIApplication.shared.applicationState == .background {
                 needsRenderOnActive = true
-                releaseResourcesForInactiveState()
+                releaseResourcesForInactiveState(drainGPU: UIApplication.shared.applicationState == .background)
             } else {
                 stopDisplayLink()
             }
@@ -1433,6 +1742,7 @@ private struct BinaryHorizonMetalView: UIViewRepresentable {
 
     final class Coordinator {
         var renderer: BinaryHorizonMetalRenderer?
+        weak var driver: BinaryHorizonDriver?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1445,6 +1755,7 @@ private struct BinaryHorizonMetalView: UIViewRepresentable {
         renderer.scheme = scheme
         renderer.increasedContrast = increasedContrast
         context.coordinator.renderer = renderer
+        context.coordinator.driver = driver
         hostView.onBoundsReady = { [weak driver] in
             driver?.handleDrawableGeometryChanged()
         }
@@ -1454,6 +1765,7 @@ private struct BinaryHorizonMetalView: UIViewRepresentable {
 
     func updateUIView(_ uiView: BinaryHorizonMetalHostView, context: Context) {
         guard let renderer = context.coordinator.renderer else { return }
+        context.coordinator.driver = driver
         let appearanceChanged = renderer.scheme != scheme
             || renderer.increasedContrast != increasedContrast
         renderer.scheme = scheme
@@ -1461,6 +1773,19 @@ private struct BinaryHorizonMetalView: UIViewRepresentable {
         if appearanceChanged {
             driver.renderCurrentFrameIfPossible()
         }
+    }
+
+    static func dismantleUIView(_ uiView: BinaryHorizonMetalHostView, coordinator: Coordinator) {
+        uiView.onBoundsReady = nil
+        if let renderer = coordinator.renderer {
+            renderer.setBackgrounded(true)
+            renderer.onFrameSlotAvailable = nil
+            renderer.drainInFlightCommandBuffers()
+            renderer.releaseAllIntermediateTextures()
+            coordinator.driver?.detach(renderer: renderer)
+        }
+        coordinator.renderer = nil
+        coordinator.driver = nil
     }
 }
 

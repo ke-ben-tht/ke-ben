@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ShieldHighFive: View {
     var size: CGFloat = 200
+    var isVisible: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -16,7 +17,9 @@ struct ShieldHighFive: View {
         let impact = start.addingTimeInterval(Self.duration * Self.contact / 100)
         let burst = impact.addingTimeInterval(0.09)
         let ink = GraphicsContext.Shading.color(AppTheme.mark(scheme))
-        TimelineView(.animation(paused: reduceMotion || finished || scenePhase != .active)) { tick in
+        let performanceMonitor = SystemPerformanceMonitor.shared
+        let frameInterval: TimeInterval = performanceMonitor.isConstrained ? (1.0 / 30.0) : (1.0 / 60.0)
+        TimelineView(.animation(minimumInterval: frameInterval, paused: !isVisible || reduceMotion || finished || scenePhase != .active)) { tick in
             let elapsed = tick.date.timeIntervalSince(start)
             let pose = HighFivePose(
                 phase: reduceMotion ? 25 : elapsed / Self.duration * 100,
@@ -24,14 +27,14 @@ struct ShieldHighFive: View {
             )
             Canvas { context, bounds in
                 context.scaleBy(x: bounds.width / 640, y: bounds.height / 440)
-                pose.drawBuddy(context, right: false)
-                pose.drawBuddy(context, right: true)
+                pose.drawShieldFigure(context, right: false)
+                pose.drawShieldFigure(context, right: true)
                 pose.drawRays(context, progress: reduceMotion ? 0.35 : tick.date.timeIntervalSince(impact) / 0.18)
             }
         }
         .frame(width: size, height: size * 440 / 640)
         .anchorPreference(key: HighFiveImpact.self, value: .bounds) { bounds in
-            reduceMotion || finished ? nil : HighFiveImpact(bounds: bounds, date: burst)
+            !isVisible || reduceMotion || finished ? nil : HighFiveImpact(bounds: bounds, date: burst)
         }
         .task {
             let remaining = burst.addingTimeInterval(HighFiveImpact.flight).timeIntervalSinceNow
@@ -82,6 +85,8 @@ extension View {
 private struct HighFiveConfetti: View {
     let point: CGPoint
     let impact: Date
+    var isVisible: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var origin: CGPoint?
     @State private var hasImpacted = false
@@ -106,34 +111,37 @@ private struct HighFiveConfetti: View {
     private static let longPaperPath = Path(roundedRect: CGRect(x: -3.5, y: -6.5, width: 7, height: 13.0), cornerRadius: 1)
 
     var body: some View {
+        let performanceMonitor = SystemPerformanceMonitor.shared
+        let frameInterval: TimeInterval = performanceMonitor.isConstrained ? (1.0 / 30.0) : (1.0 / 60.0)
         Group {
-            if hasImpacted && !hasFinished {
-                TimelineView(.animation(paused: scenePhase != .active)) { tick in
-                    let t = tick.date.timeIntervalSince(impact) / HighFiveImpact.flight
-                    if (0..<1).contains(t) {
+            if isVisible && !reduceMotion && hasImpacted && !hasFinished {
+                TimelineView(.animation(minimumInterval: frameInterval, paused: !isVisible || reduceMotion || scenePhase != .active)) { tick in
+                    let flightProgress = tick.date.timeIntervalSince(impact) / HighFiveImpact.flight
+                    if (0..<1).contains(flightProgress) {
                         Canvas { context, size in
                             let start = origin ?? point
                             let count = size.width <= 520 ? 48 : 72
-                            let rise = min(1, t / 0.21)
-                            let fall = max(0, (t - 0.21) / 0.79)
-                            let fade = max(0, (t - 0.25) / 0.75)
-                            let scale = min(1, 0.25 + t * 10)
-                            let oneMinusT = 1 - t
-                            let horizontalEase = 1 - oneMinusT * oneMinusT
-                            context.opacity = min(1, t / 0.04) * (1 - fade * fade * (3 - 2 * fade))
-                            for i in 0..<count {
-                                let piece = Self.paper[i]
-                                let target = ((Double(i) + piece.target) / Double(count) * 1.08 - 0.04) * size.width
-                                let x = start.x + (target - start.x) * horizontalEase
+                            let rise = min(1, flightProgress / 0.21)
+                            let fall = max(0, (flightProgress - 0.21) / 0.79)
+                            let fade = max(0, (flightProgress - 0.25) / 0.75)
+                            let scale = min(1, 0.25 + flightProgress * 10)
+                            let remainingProgress = 1 - flightProgress
+                            let horizontalEase = 1 - remainingProgress * remainingProgress
+                            context.opacity = min(1, flightProgress / 0.04) * (1 - fade * fade * (3 - 2 * fade))
+                            for pieceIndex in 0..<count {
+                                let piece = Self.paper[pieceIndex]
+                                let target = ((Double(pieceIndex) + piece.target) / Double(count) * 1.08 - 0.04) * size.width
+                                let pieceX = start.x + (target - start.x) * horizontalEase
                                 let height = start.y * piece.lift
-                                let y = start.y - height * rise * (2 - rise) + (height + size.height * piece.drop) * fall * fall
-                                let angle = piece.tilt + (i.isMultiple(of: 2) ? 1 : -1) * piece.spin * t
+                                let pieceY = start.y - height * rise * (2 - rise)
+                                    + (height + size.height * piece.drop) * fall * fall
+                                let angle = piece.tilt + (pieceIndex.isMultiple(of: 2) ? 1 : -1) * piece.spin * flightProgress
                                 var paper = context
-                                paper.translateBy(x: x, y: y)
+                                paper.translateBy(x: pieceX, y: pieceY)
                                 paper.rotate(by: .radians(angle))
                                 paper.scaleBy(x: scale * max(0.1, abs(cos(angle * 1.5))), y: scale)
-                                let path = i.isMultiple(of: 3) ? Self.shortPaperPath : Self.longPaperPath
-                                paper.fill(path, with: Self.colorShadings[i % 4])
+                                let path = pieceIndex.isMultiple(of: 3) ? Self.shortPaperPath : Self.longPaperPath
+                                paper.fill(path, with: Self.colorShadings[pieceIndex % 4])
                             }
                         }
                     }
@@ -171,17 +179,17 @@ private struct HighFivePose {
     private static let rayStroke = StrokeStyle(lineWidth: 10, lineCap: .round)
     private static let cardShading = GraphicsContext.Shading.color(AppTheme.cardBackground)
 
-    private static let buddyShadowPath = Path(ellipseIn: CGRect(x: -72, y: 110, width: 144, height: 20))
-    private static let buddyOutlinePath = ShieldOutlineShape().path(in: CGRect(x: 0, y: 0, width: 1024, height: 1024))
-    private static let buddySmilePath = ShieldSmileShape().path(in: CGRect(x: 51, y: 36, width: 921.6, height: 921.6))
-    private static let buddyLegPath: Path = {
+    private static let shieldShadowPath = Path(ellipseIn: CGRect(x: -72, y: 110, width: 144, height: 20))
+    private static let shieldOutlinePath = ShieldOutlineShape().path(in: CGRect(x: 0, y: 0, width: 1024, height: 1024))
+    private static let shieldSmilePath = ShieldSmileShape().path(in: CGRect(x: 51, y: 36, width: 921.6, height: 921.6))
+    private static let shieldLegPath: Path = {
         var path = Path()
         path.move(to: .zero)
         path.addQuadCurve(to: CGPoint(x: 6, y: 53), control: CGPoint(x: 5, y: 23))
         path.addQuadCurve(to: CGPoint(x: 24, y: 54), control: CGPoint(x: 14, y: 52))
         return path
     }()
-    private static let buddyBackArmPath: Path = {
+    private static let shieldBackArmPath: Path = {
         var path = Path()
         path.move(to: .zero)
         path.addCurve(to: CGPoint(x: -40, y: 62), control1: CGPoint(x: -34, y: 7), control2: CGPoint(x: -47, y: 30))
@@ -223,15 +231,15 @@ private struct HighFivePose {
         var previous = frames[0]
         for next in frames.dropFirst() {
             if phase < next.0 {
-                let t = max(0, (phase - previous.0) / (next.0 - previous.0))
-                return previous.1 + (next.1 - previous.1) * t * t * (3 - 2 * t)
+                let segmentProgress = max(0, (phase - previous.0) / (next.0 - previous.0))
+                return previous.1 + (next.1 - previous.1) * segmentProgress * segmentProgress * (3 - 2 * segmentProgress)
             }
             previous = next
         }
         return previous.1
     }
 
-    func drawBuddy(_ context: GraphicsContext, right: Bool) {
+    func drawShieldFigure(_ context: GraphicsContext, right: Bool) {
         var body = context
         body.translateBy(x: right ? 480 : 160, y: 281)
         if right { body.scaleBy(x: -1, y: 1) }
@@ -239,7 +247,7 @@ private struct HighFivePose {
         var shadow = body
         shadow.opacity = 0.16 - 0.07 * hop
         shadow.scaleBy(x: 1 - 0.32 * hop, y: 1)
-        shadow.fill(Self.buddyShadowPath, with: ink)
+        shadow.fill(Self.shieldShadowPath, with: ink)
 
         let shift = value(Self.shiftFrames)
         let squat = value(Self.squatFrames)
@@ -252,11 +260,11 @@ private struct HighFivePose {
         body.rotate(by: .degrees(value(Self.bodyTiltFrames)))
         body.scaleBy(x: 0.28, y: 0.28)
         body.translateBy(x: -512, y: -520)
-        body.fill(Self.buddyOutlinePath, with: Self.cardShading)
-        body.stroke(Self.buddyOutlinePath, with: ink, style: Self.outlineStroke)
+        body.fill(Self.shieldOutlinePath, with: Self.cardShading)
+        body.stroke(Self.shieldOutlinePath, with: ink, style: Self.outlineStroke)
         body.translateBy(x: 15, y: 0)
         drawEyes(body)
-        body.stroke(Self.buddySmilePath, with: ink, style: Self.smileStroke)
+        body.stroke(Self.shieldSmilePath, with: ink, style: Self.smileStroke)
     }
 
     private func drawLeg(_ context: GraphicsContext, side: CGFloat, angle: Double) {
@@ -264,14 +272,14 @@ private struct HighFivePose {
         leg.translateBy(x: side * 20, y: 60)
         leg.rotate(by: .degrees(angle))
         leg.scaleBy(x: side, y: 1)
-        leg.stroke(Self.buddyLegPath, with: ink, style: Self.stroke)
+        leg.stroke(Self.shieldLegPath, with: ink, style: Self.stroke)
     }
 
     private func drawArms(_ context: GraphicsContext) {
         var back = context
         back.translateBy(x: -64, y: -9)
         back.rotate(by: .degrees(value(Self.backArmSwingFrames)))
-        back.stroke(Self.buddyBackArmPath, with: ink, style: Self.stroke)
+        back.stroke(Self.shieldBackArmPath, with: ink, style: Self.stroke)
 
         var front = context
         front.translateBy(x: 64, y: -9)
@@ -292,9 +300,9 @@ private struct HighFivePose {
         let open = value(Self.eyeOpenFrames)
         let closed = value(Self.eyeClosedFrames)
         let curve = value(Self.eyeCurveFrames)
-        for x in [416.0, 608.0] {
+        for eyeX in [416.0, 608.0] {
             var eye = context
-            eye.translateBy(x: x, y: 459)
+            eye.translateBy(x: eyeX, y: 459)
             if closed < 1 {
                 var pupil = eye
                 pupil.opacity = 1 - closed
