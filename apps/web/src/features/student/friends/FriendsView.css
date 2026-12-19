@@ -423,7 +423,6 @@
 }
 
 .st-friends-thread-preview.is-typing,
-.st-friends-thread-typing,
 .st-friends-typing-status {
     color: var(--accent-ink);
     font-weight: 500;
@@ -1310,7 +1309,7 @@
     color: var(--status-danger-ink);
     font-size: var(--text-xs);
     line-height: 1.45;
-    animation: gentle-banner-in 180ms var(--st-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+    animation: banner-in 180ms var(--st-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 
 .st-friends-blocked-icon {
@@ -1796,6 +1795,50 @@
         content: '';
         position: absolute;
         inset: -4px;
+    }
+
+    .st-friends-reaction-option {
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .st-friends-reactions {
+        gap: 6px;
+    }
+
+    .st-friends-reaction-pill {
+        position: relative;
+    }
+
+    .st-friends-reaction-pill::before {
+        content: '';
+        position: absolute;
+        inset: -9px -4px;
+    }
+
+    .st-friends-blocked-dismiss {
+        position: relative;
+        width: 32px;
+        height: 32px;
+    }
+
+    .st-friends-blocked-dismiss::before {
+        content: '';
+        position: absolute;
+        inset: -6px;
+    }
+
+    .st-friends-pending-toggle {
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .st-friends-message-menu button {
+        min-height: 44px;
     }
 }
 

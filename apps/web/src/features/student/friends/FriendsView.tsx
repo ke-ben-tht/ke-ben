@@ -24,7 +24,6 @@ import {
     ChevronDown,
     CircleAlert,
     Clock,
-    Copy,
     EllipsisVertical,
     Info,
     Loader2,
@@ -40,7 +39,6 @@ import {
     Sparkles,
     TriangleAlert,
     Undo2,
-    UserMinus,
     X,
 } from 'lucide-react';
 import { ApiError, apiClient } from '../../../shared/api/client';
@@ -62,19 +60,44 @@ import {
 import {
     AI_COMPANION_THREAD_ID,
     aiNickname,
+    capUnicodeScalars,
     EMPTY_COMPANION_SESSION,
     formatRelative,
     formatTime,
     type CompanionSessionSnapshot,
+    type WHO5ChatHandoff,
 } from '../shared/meta';
+import { SectionErrorBoundary } from '../../errors/AppErrorBoundary';
 import { Notice, Sheet, Spinner } from '../shared/ui';
 import { CompanionAvatar } from '../shared/CompanionAvatar';
 import { parseFriendCodeInput } from '../shared/friendCode';
+import { useRelativeTimeTick } from '../shared/relativeTimeClock';
+import {
+    applyOptimisticReactionToggle,
+    areFriendEntriesEqual,
+    areFriendListsEqual,
+    getCachedMessageDate,
+    getCachedTimestampMs,
+    isFriendMessageRecalled,
+    mergeDeltaFriendMessages,
+    mergePeerReactionsIntoConfirmed,
+    normalizeMessageReactions,
+    patchMessageReactions,
+    patchMessageRecalled,
+    prependOlderFriendMessages,
+    reconcileFriendMessages,
+    sortReactionsCanonically,
+    upsertFriendEntry,
+} from './friendsReconcile';
 import { chatTimestamp, startsChatSegment } from './messageTime';
 import './FriendsView.css';
 
 const CompanionView = lazy(() =>
     import('../companion/CompanionView').then((module) => ({ default: module.CompanionView })),
+);
+
+const FriendProfileSheet = lazy(() =>
+    import('./FriendProfileSheet').then((module) => ({ default: module.FriendProfileSheet })),
 );
 
 export { AI_COMPANION_THREAD_ID };
@@ -110,6 +133,8 @@ const FRIEND_MESSAGE_RECALL_WINDOW_MS = 15 * 60 * 1000;
 const MAX_RECENT_RECALLED_MESSAGE_IDS = 256;
 const RECALLED_MESSAGE_TEXT = 'Tin nhắn đã được thu hồi';
 const EMPTY_LOCAL_OUTGOING_LIST: LocalOutgoingMessage[] = [];
+const NOOP = (): void => {};
+const NOOP_OPEN_REPORT = (_prefilledDescription: string): void => {};
 
 const FRIEND_REACTION_LABELS: Record<string, string> = {
     '👍': 'Thích',
@@ -119,10 +144,6 @@ const FRIEND_REACTION_LABELS: Record<string, string> = {
     '😢': 'Buồn',
     '🙏': 'Cảm ơn',
 };
-
-const REACTION_EMOJI_ORDER = new Map<string, number>(
-    FRIEND_REACTION_EMOJIS.map((emoji, index) => [emoji, index]),
-);
 
 const FRIEND_GREETING_STARTERS: readonly string[] = [
     'Chào cậu!',
@@ -147,6 +168,8 @@ interface FriendsViewProps {
     onSearchCode: (code: string) => void;
     companionSession?: CompanionSessionSnapshot;
     onCompanionSessionChange?: (next: CompanionSessionSnapshot) => void;
+    who5Handoff?: WHO5ChatHandoff | null;
+    onWHO5HandoffConsumed?: () => void;
     onUserUpdated?: (user: UserProfile) => void;
     onTriggerRedReport?: () => void;
     onOpenReport?: (prefilledDescription: string) => void;
@@ -163,6 +186,7 @@ interface FriendsViewProps {
     onMobileThreadOpenChange?: (open: boolean) => void;
     closeMobileThreadNonce?: number;
     onFriendRead?: (friendshipId: string) => void;
+    onFriendsLoaded?: (friends: FriendEntry[]) => void;
 }
 
 interface LocalOutgoingMessage {
@@ -179,6 +203,8 @@ interface FailedSendAttempt {
     error: string;
     replyUnavailable?: boolean;
 }
+
+const EMPTY_FRIEND_MESSAGES: FriendMessage[] = [];
 
 interface DisplayFriendMessage {
     id: string;
@@ -202,36 +228,12 @@ const confirmedDisplayMessageCache = new WeakMap<
 
 const localDisplayMessageCache = new WeakMap<
     LocalOutgoingMessage,
-    { isFailed: boolean; display: DisplayFriendMessage }
+    {
+        isFailed: boolean;
+        replySource: FriendMessage | undefined;
+        display: DisplayFriendMessage;
+    }
 >();
-
-const MAX_PARSED_TIMESTAMP_CACHE = 2000;
-const parsedTimestampCache = new Map<string, Date>();
-
-function getCachedMessageDate(raw: string): Date {
-    const existing = parsedTimestampCache.get(raw);
-    if (existing) {
-        parsedTimestampCache.delete(raw);
-        parsedTimestampCache.set(raw, existing);
-        return existing;
-    }
-    const parsed = new Date(raw);
-    if (parsedTimestampCache.size >= MAX_PARSED_TIMESTAMP_CACHE) {
-        const oldestKey = parsedTimestampCache.keys().next().value;
-        if (oldestKey !== undefined) {
-            parsedTimestampCache.delete(oldestKey);
-        }
-    }
-    parsedTimestampCache.set(raw, parsed);
-    return parsed;
-}
-
-function getCachedTimestampMs(raw: string): number {
-    if (!raw) {
-        return Number.NaN;
-    }
-    return getCachedMessageDate(raw).getTime();
-}
 
 function newLocalMessageId(): string {
     if (typeof crypto.randomUUID === 'function') {
@@ -247,14 +249,6 @@ function errorText(error: unknown, fallback: string): string {
     return error instanceof ApiError ? error.message : fallback;
 }
 
-function capScalars(text: string, maxCount: number): string {
-    if (text.length <= maxCount) {
-        return text;
-    }
-    const scalars = Array.from(text);
-    return scalars.length > maxCount ? scalars.slice(0, maxCount).join('') : text;
-}
-
 function activityTimestamp(entry: FriendEntry): number {
     const raw = entry.last_message_at || entry.updated_at || entry.created_at;
     const parsed = getCachedTimestampMs(raw);
@@ -265,69 +259,12 @@ function avatarInitial(name: string): string {
     return Array.from(name.trim())[0]?.toUpperCase() || '?';
 }
 
-function areFriendEntriesEqual(left: FriendEntry, right: FriendEntry): boolean {
-    return (
-        left.friendship_id === right.friendship_id &&
-        left.friend_code === right.friend_code &&
-        left.display_name === right.display_name &&
-        left.status === right.status &&
-        left.direction === right.direction &&
-        left.last_message_body === right.last_message_body &&
-        left.last_message_at === right.last_message_at &&
-        Boolean(left.last_message_recalled) === Boolean(right.last_message_recalled) &&
-        left.updated_at === right.updated_at
-    );
-}
-
-function areFriendListsEqual(left: readonly FriendEntry[], right: readonly FriendEntry[]): boolean {
-    if (left === right) {
-        return true;
-    }
-    if (left.length !== right.length) {
-        return false;
-    }
-    for (let index = 0; index < left.length; index += 1) {
-        if (!areFriendEntriesEqual(left[index], right[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-function areFriendReactionsEqual(
-    left?: readonly FriendMessageReaction[],
-    right?: readonly FriendMessageReaction[],
-): boolean {
-    const a = left ?? [];
-    const b = right ?? [];
-    if (a === b) {
-        return true;
-    }
-    if (a.length !== b.length) {
-        return false;
-    }
-    for (let index = 0; index < a.length; index += 1) {
-        if (
-            a[index].emoji !== b[index].emoji ||
-            a[index].count !== b[index].count ||
-            a[index].reacted_by_me !== b[index].reacted_by_me
-        ) {
-            return false;
-        }
-    }
-    return true;
-}
-
-function isFriendMessageRecalled(message: Pick<FriendMessage, 'recalled' | 'recalled_at'>): boolean {
-    return Boolean(message.recalled || message.recalled_at);
-}
-
 function replyPreview(message: FriendMessage): FriendMessageReply {
     const recalled = isFriendMessageRecalled(message);
     return {
         message_id: message.id,
         sender_name: message.is_mine ? 'Bạn' : message.sender_name || 'Bạn bè',
-        body: recalled ? '' : capScalars(message.body, 160),
+        body: recalled ? '' : capUnicodeScalars(message.body, 160),
         ...(recalled ? { recalled: true } : {}),
     };
 }
@@ -340,278 +277,6 @@ function isMessageWithinRecallWindow(createdAt: string, nowMs: number): boolean 
     return nowMs - parsed <= FRIEND_MESSAGE_RECALL_WINDOW_MS;
 }
 
-function areFriendMessageItemsEqual(left: FriendMessage, right: FriendMessage): boolean {
-    if (left === right) {
-        return true;
-    }
-    return (
-        left.id === right.id &&
-        left.friendship_id === right.friendship_id &&
-        left.is_mine === right.is_mine &&
-        left.sender_name === right.sender_name &&
-        left.body === right.body &&
-        left.created_at === right.created_at &&
-        isFriendMessageRecalled(left) === isFriendMessageRecalled(right) &&
-        (left.recalled_at ?? '') === (right.recalled_at ?? '') &&
-        left.reply_to?.message_id === right.reply_to?.message_id &&
-        left.reply_to?.sender_name === right.reply_to?.sender_name &&
-        left.reply_to?.body === right.reply_to?.body &&
-        Boolean(left.reply_to?.recalled) === Boolean(right.reply_to?.recalled) &&
-        areFriendReactionsEqual(left.reactions, right.reactions)
-    );
-}
-
-function sortReactionsCanonically(
-    reactions: readonly FriendMessageReaction[],
-): FriendMessageReaction[] {
-    return reactions
-        .filter((item) => item.count > 0)
-        .slice()
-        .sort((left, right) => {
-            if (left.count !== right.count) {
-                return right.count - left.count;
-            }
-            const leftRank = REACTION_EMOJI_ORDER.get(left.emoji) ?? 999;
-            const rightRank = REACTION_EMOJI_ORDER.get(right.emoji) ?? 999;
-            if (leftRank !== rightRank) {
-                return leftRank - rightRank;
-            }
-            return left.emoji.localeCompare(right.emoji);
-        });
-}
-
-function applyOptimisticReactionToggle(
-    reactions: readonly FriendMessageReaction[] | undefined,
-    emoji: string,
-): FriendMessageReaction[] {
-    const current = reactions ?? [];
-    const alreadyMine = current.some((item) => item.emoji === emoji && item.reacted_by_me);
-    const next: FriendMessageReaction[] = [];
-
-    for (const item of current) {
-        if (item.reacted_by_me) {
-            const reduced = item.count - 1;
-            if (reduced > 0) {
-                next.push({ emoji: item.emoji, count: reduced, reacted_by_me: false });
-            }
-        } else if (item.count > 0) {
-            next.push(item);
-        }
-    }
-
-    if (!alreadyMine) {
-        const existingIndex = next.findIndex((item) => item.emoji === emoji);
-        if (existingIndex !== -1) {
-            next[existingIndex] = {
-                emoji,
-                count: next[existingIndex].count + 1,
-                reacted_by_me: true,
-            };
-        } else {
-            next.push({ emoji, count: 1, reacted_by_me: true });
-        }
-    }
-
-    return sortReactionsCanonically(next);
-}
-
-function mergePeerReactionsIntoConfirmed(
-    confirmed: readonly FriendMessageReaction[],
-    incoming: readonly FriendMessageReaction[],
-): FriendMessageReaction[] {
-    const myConfirmedEmoji = confirmed.find((item) => item.reacted_by_me)?.emoji ?? null;
-    const merged: FriendMessageReaction[] = [];
-
-    for (const item of incoming) {
-        const peerCount = item.count - (item.reacted_by_me ? 1 : 0);
-        if (peerCount > 0) {
-            merged.push({
-                emoji: item.emoji,
-                count: peerCount,
-                reacted_by_me: false,
-            });
-        }
-    }
-
-    if (myConfirmedEmoji) {
-        const existingIndex = merged.findIndex((item) => item.emoji === myConfirmedEmoji);
-        if (existingIndex !== -1) {
-            merged[existingIndex] = {
-                emoji: myConfirmedEmoji,
-                count: merged[existingIndex].count + 1,
-                reacted_by_me: true,
-            };
-        } else {
-            merged.push({
-                emoji: myConfirmedEmoji,
-                count: 1,
-                reacted_by_me: true,
-            });
-        }
-    }
-
-    return sortReactionsCanonically(merged);
-}
-
-function normalizeMessageReactions(message: FriendMessage): FriendMessage {
-    if (isFriendMessageRecalled(message)) {
-        if (message.recalled && message.body === '' && !message.reactions && !message.reply_to) {
-            return message;
-        }
-        return {
-            ...message,
-            body: '',
-            recalled: true,
-            reactions: undefined,
-            reply_to: undefined,
-        };
-    }
-    if (!message.reactions || message.reactions.length === 0) {
-        return message;
-    }
-    const sorted = sortReactionsCanonically(message.reactions);
-    if (areFriendReactionsEqual(message.reactions, sorted)) {
-        return message;
-    }
-    return {
-        ...message,
-        reactions: sorted.length > 0 ? sorted : undefined,
-    };
-}
-
-function patchMessageReactions(
-    list: readonly FriendMessage[],
-    messageId: string,
-    reactions: FriendMessageReaction[],
-): FriendMessage[] {
-    const index = list.findIndex((item) => item.id === messageId);
-    if (index === -1 || isFriendMessageRecalled(list[index])) {
-        return list as FriendMessage[];
-    }
-    const sorted = sortReactionsCanonically(reactions);
-    if (areFriendReactionsEqual(list[index].reactions, sorted)) {
-        return list as FriendMessage[];
-    }
-    const next = list.slice();
-    next[index] = {
-        ...list[index],
-        reactions: sorted.length > 0 ? sorted : undefined,
-    };
-    return next;
-}
-
-function patchMessageRecalled(
-    list: readonly FriendMessage[],
-    messageId: string,
-    recalledAt?: string,
-): FriendMessage[] {
-    let next: FriendMessage[] | undefined;
-    for (let index = 0; index < list.length; index += 1) {
-        const message = list[index];
-        if (message.id === messageId) {
-            const patched = normalizeMessageReactions({
-                ...message,
-                recalled: true,
-                recalled_at: recalledAt || message.recalled_at,
-            });
-            if (!areFriendMessageItemsEqual(message, patched)) {
-                next ??= list.slice();
-                next[index] = patched;
-            }
-        } else if (message.reply_to?.message_id === messageId && !message.reply_to.recalled) {
-            next ??= list.slice();
-            next[index] = {
-                ...message,
-                reply_to: { ...message.reply_to, body: '', recalled: true },
-            };
-        }
-    }
-    return next ?? (list as FriendMessage[]);
-}
-
-function reconcileFriendMessages(
-    existing: readonly FriendMessage[],
-    incoming: readonly FriendMessage[],
-    preserveIds?: ReadonlySet<string>,
-): { messages: FriendMessage[]; addedIds: string[]; changed: boolean } {
-    const existingById = new Map<string, FriendMessage>();
-    for (const item of existing) {
-        existingById.set(item.id, item);
-    }
-    const incomingIds = new Set<string>();
-    for (const item of incoming) {
-        incomingIds.add(item.id);
-    }
-
-    const earliestIncomingTimestamp =
-        incoming.length > 0 ? getCachedTimestampMs(incoming[0].created_at) : Number.NaN;
-    const hasEarliestIncomingTimestamp = !Number.isNaN(earliestIncomingTimestamp);
-    const latestIncomingTimestamp =
-        incoming.length > 0 ? getCachedTimestampMs(incoming[incoming.length - 1].created_at) : Number.NaN;
-    const hasLatestIncomingTimestamp = !Number.isNaN(latestIncomingTimestamp);
-    const firstOverlapIndex = existing.findIndex((item) => incomingIds.has(item.id));
-
-    const olderPrefix: FriendMessage[] = firstOverlapIndex > 0 ? existing.slice(0, firstOverlapIndex) : [];
-    const newerSuffix: FriendMessage[] = [];
-    const scanStartIndex = firstOverlapIndex > 0 ? firstOverlapIndex : 0;
-    for (let index = scanStartIndex; index < existing.length; index += 1) {
-        const item = existing[index];
-        if (incomingIds.has(item.id)) {
-            continue;
-        }
-        const itemTimestamp = getCachedTimestampMs(item.created_at);
-        const isOlderBeforeWindow =
-            firstOverlapIndex === -1 &&
-            hasEarliestIncomingTimestamp &&
-            !Number.isNaN(itemTimestamp) &&
-            itemTimestamp < earliestIncomingTimestamp;
-        if (isOlderBeforeWindow) {
-            olderPrefix.push(item);
-            continue;
-        }
-        const isNewerOrEqual =
-            hasLatestIncomingTimestamp &&
-            !Number.isNaN(itemTimestamp) &&
-            itemTimestamp >= latestIncomingTimestamp;
-        if (preserveIds?.has(item.id) || isNewerOrEqual) {
-            newerSuffix.push(item);
-        }
-    }
-
-    const next: FriendMessage[] = olderPrefix;
-    const addedIds: string[] = [];
-
-    for (const item of incoming) {
-        const prev = existingById.get(item.id);
-        if (prev && areFriendMessageItemsEqual(prev, item)) {
-            next.push(prev);
-        } else {
-            next.push(item);
-            if (!prev) {
-                addedIds.push(item.id);
-            }
-        }
-    }
-    for (const item of newerSuffix) {
-        next.push(item);
-    }
-
-    let changed = next.length !== existing.length;
-    if (!changed) {
-        for (let index = 0; index < next.length; index += 1) {
-            if (next[index] !== existing[index]) {
-                changed = true;
-                break;
-            }
-        }
-    }
-
-    if (!changed) {
-        return { messages: existing as FriendMessage[], addedIds: [], changed: false };
-    }
-    return { messages: next, addedIds, changed: true };
-}
-
 const HAS_VISIBLE_CHAR_RE =
     /[^\s\u034F\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\p{Mn}]/u;
 
@@ -619,118 +284,7 @@ function localCalendarDayKey(date: Date): string {
     return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 }
 
-function mergeDeltaFriendMessages(
-    existing: readonly FriendMessage[],
-    delta: readonly FriendMessage[],
-): { messages: FriendMessage[]; addedIds: string[]; changed: boolean } {
-    if (delta.length === 0) {
-        return { messages: existing as FriendMessage[], addedIds: [], changed: false };
-    }
-    if (delta.length === 1) {
-        const single = delta[0];
-        for (let index = existing.length - 1; index >= 0; index -= 1) {
-            if (existing[index].id === single.id) {
-                if (areFriendMessageItemsEqual(existing[index], single)) {
-                    return { messages: existing as FriendMessage[], addedIds: [], changed: false };
-                }
-                const next = existing.slice();
-                next[index] = single;
-                return { messages: next, addedIds: [], changed: true };
-            }
-        }
-        return {
-            messages: [...existing, single],
-            addedIds: [single.id],
-            changed: true,
-        };
-    }
-    const indexById = new Map<string, number>();
-    for (let index = 0; index < existing.length; index += 1) {
-        indexById.set(existing[index].id, index);
-    }
-    let next: FriendMessage[] | null = null;
-    const addedIds: string[] = [];
-
-    for (const item of delta) {
-        const existingIndex = indexById.get(item.id);
-        if (existingIndex !== undefined) {
-            const currentItem = (next ?? existing)[existingIndex];
-            if (!areFriendMessageItemsEqual(currentItem, item)) {
-                if (!next) {
-                    next = existing.slice();
-                }
-                next[existingIndex] = item;
-            }
-        } else {
-            if (!next) {
-                next = existing.slice();
-            }
-            indexById.set(item.id, next.length);
-            next.push(item);
-            addedIds.push(item.id);
-        }
-    }
-
-    if (!next) {
-        return { messages: existing as FriendMessage[], addedIds: [], changed: false };
-    }
-    return { messages: next, addedIds, changed: true };
-}
-
 const FRIEND_MESSAGES_PAGE_LIMIT = 100;
-
-function prependOlderFriendMessages(
-    existing: readonly FriendMessage[],
-    older: readonly FriendMessage[],
-): { messages: FriendMessage[]; changed: boolean } {
-    if (older.length === 0) {
-        return { messages: existing as FriendMessage[], changed: false };
-    }
-    const existingIds = new Set<string>();
-    for (const item of existing) {
-        existingIds.add(item.id);
-    }
-    const prefix: FriendMessage[] = [];
-    for (const item of older) {
-        if (!existingIds.has(item.id)) {
-            existingIds.add(item.id);
-            prefix.push(item);
-        }
-    }
-    if (prefix.length === 0) {
-        return { messages: existing as FriendMessage[], changed: false };
-    }
-    return {
-        messages: prefix.concat(existing as FriendMessage[]),
-        changed: true,
-    };
-}
-
-function upsertFriendEntry(list: readonly FriendEntry[], entry: FriendEntry): FriendEntry[] {
-    const index = list.findIndex((item) => item.friendship_id === entry.friendship_id);
-    if (index === -1) {
-        return [entry, ...list];
-    }
-    const existing = list[index];
-    if (existing.status === 'accepted' && entry.status === 'pending') {
-        return list as FriendEntry[];
-    }
-    const existingUpdatedAt = getCachedTimestampMs(existing.updated_at);
-    const incomingUpdatedAt = getCachedTimestampMs(entry.updated_at);
-    if (
-        !Number.isNaN(existingUpdatedAt) &&
-        !Number.isNaN(incomingUpdatedAt) &&
-        incomingUpdatedAt < existingUpdatedAt
-    ) {
-        return list as FriendEntry[];
-    }
-    if (areFriendEntriesEqual(existing, entry)) {
-        return list as FriendEntry[];
-    }
-    const next = list.slice();
-    next[index] = entry;
-    return next;
-}
 
 interface FriendChatComposerHandle {
     focus: () => void;
@@ -751,10 +305,12 @@ export function FriendsView({
     onSearchCode,
     companionSession,
     onCompanionSessionChange,
+    who5Handoff = null,
+    onWHO5HandoffConsumed,
     onUserUpdated,
-    onTriggerRedReport = () => {},
-    onOpenReport = () => {},
-    onOpenCases = () => {},
+    onTriggerRedReport = NOOP,
+    onOpenReport = NOOP_OPEN_REPORT,
+    onOpenCases = NOOP,
     externalSseEnabled = false,
     externalSseConnected = false,
     externalSseReconnecting = false,
@@ -765,7 +321,10 @@ export function FriendsView({
     onMobileThreadOpenChange,
     closeMobileThreadNonce = 0,
     onFriendRead,
+    onFriendsLoaded,
 }: FriendsViewProps) {
+    const onFriendsLoadedRef = useRef(onFriendsLoaded);
+    onFriendsLoadedRef.current = onFriendsLoaded;
     const [friends, setFriends] = useState<FriendEntry[]>([]);
     const [friendsLoading, setFriendsLoading] = useState(true);
     const [friendsError, setFriendsError] = useState<string | null>(null);
@@ -818,8 +377,10 @@ export function FriendsView({
     const [localCompanionSession, setLocalCompanionSession] = useState<CompanionSessionSnapshot>(
         EMPTY_COMPANION_SESSION,
     );
-    const [relativeTimeNowMs, setRelativeTimeNowMs] = useState(() => Date.now());
-    const [liveAnnouncement, setLiveAnnouncement] = useState('');
+    const [liveAnnouncement, setLiveAnnouncement] = useState<{
+        seq: number;
+        text: string;
+    } | null>(null);
 
     const [hasUnseenReply, setHasUnseenReply] = useState(false);
 
@@ -834,7 +395,11 @@ export function FriendsView({
 
     const unmountedRef = useRef(false);
     const friendsAbortRef = useRef<AbortController | null>(null);
+    const friendsForegroundPendingRef = useRef(false);
+    const friendsDeferredRefreshRef = useRef(false);
     const messagesAbortRef = useRef<AbortController | null>(null);
+    const messagesForegroundPendingRef = useRef<string | null>(null);
+    const messagesDeferredRefreshRef = useRef<string | null>(null);
     const olderMessagesAbortRef = useRef<AbortController | null>(null);
     const userIdRef = useRef(user.id);
     userIdRef.current = user.id;
@@ -842,7 +407,9 @@ export function FriendsView({
     const friendsRef = useRef<FriendEntry[]>(friends);
     friendsRef.current = friends;
     const messagesRef = useRef<FriendMessage[]>(messages);
-    messagesRef.current = messages;
+    const messagesOwnerIdRef = useRef<string | null>(
+        isHumanFriendId(initialFriendId) ? initialFriendId : null,
+    );
     const messagesByFriendRef = useRef<Map<string, FriendMessage[]>>(new Map());
     const hasMoreByFriendRef = useRef<Map<string, boolean>>(new Map());
     const exhaustedHistoryByFriendRef = useRef<Set<string>>(new Set());
@@ -858,16 +425,25 @@ export function FriendsView({
     const pendingByFriendRef = useRef<Record<string, LocalOutgoingMessage[]>>(pendingByFriend);
     pendingByFriendRef.current = pendingByFriend;
     const outgoingQueueByFriendRef = useRef<Map<string, LocalOutgoingMessage[]>>(new Map());
+    const inFlightOutgoingByFriendRef = useRef<Map<string, LocalOutgoingMessage>>(new Map());
     const drainingFriendshipsRef = useRef<Set<string>>(new Set());
     const sendCooldownTimersRef = useRef<Map<string, number>>(new Map());
     const typingTimersRef = useRef<Map<string, number>>(new Map());
     const enteringExpiryByKeyRef = useRef<Map<string, number>>(new Map());
     const enteringPruneTimerRef = useRef<number | null>(null);
-    const reactionSeqByMessageRef = useRef<Map<string, number>>(new Map());
     const pendingReactionsByMessageRef = useRef<Map<string, number>>(new Map());
     const confirmedReactionsByMessageRef = useRef<Map<string, FriendMessageReaction[]>>(new Map());
-    const confirmedReactionSeqByMessageRef = useRef<Map<string, number>>(new Map());
+    const desiredReactionByMessageRef = useRef<
+        Map<string, { friendshipId: string; desiredEmoji: string | null }>
+    >(new Map());
+    const reactionIntentVersionRef = useRef<Map<string, number>>(new Map());
+    const reactionEpochByMessageRef = useRef<Map<string, number>>(new Map());
+    const inFlightReactionDrainsRef = useRef<Map<string, number>>(new Map());
+    const nextReactionEpochRef = useRef(0);
+    const reactionSessionEpochRef = useRef(0);
+    const drainingReactionMessagesRef = useRef<Set<string>>(new Set());
     const sseReactionDuringPendingRef = useRef<Map<string, FriendMessageReaction[]>>(new Map());
+    const focusComposerAfterRecallRef = useRef(false);
     const sseConnectedRef = useRef(false);
     const sseSessionEpochRef = useRef(0);
     const syncedSseEpochByFriendRef = useRef<Map<string, number>>(new Map());
@@ -1020,18 +596,19 @@ export function FriendsView({
     }, [acceptedFriends, selectedFriendId, unavailableFriendSnapshot]);
 
     const displayMessages = useMemo<DisplayFriendMessage[]>(() => {
+        const activeServerMessages =
+            messagesOwnerIdRef.current === selectedFriendId ? messages : EMPTY_FRIEND_MESSAGES;
         let messageById: Map<string, FriendMessage> | null = null;
-        const localReply = (message: LocalOutgoingMessage) => {
+        const findLocalReplySource = (message: LocalOutgoingMessage): FriendMessage | undefined => {
             if (!message.replyToMessageId) {
                 return undefined;
             }
             if (!messageById) {
-                messageById = new Map(messages.map((item) => [item.id, item]));
+                messageById = new Map(activeServerMessages.map((item) => [item.id, item]));
             }
-            const source = messageById.get(message.replyToMessageId);
-            return source ? replyPreview(source) : undefined;
+            return messageById.get(message.replyToMessageId);
         };
-        const list: DisplayFriendMessage[] = messages.map((item) => {
+        const list: DisplayFriendMessage[] = activeServerMessages.map((item) => {
             const clientKey = clientKeyByServerIdRef.current.get(item.id) ?? item.id;
             const senderName = item.is_mine
                 ? 'Bạn'
@@ -1069,8 +646,9 @@ export function FriendsView({
         });
         if (failedSendAttempt && failedSendAttempt.message.friendshipId === selectedFriendId) {
             const failedMessage = failedSendAttempt.message;
+            const replySource = findLocalReplySource(failedMessage);
             const cached = localDisplayMessageCache.get(failedMessage);
-            if (cached && cached.isFailed && !failedMessage.replyToMessageId) {
+            if (cached && cached.isFailed && cached.replySource === replySource) {
                 list.push(cached.display);
             } else {
                 const display: DisplayFriendMessage = {
@@ -1082,18 +660,23 @@ export function FriendsView({
                     createdAt: failedMessage.createdAt,
                     isRecalled: false,
                     canRecall: false,
-                    replyTo: localReply(failedMessage),
+                    replyTo: replySource ? replyPreview(replySource) : undefined,
                     isPending: false,
                     isFailed: true,
                 };
-                localDisplayMessageCache.set(failedMessage, { isFailed: true, display });
+                localDisplayMessageCache.set(failedMessage, {
+                    isFailed: true,
+                    replySource,
+                    display,
+                });
                 list.push(display);
             }
         }
         for (const pendingOutgoing of pendingOutgoingList) {
             if (pendingOutgoing.friendshipId === selectedFriendId) {
+                const replySource = findLocalReplySource(pendingOutgoing);
                 const cached = localDisplayMessageCache.get(pendingOutgoing);
-                if (cached && !cached.isFailed && !pendingOutgoing.replyToMessageId) {
+                if (cached && !cached.isFailed && cached.replySource === replySource) {
                     list.push(cached.display);
                 } else {
                     const display: DisplayFriendMessage = {
@@ -1105,11 +688,15 @@ export function FriendsView({
                         createdAt: pendingOutgoing.createdAt,
                         isRecalled: false,
                         canRecall: false,
-                        replyTo: localReply(pendingOutgoing),
+                        replyTo: replySource ? replyPreview(replySource) : undefined,
                         isPending: true,
                         isFailed: false,
                     };
-                    localDisplayMessageCache.set(pendingOutgoing, { isFailed: false, display });
+                    localDisplayMessageCache.set(pendingOutgoing, {
+                        isFailed: false,
+                        replySource,
+                        display,
+                    });
                     list.push(display);
                 }
             }
@@ -1281,11 +868,74 @@ export function FriendsView({
 
     const clearOutgoingQueues = useCallback(() => {
         outgoingQueueByFriendRef.current.clear();
+        inFlightOutgoingByFriendRef.current.clear();
         drainingFriendshipsRef.current.clear();
         for (const timerId of sendCooldownTimersRef.current.values()) {
             window.clearTimeout(timerId);
         }
         sendCooldownTimersRef.current.clear();
+    }, []);
+
+    const announceLiveMessage = useCallback((text: string) => {
+        setLiveAnnouncement((current) => ({
+            seq: (current?.seq ?? 0) + 1,
+            text,
+        }));
+    }, []);
+
+    const abortFriendsLoad = useCallback(() => {
+        const active = friendsAbortRef.current;
+        friendsAbortRef.current = null;
+        friendsForegroundPendingRef.current = false;
+        friendsDeferredRefreshRef.current = false;
+        active?.abort();
+    }, []);
+
+    const abortMessagesLoad = useCallback(() => {
+        const active = messagesAbortRef.current;
+        messagesAbortRef.current = null;
+        messagesForegroundPendingRef.current = null;
+        messagesDeferredRefreshRef.current = null;
+        active?.abort();
+    }, []);
+
+    const getOwnedActiveMessages = useCallback((friendshipId: string): FriendMessage[] => {
+        return messagesOwnerIdRef.current === friendshipId ? messagesRef.current : [];
+    }, []);
+
+    const setActiveThreadMessages = useCallback(
+        (ownerId: string | null, nextMessages: FriendMessage[]) => {
+            messagesOwnerIdRef.current = ownerId;
+            messagesRef.current = nextMessages;
+            setMessages(nextMessages);
+        },
+        [],
+    );
+
+    const clearReactionStateForMessage = useCallback((messageId: string) => {
+        if ((inFlightReactionDrainsRef.current.get(messageId) ?? 0) > 0) {
+            nextReactionEpochRef.current += 1;
+            reactionEpochByMessageRef.current.set(messageId, nextReactionEpochRef.current);
+        } else {
+            reactionEpochByMessageRef.current.delete(messageId);
+        }
+        pendingReactionsByMessageRef.current.delete(messageId);
+        confirmedReactionsByMessageRef.current.delete(messageId);
+        desiredReactionByMessageRef.current.delete(messageId);
+        reactionIntentVersionRef.current.delete(messageId);
+        drainingReactionMessagesRef.current.delete(messageId);
+        sseReactionDuringPendingRef.current.delete(messageId);
+    }, []);
+
+    const clearAllReactionStates = useCallback(() => {
+        reactionSessionEpochRef.current += 1;
+        reactionEpochByMessageRef.current.clear();
+        pendingReactionsByMessageRef.current.clear();
+        confirmedReactionsByMessageRef.current.clear();
+        desiredReactionByMessageRef.current.clear();
+        reactionIntentVersionRef.current.clear();
+        drainingReactionMessagesRef.current.clear();
+        sseReactionDuringPendingRef.current.clear();
     }, []);
 
     const setPeerTypingState = useCallback(
@@ -1490,12 +1140,9 @@ export function FriendsView({
                 clientKeyByServerIdRef.current.delete(msg.id);
             }
             claimedClientKeysRef.current.delete(msg.id);
-            reactionSeqByMessageRef.current.delete(msg.id);
-            confirmedReactionsByMessageRef.current.delete(msg.id);
-            confirmedReactionSeqByMessageRef.current.delete(msg.id);
-            sseReactionDuringPendingRef.current.delete(msg.id);
+            clearReactionStateForMessage(msg.id);
         }
-    }, []);
+    }, [clearReactionStateForMessage]);
 
     const evictCachedThread = useCallback(
         (friendshipId: string) => {
@@ -1567,7 +1214,7 @@ export function FriendsView({
             }
             const cached = isHydrated ? messagesByFriendRef.current.get(friendshipId) : undefined;
             if (cached || isActive) {
-                const base = cached ?? (isActive ? messagesRef.current : []);
+                const base = cached ?? (isActive ? getOwnedActiveMessages(friendshipId) : []);
                 const reply = confirmed.reply_to;
                 const originalRecalled = reply && !reply.recalled && (
                     recentRecalledMessageIdsRef.current.has(reply.message_id) ||
@@ -1584,8 +1231,7 @@ export function FriendsView({
                     setCachedFriendMessages(friendshipId, merged.messages);
                 }
                 if (isActive && merged.changed) {
-                    messagesRef.current = merged.messages;
-                    setMessages(merged.messages);
+                    setActiveThreadMessages(friendshipId, merged.messages);
                     if (isLiveIncoming && merged.addedIds.length > 0) {
                         markEnteringKeys(merged.addedIds);
                         if (!isNearBottomRef.current && !confirmed.is_mine) {
@@ -1595,7 +1241,7 @@ export function FriendsView({
                 }
             }
         },
-        [markEnteringKeys, setCachedFriendMessages],
+        [getOwnedActiveMessages, markEnteringKeys, setActiveThreadMessages, setCachedFriendMessages],
     );
 
     const updateMessageReactionsInState = useCallback(
@@ -1603,14 +1249,13 @@ export function FriendsView({
             const isHydrated = hydratedFriendsRef.current.has(friendshipId);
             const cached = isHydrated ? messagesByFriendRef.current.get(friendshipId) : undefined;
             if (selectedFriendIdRef.current === friendshipId) {
-                const currentActive = cached ?? messagesRef.current;
+                const currentActive = cached ?? getOwnedActiveMessages(friendshipId);
                 const patched = patchMessageReactions(currentActive, messageId, reactions);
                 if (patched !== currentActive) {
-                    messagesRef.current = patched;
                     if (isHydrated) {
                         setCachedFriendMessages(friendshipId, patched);
                     }
-                    setMessages(patched);
+                    setActiveThreadMessages(friendshipId, patched);
                 }
             } else if (cached) {
                 const patchedCached = patchMessageReactions(cached, messageId, reactions);
@@ -1619,7 +1264,7 @@ export function FriendsView({
                 }
             }
         },
-        [setCachedFriendMessages],
+        [getOwnedActiveMessages, setActiveThreadMessages, setCachedFriendMessages],
     );
 
     const applyRecalledMessageInState = useCallback(
@@ -1639,11 +1284,7 @@ export function FriendsView({
                     recalledIds.delete(oldestId);
                 }
             }
-            pendingReactionsByMessageRef.current.delete(messageId);
-            confirmedReactionsByMessageRef.current.delete(messageId);
-            confirmedReactionSeqByMessageRef.current.delete(messageId);
-            reactionSeqByMessageRef.current.delete(messageId);
-            sseReactionDuringPendingRef.current.delete(messageId);
+            clearReactionStateForMessage(messageId);
 
             setMessagePopover((current) => (current?.messageId === messageId ? null : current));
             setPendingRecall((current) =>
@@ -1658,7 +1299,7 @@ export function FriendsView({
             const isHydrated = hydratedFriendsRef.current.has(friendshipId);
             const cached = isHydrated ? messagesByFriendRef.current.get(friendshipId) : undefined;
             if (selectedFriendIdRef.current === friendshipId) {
-                const currentActive = cached ?? messagesRef.current;
+                const currentActive = cached ?? getOwnedActiveMessages(friendshipId);
                 if (
                     currentActive.length > 0 &&
                     currentActive[currentActive.length - 1].id === messageId
@@ -1667,11 +1308,10 @@ export function FriendsView({
                 }
                 const patched = patchMessageRecalled(currentActive, messageId, recalledAt);
                 if (patched !== currentActive) {
-                    messagesRef.current = patched;
                     if (isHydrated) {
                         setCachedFriendMessages(friendshipId, patched);
                     }
-                    setMessages(patched);
+                    setActiveThreadMessages(friendshipId, patched);
                 }
             } else if (cached) {
                 if (cached.length > 0 && cached[cached.length - 1].id === messageId) {
@@ -1686,7 +1326,15 @@ export function FriendsView({
                 patchFriendLastMessageRecalled(friendshipId, recalledAt);
             }
         },
-        [bumpFriendMutationEpoch, clearReplyTargetForFriend, patchFriendLastMessageRecalled, setCachedFriendMessages],
+        [
+            bumpFriendMutationEpoch,
+            clearReactionStateForMessage,
+            clearReplyTargetForFriend,
+            getOwnedActiveMessages,
+            patchFriendLastMessageRecalled,
+            setActiveThreadMessages,
+            setCachedFriendMessages,
+        ],
     );
 
     const loadFriends = useCallback(
@@ -1694,12 +1342,22 @@ export function FriendsView({
             mode: 'foreground' | 'background' = 'foreground',
             options?: { isSSEResync?: boolean },
         ): Promise<boolean> => {
+            if (mode === 'background' && friendsForegroundPendingRef.current) {
+                friendsDeferredRefreshRef.current = true;
+                if (options?.isSSEResync && sseConnectedRef.current) {
+                    pendingSSEResyncRef.current.friends = true;
+                }
+                return false;
+            }
             friendsAbortRef.current?.abort();
             const controller = new AbortController();
             friendsAbortRef.current = controller;
             const epochAtStart = friendsMutationEpochRef.current;
+            let shouldRunDeferredRefresh = false;
 
             if (mode === 'foreground') {
+                friendsForegroundPendingRef.current = true;
+                friendsDeferredRefreshRef.current = false;
                 setFriendsLoading(true);
                 setFriendsError(null);
                 pollStepIndexRef.current = 0;
@@ -1722,8 +1380,12 @@ export function FriendsView({
                     friendsRef.current = loaded;
                     setFriends(loaded);
                 }
+                onFriendsLoadedRef.current?.(loaded);
                 pendingInitialFriendIdRef.current = null;
                 setFriendsError(null);
+                if (mode === 'foreground' && friendsDeferredRefreshRef.current) {
+                    shouldRunDeferredRefresh = true;
+                }
                 return changed;
             } catch (error) {
                 if (unmountedRef.current || controller.signal.aborted) {
@@ -1736,6 +1398,10 @@ export function FriendsView({
             } finally {
                 if (friendsAbortRef.current === controller) {
                     friendsAbortRef.current = null;
+                    if (mode === 'foreground') {
+                        friendsForegroundPendingRef.current = false;
+                        friendsDeferredRefreshRef.current = false;
+                    }
                     if (!unmountedRef.current) {
                         setFriendsLoading(false);
                         if (
@@ -1744,6 +1410,11 @@ export function FriendsView({
                             drainingFriendshipsRef.current.size === 0
                         ) {
                             triggerSSEResyncRef.current({ friends: true });
+                        } else if (
+                            shouldRunDeferredRefresh &&
+                            drainingFriendshipsRef.current.size === 0
+                        ) {
+                            void loadFriends('background');
                         }
                     }
                 }
@@ -1758,6 +1429,13 @@ export function FriendsView({
             mode: 'foreground' | 'background' = 'foreground',
             options?: { afterId?: string; skipCache?: boolean; isSSEResync?: boolean },
         ): Promise<boolean> => {
+            if (mode === 'background' && messagesForegroundPendingRef.current === friendshipId) {
+                messagesDeferredRefreshRef.current = friendshipId;
+                if (options?.isSSEResync && sseConnectedRef.current) {
+                    pendingSSEResyncRef.current.messages = true;
+                }
+                return false;
+            }
             messagesAbortRef.current?.abort();
             const controller = new AbortController();
             messagesAbortRef.current = controller;
@@ -1765,8 +1443,11 @@ export function FriendsView({
             const sseEpochAtStart = sseSessionEpochRef.current;
             const receivedDuringFetch = new Set<string>();
             activeFetchLiveIdsRef.current = { friendshipId, ids: receivedDuringFetch };
+            let shouldRunDeferredRefresh = false;
 
             if (mode === 'foreground') {
+                messagesForegroundPendingRef.current = friendshipId;
+                messagesDeferredRefreshRef.current = null;
                 setMessagesLoading(true);
                 setMessagesError(null);
                 pollStepIndexRef.current = 0;
@@ -1818,7 +1499,7 @@ export function FriendsView({
                 }
                 const existing =
                     (wasHydrated ? messagesByFriendRef.current.get(friendshipId) : undefined) ??
-                    messagesRef.current;
+                    getOwnedActiveMessages(friendshipId);
                 const existingById = new Map<string, FriendMessage>();
                 for (const item of existing) {
                     existingById.set(item.id, item);
@@ -1826,11 +1507,7 @@ export function FriendsView({
                 const incomingMessages = response.messages.map((item) => {
                     const normalized = normalizeMessageReactions(item);
                     if (isFriendMessageRecalled(normalized)) {
-                        pendingReactionsByMessageRef.current.delete(normalized.id);
-                        confirmedReactionsByMessageRef.current.delete(normalized.id);
-                        confirmedReactionSeqByMessageRef.current.delete(normalized.id);
-                        reactionSeqByMessageRef.current.delete(normalized.id);
-                        sseReactionDuringPendingRef.current.delete(normalized.id);
+                        clearReactionStateForMessage(normalized.id);
                         return normalized;
                     }
                     if (pendingReactionsByMessageRef.current.has(item.id)) {
@@ -1873,13 +1550,13 @@ export function FriendsView({
                     );
                 }
                 const nextLast = merged.messages[merged.messages.length - 1];
-                if (merged.changed) {
-                    messagesRef.current = merged.messages;
-                    setMessages(merged.messages);
-                    if (mode === 'background' && prevLength > 0 && merged.addedIds.length > 0) {
+                if (merged.changed || messagesOwnerIdRef.current !== friendshipId) {
+                    setActiveThreadMessages(friendshipId, merged.messages);
+                    if (merged.changed && mode === 'background' && prevLength > 0 && merged.addedIds.length > 0) {
                         markEnteringKeys(merged.addedIds);
                     }
                     if (
+                        merged.changed &&
                         mode === 'background' &&
                         nextLast &&
                         nextLast.id !== prevLastId
@@ -1891,7 +1568,7 @@ export function FriendsView({
                             isViewingHumanThread(friendshipId)
                         ) {
                             playNotificationSound('pop');
-                            setLiveAnnouncement(`${nextLast.sender_name}: ${nextLast.body}`);
+                            announceLiveMessage(`${nextLast.sender_name}: ${nextLast.body}`);
                         }
                         if (!isNearBottomRef.current) {
                             setHasUnseenReply(true);
@@ -1941,6 +1618,9 @@ export function FriendsView({
                         return next;
                     });
                 }
+                if (mode === 'foreground' && messagesDeferredRefreshRef.current === friendshipId) {
+                    shouldRunDeferredRefresh = true;
+                }
                 return merged.changed || friendshipChanged;
             } catch (error) {
                 if (
@@ -1976,6 +1656,10 @@ export function FriendsView({
                 }
                 if (messagesAbortRef.current === controller) {
                     messagesAbortRef.current = null;
+                    if (mode === 'foreground') {
+                        messagesForegroundPendingRef.current = null;
+                        messagesDeferredRefreshRef.current = null;
+                    }
                     if (!unmountedRef.current) {
                         setMessagesLoading(false);
                         if (sseConnectedRef.current && pendingSSEResyncRef.current.messages) {
@@ -1988,12 +1672,30 @@ export function FriendsView({
                             } else if (!drainingFriendshipsRef.current.has(currentFriendId)) {
                                 triggerSSEResyncRef.current({ messages: true });
                             }
+                        } else if (
+                            shouldRunDeferredRefresh &&
+                            selectedFriendIdRef.current === friendshipId &&
+                            !threadUnavailableRef.current &&
+                            !drainingFriendshipsRef.current.has(friendshipId)
+                        ) {
+                            void loadMessages(friendshipId, 'background');
                         }
                     }
                 }
             }
         },
-        [getFriendMutationEpoch, loadFriends, markEnteringKeys, onFriendRead, setCachedFriendMessages],
+        [
+            announceLiveMessage,
+            clearReactionStateForMessage,
+            getFriendMutationEpoch,
+            getOwnedActiveMessages,
+            isViewingHumanThread,
+            loadFriends,
+            markEnteringKeys,
+            onFriendRead,
+            setActiveThreadMessages,
+            setCachedFriendMessages,
+        ],
     );
 
     const triggerSSEResync = useCallback(
@@ -2043,20 +1745,20 @@ export function FriendsView({
                         const existingList =
                             (hydratedFriendsRef.current.has(targetId)
                                 ? messagesByFriendRef.current.get(targetId)
-                                : undefined) ??
-                            (selectedFriendIdRef.current === targetId ? messagesRef.current : []);
+                                : undefined) ?? getOwnedActiveMessages(targetId);
                         const alreadyStored = existingList.some(
                             (item) => item.id === event.message.id,
                         );
                         if (!alreadyStored) {
-                            const pendingList = pendingByFriendRef.current[targetId];
-                            matchedPending = pendingList?.find(
-                                (item) =>
-                                    item.body === event.message.body &&
-                                    item.replyToMessageId === event.message.reply_to?.message_id &&
-                                    !claimedClientKeysRef.current.has(item.clientKey),
-                            );
-                            if (matchedPending) {
+                            const inFlightMessage = inFlightOutgoingByFriendRef.current.get(targetId);
+                            if (
+                                inFlightMessage &&
+                                inFlightMessage.body === event.message.body &&
+                                inFlightMessage.replyToMessageId ===
+                                    event.message.reply_to?.message_id &&
+                                !claimedClientKeysRef.current.has(inFlightMessage.clientKey)
+                            ) {
+                                matchedPending = inFlightMessage;
                                 bindServerClientKey(event.message.id, matchedPending.clientKey);
                                 removePendingMessage(targetId, matchedPending.id);
                             }
@@ -2071,7 +1773,7 @@ export function FriendsView({
                         if (!externalSseEnabled) {
                             playNotificationSound('pop');
                         }
-                        setLiveAnnouncement(`${event.message.sender_name}: ${event.message.body}`);
+                        announceLiveMessage(`${event.message.sender_name}: ${event.message.body}`);
                     }
                     patchFriendLastMessage(
                         targetId,
@@ -2130,7 +1832,7 @@ export function FriendsView({
                         clearBlockedNoticeForFriend(targetId);
                         const isLocalUnfriend = locallyUnfriendedIdsRef.current.has(targetId);
                         if (selectedFriendIdRef.current === targetId) {
-                            messagesAbortRef.current?.abort();
+                            abortMessagesLoad();
                             setPendingRecall(null);
                             setRecallError(null);
                             if (!isLocalUnfriend) {
@@ -2208,8 +1910,8 @@ export function FriendsView({
         unmountedRef.current = false;
         return () => {
             unmountedRef.current = true;
-            friendsAbortRef.current?.abort();
-            messagesAbortRef.current?.abort();
+            abortFriendsLoad();
+            abortMessagesLoad();
             olderMessagesAbortRef.current?.abort();
             clearAllTypingTimers();
             clearAllEnteringTimers();
@@ -2221,11 +1923,7 @@ export function FriendsView({
             recentRecalledMessageIdsRef.current.clear();
             syncedSseEpochByFriendRef.current.clear();
             pendingSSEResyncRef.current = { friends: false, messages: false };
-            pendingReactionsByMessageRef.current.clear();
-            confirmedReactionsByMessageRef.current.clear();
-            confirmedReactionSeqByMessageRef.current.clear();
-            reactionSeqByMessageRef.current.clear();
-            sseReactionDuringPendingRef.current.clear();
+            clearAllReactionStates();
             locallyUnfriendedIdsRef.current.clear();
             pendingActionIdsRef.current.clear();
             unfriendingRef.current = false;
@@ -2238,18 +1936,28 @@ export function FriendsView({
             }
             activeFetchLiveIdsRef.current = null;
         };
-    }, [clearAllEnteringTimers, clearAllTypingTimers, clearOutgoingQueues]);
+    }, [
+        abortFriendsLoad,
+        abortMessagesLoad,
+        clearAllEnteringTimers,
+        clearAllReactionStates,
+        clearAllTypingTimers,
+        clearOutgoingQueues,
+    ]);
 
     useEffect(() => {
         if (previousUserIdRef.current === user.id) {
             return;
         }
         previousUserIdRef.current = user.id;
+        abortFriendsLoad();
+        abortMessagesLoad();
         clearAllTypingTimers();
         clearAllEnteringTimers();
         olderMessagesAbortRef.current?.abort();
         olderMessagesAbortRef.current = null;
         messagesByFriendRef.current.clear();
+        setActiveThreadMessages(null, []);
         hasMoreByFriendRef.current.clear();
         exhaustedHistoryByFriendRef.current.clear();
         pendingPrependAnchorRef.current = null;
@@ -2264,11 +1972,7 @@ export function FriendsView({
         pendingSSEResyncRef.current = { friends: false, messages: false };
         clearOutgoingQueues();
         setSendCooldownByFriend({});
-        reactionSeqByMessageRef.current.clear();
-        pendingReactionsByMessageRef.current.clear();
-        confirmedReactionsByMessageRef.current.clear();
-        confirmedReactionSeqByMessageRef.current.clear();
-        sseReactionDuringPendingRef.current.clear();
+        clearAllReactionStates();
         locallyUnfriendedIdsRef.current.clear();
         pendingActionIdsRef.current.clear();
         unfriendingRef.current = false;
@@ -2278,6 +1982,7 @@ export function FriendsView({
         setRecallError(null);
         setPendingActionsById({});
         setNewFriend(null);
+        setLiveAnnouncement(null);
         messageMutationEpochByFriendRef.current.clear();
         draftsByFriendRef.current.clear();
         if (reactionErrorTimerRef.current !== null) {
@@ -2297,7 +2002,16 @@ export function FriendsView({
         setEnteringKeys(new Set());
         setMessagePopover(null);
         setLocalCompanionSession(EMPTY_COMPANION_SESSION);
-    }, [clearAllEnteringTimers, clearAllTypingTimers, clearOutgoingQueues, user.id]);
+    }, [
+        abortFriendsLoad,
+        abortMessagesLoad,
+        clearAllEnteringTimers,
+        clearAllReactionStates,
+        clearAllTypingTimers,
+        clearOutgoingQueues,
+        setActiveThreadMessages,
+        user.id,
+    ]);
 
     useEffect(() => {
         if (!externalSseEnabled) {
@@ -2341,12 +2055,12 @@ export function FriendsView({
         if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
             return;
         }
-        const mq = window.matchMedia('(max-width: 959px)');
-        const sync = () => setIsNarrowViewport(mq.matches);
+        const mediaQuery = window.matchMedia('(max-width: 959px)');
+        const sync = () => setIsNarrowViewport(mediaQuery.matches);
         sync();
-        if (typeof mq.addEventListener === 'function') {
-            mq.addEventListener('change', sync);
-            return () => mq.removeEventListener('change', sync);
+        if (typeof mediaQuery.addEventListener === 'function') {
+            mediaQuery.addEventListener('change', sync);
+            return () => mediaQuery.removeEventListener('change', sync);
         }
         return undefined;
     }, []);
@@ -2358,18 +2072,15 @@ export function FriendsView({
     }, [closeMobileThreadNonce]);
 
     useEffect(() => {
-        const updateNow = () => {
-            if (document.visibilityState === 'visible') {
-                setRelativeTimeNowMs(Date.now());
+        if (!pendingRecall && focusComposerAfterRecallRef.current) {
+            focusComposerAfterRecallRef.current = false;
+            if (composerHandleRef.current) {
+                composerHandleRef.current.focus();
+            } else {
+                timelineRef.current?.focus();
             }
-        };
-        const intervalId = window.setInterval(updateNow, 60_000);
-        document.addEventListener('visibilitychange', updateNow);
-        return () => {
-            window.clearInterval(intervalId);
-            document.removeEventListener('visibilitychange', updateNow);
-        };
-    }, []);
+        }
+    }, [pendingRecall, timelineRef]);
 
     useEffect(() => {
         const isViewingThread =
@@ -2479,18 +2190,30 @@ export function FriendsView({
     useEffect(() => {
         void loadFriends('foreground');
         return () => {
-            friendsAbortRef.current?.abort();
+            abortFriendsLoad();
         };
-    }, [loadFriends, refreshNonce, user.id]);
+    }, [abortFriendsLoad, loadFriends, refreshNonce, user.id]);
 
     useEffect(() => {
         if (!initialFriendId) {
             return;
         }
         pendingInitialFriendIdRef.current = initialFriendId;
+        if (selectedFriendIdRef.current !== initialFriendId) {
+            abortMessagesLoad();
+            selectedFriendIdRef.current = initialFriendId;
+            if (isHumanFriendId(initialFriendId)) {
+                const cached = hydratedFriendsRef.current.has(initialFriendId)
+                    ? touchCachedThread(initialFriendId)
+                    : undefined;
+                setActiveThreadMessages(initialFriendId, cached ?? []);
+            } else {
+                setActiveThreadMessages(null, []);
+            }
+        }
         setSelectedFriendId(initialFriendId);
         setMobileThreadOpen(true);
-    }, [initialFriendId, initialFriendNonce]);
+    }, [abortMessagesLoad, initialFriendId, initialFriendNonce, setActiveThreadMessages, touchCachedThread]);
 
     useEffect(() => {
         if (friendsLoading) {
@@ -2518,7 +2241,7 @@ export function FriendsView({
             setSelectedFriendId((current) =>
                 current === AI_COMPANION_THREAD_ID ? current : AI_COMPANION_THREAD_ID,
             );
-            setMessages([]);
+            setActiveThreadMessages(null, []);
             setMobileThreadOpen(false);
             return;
         }
@@ -2555,6 +2278,7 @@ export function FriendsView({
         setPendingRecall(null);
         setRecallError(null);
         setRecallClockMs(Date.now());
+        setLiveAnnouncement(null);
         clearAllEnteringTimers();
         setEnteringKeys(new Set());
         threadUnavailableRef.current = false;
@@ -2577,9 +2301,8 @@ export function FriendsView({
         pollStepIndexRef.current = 0;
         resetPollScheduleRef.current?.();
         if (!isHumanFriendId(selectedFriendId)) {
-            messagesAbortRef.current?.abort();
-            messagesRef.current = [];
-            setMessages([]);
+            abortMessagesLoad();
+            setActiveThreadMessages(null, []);
             setMessagesLoading(false);
             return;
         }
@@ -2587,8 +2310,7 @@ export function FriendsView({
             ? touchCachedThread(selectedFriendId)
             : undefined;
         if (cached) {
-            messagesRef.current = cached;
-            setMessages(cached);
+            setActiveThreadMessages(selectedFriendId, cached);
             setMessagesLoading(false);
             const syncedForCurrentSSE =
                 sseConnectedRef.current &&
@@ -2598,14 +2320,23 @@ export function FriendsView({
                 void loadMessages(selectedFriendId, 'background');
             }
         } else {
-            messagesRef.current = [];
-            setMessages([]);
+            if (messagesOwnerIdRef.current !== selectedFriendId) {
+                setActiveThreadMessages(selectedFriendId, []);
+            }
             void loadMessages(selectedFriendId, 'foreground');
         }
         return () => {
-            messagesAbortRef.current?.abort();
+            abortMessagesLoad();
         };
-    }, [clearAllEnteringTimers, loadMessages, selectedFriendId, touchCachedThread]);
+    }, [
+        abortMessagesLoad,
+        clearAllEnteringTimers,
+        loadMessages,
+        scrollToBottom,
+        selectedFriendId,
+        setActiveThreadMessages,
+        touchCachedThread,
+    ]);
 
     useEffect(() => {
         if (!messagePopover) {
@@ -2738,8 +2469,12 @@ export function FriendsView({
         const handleStateChange = () => {
             if (cancelled || document.visibilityState !== 'visible' || navigator.onLine === false) {
                 clearTimer();
-                friendsAbortRef.current?.abort();
-                messagesAbortRef.current?.abort();
+                if (!friendsForegroundPendingRef.current) {
+                    friendsAbortRef.current?.abort();
+                }
+                if (messagesForegroundPendingRef.current === null) {
+                    messagesAbortRef.current?.abort();
+                }
                 return;
             }
             handleWakeReset();
@@ -2913,7 +2648,7 @@ export function FriendsView({
             clearFailedForFriend(targetId);
             clearBlockedNoticeForFriend(targetId);
             if (selectedFriendIdRef.current === targetId) {
-                messagesAbortRef.current?.abort();
+                abortMessagesLoad();
                 olderMessagesAbortRef.current?.abort();
                 olderMessagesAbortRef.current = null;
                 threadUnavailableRef.current = false;
@@ -2925,8 +2660,7 @@ export function FriendsView({
                 setHasMoreMessages(false);
                 setLoadingOlderMessages(false);
                 setOlderMessagesError(null);
-                messagesRef.current = [];
-                setMessages([]);
+                setActiveThreadMessages(null, []);
                 setShowsFriendProfile(false);
                 setMobileThreadOpen(false);
             }
@@ -2977,9 +2711,13 @@ export function FriendsView({
                     resetPollScheduleRef.current?.();
 
                     try {
+                        inFlightOutgoingByFriendRef.current.set(targetId, localMessage);
                         const sent = localMessage.replyToMessageId
                             ? await apiClient.sendFriendMessage(targetId, localMessage.body, localMessage.replyToMessageId)
                             : await apiClient.sendFriendMessage(targetId, localMessage.body);
+                        if (inFlightOutgoingByFriendRef.current.get(targetId) === localMessage) {
+                            inFlightOutgoingByFriendRef.current.delete(targetId);
+                        }
                         if (
                             unmountedRef.current ||
                             userIdRef.current !== ownerUserId ||
@@ -2999,6 +2737,9 @@ export function FriendsView({
                         playNotificationSound('send');
                         patchFriendLastMessage(targetId, sent.body, sent.created_at);
                     } catch (error) {
+                        if (inFlightOutgoingByFriendRef.current.get(targetId) === localMessage) {
+                            inFlightOutgoingByFriendRef.current.delete(targetId);
+                        }
                         if (
                             unmountedRef.current ||
                             userIdRef.current !== ownerUserId ||
@@ -3007,7 +2748,25 @@ export function FriendsView({
                         ) {
                             return;
                         }
-                        if (claimedClientKeysRef.current.has(localMessage.clientKey)) {
+                        const isDefinitiveClientRejection =
+                            error instanceof ApiError &&
+                            error.status >= 400 &&
+                            error.status < 500;
+                        if (
+                            isDefinitiveClientRejection &&
+                            claimedClientKeysRef.current.has(localMessage.clientKey)
+                        ) {
+                            claimedClientKeysRef.current.delete(localMessage.clientKey);
+                            for (const [serverId, boundKey] of clientKeyByServerIdRef.current) {
+                                if (boundKey === localMessage.clientKey) {
+                                    clientKeyByServerIdRef.current.delete(serverId);
+                                }
+                            }
+                        }
+                        if (
+                            !isDefinitiveClientRejection &&
+                            claimedClientKeysRef.current.has(localMessage.clientKey)
+                        ) {
                             queue.shift();
                             removePendingMessage(targetId, localMessage.id);
                             friendsMutationEpochRef.current += 1;
@@ -3147,10 +2906,10 @@ export function FriendsView({
     );
 
     const enqueueLocalMessage = useCallback(
-        (localMessage: LocalOutgoingMessage, prepend = false) => {
+        (localMessage: LocalOutgoingMessage, prepend = false): boolean => {
             const targetId = localMessage.friendshipId;
             if (selectedFriendIdRef.current === targetId && threadUnavailableRef.current) {
-                return;
+                return false;
             }
             clearFailedForFriend(targetId);
             clearBlockedNoticeForFriend(targetId);
@@ -3180,6 +2939,7 @@ export function FriendsView({
                 scrollToLatest();
             }
             void drainOutgoingQueue(targetId);
+            return true;
         },
         [
             clearBlockedNoticeForFriend,
@@ -3206,14 +2966,14 @@ export function FriendsView({
         if (!friendshipId || threadUnavailableRef.current || recentRecalledMessageIdsRef.current.has(messageId)) {
             return;
         }
-        const source = messagesRef.current.find((item) =>
+        const source = getOwnedActiveMessages(friendshipId).find((item) =>
             item.id === messageId && item.friendship_id === friendshipId && !isFriendMessageRecalled(item),
         );
         if (source) {
             setReplyTargetByFriend((current) => ({ ...current, [friendshipId]: messageId }));
             composerHandleRef.current?.focus();
         }
-    }, []);
+    }, [getOwnedActiveMessages]);
 
     const handleCancelReply = useCallback(() => {
         const friendshipId = activeFriendIdRef.current;
@@ -3224,11 +2984,11 @@ export function FriendsView({
     }, [clearReplyTargetForFriend]);
 
     const submitText = useCallback(
-        (rawText: string) => {
+        (rawText: string): boolean => {
             const targetId = activeFriendIdRef.current;
             const trimmed = rawText.trim();
-            if (!targetId || !trimmed || !canSendRef.current) {
-                return;
+            if (!targetId || !trimmed || !canSendRef.current || threadUnavailableRef.current) {
+                return false;
             }
             const localId = newLocalMessageId();
             const localMessage: LocalOutgoingMessage = {
@@ -3239,11 +2999,14 @@ export function FriendsView({
                 createdAt: new Date().toISOString(),
                 ...(replyTarget?.friendship_id === targetId ? { replyToMessageId: replyTarget.id } : {}),
             };
+            if (!enqueueLocalMessage(localMessage)) {
+                return false;
+            }
             draftsByFriendRef.current.delete(targetId);
             clearReplyTargetForFriend(targetId);
             setHasDraft(false);
             composerHandleRef.current?.reset();
-            enqueueLocalMessage(localMessage);
+            return true;
         },
         [clearReplyTargetForFriend, enqueueLocalMessage, replyTarget],
     );
@@ -3300,17 +3063,132 @@ export function FriendsView({
         [clearReplyTargetForFriend, handleDiscardFailed, handleReply],
     );
 
+    const drainReactionQueue = useCallback(
+        async (messageId: string): Promise<void> => {
+            if (drainingReactionMessagesRef.current.has(messageId)) {
+                return;
+            }
+            const initialIntent = desiredReactionByMessageRef.current.get(messageId);
+            if (!initialIntent) {
+                return;
+            }
+            const targetId = initialIntent.friendshipId;
+            const ownerUserId = userIdRef.current;
+            const startSessionEpoch = reactionSessionEpochRef.current;
+            const startEpoch = reactionEpochByMessageRef.current.get(messageId) ?? 0;
+            inFlightReactionDrainsRef.current.set(
+                messageId,
+                (inFlightReactionDrainsRef.current.get(messageId) ?? 0) + 1,
+            );
+            drainingReactionMessagesRef.current.add(messageId);
+            let lastError: unknown = null;
+
+            const isAborted = () =>
+                unmountedRef.current ||
+                userIdRef.current !== ownerUserId ||
+                reactionSessionEpochRef.current !== startSessionEpoch ||
+                (reactionEpochByMessageRef.current.get(messageId) ?? 0) !== startEpoch ||
+                recentRecalledMessageIdsRef.current.has(messageId);
+
+            try {
+                while (true) {
+                    if (isAborted()) {
+                        return;
+                    }
+                    const intent = desiredReactionByMessageRef.current.get(messageId);
+                    if (!intent) {
+                        break;
+                    }
+                    const confirmed = confirmedReactionsByMessageRef.current.get(messageId) ?? [];
+                    const confirmedMyEmoji =
+                        confirmed.find((item) => item.reacted_by_me)?.emoji ?? null;
+                    if (intent.desiredEmoji === confirmedMyEmoji) {
+                        lastError = null;
+                        break;
+                    }
+                    const emojiToSend = intent.desiredEmoji ?? confirmedMyEmoji;
+                    if (!emojiToSend) {
+                        lastError = null;
+                        break;
+                    }
+                    const sentVersion = reactionIntentVersionRef.current.get(messageId) ?? 0;
+                    sseReactionDuringPendingRef.current.delete(messageId);
+
+                    try {
+                        const result = await apiClient.toggleFriendMessageReaction(
+                            intent.friendshipId,
+                            messageId,
+                            emojiToSend,
+                        );
+                        if (isAborted()) {
+                            return;
+                        }
+                        const serverReactions = sortReactionsCanonically(result.reactions);
+                        const sseDuringPending = sseReactionDuringPendingRef.current.get(messageId);
+                        sseReactionDuringPendingRef.current.delete(messageId);
+                        const reconciledReactions = sseDuringPending
+                            ? mergePeerReactionsIntoConfirmed(serverReactions, sseDuringPending)
+                            : serverReactions;
+                        confirmedReactionsByMessageRef.current.set(messageId, reconciledReactions);
+                        lastError = null;
+                        if ((reactionIntentVersionRef.current.get(messageId) ?? 0) === sentVersion) {
+                            break;
+                        }
+                    } catch (error) {
+                        if (isAborted()) {
+                            return;
+                        }
+                        lastError = error;
+                        if ((reactionIntentVersionRef.current.get(messageId) ?? 0) === sentVersion) {
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                const aborted = isAborted();
+                const remainingDrains = (inFlightReactionDrainsRef.current.get(messageId) ?? 1) - 1;
+                if (remainingDrains <= 0) {
+                    inFlightReactionDrainsRef.current.delete(messageId);
+                    reactionEpochByMessageRef.current.delete(messageId);
+                } else {
+                    inFlightReactionDrainsRef.current.set(messageId, remainingDrains);
+                }
+                if (!aborted) {
+                    drainingReactionMessagesRef.current.delete(messageId);
+                    pendingReactionsByMessageRef.current.delete(messageId);
+                    sseReactionDuringPendingRef.current.delete(messageId);
+                    desiredReactionByMessageRef.current.delete(messageId);
+                    const finalReactions =
+                        confirmedReactionsByMessageRef.current.get(messageId) ?? [];
+                    updateMessageReactionsInState(targetId, messageId, finalReactions);
+                    if (lastError !== null && activeFriendIdRef.current === targetId) {
+                        setReactionError(
+                            errorText(lastError, 'Không thể cập nhật biểu cảm. Vui lòng thử lại.'),
+                        );
+                        if (reactionErrorTimerRef.current !== null) {
+                            window.clearTimeout(reactionErrorTimerRef.current);
+                        }
+                        reactionErrorTimerRef.current = window.setTimeout(() => {
+                            reactionErrorTimerRef.current = null;
+                            setReactionError(null);
+                        }, 4000);
+                    }
+                }
+            }
+        },
+        [updateMessageReactionsInState],
+    );
+
     const handleToggleReaction = useCallback(
-        async (messageId: string, emoji: string) => {
+        (messageId: string, emoji: string) => {
             const targetId = activeFriendIdRef.current;
             if (!targetId || threadUnavailableRef.current) {
                 return;
             }
-            const ownerUserId = userIdRef.current;
             const currentMessages =
                 (hydratedFriendsRef.current.has(targetId)
                     ? messagesByFriendRef.current.get(targetId)
-                    : undefined) ?? messagesRef.current;
+                    : undefined) ?? getOwnedActiveMessages(targetId);
             const targetMessage = currentMessages.find((item) => item.id === messageId);
             if (!targetMessage || isFriendMessageRecalled(targetMessage)) {
                 return;
@@ -3325,82 +3203,22 @@ export function FriendsView({
                 targetMessage.reactions ?? [],
                 emoji,
             );
-            const nextSeq = (reactionSeqByMessageRef.current.get(messageId) ?? 0) + 1;
-            reactionSeqByMessageRef.current.set(messageId, nextSeq);
-            const nextPending = (pendingReactionsByMessageRef.current.get(messageId) ?? 0) + 1;
-            pendingReactionsByMessageRef.current.set(messageId, nextPending);
+            const desiredEmoji =
+                optimisticReactions.find((item) => item.reacted_by_me)?.emoji ?? null;
+            reactionIntentVersionRef.current.set(
+                messageId,
+                (reactionIntentVersionRef.current.get(messageId) ?? 0) + 1,
+            );
+            desiredReactionByMessageRef.current.set(messageId, {
+                friendshipId: targetId,
+                desiredEmoji,
+            });
+            pendingReactionsByMessageRef.current.set(messageId, 1);
 
             updateMessageReactionsInState(targetId, messageId, optimisticReactions);
-
-            try {
-                const result = await apiClient.toggleFriendMessageReaction(
-                    targetId,
-                    messageId,
-                    emoji,
-                );
-                const remainingPending =
-                    (pendingReactionsByMessageRef.current.get(messageId) ?? 1) - 1;
-                if (remainingPending <= 0) {
-                    pendingReactionsByMessageRef.current.delete(messageId);
-                } else {
-                    pendingReactionsByMessageRef.current.set(messageId, remainingPending);
-                }
-                if (unmountedRef.current || userIdRef.current !== ownerUserId) {
-                    return;
-                }
-                const serverReactions = sortReactionsCanonically(result.reactions);
-                const sseDuringPending = sseReactionDuringPendingRef.current.get(messageId);
-                if (remainingPending <= 0) {
-                    sseReactionDuringPendingRef.current.delete(messageId);
-                }
-                const reconciledReactions = sseDuringPending
-                    ? mergePeerReactionsIntoConfirmed(serverReactions, sseDuringPending)
-                    : serverReactions;
-                if (nextSeq >= (confirmedReactionSeqByMessageRef.current.get(messageId) ?? 0)) {
-                    confirmedReactionSeqByMessageRef.current.set(messageId, nextSeq);
-                    confirmedReactionsByMessageRef.current.set(messageId, reconciledReactions);
-                }
-                if (
-                    reactionSeqByMessageRef.current.get(messageId) === nextSeq ||
-                    remainingPending <= 0
-                ) {
-                    updateMessageReactionsInState(
-                        targetId,
-                        messageId,
-                        confirmedReactionsByMessageRef.current.get(messageId) ?? reconciledReactions,
-                    );
-                }
-            } catch (error) {
-                const remainingPending =
-                    (pendingReactionsByMessageRef.current.get(messageId) ?? 1) - 1;
-                if (remainingPending <= 0) {
-                    pendingReactionsByMessageRef.current.delete(messageId);
-                    sseReactionDuringPendingRef.current.delete(messageId);
-                } else {
-                    pendingReactionsByMessageRef.current.set(messageId, remainingPending);
-                }
-                if (
-                    unmountedRef.current ||
-                    userIdRef.current !== ownerUserId ||
-                    reactionSeqByMessageRef.current.get(messageId) !== nextSeq
-                ) {
-                    return;
-                }
-                const rollbackReactions = confirmedReactionsByMessageRef.current.get(messageId) ?? [];
-                updateMessageReactionsInState(targetId, messageId, rollbackReactions);
-                if (activeFriendIdRef.current === targetId) {
-                    setReactionError(errorText(error, 'Không thể cập nhật biểu cảm. Vui lòng thử lại.'));
-                    if (reactionErrorTimerRef.current !== null) {
-                        window.clearTimeout(reactionErrorTimerRef.current);
-                    }
-                    reactionErrorTimerRef.current = window.setTimeout(() => {
-                        reactionErrorTimerRef.current = null;
-                        setReactionError(null);
-                    }, 4000);
-                }
-            }
+            void drainReactionQueue(messageId);
         },
-        [updateMessageReactionsInState],
+        [drainReactionQueue, getOwnedActiveMessages, updateMessageReactionsInState],
     );
 
     const handleOpenMessagePopover = useCallback(
@@ -3487,6 +3305,7 @@ export function FriendsView({
             friendsMutationEpochRef.current += 1;
             bumpFriendMutationEpoch(targetId);
             applyRecalledMessageInState(targetId, messageId, recalled.recalled_at);
+            focusComposerAfterRecallRef.current = true;
             setPendingRecall(null);
             setRecallError(null);
         } catch (error) {
@@ -3539,7 +3358,8 @@ export function FriendsView({
         if (!friendshipId || loadingOlderMessages || threadUnavailableRef.current) {
             return;
         }
-        const currentMessages = messagesByFriendRef.current.get(friendshipId) ?? messagesRef.current;
+        const currentMessages =
+            messagesByFriendRef.current.get(friendshipId) ?? getOwnedActiveMessages(friendshipId);
         const oldestId = currentMessages[0]?.id;
         if (!oldestId) {
             hasMoreByFriendRef.current.set(friendshipId, false);
@@ -3569,7 +3389,9 @@ export function FriendsView({
                 return;
             }
             const incomingOlder = (response.messages ?? []).map(normalizeMessageReactions);
-            const latestList = messagesByFriendRef.current.get(friendshipId) ?? messagesRef.current;
+            const latestList =
+                messagesByFriendRef.current.get(friendshipId) ??
+                getOwnedActiveMessages(friendshipId);
             const prepended = prependOlderFriendMessages(latestList, incomingOlder);
             const nextHasMore = Boolean(response.has_more) && incomingOlder.length > 0 && prepended.changed;
             hasMoreByFriendRef.current.set(friendshipId, nextHasMore);
@@ -3589,8 +3411,7 @@ export function FriendsView({
                 shouldSnapToBottomRef.current = false;
                 hydratedFriendsRef.current.add(friendshipId);
                 setCachedFriendMessages(friendshipId, prepended.messages);
-                messagesRef.current = prepended.messages;
-                setMessages(prepended.messages);
+                setActiveThreadMessages(friendshipId, prepended.messages);
             }
         } catch (error) {
             if (
@@ -3610,7 +3431,13 @@ export function FriendsView({
                 setLoadingOlderMessages(false);
             }
         }
-    }, [loadingOlderMessages, setCachedFriendMessages, timelineRef]);
+    }, [
+        getOwnedActiveMessages,
+        loadingOlderMessages,
+        setActiveThreadMessages,
+        setCachedFriendMessages,
+        timelineRef,
+    ]);
 
     useEffect(() => {
         olderMessagesAbortRef.current?.abort();
@@ -3644,8 +3471,8 @@ export function FriendsView({
     }, [messages, selectedFriendId, timelineRef]);
 
     const handleLock = useCallback(() => {
-        friendsAbortRef.current?.abort();
-        messagesAbortRef.current?.abort();
+        abortFriendsLoad();
+        abortMessagesLoad();
         clearAllTypingTimers();
         clearAllEnteringTimers();
         clearOutgoingQueues();
@@ -3654,6 +3481,7 @@ export function FriendsView({
         olderMessagesAbortRef.current?.abort();
         olderMessagesAbortRef.current = null;
         messagesByFriendRef.current.clear();
+        setActiveThreadMessages(null, []);
         hasMoreByFriendRef.current.clear();
         exhaustedHistoryByFriendRef.current.clear();
         pendingPrependAnchorRef.current = null;
@@ -3665,11 +3493,7 @@ export function FriendsView({
         claimedClientKeysRef.current.clear();
         recentRecalledMessageIdsRef.current.clear();
         syncedSseEpochByFriendRef.current.clear();
-        pendingReactionsByMessageRef.current.clear();
-        confirmedReactionsByMessageRef.current.clear();
-        confirmedReactionSeqByMessageRef.current.clear();
-        reactionSeqByMessageRef.current.clear();
-        sseReactionDuringPendingRef.current.clear();
+        clearAllReactionStates();
         locallyUnfriendedIdsRef.current.clear();
         pendingActionIdsRef.current.clear();
         unfriendingRef.current = false;
@@ -3679,6 +3503,7 @@ export function FriendsView({
         setRecallError(null);
         setPendingActionsById({});
         setNewFriend(null);
+        setLiveAnnouncement(null);
         messageMutationEpochByFriendRef.current.clear();
         draftsByFriendRef.current.clear();
         if (reactionErrorTimerRef.current !== null) {
@@ -3688,16 +3513,39 @@ export function FriendsView({
         setReactionError(null);
         activeFetchLiveIdsRef.current = null;
         onLock();
-    }, [clearAllEnteringTimers, clearAllTypingTimers, clearOutgoingQueues, onLock]);
+    }, [
+        abortFriendsLoad,
+        abortMessagesLoad,
+        clearAllEnteringTimers,
+        clearAllReactionStates,
+        clearAllTypingTimers,
+        clearOutgoingQueues,
+        onLock,
+        setActiveThreadMessages,
+    ]);
 
-    const handleSelectThread = useCallback((threadId: string) => {
-        selectedFriendIdRef.current = threadId;
-        setSelectedFriendId(threadId);
-        setMobileThreadOpen(true);
-        if (isHumanFriendId(threadId)) {
-            onFriendRead?.(threadId);
-        }
-    }, [onFriendRead]);
+    const handleSelectThread = useCallback(
+        (threadId: string) => {
+            if (selectedFriendIdRef.current !== threadId) {
+                abortMessagesLoad();
+                selectedFriendIdRef.current = threadId;
+                if (isHumanFriendId(threadId)) {
+                    const cached = hydratedFriendsRef.current.has(threadId)
+                        ? touchCachedThread(threadId)
+                        : undefined;
+                    setActiveThreadMessages(threadId, cached ?? []);
+                } else {
+                    setActiveThreadMessages(null, []);
+                }
+            }
+            setSelectedFriendId(threadId);
+            setMobileThreadOpen(true);
+            if (isHumanFriendId(threadId)) {
+                onFriendRead?.(threadId);
+            }
+        },
+        [abortMessagesLoad, onFriendRead, setActiveThreadMessages, touchCachedThread],
+    );
 
     const handleBackToList = useCallback(() => {
         setMobileThreadOpen(false);
@@ -3713,11 +3561,12 @@ export function FriendsView({
         };
     }, [isMobileThreadActive, onMobileThreadOpenChange]);
     const showsWelcomeState =
-        Boolean(activeFriend) &&
+        activeFriend !== null &&
         !messagesLoading &&
         !messagesError &&
         !threadUnavailable &&
-        displayMessages.length === 0;
+        displayMessages.length === 0 &&
+        hydratedFriendsRef.current.has(activeFriend.friendship_id);
 
     const railTopContent = useMemo(
         () => (
@@ -3858,7 +3707,7 @@ export function FriendsView({
                                                             {acceptBusy ? (
                                                                 <Loader2
                                                                     size={14}
-                                                                    className="st-spin"
+                                                                    className="icon-spin"
                                                                     aria-hidden="true"
                                                                 />
                                                             ) : (
@@ -3879,7 +3728,7 @@ export function FriendsView({
                                                             {removeBusy ? (
                                                                 <Loader2
                                                                     size={14}
-                                                                    className="st-spin"
+                                                                    className="icon-spin"
                                                                     aria-hidden="true"
                                                                 />
                                                             ) : (
@@ -3935,7 +3784,7 @@ export function FriendsView({
                                                             {removeBusy ? (
                                                                 <Loader2
                                                                     size={14}
-                                                                    className="st-spin"
+                                                                    className="icon-spin"
                                                                     aria-hidden="true"
                                                                 />
                                                             ) : null}
@@ -3993,7 +3842,6 @@ export function FriendsView({
                     selectedFriendId={selectedFriendId}
                     unreadFriendIds={unreadFriendIds}
                     typingByFriend={typingByFriend}
-                    nowMs={relativeTimeNowMs}
                     friendsLoading={friendsLoading}
                     hasAnyFriends={friends.length > 0}
                     loadFailed={friendsError !== null}
@@ -4015,6 +3863,8 @@ export function FriendsView({
                                 user={user}
                                 sessionState={resolvedCompanionSession}
                                 onSessionStateChange={resolvedOnCompanionSessionChange}
+                                who5Handoff={who5Handoff}
+                                onWHO5HandoffConsumed={onWHO5HandoffConsumed}
                                 embedded
                                 onBack={handleBackToList}
                                 onUserUpdated={onUserUpdated}
@@ -4138,7 +3988,8 @@ export function FriendsView({
                                     <div
                                         ref={setTimeline}
                                         className="st-friends-timeline"
-                                        data-lenis-prevent
+                                        tabIndex={-1}
+                                        data-scroll-contain
                                     >
                                         {messagesLoading && displayMessages.length === 0 ? (
                                             <Spinner label="Đang tải tin nhắn…" />
@@ -4227,7 +4078,7 @@ export function FriendsView({
                                                 />
                                                 <div className="st-friends-bubble-stack">
                                                     <div className="st-friends-bubble st-friends-typing-bubble">
-                                                        <span className="st-well-sr-only">
+                                                        <span className="sr-only">
                                                             {activeFriend.display_name} đang soạn
                                                             tin nhắn…
                                                         </span>
@@ -4265,11 +4116,18 @@ export function FriendsView({
                                             {hasUnseenReply ? <span>Tin nhắn mới</span> : null}
                                         </button>
                                     ) : null}
-                                    {liveAnnouncement ? (
-                                        <span className="st-well-sr-only" role="status" aria-live="polite">
-                                            {liveAnnouncement}
-                                        </span>
-                                    ) : null}
+                                    <div
+                                        className="sr-only"
+                                        role="status"
+                                        aria-live="polite"
+                                        aria-atomic="true"
+                                    >
+                                        {liveAnnouncement ? (
+                                            <span key={liveAnnouncement.seq}>
+                                                {liveAnnouncement.text}
+                                            </span>
+                                        ) : null}
+                                    </div>
                                 </div>
 
                                 {!threadUnavailable ? (
@@ -4302,19 +4160,34 @@ export function FriendsView({
             </div>
 
             {showsFriendProfile && activeFriend ? (
-                <FriendProfileSheet
-                    friend={activeFriend}
-                    isUnfriending={unfriending}
-                    isUnavailable={threadUnavailable}
-                    onClose={() => setShowsFriendProfile(false)}
-                    onRefresh={() => {
-                        setShowsFriendProfile(false);
-                        void loadMessages(activeFriend.friendship_id, 'foreground', {
-                            skipCache: true,
-                        });
-                    }}
-                    onUnfriend={handleUnfriend}
-                />
+                <SectionErrorBoundary
+                    presentation="modal"
+                    resetKey={activeFriend.friendship_id}
+                    label="thông tin bạn bè"
+                    onDismiss={() => setShowsFriendProfile(false)}
+                >
+                    <Suspense
+                        fallback={
+                            <div className="st-suspense-toast" role="status">
+                                Đang tải thông tin…
+                            </div>
+                        }
+                    >
+                        <FriendProfileSheet
+                            friend={activeFriend}
+                            isUnfriending={unfriending}
+                            isUnavailable={threadUnavailable}
+                            onClose={() => setShowsFriendProfile(false)}
+                            onRefresh={() => {
+                                setShowsFriendProfile(false);
+                                void loadMessages(activeFriend.friendship_id, 'foreground', {
+                                    skipCache: true,
+                                });
+                            }}
+                            onUnfriend={handleUnfriend}
+                        />
+                    </Suspense>
+                </SectionErrorBoundary>
             ) : null}
 
             {pendingRecall ? (
@@ -4431,25 +4304,30 @@ const FriendInlineSearchForm = memo(function FriendInlineSearchForm({
     );
 });
 
+const FriendThreadRelativeTime = memo(function FriendThreadRelativeTime({
+    timestamp,
+}: {
+    timestamp: string;
+}) {
+    useRelativeTimeTick();
+    const timeLabel = formatRelative(timestamp);
+    return timeLabel ? <span className="st-friends-thread-time">{timeLabel}</span> : null;
+});
+
 const FriendThreadRow = memo(function FriendThreadRow({
     entry,
     isSelected,
     isUnread = false,
     isTyping,
-    nowMs,
     onSelectThread,
 }: {
     entry: FriendEntry;
     isSelected: boolean;
     isUnread?: boolean;
     isTyping: boolean;
-    nowMs: number;
     onSelectThread: (threadId: string) => void;
 }) {
-    const timeLabel = formatRelative(
-        entry.last_message_at || entry.updated_at || entry.created_at,
-        nowMs,
-    );
+    const timestamp = entry.last_message_at || entry.updated_at || entry.created_at;
     const handleClick = useCallback(() => {
         onSelectThread(entry.friendship_id);
     }, [entry.friendship_id, onSelectThread]);
@@ -4467,14 +4345,12 @@ const FriendThreadRow = memo(function FriendThreadRow({
                     <span className="st-friends-thread-top">
                         <span className="st-friends-thread-name">{entry.display_name}</span>
                         <span className="st-friends-thread-meta">
-                            {timeLabel ? (
-                                <span className="st-friends-thread-time">{timeLabel}</span>
-                            ) : null}
+                            <FriendThreadRelativeTime timestamp={timestamp} />
                             {isUnread ? (
-                                <span
-                                    className="st-friends-unread-dot"
-                                    aria-label="Có tin nhắn chưa đọc"
-                                />
+                                <>
+                                    <span className="st-friends-unread-dot" aria-hidden="true" />
+                                    <span className="sr-only">Có tin nhắn chưa đọc</span>
+                                </>
                             ) : null}
                         </span>
                     </span>
@@ -4507,7 +4383,6 @@ const FriendThreadList = memo(function FriendThreadList({
     selectedFriendId,
     unreadFriendIds,
     typingByFriend,
-    nowMs,
     friendsLoading,
     hasAnyFriends,
     loadFailed,
@@ -4521,7 +4396,6 @@ const FriendThreadList = memo(function FriendThreadList({
     selectedFriendId: string | null;
     unreadFriendIds?: ReadonlySet<string>;
     typingByFriend: Record<string, number>;
-    nowMs: number;
     friendsLoading: boolean;
     hasAnyFriends: boolean;
     loadFailed: boolean;
@@ -4535,7 +4409,7 @@ const FriendThreadList = memo(function FriendThreadList({
     return (
         <section className="st-friends-list-pane" aria-label="Danh sách trò chuyện">
             {headerContent}
-            <div className="st-friends-rail-scroll" data-lenis-prevent>
+            <div className="st-friends-rail-scroll" data-scroll-contain>
                 <ul className="st-friends-threads">
                     <li>
                         <button
@@ -4567,7 +4441,6 @@ const FriendThreadList = memo(function FriendThreadList({
                             isSelected={entry.friendship_id === selectedFriendId}
                             isUnread={Boolean(unreadFriendIds?.has(entry.friendship_id))}
                             isTyping={Boolean(typingByFriend[entry.friendship_id])}
-                            nowMs={nowMs}
                             onSelectThread={onSelectThread}
                         />
                     ))}
@@ -4799,7 +4672,7 @@ const FriendMessageLog = memo(function FriendMessageLog({
                 const previousHasReactions = Boolean(
                     previous?.reactions && previous.reactions.length > 0,
                 );
-                const isFailedThis = failedSendAttempt?.message.id === message.id;
+                const isCurrentMessageFailed = failedSendAttempt?.message.id === message.id;
                 const isEntering =
                     enteringKeys.has(message.clientKey) || enteringKeys.has(message.id);
                 return (
@@ -4812,8 +4685,8 @@ const FriendMessageLog = memo(function FriendMessageLog({
                         isLastInRun={isLastInRun}
                         hasReactions={hasReactions}
                         previousHasReactions={previousHasReactions}
-                        failedSendAttempt={isFailedThis ? failedSendAttempt : null}
-                        editFailedDisabled={isFailedThis ? editFailedDisabled : false}
+                        failedSendAttempt={isCurrentMessageFailed ? failedSendAttempt : null}
+                        editFailedDisabled={isCurrentMessageFailed ? editFailedDisabled : false}
                         messagePopover={messagePopover?.messageId === message.id ? messagePopover : null}
                         interactionsDisabled={interactionsDisabled}
                         onOpenMessagePopover={onOpenMessagePopover}
@@ -4854,7 +4727,7 @@ const FriendChatComposer = memo(
             shakeNonce: number;
             onDismissBlockedNotice: () => void;
             onCancelReply: () => void;
-            onSend: (text: string) => void;
+            onSend: (text: string) => boolean;
             onDraftChange: (friendshipId: string, value: string) => void;
             onHasDraftChange: (hasDraft: boolean) => void;
             onTypingActivity: (friendshipId: string, isTyping: boolean) => void;
@@ -5016,6 +4889,9 @@ const FriendChatComposer = memo(
             if (!canSend || !hasVisibleDraftText) {
                 return;
             }
+            if (!onSend(draftText)) {
+                return;
+            }
             stopTypingNow();
             setIsLaunching(true);
             if (sendLaunchTimerRef.current !== null) {
@@ -5028,7 +4904,6 @@ const FriendChatComposer = memo(
             setDraftMessage('');
             onDraftChange(friendshipId, '');
             syncHasDraft('');
-            onSend(draftText);
         };
 
         const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -5098,7 +4973,7 @@ const FriendChatComposer = memo(
                             value={draftMessage}
                             disabled={unfriending}
                             onChange={(event) => {
-                                const nextValue = capScalars(
+                                const nextValue = capUnicodeScalars(
                                     event.target.value,
                                     FRIEND_MESSAGE_MAX_CHARS,
                                 );
@@ -5286,11 +5161,43 @@ const FriendBubble = memo(function FriendBubble({
                     className="st-friends-bubble-wrap"
                     data-message-popover={canReact ? messageId : undefined}
                     onKeyDown={(event) => {
-                        if (event.key === 'Escape' && (isPickerOpen || isActionsOpen)) {
+                        if (!(isPickerOpen || isActionsOpen)) {
+                            return;
+                        }
+                        if (event.key === 'Escape') {
                             event.stopPropagation();
                             const trigger = isActionsOpen ? optionsTriggerRef : reactionTriggerRef;
                             trigger.current?.focus({ preventScroll: true });
                             onCloseMessagePopover();
+                            return;
+                        }
+                        const popover = popoverRef.current;
+                        if (!popover) {
+                            return;
+                        }
+                        const buttons = Array.from(
+                            popover.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'),
+                        );
+                        if (buttons.length === 0) {
+                            return;
+                        }
+                        const currentIndex = buttons.indexOf(
+                            document.activeElement as HTMLButtonElement,
+                        );
+                        let nextIndex = -1;
+                        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                            nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % buttons.length;
+                        } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                            nextIndex = currentIndex <= 0 ? buttons.length - 1 : currentIndex - 1;
+                        } else if (event.key === 'Home') {
+                            nextIndex = 0;
+                        } else if (event.key === 'End') {
+                            nextIndex = buttons.length - 1;
+                        }
+                        if (nextIndex !== -1) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            buttons[nextIndex].focus({ preventScroll: true });
                         }
                     }}
                     onBlur={(event) => {
@@ -5373,8 +5280,8 @@ const FriendBubble = memo(function FriendBubble({
                             canReact ? () => onToggleReaction(messageId, '❤️') : undefined
                         }
                     >
-                        <span className="st-well-sr-only">{sender}: </span>
-                        <time className="st-well-sr-only" dateTime={createdAt}>{formatTime(createdAt)}</time>
+                        <span className="sr-only">{sender}: </span>
+                        <time className="sr-only" dateTime={createdAt}>{formatTime(createdAt)}</time>
                         {replyTo && !isRecalled ? <FriendReplyQuote reply={replyTo} /> : null}
                         {isRecalled ? RECALLED_MESSAGE_TEXT : body}
                     </p>
@@ -5425,238 +5332,3 @@ const FriendBubble = memo(function FriendBubble({
         </div>
     );
 });
-
-function FriendProfileSheet({
-    friend,
-    isUnfriending,
-    isUnavailable,
-    onClose,
-    onRefresh,
-    onUnfriend,
-}: {
-    friend: FriendEntry;
-    isUnfriending: boolean;
-    isUnavailable: boolean;
-    onClose: () => void;
-    onRefresh: () => void;
-    onUnfriend: () => Promise<void>;
-}) {
-    const [copiedCode, setCopiedCode] = useState(false);
-    const [copyError, setCopyError] = useState<string | null>(null);
-    const [confirmingUnfriend, setConfirmingUnfriend] = useState(false);
-    const [unfriendError, setUnfriendError] = useState<string | null>(null);
-    const copyTimerRef = useRef<number | null>(null);
-
-    useEffect(() => {
-        return () => {
-            if (copyTimerRef.current !== null) {
-                window.clearTimeout(copyTimerRef.current);
-            }
-        };
-    }, []);
-
-    const handleClose = () => {
-        if (isUnfriending) {
-            return;
-        }
-        onClose();
-    };
-
-    const handleCopyCode = async () => {
-        if (!friend.friend_code) {
-            return;
-        }
-        setCopyError(null);
-        try {
-            if (!navigator.clipboard?.writeText) {
-                throw new Error('Clipboard unavailable');
-            }
-            await navigator.clipboard.writeText(friend.friend_code);
-            setCopiedCode(true);
-            if (copyTimerRef.current !== null) {
-                window.clearTimeout(copyTimerRef.current);
-            }
-            copyTimerRef.current = window.setTimeout(() => {
-                copyTimerRef.current = null;
-                setCopiedCode(false);
-            }, 2000);
-        } catch {
-            setCopyError('Không thể sao chép tự động.');
-        }
-    };
-
-    const handleConfirmUnfriend = async () => {
-        setUnfriendError(null);
-        try {
-            await onUnfriend();
-        } catch (error) {
-            setUnfriendError(errorText(error, 'Không thể hủy kết bạn lúc này.'));
-        }
-    };
-
-    return (
-        <Sheet title="Thông tin bạn bè" onClose={handleClose} closeLabel="Xong">
-            <div className="st-friends-profile">
-                <div className="st-friends-profile-hero">
-                    <FriendAvatar name={friend.display_name} size={76} />
-                    <h3 className="st-friends-profile-name">{friend.display_name}</h3>
-                    <p className="st-friends-profile-status">
-                        Bạn bè · Bảo vệ bằng mã khóa 4 chữ số
-                    </p>
-                </div>
-
-                {friend.friend_code ? (
-                    <section
-                        className="st-friends-profile-group"
-                        aria-labelledby="st-friends-profile-code-heading"
-                    >
-                        <h4
-                            className="st-friends-profile-heading"
-                            id="st-friends-profile-code-heading"
-                        >
-                            Mã kết bạn
-                        </h4>
-                        <button
-                            type="button"
-                            className="st-friends-profile-row"
-                            onClick={() => void handleCopyCode()}
-                        >
-                            <span
-                                className={`st-friends-profile-badge ${
-                                    copiedCode ? 'st-tone-green' : 'st-tone-blue'
-                                }`}
-                                aria-hidden="true"
-                            >
-                                {copiedCode ? <Check size={17} /> : <Copy size={17} />}
-                            </span>
-                            <span className="st-friends-profile-row-copy">
-                                <span className="st-friends-profile-row-title st-mono">
-                                    {friend.friend_code}
-                                </span>
-                                <span className="st-friends-profile-row-sub">
-                                    {copiedCode ? 'Đã sao chép mã kết bạn' : 'Nhấn để sao chép'}
-                                </span>
-                            </span>
-                        </button>
-                        {copyError ? (
-                            <p className="st-hint st-hint--error" role="alert">
-                                {copyError}
-                            </p>
-                        ) : null}
-                    </section>
-                ) : null}
-
-                <section
-                    className="st-friends-profile-group"
-                    aria-labelledby="st-friends-profile-chat-heading"
-                >
-                    <h4
-                        className="st-friends-profile-heading"
-                        id="st-friends-profile-chat-heading"
-                    >
-                        Cuộc trò chuyện
-                    </h4>
-                    <button
-                        type="button"
-                        className="st-friends-profile-row"
-                        disabled={isUnfriending || isUnavailable}
-                        onClick={onRefresh}
-                    >
-                        <span className="st-friends-profile-badge st-tone-blue" aria-hidden="true">
-                            <RefreshCw size={17} />
-                        </span>
-                        <span className="st-friends-profile-row-copy">
-                            <span className="st-friends-profile-row-title">Làm mới tin nhắn</span>
-                            <span className="st-friends-profile-row-sub">
-                                Tải lại tin nhắn mới nhất
-                            </span>
-                        </span>
-                    </button>
-
-                    {confirmingUnfriend ? (
-                        <div
-                            className="st-friends-profile-confirm"
-                            role="group"
-                            aria-label="Xác nhận hủy kết bạn"
-                        >
-                            <p>
-                                Hủy kết bạn với <strong>{friend.display_name}</strong>? Lịch sử trò
-                                chuyện sẽ bị xóa và hai bạn sẽ không thể tiếp tục nhắn tin trừ khi
-                                kết bạn lại.
-                            </p>
-                            {unfriendError ? (
-                                <p className="st-hint st-hint--error" role="alert">
-                                    {unfriendError}
-                                </p>
-                            ) : null}
-                            <div className="st-friends-profile-confirm-actions">
-                                <button
-                                    type="button"
-                                    className="st-btn"
-                                    disabled={isUnfriending}
-                                    onClick={() => {
-                                        setConfirmingUnfriend(false);
-                                        setUnfriendError(null);
-                                    }}
-                                >
-                                    Hủy
-                                </button>
-                                <button
-                                    type="button"
-                                    className="st-btn st-btn--danger"
-                                    disabled={isUnfriending || isUnavailable}
-                                    onClick={() => void handleConfirmUnfriend()}
-                                >
-                                    {isUnfriending ? 'Đang hủy…' : 'Hủy kết bạn'}
-                                </button>
-                            </div>
-                        </div>
-                    ) : (
-                        <button
-                            type="button"
-                            className={`st-friends-profile-row${!isUnavailable ? ' is-danger' : ''}`}
-                            disabled={isUnfriending || isUnavailable}
-                            onClick={() => setConfirmingUnfriend(true)}
-                        >
-                            <span
-                                className={`st-friends-profile-badge ${
-                                    !isUnavailable ? 'st-tone-red' : 'st-tone-neutral'
-                                }`}
-                                aria-hidden="true"
-                            >
-                                <UserMinus size={17} />
-                            </span>
-                            <span className="st-friends-profile-row-copy">
-                                <span className="st-friends-profile-row-title">Hủy kết bạn</span>
-                                <span className="st-friends-profile-row-sub">
-                                    Xóa kết nối và lịch sử trò chuyện này
-                                </span>
-                            </span>
-                        </button>
-                    )}
-                </section>
-
-                <section
-                    className="st-friends-profile-group"
-                    aria-labelledby="st-friends-profile-privacy-heading"
-                >
-                    <h4
-                        className="st-friends-profile-heading"
-                        id="st-friends-profile-privacy-heading"
-                    >
-                        Quyền riêng tư
-                    </h4>
-                    <div className="st-friends-profile-about">
-                        <span className="st-friends-profile-badge st-tone-blue" aria-hidden="true">
-                            <Lock size={17} />
-                        </span>
-                        <p>
-                            Cuộc trò chuyện riêng giữa hai bạn, được bảo vệ bằng mã khóa 4 chữ số
-                            trong phiên đăng nhập hiện tại.
-                        </p>
-                    </div>
-                </section>
-            </div>
-        </Sheet>
-    );
-}

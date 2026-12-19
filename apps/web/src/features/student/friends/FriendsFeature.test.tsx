@@ -8,6 +8,7 @@ import type {
     AITurnResponse,
     FriendEntry,
     FriendMessage,
+    FriendMessageReactionResult,
     FriendSSEEvent,
     UserProfile,
 } from '../../../shared/types/api';
@@ -16,12 +17,12 @@ import { ProfileSheet } from '../profile/ProfileSheet';
 import { StudentApp } from '../StudentApp';
 import { FriendLookupSheet } from './FriendLookupSheet';
 import { FriendsView } from './FriendsView';
-import { computeWorkerScanDelay, QRScannerSheet } from './QRScannerSheet';
+import { computeWorkerScanDelay, QRScannerSheet, terminateSharedQRWorker } from './QRScannerSheet';
 import {
     buildFriendQRSvgData,
-    buildQRCodeDataUrl,
     buildQRCodeMatrix,
     buildQRCodeSvgPath,
+    clearQRCodeCache,
     encodeFriendQRPayload,
     parseFriendCodeInput,
     parseFriendQRPayload,
@@ -94,10 +95,12 @@ describe('qrUtils', () => {
         const firstSvg = buildFriendQRSvgData('fr-an2026');
         const secondSvg = buildFriendQRSvgData(' FR-AN2026 ');
         expect(secondSvg).toBe(firstSvg);
-        expect(firstSvg.dataUrl).toContain('data:image/svg+xml');
-        expect(decodeURIComponent(firstSvg.dataUrl)).toContain('fill="#111111"');
-        expect(decodeURIComponent(firstSvg.dataUrl)).toContain('fill="#ffffff"');
-        expect(buildQRCodeDataUrl('keben://friend/FR-AN2026')).toBe(firstSvg.dataUrl);
+        expect(firstSvg.viewBoxSize).toBeGreaterThan(QR_QUIET_ZONE * 2);
+        expect(firstSvg.pathData).toMatch(/^M\d+,\d+h\d+v1h-\d+z/);
+        clearQRCodeCache();
+        const thirdSvg = buildFriendQRSvgData('fr-an2026');
+        expect(thirdSvg).not.toBe(firstSvg);
+        expect(thirdSvg).toEqual(firstSvg);
 
         const matrix = buildQRCodeMatrix('keben://friend/FR-AN2026');
         const pathData = buildQRCodeSvgPath(matrix);
@@ -122,8 +125,10 @@ describe('qrUtils', () => {
 });
 
 describe('Student profile, friend search, QR scanner, and passcode-gated friends chat', () => {
-    it('hides IDs under sidebar name and opens ProfileSheet with friend_code and QR toggle', async () => {
+    it('hides IDs under sidebar name, gates ProfileSheet behind passcode, and shows friend_code and QR toggle after unlock', async () => {
         vi.spyOn(apiClient, 'listStudentCases').mockResolvedValue([]);
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([]);
+        const verifySpy = vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
         const writeText = vi.fn().mockResolvedValue(undefined);
         Object.defineProperty(navigator, 'clipboard', {
             configurable: true,
@@ -147,7 +152,14 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
 
         fireEvent.click(accountButton);
 
+        expect(screen.queryByRole('dialog', { name: 'Hồ sơ của bạn' })).not.toBeInTheDocument();
+        const passcodeDialog = await screen.findByRole('dialog', { name: 'Mã khóa riêng tư' });
+        for (const digit of ['1', '2', '3', '4']) {
+            fireEvent.click(within(passcodeDialog).getByRole('button', { name: digit }));
+        }
+
         const profileDialog = await screen.findByRole('dialog', { name: 'Hồ sơ của bạn' });
+        expect(verifySpy).toHaveBeenCalledWith('1234');
         expect(within(profileDialog).getByTestId('profile-friend-code')).toHaveTextContent('FR-AN2026');
         expect(within(profileDialog).queryByText('HS-SECRET-09')).not.toBeInTheDocument();
 
@@ -422,6 +434,9 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         expect(onShowMyQR).toHaveBeenCalledTimes(1);
         unmount();
 
+        vi.spyOn(apiClient, 'listStudentCases').mockResolvedValue([]);
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([]);
+        const verifySpy = vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
         render(
             <StudentApp
                 user={studentUser}
@@ -435,7 +450,14 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         expect(within(sidebar).queryByRole('button', { name: 'Quét mã QR' })).not.toBeInTheDocument();
         fireEvent.click(within(sidebar).getByRole('button', { name: 'Hiện mã QR của tôi' }));
 
+        expect(screen.queryByRole('dialog', { name: 'Hồ sơ của bạn' })).not.toBeInTheDocument();
+        const passcodeDialog = await screen.findByRole('dialog', { name: 'Mã khóa riêng tư' });
+        for (const digit of ['1', '2', '3', '4']) {
+            fireEvent.click(within(passcodeDialog).getByRole('button', { name: digit }));
+        }
+
         const profileDialog = await screen.findByRole('dialog', { name: 'Hồ sơ của bạn' });
+        expect(verifySpy).toHaveBeenCalledWith('1234');
         expect(
             await within(profileDialog).findByRole('img', { name: 'Mã QR kết bạn FR-AN2026' }),
         ).toBeInTheDocument();
@@ -2140,6 +2162,10 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
 
         await act(async () => {
             rejectFirst(new ApiError(500, 'server', 'Lỗi'));
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+        await act(async () => {
             rejectSecond(new ApiError(500, 'server', 'Lỗi'));
             await Promise.resolve();
             await Promise.resolve();
@@ -2248,7 +2274,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         expect(screen.queryByText('Bí mật cần xóa khi khóa')).not.toBeInTheDocument();
     });
 
-    it('keeps an earlier succeeded reaction when a newer rapid reaction fails first', async () => {
+    it('serializes rapid reactions per message and keeps an earlier succeeded reaction when the follow-up fails', async () => {
         vi.spyOn(apiClient, 'getToken').mockReturnValue(null);
         vi.spyOn(apiClient, 'listFriends').mockResolvedValue([acceptedFriend]);
         vi.spyOn(apiClient, 'listFriendMessages').mockResolvedValue({
@@ -2262,7 +2288,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
             reactions: Array<{ emoji: string; count: number; reacted_by_me: boolean }>;
         }) => void;
         let rejectSecond!: (error: unknown) => void;
-        vi.spyOn(apiClient, 'toggleFriendMessageReaction')
+        const toggleSpy = vi.spyOn(apiClient, 'toggleFriendMessageReaction')
             .mockImplementationOnce(
                 () =>
                     new Promise((resolve) => {
@@ -2294,11 +2320,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         fireEvent.click(within(picker).getByRole('button', { name: 'Thả biểu cảm Thích' }));
         fireEvent.doubleClick(bubble);
 
-        await act(async () => {
-            rejectSecond(new ApiError(500, 'server', 'Lỗi'));
-            await Promise.resolve();
-            await Promise.resolve();
-        });
+        expect(toggleSpy).toHaveBeenCalledTimes(1);
 
         await act(async () => {
             resolveFirst({
@@ -2306,6 +2328,15 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
                 message_id: 'fmsg_1',
                 reactions: [{ emoji: '👍', count: 1, reacted_by_me: true }],
             });
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        expect(toggleSpy).toHaveBeenCalledTimes(2);
+        expect(toggleSpy).toHaveBeenLastCalledWith('fr_1', 'fmsg_1', '❤️');
+
+        await act(async () => {
+            rejectSecond(new ApiError(500, 'server', 'Lỗi'));
             await Promise.resolve();
             await Promise.resolve();
         });
@@ -4220,7 +4251,12 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         });
 
         let registeredSse: { onEvent: (event: FriendSSEEvent) => void; onResync?: () => void } | null = null;
-        const setTimeoutSpy = vi.spyOn(window, 'setTimeout');
+        const fakeSetTimeout = window.setTimeout;
+        const recordedTimeouts: Array<[TimerHandler, number | undefined]> = [];
+        window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+            recordedTimeouts.push([handler, timeout]);
+            return fakeSetTimeout(handler, timeout, ...args);
+        }) as typeof window.setTimeout;
 
         try {
             const view = render(
@@ -4247,7 +4283,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
             expect(screen.getAllByText('Chào cậu nhé').length).toBeGreaterThan(0);
 
             const countEnteringTimers = () =>
-                setTimeoutSpy.mock.calls.filter((call) => call[1] === 320).length;
+                recordedTimeouts.filter((call) => call[1] === 320).length;
             const baselineTimers = countEnteringTimers();
 
             await act(async () => {
@@ -4275,7 +4311,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
                 await vi.advanceTimersByTimeAsync(100);
             });
 
-            const beforeStaggeredTimers = setTimeoutSpy.mock.calls.length;
+            const beforeStaggeredTimers = recordedTimeouts.length;
             await act(async () => {
                 registeredSse?.onEvent({
                     type: 'friend_message',
@@ -4292,7 +4328,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
                 });
             });
             expect(
-                setTimeoutSpy.mock.calls
+                recordedTimeouts
                     .slice(beforeStaggeredTimers)
                     .filter((call) => call[1] === 320),
             ).toHaveLength(0);
@@ -4352,7 +4388,563 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
 
             view.unmount();
         } finally {
+            window.setTimeout = fakeSetTimeout;
             vi.useRealTimers();
         }
+    });
+
+    it('prevents cross-thread message leak during fast switch and keeps foreground fetch intact on background resync', async () => {
+        const secondFriend: FriendEntry = {
+            friendship_id: 'fr_2',
+            friend_code: 'FR-NAM77',
+            display_name: 'Hải Nam',
+            status: 'accepted',
+            last_message_body: 'Nhắn sau nhé',
+            last_message_at: '2026-12-07T06:05:00Z',
+            created_at: '2026-12-06T06:00:00Z',
+            updated_at: '2026-12-07T06:05:00Z',
+        };
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([acceptedFriend, secondFriend]);
+
+        let resolveSecondThread!: (response: {
+            friendship: FriendEntry;
+            messages: FriendMessage[];
+        }) => void;
+        const secondSignals: Array<AbortSignal | undefined> = [];
+        vi.spyOn(apiClient, 'listFriendMessages').mockImplementation((friendshipId, _opts, signal) => {
+            if (friendshipId === 'fr_1') {
+                return Promise.resolve({
+                    friendship: acceptedFriend,
+                    messages: initialMessages,
+                });
+            }
+            secondSignals.push(signal);
+            return new Promise((resolve) => {
+                resolveSecondThread = resolve;
+            });
+        });
+
+        let registeredSse: {
+            onEvent: (event: FriendSSEEvent) => void;
+            onResync?: () => void;
+        } | null = null;
+
+        render(
+            <FriendsView
+                user={studentUser}
+                initialFriendId="fr_1"
+                refreshNonce={0}
+                onLock={vi.fn()}
+                onOpenProfile={vi.fn()}
+                onOpenScanner={vi.fn()}
+                onSearchCode={vi.fn()}
+                externalSseEnabled
+                externalSseConnected
+                registerExternalFriendSse={(listener) => {
+                    registeredSse = listener;
+                }}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(screen.getAllByText('Chào cậu nhé').length).toBeGreaterThan(1);
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: /Hải Nam/ }));
+
+        act(() => {
+            registeredSse?.onEvent({
+                type: 'friend_message',
+                friendship_id: 'fr_2',
+                message: {
+                    id: 'fmsg_fr2_sse',
+                    friendship_id: 'fr_2',
+                    is_mine: false,
+                    sender_name: 'Hải Nam',
+                    body: 'Tin mới của Hải Nam',
+                    created_at: '2026-12-07T06:06:00Z',
+                },
+                created_at: '2026-12-07T06:06:00Z',
+            });
+            registeredSse?.onResync?.();
+        });
+
+        expect(secondSignals).toHaveLength(1);
+        expect(secondSignals[0]?.aborted).toBe(false);
+        expect(screen.getAllByText('Tin mới của Hải Nam').length).toBeGreaterThan(0);
+        expect(screen.queryByText('Chào cậu!')).not.toBeInTheDocument();
+        const timeline = document.querySelector('.st-friends-timeline');
+        expect(timeline?.textContent).not.toContain('Chào cậu nhé');
+
+        await act(async () => {
+            resolveSecondThread({
+                friendship: secondFriend,
+                messages: [
+                    {
+                        id: 'fmsg_fr2_history',
+                        friendship_id: 'fr_2',
+                        is_mine: false,
+                        sender_name: 'Hải Nam',
+                        body: 'Lịch sử Hải Nam',
+                        created_at: '2026-12-07T06:05:00Z',
+                    },
+                ],
+            });
+            await Promise.resolve();
+        });
+        expect(await screen.findByText('Lịch sử Hải Nam')).toBeInTheDocument();
+    });
+
+    it('does not let an identical-text is_mine SSE echo suppress a 422 profanity_blocked rejection', async () => {
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([acceptedFriend]);
+        vi.spyOn(apiClient, 'listFriendMessages').mockResolvedValue({
+            friendship: acceptedFriend,
+            messages: initialMessages,
+        });
+
+        let rejectSend!: (error: Error) => void;
+        vi.spyOn(apiClient, 'sendFriendMessage').mockImplementation(
+            () =>
+                new Promise<FriendMessage>((_resolve, reject) => {
+                    rejectSend = reject;
+                }),
+        );
+
+        let registeredSse: {
+            onEvent: (event: FriendSSEEvent) => void;
+            onResync?: () => void;
+        } | null = null;
+
+        render(
+            <FriendsView
+                user={studentUser}
+                initialFriendId="fr_1"
+                refreshNonce={0}
+                onLock={vi.fn()}
+                onOpenProfile={vi.fn()}
+                onOpenScanner={vi.fn()}
+                onSearchCode={vi.fn()}
+                externalSseEnabled
+                externalSseConnected
+                registerExternalFriendSse={(listener) => {
+                    registeredSse = listener;
+                }}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(screen.getAllByText('Chào cậu nhé').length).toBeGreaterThan(1);
+        });
+
+        const composer = screen.getByLabelText('Nhắn tin cho bạn bè') as HTMLTextAreaElement;
+        fireEvent.change(composer, { target: { value: 'câu thử nghiệm' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Gửi tin nhắn' }));
+
+        act(() => {
+            registeredSse?.onEvent({
+                type: 'friend_message',
+                friendship_id: 'fr_1',
+                message: {
+                    id: 'fmsg_other_tab_echo',
+                    friendship_id: 'fr_1',
+                    is_mine: true,
+                    sender_name: 'Minh An',
+                    body: 'câu thử nghiệm',
+                    created_at: '2026-12-07T06:09:00Z',
+                },
+                created_at: '2026-12-07T06:09:00Z',
+            });
+        });
+
+        await act(async () => {
+            rejectSend(
+                new ApiError(
+                    422,
+                    'profanity_blocked',
+                    'Tin nhắn có nội dung chưa phù hợp.',
+                ),
+            );
+            await Promise.resolve();
+        });
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            'Tin nhắn có nội dung chưa phù hợp.',
+        );
+    });
+
+    it('serializes torch toggle, waits for torch-off before stopping video track, and terminates shared QR worker on request', async () => {
+        const stopTrack = vi.fn();
+        let resolveTorchOn!: () => void;
+        let resolveTorchOff!: () => void;
+        const applyConstraints = vi.fn((constraints: MediaTrackConstraints) => {
+            const advanced = (constraints as { advanced?: Array<{ torch?: boolean }> }).advanced;
+            if (advanced?.[0]?.torch === true) {
+                return new Promise<void>((resolve) => {
+                    resolveTorchOn = resolve;
+                });
+            }
+            if (advanced?.[0]?.torch === false) {
+                return new Promise<void>((resolve) => {
+                    resolveTorchOff = resolve;
+                });
+            }
+            return Promise.resolve();
+        });
+        const fakeTrack = {
+            stop: stopTrack,
+            getCapabilities: () => ({ torch: true }),
+            applyConstraints,
+        };
+        const fakeStream = {
+            getTracks: () => [fakeTrack],
+            getVideoTracks: () => [fakeTrack],
+        } as unknown as MediaStream;
+        const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+        const originalBarcodeDetector = (window as unknown as { BarcodeDetector?: unknown })
+            .BarcodeDetector;
+        const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+
+        const terminateSpy = vi.fn();
+        class FakeQRWorker {
+            addEventListener = vi.fn();
+            postMessage = vi.fn();
+            terminate = terminateSpy;
+        }
+
+        Object.defineProperty(navigator, 'mediaDevices', {
+            configurable: true,
+            value: { getUserMedia: vi.fn().mockResolvedValue(fakeStream) },
+        });
+        Object.defineProperty(window, 'BarcodeDetector', {
+            configurable: true,
+            writable: true,
+            value: undefined,
+        });
+        Object.defineProperty(globalThis, 'Worker', {
+            configurable: true,
+            writable: true,
+            value: FakeQRWorker,
+        });
+
+        try {
+            const view = render(
+                <QRScannerSheet canScanQR onClose={vi.fn()} onDetectedCode={vi.fn()} />,
+            );
+
+            const torchButton = await screen.findByRole('button', { name: 'Bật đèn pin' });
+            fireEvent.click(torchButton);
+            fireEvent.click(torchButton);
+            expect(torchButton).toBeDisabled();
+
+            const torchOnCalls = applyConstraints.mock.calls.filter((call) => {
+                const adv = (call[0] as { advanced?: Array<{ torch?: boolean }> }).advanced;
+                return adv?.[0]?.torch === true;
+            });
+            expect(torchOnCalls).toHaveLength(1);
+
+            await act(async () => {
+                resolveTorchOn();
+                await Promise.resolve();
+            });
+            expect(await screen.findByRole('button', { name: 'Tắt đèn pin' })).toBeEnabled();
+
+            view.unmount();
+
+            expect(stopTrack).not.toHaveBeenCalled();
+            const torchOffCalls = applyConstraints.mock.calls.filter((call) => {
+                const adv = (call[0] as { advanced?: Array<{ torch?: boolean }> }).advanced;
+                return adv?.[0]?.torch === false;
+            });
+            expect(torchOffCalls).toHaveLength(1);
+
+            await act(async () => {
+                resolveTorchOff();
+                await Promise.resolve();
+            });
+            await waitFor(() => {
+                expect(stopTrack).toHaveBeenCalledTimes(1);
+            });
+
+            terminateSharedQRWorker();
+            expect(terminateSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            terminateSharedQRWorker();
+            if (originalMediaDevices) {
+                Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+            } else {
+                Reflect.deleteProperty(navigator, 'mediaDevices');
+            }
+            if (originalBarcodeDetector === undefined) {
+                Reflect.deleteProperty(window, 'BarcodeDetector');
+            } else {
+                Object.defineProperty(window, 'BarcodeDetector', {
+                    configurable: true,
+                    writable: true,
+                    value: originalBarcodeDetector,
+                });
+            }
+            if (originalWorker) {
+                Object.defineProperty(globalThis, 'Worker', originalWorker);
+            } else {
+                Reflect.deleteProperty(globalThis, 'Worker');
+            }
+        }
+    });
+
+    it('clears per-iteration SSE reaction snapshot during rapid toggles and swaps messages synchronously on initialFriendId change', async () => {
+        const secondFriend: FriendEntry = {
+            ...acceptedFriend,
+            friendship_id: 'fr_2',
+            friend_code: 'FR-MINH99',
+            display_name: 'Minh Khôi',
+            last_message_body: 'Tin của Minh Khôi',
+        };
+        let resolveFirstReaction!: (res: {
+            friendship_id: string;
+            message_id: string;
+            reactions: Array<{ emoji: string; count: number; reacted_by_me: boolean }>;
+        }) => void;
+        let resolveSecondReaction!: (res: {
+            friendship_id: string;
+            message_id: string;
+            reactions: Array<{ emoji: string; count: number; reacted_by_me: boolean }>;
+        }) => void;
+        let reactionCalls = 0;
+
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([acceptedFriend, secondFriend]);
+        vi.spyOn(apiClient, 'listFriendMessages').mockImplementation(async (friendshipId) => {
+            if (friendshipId === 'fr_1') {
+                return { friendship: acceptedFriend, messages: initialMessages, has_more: false };
+            }
+            return new Promise(() => {});
+        });
+        vi.spyOn(apiClient, 'toggleFriendMessageReaction').mockImplementation(() => {
+            reactionCalls += 1;
+            if (reactionCalls === 1) {
+                return new Promise((resolve) => {
+                    resolveFirstReaction = resolve;
+                });
+            }
+            return new Promise((resolve) => {
+                resolveSecondReaction = resolve;
+            });
+        });
+
+        let externalListener: { onEvent: (event: FriendSSEEvent) => void; onResync?: () => void } | null = null;
+        const registerExternalFriendSse = (
+            listener: { onEvent: (event: FriendSSEEvent) => void; onResync?: () => void } | null,
+        ) => {
+            externalListener = listener;
+        };
+
+        const view = render(
+            <FriendsView
+                user={studentUser}
+                initialFriendId="fr_1"
+                initialFriendNonce={1}
+                refreshNonce={0}
+                onLock={vi.fn()}
+                onOpenProfile={vi.fn()}
+                onOpenScanner={vi.fn()}
+                onSearchCode={vi.fn()}
+                registerExternalFriendSse={registerExternalFriendSse}
+                externalSseEnabled={true}
+            />,
+        );
+
+        const log = await screen.findByRole('log');
+        expect(await within(log).findByText('Chào cậu nhé')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Yêu thích' }));
+        await waitFor(() => expect(reactionCalls).toBe(1));
+
+        act(() => {
+            externalListener?.onEvent({
+                type: 'friend_reaction',
+                friendship_id: 'fr_1',
+                message_id: 'fmsg_1',
+                reactions: [{ emoji: '😂', count: 1, reacted_by_me: false }],
+                created_at: '2026-12-07T06:01:00Z',
+            });
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Thích' }));
+
+        await act(async () => {
+            resolveFirstReaction({
+                friendship_id: 'fr_1',
+                message_id: 'fmsg_1',
+                reactions: [{ emoji: '❤️', count: 1, reacted_by_me: true }],
+            });
+            await Promise.resolve();
+        });
+        await waitFor(() => expect(reactionCalls).toBe(2));
+
+        await act(async () => {
+            resolveSecondReaction({
+                friendship_id: 'fr_1',
+                message_id: 'fmsg_1',
+                reactions: [{ emoji: '👍', count: 1, reacted_by_me: true }],
+            });
+            await Promise.resolve();
+        });
+
+        await waitFor(() => {
+            expect(within(log).getByRole('button', { name: /^Thích/ })).toBeInTheDocument();
+        });
+        expect(within(log).queryByRole('button', { name: /^Haha/ })).not.toBeInTheDocument();
+
+        view.rerender(
+            <FriendsView
+                user={studentUser}
+                initialFriendId="fr_2"
+                initialFriendNonce={2}
+                refreshNonce={0}
+                onLock={vi.fn()}
+                onOpenProfile={vi.fn()}
+                onOpenScanner={vi.fn()}
+                onSearchCode={vi.fn()}
+                registerExternalFriendSse={registerExternalFriendSse}
+                externalSseEnabled={true}
+            />,
+        );
+
+        const chatPane = screen.getByRole('region', { name: 'Khung chat với bạn bè' });
+        expect(within(chatPane).queryByText('Chào cậu nhé')).not.toBeInTheDocument();
+    });
+
+    it('keeps reactions and SSE reaction updates unblocked after LRU thread eviction during an in-flight reaction drain', async () => {
+        const friendsPool: FriendEntry[] = Array.from({ length: 22 }, (_, index) => ({
+            friendship_id: `fr_evict_${index}`,
+            friend_code: `FR-EV${String(index).padStart(2, '0')}`,
+            display_name: `Bạn ${index}`,
+            status: 'accepted',
+            last_message_body: `Tin mở đầu ${index}`,
+            last_message_at: `2026-12-07T06:${String(index).padStart(2, '0')}:00Z`,
+            created_at: '2026-12-07T06:00:00Z',
+            updated_at: `2026-12-07T06:${String(index).padStart(2, '0')}:00Z`,
+        }));
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue(friendsPool);
+        vi.spyOn(apiClient, 'listFriendMessages').mockImplementation(async (friendshipId) => {
+            const entry =
+                friendsPool.find((item) => item.friendship_id === friendshipId) ?? friendsPool[0];
+            return {
+                friendship: entry,
+                messages: [
+                    {
+                        id: `msg_${friendshipId}`,
+                        friendship_id: friendshipId,
+                        is_mine: false,
+                        sender_name: entry.display_name,
+                        body: `Xin chào từ ${entry.display_name}`,
+                        created_at: '2026-12-07T06:00:00Z',
+                    },
+                ],
+            };
+        });
+
+        const deferredResolvers: Array<(value: FriendMessageReactionResult) => void> = [];
+        const toggleSpy = vi
+            .spyOn(apiClient, 'toggleFriendMessageReaction')
+            .mockImplementation(
+                () =>
+                    new Promise<FriendMessageReactionResult>((resolve) => {
+                        deferredResolvers.push(resolve);
+                    }),
+            );
+
+        let externalListener: { onEvent: (event: FriendSSEEvent) => void } | null = null;
+        const registerExternalFriendSse = vi.fn(
+            (listener: { onEvent: (event: FriendSSEEvent) => void } | null) => {
+                externalListener = listener;
+            },
+        );
+
+        render(
+            <FriendsView
+                user={studentUser}
+                initialFriendId="fr_evict_0"
+                refreshNonce={0}
+                onLock={vi.fn()}
+                onOpenProfile={vi.fn()}
+                onOpenScanner={vi.fn()}
+                onSearchCode={vi.fn()}
+                registerExternalFriendSse={registerExternalFriendSse}
+                externalSseEnabled={true}
+            />,
+        );
+
+        expect(await screen.findByText('Xin chào từ Bạn 0')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Yêu thích' }));
+        await waitFor(() => expect(toggleSpy).toHaveBeenCalledTimes(1));
+
+        const threadList = screen.getByRole('region', { name: 'Danh sách trò chuyện' });
+        for (let idx = 1; idx <= 20; idx += 1) {
+            fireEvent.click(within(threadList).getByRole('button', { name: new RegExp(`Bạn ${idx}\\b`) }));
+            expect(await screen.findByText(`Xin chào từ Bạn ${idx}`)).toBeInTheDocument();
+        }
+
+        fireEvent.click(within(threadList).getByRole('button', { name: /Bạn 0\b/ }));
+        expect(await screen.findByText('Xin chào từ Bạn 0')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Thích' }));
+        await waitFor(() => expect(toggleSpy).toHaveBeenCalledTimes(2));
+
+        await act(async () => {
+            deferredResolvers[0]?.({
+                friendship_id: 'fr_evict_0',
+                message_id: 'msg_fr_evict_0',
+                reactions: [{ emoji: '❤️', count: 1, reacted_by_me: true }],
+            });
+            await Promise.resolve();
+        });
+        await act(async () => {
+            deferredResolvers[1]?.({
+                friendship_id: 'fr_evict_0',
+                message_id: 'msg_fr_evict_0',
+                reactions: [{ emoji: '👍', count: 1, reacted_by_me: true }],
+            });
+            await Promise.resolve();
+        });
+
+        const log = screen.getByRole('log', { name: 'Trò chuyện với Bạn 0' });
+        await waitFor(() => {
+            expect(within(log).getByRole('button', { name: /^Thích/ })).toBeInTheDocument();
+        });
+
+        act(() => {
+            externalListener?.onEvent({
+                type: 'friend_reaction',
+                friendship_id: 'fr_evict_0',
+                message_id: 'msg_fr_evict_0',
+                reactions: [
+                    { emoji: '👍', count: 1, reacted_by_me: true },
+                    { emoji: '😂', count: 1, reacted_by_me: false },
+                ],
+                created_at: '2026-12-07T06:25:00Z',
+            });
+        });
+        expect(await within(log).findByRole('button', { name: /^Haha/ })).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Ngạc nhiên' }));
+        await waitFor(() => expect(toggleSpy).toHaveBeenCalledTimes(3));
+        await act(async () => {
+            deferredResolvers[2]?.({
+                friendship_id: 'fr_evict_0',
+                message_id: 'msg_fr_evict_0',
+                reactions: [
+                    { emoji: '😮', count: 1, reacted_by_me: true },
+                    { emoji: '😂', count: 1, reacted_by_me: false },
+                ],
+            });
+            await Promise.resolve();
+        });
+        expect(await within(log).findByRole('button', { name: /^Ngạc nhiên/ })).toBeInTheDocument();
     });
 });

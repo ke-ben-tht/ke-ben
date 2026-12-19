@@ -399,7 +399,7 @@ export function FriendLookupSheet({
                                 onClick={() => void handleSendRequest()}
                             >
                                 {submittingAction === 'send' ? (
-                                    <Loader2 size={18} className="st-spin" aria-hidden="true" />
+                                    <Loader2 size={18} className="icon-spin" aria-hidden="true" />
                                 ) : (
                                     <UserPlus size={18} aria-hidden="true" />
                                 )}
@@ -417,7 +417,7 @@ export function FriendLookupSheet({
                                         onClick={() => void handleAcceptRequest()}
                                     >
                                         {submittingAction === 'accept' ? (
-                                            <Loader2 size={17} className="st-spin" aria-hidden="true" />
+                                            <Loader2 size={17} className="icon-spin" aria-hidden="true" />
                                         ) : (
                                             <UserCheck size={17} aria-hidden="true" />
                                         )}
@@ -432,7 +432,7 @@ export function FriendLookupSheet({
                                         onClick={() => void handleDeleteRequest()}
                                     >
                                         {submittingAction === 'delete' ? (
-                                            <Loader2 size={17} className="st-spin" aria-hidden="true" />
+                                            <Loader2 size={17} className="icon-spin" aria-hidden="true" />
                                         ) : (
                                             <UserX size={17} aria-hidden="true" />
                                         )}
@@ -456,7 +456,7 @@ export function FriendLookupSheet({
                                     onClick={() => void handleDeleteRequest()}
                                 >
                                     {submittingAction === 'delete' ? (
-                                        <Loader2 size={17} className="st-spin" aria-hidden="true" />
+                                        <Loader2 size={17} className="icon-spin" aria-hidden="true" />
                                     ) : (
                                         <UserX size={17} aria-hidden="true" />
                                     )}
