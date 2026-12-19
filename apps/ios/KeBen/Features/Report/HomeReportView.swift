@@ -11,6 +11,7 @@ struct HomeReportView: View {
 
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .body) private var lockedCasesIconWidth: CGFloat = 22
     @State private var navigationPath: [String] = []
     @State private var reportDraft: ReportLaunchDraft?
     @State private var showsCasesPasscodeSheet = false
@@ -32,6 +33,8 @@ struct HomeReportView: View {
     @State private var caseChatDrafts: [String: String] = [:]
     @State private var resumeCaseAfterUnlock: String?
     @State private var selectCaseChatNonce = 0
+    @State private var needsRealtimeCasesRefresh = false
+    @State private var realtimeRefreshTask: Task<Void, Never>?
 
     init(
         app: AppState,
@@ -284,11 +287,33 @@ struct HomeReportView: View {
             .onAppear {
                 consumePendingCrossTabUpdates()
                 refreshCaseRelativeTimes()
+                drainPendingRealtimeCasesRefreshIfPossible()
+            }
+            .onDisappear {
+                realtimeRefreshTask?.cancel()
+                realtimeRefreshTask = nil
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     refreshCaseRelativeTimes()
+                    drainPendingRealtimeCasesRefreshIfPossible()
                 }
+            }
+            .onChange(of: isTabVisible) { _, visible in
+                if visible {
+                    drainPendingRealtimeCasesRefreshIfPossible()
+                }
+            }
+            .onChange(of: app.notifications.caseListEventSequence) { _, _ in
+                guard canViewCases else { return }
+                guard scenePhase == .active,
+                      isTabVisible,
+                      navigationPath.isEmpty,
+                      reportDraft == nil else {
+                    needsRealtimeCasesRefresh = true
+                    return
+                }
+                scheduleRealtimeCasesRefresh()
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 refreshCaseRelativeTimes()
@@ -301,9 +326,11 @@ struct HomeReportView: View {
             }
             .onChange(of: canViewCases) { _, unlocked in
                 if unlocked {
-                    if let resumedCaseID = resumeCaseAfterUnlock {
+                    if caseAfterUnlock == nil, let resumedCaseID = resumeCaseAfterUnlock {
                         resumeCaseAfterUnlock = nil
                         openCase(resumedCaseID)
+                    } else {
+                        resumeCaseAfterUnlock = nil
                     }
                 } else {
                     if !app.lastLockWasManual && app.session != nil {
@@ -314,16 +341,22 @@ struct HomeReportView: View {
                         resumeCaseAfterUnlock = nil
                         caseChatDrafts.removeAll()
                     }
+                    realtimeRefreshTask?.cancel()
+                    realtimeRefreshTask = nil
+                    needsRealtimeCasesRefresh = false
                     navigationPath = []
                     applyCases([])
                 }
             }
             .onChange(of: navigationPath) { _, newPath in
-                if newPath.isEmpty,
-                   hasLoadedOnce,
-                   isStudentAccount,
-                   (app.cachedCasesAge() ?? .infinity) >= 24 {
-                    Task { await loadCases(showSpinner: false, isBackgroundPoll: true, maxAge: 10) }
+                if newPath.isEmpty {
+                    if needsRealtimeCasesRefresh {
+                        drainPendingRealtimeCasesRefreshIfPossible()
+                    } else if hasLoadedOnce,
+                              isStudentAccount,
+                              (app.cachedCasesAge() ?? .infinity) >= 24 {
+                        Task { await loadCases(showSpinner: false, isBackgroundPoll: true, maxAge: 10) }
+                    }
                 }
             }
             .statusToast($statusToast)
@@ -389,7 +422,7 @@ struct HomeReportView: View {
                 Image(systemName: "lock.fill")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.accentText)
-                    .frame(width: 22)
+                    .frame(minWidth: lockedCasesIconWidth)
                     .accessibilityHidden(true)
 
                 Text("Hồ sơ")
@@ -473,7 +506,7 @@ struct HomeReportView: View {
                             Label("Thử lại", systemImage: "arrow.clockwise")
                                 .font(AppTheme.detailSemibold)
                                 .padding(.horizontal, 6)
-                                .frame(minHeight: 30)
+                                .frame(minHeight: AppLayout.minTouchTarget)
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
@@ -494,7 +527,7 @@ struct HomeReportView: View {
                             Label("Thử lại", systemImage: "arrow.clockwise")
                                 .font(AppTheme.detailSemibold)
                                 .padding(.horizontal, 6)
-                                .frame(minHeight: 30)
+                                .frame(minHeight: AppLayout.minTouchTarget)
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
@@ -535,8 +568,9 @@ struct HomeReportView: View {
     }
 
     private func groupedCaseList(_ items: [CaseItem], dimmed: Bool = false) -> some View {
-        LazyVStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+        let lastItemID = items.last?.id
+        return LazyVStack(spacing: 0) {
+            ForEach(items) { item in
                 NavigationLink(value: item.id) {
                     CaseSummaryRow(
                         item: item,
@@ -548,12 +582,53 @@ struct HomeReportView: View {
                 }
                 .buttonStyle(CardPressButtonStyle(pressedScale: 0.985))
 
-                if index < items.count - 1 {
+                if item.id != lastItemID {
                     Divider()
                         .padding(.leading, 18)
                 }
             }
         }
+    }
+
+    private func scheduleRealtimeCasesRefresh() {
+        if isLoadingCases {
+            needsRealtimeCasesRefresh = true
+            return
+        }
+        needsRealtimeCasesRefresh = false
+        realtimeRefreshTask?.cancel()
+        realtimeRefreshTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled,
+                  scenePhase == .active,
+                  isTabVisible,
+                  canViewCases,
+                  navigationPath.isEmpty,
+                  reportDraft == nil else {
+                if !Task.isCancelled && canViewCases {
+                    needsRealtimeCasesRefresh = true
+                }
+                return
+            }
+            _ = await loadCases(showSpinner: false, isBackgroundPoll: true, maxAge: 0)
+            realtimeRefreshTask = nil
+            if needsRealtimeCasesRefresh {
+                drainPendingRealtimeCasesRefreshIfPossible()
+            }
+        }
+    }
+
+    private func drainPendingRealtimeCasesRefreshIfPossible() {
+        guard needsRealtimeCasesRefresh,
+              scenePhase == .active,
+              isTabVisible,
+              canViewCases,
+              navigationPath.isEmpty,
+              reportDraft == nil,
+              !isLoadingCases else {
+            return
+        }
+        scheduleRealtimeCasesRefresh()
     }
 
     @discardableResult
@@ -579,6 +654,9 @@ struct HomeReportView: View {
         defer {
             if !isBackgroundPoll && loadGeneration == generation {
                 isLoadingCases = false
+                if needsRealtimeCasesRefresh {
+                    drainPendingRealtimeCasesRefreshIfPossible()
+                }
             }
         }
 
@@ -688,6 +766,7 @@ struct HomeReportView: View {
                 selectCaseChatNonce += 1
             }
         } else {
+            resumeCaseAfterUnlock = nil
             caseAfterUnlock = caseID
             showsCasesPasscodeSheet = true
         }
@@ -792,7 +871,7 @@ struct HoldButtonMotion: Equatable, Sendable {
     }
 }
 
-private enum LiquidWavePathBuilder {
+private enum HoldFillWavePathBuilder {
     static func wavePath(
         in rect: CGRect,
         progress: Double,
@@ -931,10 +1010,16 @@ private struct ReportActionSection: View {
         let isDone = motion.phase == .done
         let usesStackedLayout = dynamicTypeSize.isAccessibilitySize
 
+        let isConstrained = SystemPerformanceMonitor.shared.isConstrained
+        let minimumInterval: TimeInterval = reduceMotion
+            ? 0.1
+            : (isConstrained ? (1.0 / 30.0) : (1.0 / 60.0))
+        let isPaused = !isTimelineActive || isReportSheetPresented || scenePhase != .active
+
         return TimelineView(
             .animation(
-                minimumInterval: reduceMotion ? 0.1 : nil,
-                paused: !isTimelineActive || isReportSheetPresented
+                minimumInterval: minimumInterval,
+                paused: isPaused
             )
         ) { context in
             let progress = motion.progress(at: context.date)
@@ -962,7 +1047,7 @@ private struct ReportActionSection: View {
                         )
 
                         if progress > 0.0001 {
-                            let wavePath = LiquidWavePathBuilder.wavePath(
+                            let wavePath = HoldFillWavePathBuilder.wavePath(
                                 in: bounds,
                                 progress: progress,
                                 waveAmplitude: reduceMotion ? 0 : 6,
@@ -1288,7 +1373,7 @@ private struct ReportActionSection: View {
             motion.startRelease(at: now)
             haptics.stop()
             scheduleTimelineSettle(after: HoldButtonMotion.releaseDuration + 0.05)
-            if elapsed >= 0 && elapsed < holdDuration - 0.05 {
+            if elapsed >= 0.18 && elapsed < holdDuration - 0.05 {
                 earlyReleaseHint = true
             }
         }
@@ -1357,7 +1442,7 @@ private struct CaseRowUnreadDot: View {
     var topPadding: CGFloat = 0
 
     var body: some View {
-        if notifications.unreadCaseIDs.contains(caseID) {
+        if notifications.isCaseUnread(caseID) {
             Circle()
                 .fill(AppTheme.accent)
                 .frame(width: 8, height: 8)
@@ -1373,7 +1458,7 @@ private struct CaseRowCompactTrail: View {
     let notifications: MessageNotificationCenter
 
     var body: some View {
-        let isUnread = notifications.unreadCaseIDs.contains(caseID)
+        let isUnread = notifications.isCaseUnread(caseID)
         HStack(spacing: 8) {
             if isUnread {
                 Circle()

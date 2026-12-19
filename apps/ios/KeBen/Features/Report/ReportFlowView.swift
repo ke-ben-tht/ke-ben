@@ -1,13 +1,49 @@
 import AVFoundation
 import CryptoKit
 import ImageIO
+import os
 import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+final class ManagedPickedFile: Sendable, Equatable {
+    let url: URL
+    private let released = OSAllocatedUnfairLock(initialState: false)
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    static func == (lhs: ManagedPickedFile, rhs: ManagedPickedFile) -> Bool {
+        lhs.url == rhs.url
+    }
+
+    func release() {
+        let shouldCleanup = released.withLock { alreadyReleased -> Bool in
+            if alreadyReleased {
+                return false
+            }
+            alreadyReleased = true
+            return true
+        }
+        guard shouldCleanup else { return }
+        let targetURL = url
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: targetURL)
+            EvidenceVaultStore.unregisterActiveTemporaryArtifact(targetURL)
+        }
+    }
+
+    deinit {
+        release()
+    }
+}
+
 struct PickedCaseEvidence: Sendable, Equatable {
     var uploadData: Data?
+    var uploadFile: ManagedPickedFile?
+    var vaultSourceItem: VaultItem?
     let mimeType: String
     let filename: String
     let sha256Hash: String
@@ -16,18 +52,32 @@ struct PickedCaseEvidence: Sendable, Equatable {
 
     init(
         uploadData: Data?,
+        uploadFile: ManagedPickedFile? = nil,
         mimeType: String,
         filename: String,
         sha256Hash: String,
         byteCount: Int,
-        isFromVault: Bool = false
+        isFromVault: Bool = false,
+        vaultSourceItem: VaultItem? = nil
     ) {
         self.uploadData = uploadData
+        self.uploadFile = uploadFile
+        self.vaultSourceItem = vaultSourceItem
         self.mimeType = mimeType
         self.filename = filename
         self.sha256Hash = sha256Hash
         self.byteCount = byteCount
         self.isFromVault = isFromVault
+    }
+
+    var hasUploadPayload: Bool {
+        uploadData != nil || uploadFile != nil || vaultSourceItem != nil
+    }
+
+    mutating func clearUploadPayload() {
+        uploadData = nil
+        uploadFile = nil
+        vaultSourceItem = nil
     }
 
     var isVideo: Bool {
@@ -50,12 +100,18 @@ struct PickedMovieTransfer: Transferable, Sendable {
             let copyURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("keben-picked-\(UUID().uuidString)")
                 .appendingPathExtension(ext)
-            let copied = try Self.copyWithCompleteFileProtection(from: received.file, to: copyURL)
-            return PickedMovieTransfer(
-                fileURL: copied.fileURL,
-                sha256Hex: copied.sha256Hex,
-                byteCount: copied.byteCount
-            )
+            EvidenceVaultStore.registerActiveTemporaryArtifact(copyURL)
+            do {
+                let copied = try Self.copyWithCompleteFileProtection(from: received.file, to: copyURL)
+                return PickedMovieTransfer(
+                    fileURL: copied.fileURL,
+                    sha256Hex: copied.sha256Hex,
+                    byteCount: copied.byteCount
+                )
+            } catch {
+                EvidenceVaultStore.unregisterActiveTemporaryArtifact(copyURL)
+                throw error
+            }
         }
     }
 
@@ -167,7 +223,13 @@ enum CaseEvidenceSupport {
                 throw CaseEvidenceError.unreadable
             }
             let tempURL = transferred.fileURL
-            defer { try? FileManager.default.removeItem(at: tempURL) }
+            var transferredOwnershipToEvidence = false
+            defer {
+                if !transferredOwnershipToEvidence {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    EvidenceVaultStore.unregisterActiveTemporaryArtifact(tempURL)
+                }
+            }
             try Task.checkCancellation()
 
             let sha256Hex = transferred.sha256Hex
@@ -189,16 +251,16 @@ enum CaseEvidenceSupport {
                 nil
             }
             try Task.checkCancellation()
-            let uploadData: Data?
+            let managedUploadFile: ManagedPickedFile?
             if byteCount <= maxUploadBytes {
-                uploadData = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-                    try? Data(contentsOf: tempURL)
-                }
+                managedUploadFile = ManagedPickedFile(url: tempURL)
+                transferredOwnershipToEvidence = true
             } else {
-                uploadData = nil
+                managedUploadFile = nil
             }
             let evidence = PickedCaseEvidence(
-                uploadData: uploadData,
+                uploadData: nil,
+                uploadFile: managedUploadFile,
                 mimeType: mime,
                 filename: filename,
                 sha256Hash: sha256Hex,
@@ -255,37 +317,60 @@ enum CaseEvidenceSupport {
         sha256Hash: String
     ) -> PickedCaseEvidence? {
         let cleanMime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isAllowedMime = allowedImageMimeTypes.contains(cleanMime)
-        if isAllowedMime && data.count <= maxUploadBytes {
-            return PickedCaseEvidence(
-                uploadData: data,
-                mimeType: cleanMime,
-                filename: filename,
-                sha256Hash: sha256Hash,
-                byteCount: data.count,
-                isFromVault: true
-            )
-        }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) > 0,
-              let compressed = compressedJPEGData(
+              let sanitized = sanitizedUploadImageData(
                   from: source,
+                  detectedMime: cleanMime,
                   preferredMaxBytes: preferredMaxUploadBytes,
                   hardMaxBytes: maxUploadBytes
               ),
-              compressed.count <= maxUploadBytes else {
+              sanitized.data.count <= maxUploadBytes else {
             return nil
         }
-        let digest = SHA256.hash(data: compressed)
-        let compressedSHA256 = digest.map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: sanitized.data)
+        let sanitizedSHA256 = digest.map { String(format: "%02x", $0) }.joined()
         return PickedCaseEvidence(
-            uploadData: compressed,
-            mimeType: "image/jpeg",
-            filename: defaultFilename(for: "image/jpeg"),
-            sha256Hash: compressedSHA256,
-            byteCount: compressed.count,
+            uploadData: sanitized.data,
+            mimeType: sanitized.mimeType,
+            filename: defaultFilename(for: sanitized.mimeType),
+            sha256Hash: sanitizedSHA256,
+            byteCount: sanitized.data.count,
             isFromVault: true
         )
+    }
+
+    @MainActor
+    private static func uploadMetadataOnly(
+        evidence: PickedCaseEvidence,
+        toCaseID caseID: String,
+        isSensitive: Bool,
+        trimmedNote: String,
+        using app: AppState
+    ) async throws -> CaseAttachment {
+        let finalNote: String
+        if isSensitive {
+            finalNote = trimmedNote.isEmpty
+                ? "[Cảnh báo: ảnh/clip nhạy cảm dưới 18 tuổi — không tải tệp gốc lên máy chủ]"
+                : EvidenceVaultStore.cappedUnicodeScalars(
+                    "[Cảnh báo: ảnh/clip nhạy cảm dưới 18 tuổi] \(trimmedNote)",
+                    maxCount: 950
+                )
+        } else {
+            finalNote = trimmedNote.isEmpty
+                ? "[Chỉ gửi mã đối chiếu SHA-256 — không kèm tệp gốc]"
+                : EvidenceVaultStore.cappedUnicodeScalars(trimmedNote, maxCount: 950)
+        }
+        return try await app.authorized { auth in
+            try await app.api.uploadCaseAttachmentMetadata(
+                caseID: caseID,
+                mimeType: evidence.mimeType,
+                metadataNote: finalNote,
+                sha256Hash: evidence.sha256Hash,
+                sensitiveUnder18: isSensitive,
+                for: auth
+            )
+        }
     }
 
     @MainActor
@@ -295,32 +380,94 @@ enum CaseEvidenceSupport {
         caseCategory: CaseCategory,
         sensitiveUnder18Toggle: Bool,
         metadataNote: String,
-        using app: AppState
+        using app: AppState,
+        vault: EvidenceVaultStore? = nil
     ) async throws -> CaseAttachment {
         let isSensitive = caseCategory == .sensitiveMedia || sensitiveUnder18Toggle
         let trimmedNote = metadataNote.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if isSensitive || evidence.uploadData == nil {
-            let finalNote: String
-            if isSensitive {
-                finalNote = trimmedNote.isEmpty
-                    ? "[Cảnh báo: ảnh/clip nhạy cảm dưới 18 tuổi — không tải tệp gốc lên máy chủ]"
-                    : EvidenceVaultStore.cappedUnicodeScalars(
-                        "[Cảnh báo: ảnh/clip nhạy cảm dưới 18 tuổi] \(trimmedNote)",
-                        maxCount: 950
-                    )
-            } else {
-                finalNote = trimmedNote.isEmpty
-                    ? "[Chỉ gửi mã đối chiếu SHA-256 — không kèm tệp gốc]"
-                    : EvidenceVaultStore.cappedUnicodeScalars(trimmedNote, maxCount: 950)
+        if isSensitive || !evidence.hasUploadPayload {
+            return try await uploadMetadataOnly(
+                evidence: evidence,
+                toCaseID: caseID,
+                isSensitive: isSensitive,
+                trimmedNote: trimmedNote,
+                using: app
+            )
+        }
+
+        if evidence.isFromVault, let vault, !vault.isUnlocked {
+            throw VaultError.locked
+        }
+
+        if let vaultItem = evidence.vaultSourceItem, evidence.uploadData == nil, evidence.uploadFile == nil {
+            guard let vault else {
+                throw VaultError.locked
             }
+            let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: vaultItem)
+            try Task.checkCancellation()
+            guard estimatedBytes <= maxUploadBytes else {
+                return try await uploadMetadataOnly(
+                    evidence: evidence,
+                    toCaseID: caseID,
+                    isSensitive: false,
+                    trimmedNote: trimmedNote,
+                    using: app
+                )
+            }
+            let uploadFileURL = try await vault.temporaryUploadFileURLAsync(for: vaultItem)
+            defer {
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: uploadFileURL)
+                    EvidenceVaultStore.unregisterActiveTemporaryArtifact(uploadFileURL)
+                }
+            }
+            let actualBytes = (try? uploadFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? estimatedBytes
+            guard actualBytes > 0 else {
+                throw CaseEvidenceError.unreadable
+            }
+            guard actualBytes <= maxUploadBytes else {
+                return try await uploadMetadataOnly(
+                    evidence: evidence,
+                    toCaseID: caseID,
+                    isSensitive: false,
+                    trimmedNote: trimmedNote,
+                    using: app
+                )
+            }
+            let safeNote = EvidenceVaultStore.cappedUnicodeScalars(trimmedNote, maxCount: 950)
             return try await app.authorized { auth in
-                try await app.api.uploadCaseAttachmentMetadata(
+                try await app.api.uploadCaseAttachmentMultipart(
                     caseID: caseID,
+                    fileURL: uploadFileURL,
+                    filename: evidence.filename,
                     mimeType: evidence.mimeType,
-                    metadataNote: finalNote,
+                    metadataNote: safeNote,
                     sha256Hash: evidence.sha256Hash,
-                    sensitiveUnder18: isSensitive,
+                    sensitiveUnder18: false,
+                    for: auth
+                )
+            }
+        }
+
+        if let uploadFile = evidence.uploadFile {
+            let actualBytes = (try? uploadFile.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? evidence.byteCount
+            guard actualBytes > 0 else {
+                throw CaseEvidenceError.unreadable
+            }
+            guard actualBytes <= maxUploadBytes else {
+                throw CaseEvidenceError.exceedsMaxSize
+            }
+            let safeNote = EvidenceVaultStore.cappedUnicodeScalars(trimmedNote, maxCount: 950)
+            return try await app.authorized { auth in
+                try await app.api.uploadCaseAttachmentMultipart(
+                    caseID: caseID,
+                    fileURL: uploadFile.url,
+                    filename: evidence.filename,
+                    mimeType: evidence.mimeType,
+                    metadataNote: safeNote,
+                    sha256Hash: evidence.sha256Hash,
+                    sensitiveUnder18: false,
                     for: auth
                 )
             }
@@ -409,58 +556,21 @@ enum CaseEvidenceSupport {
 
         let preview = previewImage(from: source)
         let blurredPreview = preview.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }
-        let frameCount = CGImageSourceGetCount(source)
-        let isAnimatedGIF = rawDetectedMime == "image/gif" && frameCount > 1
-        let longestSide = longestPixelDimension(of: source)
-        let needsCompression = !isAllowedMime
-            || (!isAnimatedGIF && (data.count > preferredMaxUploadBytes || longestSide > preferredMaxUploadDimension))
-            || data.count > maxUploadBytes
 
-        if !needsCompression && isAllowedMime && data.count <= maxUploadBytes {
-            let digest = SHA256.hash(data: data)
-            let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
-            let evidence = PickedCaseEvidence(
-                uploadData: data,
-                mimeType: rawDetectedMime,
-                filename: defaultFilename(for: rawDetectedMime),
-                sha256Hash: sha256Hex,
-                byteCount: data.count
-            )
-            return (evidence, preview, blurredPreview)
-        }
-
-        if let compressed = compressedJPEGData(
+        if let sanitized = sanitizedUploadImageData(
             from: source,
+            detectedMime: rawDetectedMime,
             preferredMaxBytes: preferredMaxUploadBytes,
             hardMaxBytes: maxUploadBytes
         ) {
-            let useCompressed = !isAllowedMime
-                || data.count > maxUploadBytes
-                || longestSide > preferredMaxUploadDimension
-                || compressed.count < data.count
-            if useCompressed {
-                let digest = SHA256.hash(data: compressed)
-                let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
-                let evidence = PickedCaseEvidence(
-                    uploadData: compressed,
-                    mimeType: "image/jpeg",
-                    filename: defaultFilename(for: "image/jpeg"),
-                    sha256Hash: sha256Hex,
-                    byteCount: compressed.count
-                )
-                return (evidence, preview, blurredPreview)
-            }
-        }
-
-        if isAllowedMime && data.count <= maxUploadBytes {
-            let digest = SHA256.hash(data: data)
+            let digest = SHA256.hash(data: sanitized.data)
             let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
             let evidence = PickedCaseEvidence(
-                uploadData: data,
-                mimeType: rawDetectedMime,
-                filename: defaultFilename(for: rawDetectedMime),
+                uploadData: sanitized.data,
+                mimeType: sanitized.mimeType,
+                filename: defaultFilename(for: sanitized.mimeType),
                 sha256Hash: sha256Hex,
-                byteCount: data.count
+                byteCount: sanitized.data.count
             )
             return (evidence, preview, blurredPreview)
         }
@@ -476,6 +586,288 @@ enum CaseEvidenceSupport {
             byteCount: data.count
         )
         return (evidence, preview, blurredPreview)
+    }
+
+    nonisolated static func sanitizedUploadImageData(
+        from source: CGImageSource,
+        detectedMime: String,
+        preferredMaxBytes: Int,
+        hardMaxBytes: Int
+    ) -> (data: Data, mimeType: String)? {
+        let normalizedMime = detectedMime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let frameCount = CGImageSourceGetCount(source)
+        guard frameCount > 0 else { return nil }
+
+        if normalizedMime == "image/gif", frameCount > 1,
+           let sanitizedGIF = sanitizedAnimatedGIFData(from: source, frameCount: frameCount, hardMaxBytes: hardMaxBytes) {
+            return (sanitizedGIF, "image/gif")
+        }
+
+        let longestSide = longestPixelDimension(of: source)
+        var sanitizedPNG: Data?
+        if normalizedMime == "image/png" {
+            let targetDimension = longestSide > 0
+                ? min(longestSide, preferredMaxUploadDimension)
+                : preferredMaxUploadDimension
+            sanitizedPNG = autoreleasepool {
+                guard let upright = uprightCGImage(from: source, maxDimension: targetDimension),
+                      let encoded = encodeSanitizedImage(upright, utType: .png, quality: nil) else {
+                    return nil
+                }
+                let stripped = stripPNGMetadataChunks(from: encoded)
+                return stripped.isEmpty ? nil : stripped
+            }
+            if let png = sanitizedPNG, png.count <= min(preferredMaxBytes, hardMaxBytes) {
+                return (png, "image/png")
+            }
+        }
+
+        if let jpeg = sanitizedJPEGData(
+            from: source,
+            preferredMaxBytes: preferredMaxBytes,
+            hardMaxBytes: hardMaxBytes
+        ) {
+            if let png = sanitizedPNG, png.count <= hardMaxBytes, png.count <= jpeg.count {
+                return (png, "image/png")
+            }
+            return (jpeg, "image/jpeg")
+        }
+
+        if let png = sanitizedPNG, png.count <= hardMaxBytes {
+            return (png, "image/png")
+        }
+
+        return nil
+    }
+
+    nonisolated private static func sanitizedAnimatedGIFData(
+        from source: CGImageSource,
+        frameCount: Int,
+        hardMaxBytes: Int
+    ) -> Data? {
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.gif.identifier as CFString,
+            frameCount,
+            nil
+        ) else {
+            return nil
+        }
+        if let containerProps = CGImageSourceCopyProperties(source, nil) as? [CFString: Any],
+           let gifContainer = containerProps[kCGImagePropertyGIFDictionary] as? [CFString: Any],
+           let loopCount = gifContainer[kCGImagePropertyGIFLoopCount] {
+            let cleanContainer: [CFString: Any] = [
+                kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: loopCount]
+            ]
+            CGImageDestinationSetProperties(destination, cleanContainer as CFDictionary)
+        }
+        for index in 0..<frameCount {
+            let added: Bool = autoreleasepool {
+                guard let frameImage = CGImageSourceCreateImageAtIndex(source, index, nil) else {
+                    return false
+                }
+                var cleanFrameProps: [CFString: Any]?
+                if let rawProps = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                   let gifDict = rawProps[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                    var timing: [CFString: Any] = [:]
+                    if let unclamped = gifDict[kCGImagePropertyGIFUnclampedDelayTime] {
+                        timing[kCGImagePropertyGIFUnclampedDelayTime] = unclamped
+                    }
+                    if let delay = gifDict[kCGImagePropertyGIFDelayTime] {
+                        timing[kCGImagePropertyGIFDelayTime] = delay
+                    }
+                    if !timing.isEmpty {
+                        cleanFrameProps = [kCGImagePropertyGIFDictionary: timing]
+                    }
+                }
+                CGImageDestinationAddImage(destination, frameImage, cleanFrameProps as CFDictionary?)
+                return true
+            }
+            if !added {
+                return nil
+            }
+        }
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        let result = mutableData as Data
+        return !result.isEmpty && result.count <= hardMaxBytes ? result : nil
+    }
+
+    nonisolated private static func uprightCGImage(from source: CGImageSource, maxDimension: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxDimension)
+        ]
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+    }
+
+    nonisolated private static func encodeSanitizedImage(
+        _ cgImage: CGImage,
+        utType: UTType,
+        quality: CGFloat?
+    ) -> Data? {
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            utType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: CFDictionary?
+        if let quality {
+            options = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+        } else {
+            options = nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, options)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        let encoded = mutableData as Data
+        return encoded.isEmpty ? nil : encoded
+    }
+
+    nonisolated private static func sanitizedJPEGData(
+        from source: CGImageSource,
+        preferredMaxBytes: Int,
+        hardMaxBytes: Int
+    ) -> Data? {
+        let effectivePreferredMax = min(preferredMaxBytes, hardMaxBytes)
+        let dimensions = [2048, 1600, 1280]
+        let qualities: [CGFloat] = [0.80, 0.70, 0.58]
+        var fallback: Data?
+
+        for maxDimension in dimensions {
+            let preferredMatch: Data? = autoreleasepool {
+                guard let upright = uprightCGImage(from: source, maxDimension: maxDimension) else {
+                    return nil
+                }
+                for quality in qualities {
+                    let candidate: Data? = autoreleasepool {
+                        guard let encoded = encodeSanitizedImage(upright, utType: .jpeg, quality: quality) else {
+                            return nil
+                        }
+                        let stripped = stripJPEGMetadataSegments(from: encoded)
+                        return stripped.isEmpty ? nil : stripped
+                    }
+                    guard let candidate else { continue }
+                    if candidate.count <= effectivePreferredMax {
+                        return candidate
+                    }
+                    if fallback == nil, candidate.count <= hardMaxBytes {
+                        fallback = candidate
+                    }
+                }
+                return nil
+            }
+            if let preferredMatch {
+                return preferredMatch
+            }
+        }
+        return fallback
+    }
+
+    nonisolated static func stripJPEGMetadataSegments(from data: Data) -> Data {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else {
+            return data
+        }
+        let iccPrefix: [UInt8] = Array("ICC_PROFILE\0".utf8)
+        var output: [UInt8] = [0xFF, 0xD8]
+        output.reserveCapacity(bytes.count)
+        var offset = 2
+        while offset < bytes.count {
+            guard bytes[offset] == 0xFF else {
+                output.append(contentsOf: bytes[offset...])
+                break
+            }
+            var markerIndex = offset + 1
+            while markerIndex < bytes.count, bytes[markerIndex] == 0xFF {
+                markerIndex += 1
+            }
+            guard markerIndex < bytes.count else { break }
+            let marker = bytes[markerIndex]
+            if marker == 0xDA || marker == 0xD9 {
+                output.append(contentsOf: bytes[offset...])
+                break
+            }
+            if marker == 0x01 || (0xD0...0xD8).contains(marker) {
+                output.append(0xFF)
+                output.append(marker)
+                offset = markerIndex + 1
+                continue
+            }
+            guard markerIndex + 2 < bytes.count else {
+                output.append(contentsOf: bytes[offset...])
+                break
+            }
+            let length = (Int(bytes[markerIndex + 1]) << 8) | Int(bytes[markerIndex + 2])
+            let segmentEnd = markerIndex + 1 + length
+            guard length >= 2, segmentEnd <= bytes.count else {
+                output.append(contentsOf: bytes[offset...])
+                break
+            }
+            let shouldDrop: Bool
+            if marker == 0xE1 || marker == 0xFE || (0xE3...0xEF).contains(marker) {
+                shouldDrop = true
+            } else if marker == 0xE2 {
+                let payloadStart = markerIndex + 3
+                let payloadLength = segmentEnd - payloadStart
+                let isICCProfile = payloadLength >= iccPrefix.count
+                    && bytes[payloadStart..<(payloadStart + iccPrefix.count)].elementsEqual(iccPrefix)
+                shouldDrop = !isICCProfile
+            } else {
+                shouldDrop = false
+            }
+            if !shouldDrop {
+                output.append(0xFF)
+                output.append(marker)
+                output.append(contentsOf: bytes[(markerIndex + 1)..<segmentEnd])
+            }
+            offset = segmentEnd
+        }
+        return Data(output)
+    }
+
+    nonisolated static func stripPNGMetadataChunks(from data: Data) -> Data {
+        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let bytes = [UInt8](data)
+        guard bytes.count >= signature.count,
+              bytes[0..<signature.count].elementsEqual(signature) else {
+            return data
+        }
+        let droppedTypes: Set<String> = ["eXIf", "tEXt", "iTXt", "zTXt", "tIME"]
+        var output: [UInt8] = signature
+        output.reserveCapacity(bytes.count)
+        var offset = signature.count
+        while offset + 12 <= bytes.count {
+            let length = (UInt64(bytes[offset]) << 24)
+                | (UInt64(bytes[offset + 1]) << 16)
+                | (UInt64(bytes[offset + 2]) << 8)
+                | UInt64(bytes[offset + 3])
+            let chunkEnd64 = UInt64(offset) + 12 + length
+            guard chunkEnd64 <= UInt64(bytes.count) else {
+                output.append(contentsOf: bytes[offset...])
+                break
+            }
+            let chunkEnd = Int(chunkEnd64)
+            let chunkType = String(decoding: bytes[(offset + 4)..<(offset + 8)], as: UTF8.self)
+            if !droppedTypes.contains(chunkType) {
+                output.append(contentsOf: bytes[offset..<chunkEnd])
+            }
+            offset = chunkEnd
+            if chunkType == "IEND" {
+                break
+            }
+        }
+        return Data(output)
     }
 
     nonisolated private static func longestPixelDimension(of source: CGImageSource) -> Int {
@@ -670,6 +1062,7 @@ struct ReportFlowView: View {
     @State private var vaultLoadTask: Task<Void, Never>?
 
     @State private var isSubmitting = false
+    @State private var submitTask: Task<Void, Never>?
     @State private var submitErrorMessage: String?
     @State private var submitErrorPulse = 0
     @State private var createdCasePendingAttachment: CaseItem?
@@ -890,14 +1283,14 @@ struct ReportFlowView: View {
             if newCategory == .sensitiveMedia {
                 sensitiveUnder18 = true
                 saveOnly = false
-                pickedEvidence?.uploadData = nil
+                pickedEvidence?.clearUploadPayload()
                 previewImage = nil
                 blurredPreviewImage = nil
                 revealDraftPreview = false
             } else if oldCategory == .sensitiveMedia {
                 sensitiveUnder18 = false
                 if let evidence = pickedEvidence,
-                   evidence.uploadData == nil,
+                   !evidence.hasUploadPayload,
                    evidence.byteCount <= CaseEvidenceSupport.maxUploadBytes {
                     pickedEvidence = nil
                     selectedPhotoItem = nil
@@ -928,14 +1321,14 @@ struct ReportFlowView: View {
         }
         .onChange(of: sensitiveUnder18) { _, newValue in
             if newValue {
-                pickedEvidence?.uploadData = nil
+                pickedEvidence?.clearUploadPayload()
                 previewImage = nil
                 blurredPreviewImage = nil
                 revealDraftPreview = false
                 saveOnly = false
             } else if !isSensitiveCategory,
                       let evidence = pickedEvidence,
-                      evidence.uploadData == nil,
+                      !evidence.hasUploadPayload,
                       evidence.byteCount <= CaseEvidenceSupport.maxUploadBytes {
                 pickedEvidence = nil
                 selectedPhotoItem = nil
@@ -952,7 +1345,7 @@ struct ReportFlowView: View {
             if newPhase != .active {
                 revealDraftPreview = false
                 if effectiveSensitiveUnder18 {
-                    pickedEvidence?.uploadData = nil
+                    pickedEvidence?.clearUploadPayload()
                     previewImage = nil
                     blurredPreviewImage = nil
                 }
@@ -966,6 +1359,8 @@ struct ReportFlowView: View {
         .onDisappear {
             vaultLoadTask?.cancel()
             vaultLoadTask = nil
+            submitTask?.cancel()
+            submitTask = nil
             clearPickedMedia(clearNote: true)
         }
         .sheet(isPresented: $showsVaultPicker) {
@@ -1062,7 +1457,8 @@ struct ReportFlowView: View {
         let currentIndex = visibleSteps.firstIndex(of: currentStep) ?? 0
 
         return HStack(spacing: 8) {
-            ForEach(Array(visibleSteps.enumerated()), id: \.element.rawValue) { index, step in
+            ForEach(visibleSteps, id: \.rawValue) { step in
+                let index = visibleSteps.firstIndex(of: step) ?? 0
                 let isReached = index <= currentIndex
                 let canJump = createdCasePendingAttachment == nil &&
                     (step == .category || selectedCategory != nil)
@@ -1109,7 +1505,7 @@ struct ReportFlowView: View {
 
             if let pendingCase = createdCasePendingAttachment {
                 Button {
-                    Task { await submit() }
+                    startSubmit()
                 } label: {
                     HStack(spacing: 8) {
                         if isSubmitting {
@@ -1151,7 +1547,7 @@ struct ReportFlowView: View {
                 case .category:
                     if isEmergencyFlow {
                         Button {
-                            Task { await submit() }
+                            startSubmit()
                         } label: {
                             HStack(spacing: 8) {
                                 if isSubmitting {
@@ -1209,7 +1605,7 @@ struct ReportFlowView: View {
 
                 case .triage:
                     Button {
-                        Task { await submit() }
+                        startSubmit()
                     } label: {
                         HStack(spacing: 8) {
                             if isSubmitting {
@@ -1274,7 +1670,7 @@ struct ReportFlowView: View {
                         .accessibilityLabel("Quay lại bước trước")
 
                         Button {
-                            Task { await submit() }
+                            startSubmit()
                         } label: {
                             HStack(spacing: 8) {
                                 if isSubmitting {
@@ -1322,12 +1718,13 @@ struct ReportFlowView: View {
 
     private var categorySection: some View {
         let categories = CaseCategory.allCases
+        let lastCategoryID = categories.last?.id
 
         return VStack(spacing: 0) {
-            ForEach(Array(categories.enumerated()), id: \.element.id) { index, option in
+            ForEach(categories) { option in
                 categorySelectionRow(option)
 
-                if index < categories.count - 1 {
+                if option.id != lastCategoryID {
                     Divider()
                         .padding(.leading, 52)
                 }
@@ -1941,7 +2338,7 @@ struct ReportFlowView: View {
 
                     let mediaKindLabel = evidence.isVideo ? "Video" : "Ảnh"
                     let mediaSymbol = evidence.isVideo ? "video.fill" : "photo.fill"
-                    let metadataSuffix = (!effectiveSensitiveUnder18 && evidence.uploadData == nil)
+                    let metadataSuffix = (!effectiveSensitiveUnder18 && !evidence.hasUploadPayload)
                         ? " · Không gửi tệp gốc"
                         : ""
 
@@ -2056,7 +2453,7 @@ struct ReportFlowView: View {
 
             var finalized = loaded
             if effectiveSensitiveUnder18 {
-                finalized.uploadData = nil
+                finalized.clearUploadPayload()
             }
             pickedEvidence = finalized
             revealDraftPreview = false
@@ -2102,7 +2499,7 @@ struct ReportFlowView: View {
         }
         guard pickedEvidence?.isFromVault == true else { return }
         mediaLoadGeneration += 1
-        pickedEvidence?.uploadData = nil
+        pickedEvidence?.clearUploadPayload()
         pickedEvidence = nil
         previewImage = nil
         blurredPreviewImage = nil
@@ -2150,18 +2547,18 @@ struct ReportFlowView: View {
         }
 
         do {
-            let data = try await vault.decryptedImageDataAsync(for: item)
-            guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-
             let preparedEvidence: PickedCaseEvidence
+            let imageDataForPreview: Data?
             if item.isVideo {
-                if data.count > CaseEvidenceSupport.maxUploadBytes {
+                let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
+                guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
+                if estimatedBytes > CaseEvidenceSupport.maxUploadBytes {
                     pickedEvidence = PickedCaseEvidence(
                         uploadData: nil,
                         mimeType: item.mimeType,
                         filename: item.filename,
                         sha256Hash: item.sha256Hash,
-                        byteCount: data.count,
+                        byteCount: estimatedBytes,
                         isFromVault: true
                     )
                     previewImage = nil
@@ -2170,14 +2567,18 @@ struct ReportFlowView: View {
                     return
                 }
                 preparedEvidence = PickedCaseEvidence(
-                    uploadData: data,
+                    uploadData: nil,
                     mimeType: item.mimeType,
                     filename: item.filename,
                     sha256Hash: item.sha256Hash,
-                    byteCount: data.count,
-                    isFromVault: true
+                    byteCount: estimatedBytes,
+                    isFromVault: true,
+                    vaultSourceItem: item
                 )
+                imageDataForPreview = nil
             } else {
+                let data = try await vault.decryptedImageDataAsync(for: item)
+                guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
                 let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                     CaseEvidenceSupport.prepareVaultImageForUpload(
                         data: data,
@@ -2202,6 +2603,7 @@ struct ReportFlowView: View {
                     return
                 }
                 preparedEvidence = preparedImage
+                imageDataForPreview = data
             }
 
             let cachedBlurred = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
@@ -2210,14 +2612,11 @@ struct ReportFlowView: View {
             if item.isVideo {
                 if let cachedPoster = vault.cachedThumbnail(for: item.id, maxDimension: EvidenceVaultStore.persistedVideoPosterDimension) {
                     preview = cachedPoster
-                } else if let persistedPoster = try? await vault.thumbnailImageAsync(
-                    for: item,
-                    maxDimension: EvidenceVaultStore.persistedVideoPosterDimension
-                ) {
-                    preview = persistedPoster
                 } else {
-                    let ext = URL(fileURLWithPath: item.filename).pathExtension
-                    preview = await EvidenceVaultStore.videoThumbnail(fromData: data, fileExtension: ext, maxDimension: 640)
+                    preview = try? await vault.thumbnailImageAsync(
+                        for: item,
+                        maxDimension: EvidenceVaultStore.persistedVideoPosterDimension
+                    )
                 }
                 if let cachedBlurred {
                     blurred = cachedBlurred
@@ -2228,8 +2627,7 @@ struct ReportFlowView: View {
                 } else {
                     blurred = nil
                 }
-            } else {
-                let previewSource = preparedEvidence.uploadData ?? data
+            } else if let previewSource = preparedEvidence.uploadData ?? imageDataForPreview {
                 let generated: (UIImage?, UIImage?) = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                     let downscaled = CaseEvidenceSupport.downscaledPreview(from: previewSource)
                     let computedBlur = cachedBlurred ?? downscaled.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }
@@ -2237,6 +2635,9 @@ struct ReportFlowView: View {
                 }
                 preview = generated.0
                 blurred = generated.1
+            } else {
+                preview = nil
+                blurred = nil
             }
             guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
 
@@ -2266,8 +2667,17 @@ struct ReportFlowView: View {
         }
     }
 
+    private func startSubmit() {
+        guard !isSubmitting else { return }
+        submitTask?.cancel()
+        submitTask = Task {
+            await submit()
+        }
+    }
+
     private func submit() async {
         guard !isSubmitting, createdCasePendingAttachment != nil || selectedCategory != nil else { return }
+        let expectedUserID = app.session?.userID
         focusedField = nil
         submitErrorMessage = nil
 
@@ -2311,10 +2721,16 @@ struct ReportFlowView: View {
         }
 
         isSubmitting = true
-        defer { isSubmitting = false }
+        defer {
+            isSubmitting = false
+            submitTask = nil
+        }
 
         do {
-            let submittedCategory: CaseCategory = effectiveSensitiveUnder18 ? .sensitiveMedia : category
+            let submittedCategory = category
+            let submittedEvidence = pickedEvidence
+            let submittedSensitive = effectiveSensitiveUnder18
+            let submittedAttachmentNote = attachmentNote
             let targetCase: CaseItem
             if let existing = createdCasePendingAttachment {
                 targetCase = existing
@@ -2322,7 +2738,7 @@ struct ReportFlowView: View {
                 let request = CreateCaseRequest(
                     is_witness: isWitness,
                     category: submittedCategory,
-                    imminent_danger: imminentDanger,
+                    imminent_danger: imminentDanger || submittedSensitive,
                     repeated: repeated,
                     sleep_or_school_fear: sleepOrSchoolFear,
                     save_only: disablesSaveOnly ? false : saveOnly,
@@ -2333,29 +2749,33 @@ struct ReportFlowView: View {
                 let created = try await app.authorized { auth in
                     try await app.api.createCase(request, for: auth)
                 }
+                guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
                 app.invalidateCasesCache()
                 createdCasePendingAttachment = created
                 onCaseCreated(created)
                 targetCase = created
             }
 
-            if let evidence = pickedEvidence {
-                let uploadedSensitive = effectiveSensitiveUnder18
+            if let evidence = submittedEvidence {
+                let uploadedSensitive = submittedSensitive || effectiveSensitiveUnder18
                 do {
                     _ = try await CaseEvidenceSupport.upload(
                         evidence: evidence,
                         toCaseID: targetCase.id,
                         caseCategory: submittedCategory,
-                        sensitiveUnder18Toggle: sensitiveUnder18,
-                        metadataNote: attachmentNote,
-                        using: app
+                        sensitiveUnder18Toggle: uploadedSensitive,
+                        metadataNote: submittedAttachmentNote,
+                        using: app,
+                        vault: vault
                     )
+                    guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
                     app.invalidateCasesCache()
                     let refreshedCase: CaseItem
                     if targetCase.lane != .red && uploadedSensitive {
                         let detail = try? await app.authorized { auth in
                             try await app.api.caseDetail(id: targetCase.id, for: auth)
                         }
+                        guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
                         let resolved = detail?.caseItem ?? targetCase
                         refreshedCase = resolved.lane == .red ? resolved : resolved.withLane(.red)
                     } else {
@@ -2365,7 +2785,10 @@ struct ReportFlowView: View {
                     clearPickedMedia(clearNote: true)
                     createdCasePendingAttachment = nil
                     finishSubmission(with: refreshedCase)
+                } catch is CancellationError {
+                    return
                 } catch {
+                    guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
                     if targetCase.needsEmergencySupport {
                         redAttachmentFailureMessage = error.localizedDescription
                         clearPickedMedia(clearNote: true)
@@ -2380,7 +2803,10 @@ struct ReportFlowView: View {
                 createdCasePendingAttachment = nil
                 finishSubmission(with: targetCase)
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             submitErrorMessage = error.localizedDescription
         }
     }
@@ -2526,6 +2952,7 @@ private struct RedLaneInterventionView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
+                        .accessibilityElement(children: .combine)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
