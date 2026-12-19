@@ -76,6 +76,12 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/androidx/**/LICENSE.txt"
+            excludes += "/META-INF/*.version"
+            excludes += "/*.properties"
+            excludes += "DebugProbesKt.bin"
+            excludes += "kotlin/*.kotlin_builtins"
+            excludes += "kotlin/**/*.kotlin_builtins"
         }
     }
 
@@ -92,6 +98,11 @@ kotlin {
 
 composeCompiler {
     stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
+    if (providers.gradleProperty("composeCompilerReports").orNull == "true") {
+        val reportsDir = layout.buildDirectory.dir("compose_compiler")
+        metricsDestination.set(reportsDir)
+        reportsDestination.set(reportsDir)
+    }
 }
 
 dependencies {
@@ -108,7 +119,6 @@ dependencies {
 
     implementation(libs.activity.compose)
     implementation(libs.lifecycle.runtime.compose)
-    implementation(libs.lifecycle.viewmodel.compose)
     implementation(libs.lifecycle.process)
 
     implementation(libs.core.ktx)
@@ -125,8 +135,6 @@ dependencies {
     implementation(libs.camerax.camera2)
     implementation(libs.camerax.lifecycle)
     implementation(libs.camerax.view)
-    implementation(libs.camerax.mlkit.vision)
-    implementation(libs.mlkit.barcode.scanning)
     implementation(libs.zxing.core)
 
     implementation(libs.media3.exoplayer)
