@@ -327,7 +327,7 @@ private struct QuickReportLabelEditor: View {
             VStack(spacing: 22) {
                 VStack(spacing: 10) {
                     Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 36, weight: .medium))
+                        .font(.largeTitle.weight(.medium))
                         .foregroundStyle(AppTheme.accentText)
                         .accessibilityHidden(true)
 
@@ -535,7 +535,7 @@ struct SettingsSheet: View {
     var app: AppState
     var vault: EvidenceVaultStore
     @Binding var appearance: AppAppearance
-    var onOpenProfile: () -> Void = {}
+    var onOpenProfile: (String?) -> Void = { _ in }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -598,12 +598,17 @@ struct SettingsSheet: View {
                 let previous = notificationSoundEnabled
                 notificationSoundEnabled = newValue
                 Task {
-                    await saveBooleanPreference(
+                    let saved = await saveBooleanPreference(
                         rollback: { notificationSoundEnabled = previous },
                         setSaving: { isSavingNotificationSound = $0 },
                         setError: { notificationPrefsError = $0 },
                         mutate: { $0.notification_sound_off = !newValue }
                     )
+                    if saved && reminderEnabled {
+                        scheduleReminderUpdate {
+                            await handleReminderTimeChange(reminderTime)
+                        }
+                    }
                 }
             }
         )
@@ -954,7 +959,7 @@ struct SettingsSheet: View {
     private func handleOpenProfile() {
         guard !isAuthenticatingProfile else { return }
         if app.isPasscodeUnlocked {
-            onOpenProfile()
+            onOpenProfile(nil)
             return
         }
         if hasSharedPasscode && vault.canUseBiometrics {
@@ -975,16 +980,17 @@ struct SettingsSheet: View {
                 switch result {
                 case .unlocked:
                     app.unlockPasscodeSession()
-                    onOpenProfile()
+                    onOpenProfile(nil)
                 case .cancelled:
                     return
-                case .unavailable, .failed:
-                    onOpenProfile()
+                case .unavailable(let message), .failed(let message):
+                    AccessibilityNotification.Announcement(message).post()
+                    onOpenProfile(message)
                 }
             }
             return
         }
-        onOpenProfile()
+        onOpenProfile(nil)
     }
 
     private var signOutSection: some View {
@@ -995,12 +1001,13 @@ struct SettingsSheet: View {
         }
     }
 
+    @discardableResult
     private func saveBooleanPreference(
         rollback: @MainActor () -> Void,
         setSaving: @MainActor (Bool) -> Void,
         setError: @MainActor (String?) -> Void,
         mutate: (inout UserPreferences) -> Void
-    ) async {
+    ) async -> Bool {
         let expectedUserID = app.session?.userID
         setSaving(true)
         setError(nil)
@@ -1011,12 +1018,14 @@ struct SettingsSheet: View {
 
         do {
             _ = try await app.updatePreferences(updatedPrefs)
+            return app.session?.userID == expectedUserID
         } catch {
-            guard app.session?.userID == expectedUserID else { return }
+            guard app.session?.userID == expectedUserID else { return false }
             rollback()
             let message = error.localizedDescription
             setError(message)
             AccessibilityNotification.Announcement(message).post()
+            return false
         }
     }
 
@@ -1062,6 +1071,14 @@ struct SettingsSheet: View {
         if let hour = state.hour, let minute = state.minute,
            let date = Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: Date()) {
             reminderTime = date
+            if state.enabled && authorized && state.hasSound != notificationSoundEnabled {
+                _ = await Self.scheduleDiscreetReminder(
+                    identifier: Self.reminderIdentifier,
+                    hour: hour,
+                    minute: minute,
+                    soundEnabled: notificationSoundEnabled
+                )
+            }
         }
     }
 
@@ -1116,7 +1133,8 @@ struct SettingsSheet: View {
         let scheduled = await Self.scheduleDiscreetReminder(
             identifier: Self.reminderIdentifier,
             hour: hour,
-            minute: minute
+            minute: minute,
+            soundEnabled: notificationSoundEnabled
         )
         guard !Task.isCancelled else { return }
         if !reminderEnabled {
@@ -1137,14 +1155,14 @@ struct SettingsSheet: View {
 
     nonisolated private static func readScheduledReminderState(
         identifier: String
-    ) async -> (enabled: Bool, hour: Int?, minute: Int?) {
+    ) async -> (enabled: Bool, hour: Int?, minute: Int?, hasSound: Bool) {
         let center = UNUserNotificationCenter.current()
         let requests = await center.pendingNotificationRequests()
         guard let existing = requests.first(where: { $0.identifier == identifier }),
               let trigger = existing.trigger as? UNCalendarNotificationTrigger else {
-            return (false, nil, nil)
+            return (false, nil, nil, false)
         }
-        return (true, trigger.dateComponents.hour, trigger.dateComponents.minute)
+        return (true, trigger.dateComponents.hour, trigger.dateComponents.minute, existing.content.sound != nil)
     }
 
     nonisolated private static func isNotificationAuthorized() async -> Bool {
@@ -1163,7 +1181,8 @@ struct SettingsSheet: View {
     nonisolated private static func scheduleDiscreetReminder(
         identifier: String,
         hour: Int,
-        minute: Int
+        minute: Int,
+        soundEnabled: Bool
     ) async -> Bool {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [identifier])
@@ -1171,7 +1190,7 @@ struct SettingsSheet: View {
         let content = UNMutableNotificationContent()
         content.title = "Một phút cho riêng mình"
         content.body = "Dành một nhịp thở nhẹ cho hôm nay."
-        content.sound = .default
+        content.sound = soundEnabled ? .default : nil
 
         var dateComponents = DateComponents()
         dateComponents.hour = hour
@@ -1185,6 +1204,29 @@ struct SettingsSheet: View {
             return true
         } catch {
             return false
+        }
+    }
+}
+
+enum VaultPINSceneTransitionAction: Equatable {
+    case clearAndCancel
+    case dismissKeyboard
+    case refreshLockout
+    case preserveBiometricFlow
+
+    static func action(
+        for newPhase: ScenePhase,
+        isAuthenticatingVault: Bool
+    ) -> VaultPINSceneTransitionAction {
+        switch newPhase {
+        case .background:
+            return .clearAndCancel
+        case .inactive:
+            return isAuthenticatingVault ? .preserveBiometricFlow : .dismissKeyboard
+        case .active:
+            return .refreshLockout
+        @unknown default:
+            return .clearAndCancel
         }
     }
 }
@@ -1217,7 +1259,10 @@ private struct VaultPINSettingsView: View {
     @State private var pinLockoutTask: Task<Void, Never>?
     @State private var showsRemovePINConfirm = false
     @State private var verifiedRemovalToken: VerifiedPINRemovalToken?
+    @State private var biometricAuthTask: Task<Void, Never>?
+    @State private var savePINTask: Task<Void, Never>?
     @State private var verifyRemovalTask: Task<Void, Never>?
+    @State private var removePINTask: Task<Void, Never>?
 
     private var isMutatingPIN: Bool {
         isSavingPIN || isVerifyingRemoval || isRemovingPIN
@@ -1254,7 +1299,7 @@ private struct VaultPINSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     Button {
-                        Task { await authenticateVaultForPINSetup() }
+                        startAuthenticateVaultForPINSetup()
                     } label: {
                         HStack(spacing: 8) {
                             if isAuthenticatingVault {
@@ -1317,7 +1362,7 @@ private struct VaultPINSettingsView: View {
 
                     Button(isSavingPIN ? "Đang lưu…" : (vault.hasPIN ? "Cập nhật PIN" : "Đặt mã PIN")) {
                         focusedField = nil
-                        Task { await saveVaultPIN() }
+                        startSaveVaultPIN()
                     }
                     .disabled(
                         isAuthenticatingVault
@@ -1454,15 +1499,25 @@ private struct VaultPINSettingsView: View {
             syncPINLockoutCountdown()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active {
-                clearFields()
-            } else {
+            switch VaultPINSceneTransitionAction.action(
+                for: newPhase,
+                isAuthenticatingVault: isAuthenticatingVault
+            ) {
+            case .clearAndCancel:
+                cancelActiveTasks()
+                clearSensitiveInputs()
+            case .dismissKeyboard:
+                focusedField = nil
+            case .refreshLockout:
                 syncPINLockoutCountdown()
+            case .preserveBiometricFlow:
+                break
             }
         }
         .onChange(of: vault.isUnlocked) { _, unlocked in
             if !unlocked {
-                clearFields()
+                cancelActiveTasks()
+                clearSensitiveInputs()
             }
         }
         .navigationBarBackButtonHidden(isMutatingPIN)
@@ -1475,7 +1530,7 @@ private struct VaultPINSettingsView: View {
             titleVisibility: .visible
         ) {
             Button("Xóa mã PIN", role: .destructive) {
-                Task { await removeVaultPIN() }
+                startRemoveVaultPIN()
             }
             Button("Hủy", role: .cancel) {
                 verifiedRemovalToken = nil
@@ -1486,11 +1541,7 @@ private struct VaultPINSettingsView: View {
         }
         .onDisappear {
             cancelPINLockoutCountdown()
-            verifyRemovalTask?.cancel()
-            verifyRemovalTask = nil
-            isSavingPIN = false
-            isVerifyingRemoval = false
-            isRemovingPIN = false
+            cancelActiveTasks()
             if verifiedRemovalToken != nil {
                 verifiedRemovalToken = nil
                 vault.invalidatePendingPINRemoval()
@@ -1523,6 +1574,7 @@ private struct VaultPINSettingsView: View {
             let wait = max(0.2, merged.expiresAt.timeIntervalSinceNow + 0.05)
             try? await Task.sleep(for: .seconds(wait))
             guard !Task.isCancelled else { return }
+            _ = vault.pinLockoutRemainingSeconds
             pinLockoutNotice = nil
             pinLockoutTask = nil
         }
@@ -1538,12 +1590,14 @@ private struct VaultPINSettingsView: View {
         String(raw.unicodeScalars.filter { $0.value >= 48 && $0.value <= 57 }.prefix(12))
     }
 
-    private func clearFields() {
+    private func cancelActiveTasks() {
+        biometricAuthTask?.cancel()
+        savePINTask?.cancel()
         verifyRemovalTask?.cancel()
-        verifyRemovalTask = nil
-        isSavingPIN = false
-        isVerifyingRemoval = false
-        isRemovingPIN = false
+        removePINTask?.cancel()
+    }
+
+    private func clearSensitiveInputs() {
         currentPIN = ""
         newPIN = ""
         confirmPIN = ""
@@ -1553,16 +1607,48 @@ private struct VaultPINSettingsView: View {
         vault.invalidatePendingPINRemoval()
     }
 
+    private func startAuthenticateVaultForPINSetup() {
+        guard !isAuthenticatingVault, biometricAuthTask == nil else { return }
+        isAuthenticatingVault = true
+        biometricAuthTask = Task {
+            defer {
+                isAuthenticatingVault = false
+                biometricAuthTask = nil
+            }
+            await authenticateVaultForPINSetup()
+        }
+    }
+
+    private func startSaveVaultPIN() {
+        guard !isAuthenticatingVault,
+              !isMutatingPIN,
+              savePINTask == nil,
+              !isBlockedByExistingProtectedVault,
+              pinLockoutNotice == nil else {
+            return
+        }
+        savePINTask = Task {
+            defer { savePINTask = nil }
+            await saveVaultPIN()
+        }
+    }
+
+    private func startRemoveVaultPIN() {
+        guard !isMutatingPIN, removePINTask == nil else { return }
+        removePINTask = Task {
+            defer { removePINTask = nil }
+            await removeVaultPIN()
+        }
+    }
+
     private func authenticateVaultForPINSetup() async {
-        guard !isAuthenticatingVault else { return }
         pinMessage = nil
         pinError = nil
-        isAuthenticatingVault = true
-        defer { isAuthenticatingVault = false }
 
         let result = await vault.unlockWithBiometrics(
             reason: "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng."
         )
+        guard !Task.isCancelled else { return }
         switch result {
         case .unlocked:
             pinMessage = "Đã mở khóa Két. Bạn có thể đặt mã PIN mới."
@@ -1603,6 +1689,7 @@ private struct VaultPINSettingsView: View {
                 reason: "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng."
             )
             isAuthenticatingVault = false
+            guard !Task.isCancelled else { return }
             switch result {
             case .unlocked:
                 break
@@ -1635,7 +1722,8 @@ private struct VaultPINSettingsView: View {
                 currentPIN: existingPIN,
                 newPIN: cleanPIN
             )
-            clearFields()
+            guard !Task.isCancelled else { return }
+            clearSensitiveInputs()
             cancelPINLockoutCountdown()
             let message = "Đã lưu mã PIN cho Két bằng chứng."
             pinMessage = message
@@ -1644,12 +1732,14 @@ private struct VaultPINSettingsView: View {
         } catch is CancellationError {
             return
         } catch VaultError.pinLockedOut(let retryAfterSeconds) {
+            guard !Task.isCancelled else { return }
             startPINLockoutCountdown(seconds: retryAfterSeconds)
             pinErrorPulse += 1
             AccessibilityNotification.Announcement(
                 VaultError.pinLockedOut(retryAfterSeconds: retryAfterSeconds).localizedDescription
             ).post()
         } catch {
+            guard !Task.isCancelled else { return }
             let message = error.localizedDescription
             pinError = message
             pinErrorPulse += 1
@@ -1674,11 +1764,16 @@ private struct VaultPINSettingsView: View {
         verifiedRemovalToken = nil
         do {
             if let pendingToken {
+                guard !Task.isCancelled else {
+                    vault.invalidatePendingPINRemoval()
+                    return
+                }
                 try vault.completePINRemoval(using: pendingToken)
             } else {
                 try await vault.removePINAsync(verifying: currentPIN)
             }
-            clearFields()
+            guard !Task.isCancelled else { return }
+            clearSensitiveInputs()
             cancelPINLockoutCountdown()
             let message = "Đã xóa mã PIN Két."
             pinMessage = message
@@ -1687,12 +1782,14 @@ private struct VaultPINSettingsView: View {
         } catch is CancellationError {
             return
         } catch VaultError.pinLockedOut(let retryAfterSeconds) {
+            guard !Task.isCancelled else { return }
             startPINLockoutCountdown(seconds: retryAfterSeconds)
             pinErrorPulse += 1
             AccessibilityNotification.Announcement(
                 VaultError.pinLockedOut(retryAfterSeconds: retryAfterSeconds).localizedDescription
             ).post()
         } catch {
+            guard !Task.isCancelled else { return }
             let message = error.localizedDescription
             pinError = message
             pinErrorPulse += 1
@@ -1758,6 +1855,7 @@ struct PasscodeSheet: View {
         mode: PasscodeSheetMode,
         reason: String = "Nhập mã 4 số để tiếp tục.",
         biometricReason: String = "Mở khóa thông tin riêng tư trên thiết bị.",
+        initialErrorMessage: String? = nil,
         isEmbeddedInNavigationStack: Bool = false,
         onUnlocked: @escaping () -> Void = {}
     ) {
@@ -1768,6 +1866,7 @@ struct PasscodeSheet: View {
         self.biometricReason = biometricReason
         self.isEmbeddedInNavigationStack = isEmbeddedInNavigationStack
         self.onUnlocked = onUnlocked
+        _errorMessage = State(initialValue: initialErrorMessage)
         switch mode {
         case .unlock:
             _step = State(initialValue: .unlock)
@@ -2200,6 +2299,8 @@ struct PasscodeSheet: View {
             break
         case .unavailable(let message), .failed(let message):
             errorMessage = message
+            errorFeedbackTrigger += 1
+            AccessibilityNotification.Announcement(message).post()
         }
     }
 
@@ -2358,9 +2459,7 @@ struct PasscodeSheet: View {
                       app.session?.userID == expectedUserID else {
                     return
                 }
-                if !currentPasscode.isEmpty,
-                   case APIErr.server(let status, _) = error,
-                   (400...404).contains(status) {
+                if !currentPasscode.isEmpty, Self.isInvalidCurrentPasscodeError(error) {
                     vault.clearSharedPasscode()
                     currentPasscode = ""
                     draftPasscode = ""
@@ -2391,5 +2490,17 @@ struct PasscodeSheet: View {
                 triggerError(result.error ?? "Mã khóa không đúng. Thử lại.")
             }
         }
+    }
+
+    private static func isInvalidCurrentPasscodeError(_ error: Error) -> Bool {
+        guard case APIErr.server(let status, let message) = error,
+              status == 400 || status == 401 || status == 403 || status == 422 else {
+            return false
+        }
+        let normalized = message.lowercased()
+        return normalized.contains("invalid current passcode")
+            || normalized.contains("current passcode")
+            || normalized.contains("current_passcode")
+            || normalized.contains("mã khóa hiện tại")
     }
 }
