@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import {
+    initSoundUnlockListeners,
     isActiveSoundMuted,
     playNotificationSound,
     resetActiveSoundState,
@@ -15,6 +16,7 @@ import {
 import {
     urlBase64ToUint8Array,
     ensureWebPushSubscribed,
+    syncExistingWebPushSubscription,
     unsubscribeLocalWebPush,
     unsubscribeWebPush,
 } from './webPush';
@@ -65,31 +67,61 @@ describe('web notifications audio and push', () => {
         syncActiveSoundPreferences('stu_1', false);
         expect(isActiveSoundMuted()).toBe(false);
         playNotificationSound('notify');
-        expect(playedUrls).toEqual(['/sounds/notify.wav']);
+        expect(playedUrls).toEqual(['/sounds/notify.mp3']);
 
         setActiveSoundMutedState('stu_1', true);
         expect(isActiveSoundMuted()).toBe(true);
         playNotificationSound('pop');
-        expect(playedUrls).toEqual(['/sounds/notify.wav']);
+        expect(playedUrls).toEqual(['/sounds/notify.mp3']);
 
         playNotificationSound('notify', { force: true });
-        expect(playedUrls).toEqual(['/sounds/notify.wav', '/sounds/notify.wav']);
+        expect(playedUrls).toEqual(['/sounds/notify.mp3', '/sounds/notify.mp3']);
     });
 
-    it('overlaps active tails without synth AudioContext fallback on autoplay rejection', async () => {
+    it('overlaps active tails without synth AudioContext fallback on autoplay rejection and caps concurrent clones', async () => {
         const audioContextCtor = vi.fn();
         vi.stubGlobal('AudioContext', audioContextCtor);
-        const instances: Array<{ url: string; paused: boolean; ended: boolean }> = [];
+        const instances: Array<{
+            url: string;
+            src: string;
+            paused: boolean;
+            ended: boolean;
+            muted: boolean;
+            pause: ReturnType<typeof vi.fn>;
+            load: ReturnType<typeof vi.fn>;
+            emitEnded: () => void;
+        }> = [];
         class PlayingFakeAudio {
             preload = '';
             volume = 1;
             currentTime = 0;
             paused = true;
             ended = false;
+            muted = false;
+            src: string;
             readonly url: string;
+            private endedListeners: Array<() => void> = [];
+            pause = vi.fn(() => {
+                this.paused = true;
+            });
+            load = vi.fn();
             constructor(url: string) {
                 this.url = url;
+                this.src = url;
                 instances.push(this);
+            }
+            addEventListener(type: string, listener: () => void) {
+                if (type === 'ended') {
+                    this.endedListeners.push(listener);
+                }
+            }
+            emitEnded() {
+                this.ended = true;
+                this.paused = true;
+                const listeners = this.endedListeners.splice(0);
+                for (const listener of listeners) {
+                    listener();
+                }
             }
             play() {
                 this.paused = false;
@@ -104,6 +136,56 @@ describe('web notifications audio and push', () => {
 
         expect(instances).toHaveLength(2);
         expect(audioContextCtor).not.toHaveBeenCalled();
+
+        for (let step = 0; step < 8; step += 1) {
+            playNotificationSound('pop', { force: true });
+        }
+        expect(instances).toHaveLength(4);
+
+        const firstClone = instances[1];
+        firstClone.emitEnded();
+        expect(firstClone.src).toBe('');
+        expect(firstClone.load).toHaveBeenCalledTimes(1);
+
+        resetActiveSoundState('stu_1');
+        expect(instances[0].pause).toHaveBeenCalled();
+    });
+
+    it('skips gesture sound preload while muted and unlocks muted-play on gesture when unmuted', async () => {
+        const created: Array<{ url: string; muted: boolean; play: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn> }> = [];
+        class UnlockFakeAudio {
+            preload = '';
+            volume = 1;
+            currentTime = 0;
+            paused = true;
+            ended = false;
+            muted = false;
+            readonly url: string;
+            play = vi.fn(() => Promise.resolve());
+            pause = vi.fn();
+            constructor(url: string) {
+                this.url = url;
+                created.push(this);
+            }
+        }
+        vi.stubGlobal('Audio', UnlockFakeAudio);
+
+        setActiveSoundMutedState('stu_1', true);
+        const detach = initSoundUnlockListeners();
+        try {
+            window.dispatchEvent(new Event('pointerdown'));
+            expect(created).toHaveLength(0);
+
+            setActiveSoundMutedState('stu_1', false);
+            window.dispatchEvent(new Event('pointerdown'));
+            await Promise.resolve();
+            expect(created).toHaveLength(4);
+            expect(created.every((item) => item.play.mock.calls.length === 1)).toBe(true);
+            expect(created.every((item) => item.pause.mock.calls.length === 1)).toBe(true);
+            expect(created.every((item) => item.muted === false)).toBe(true);
+        } finally {
+            detach();
+        }
     });
 
     it('decodes base64url VAPID key and manages Web Push subscription lifecycle', async () => {
@@ -180,8 +262,8 @@ describe('web notifications audio and push', () => {
             urls.push(input);
             return Promise.resolve(new Response('', { status: 401 }));
         });
-        const stopStudent = connectStudentCaseEvents('tok-1', () => {}, () => {}, { fetchFn: fetchMock });
-        const stopSchool = connectSchoolCaseEvents('tok-2', () => {}, () => {}, { fetchFn: fetchMock });
+        const stopStudent = connectStudentCaseEvents('tok-1', () => {}, () => {}, { fetch: fetchMock });
+        const stopSchool = connectSchoolCaseEvents('tok-2', () => {}, () => {}, { fetch: fetchMock });
         stopStudent();
         stopSchool();
         expect(urls[0]).toContain('/api/cases/events');
@@ -274,7 +356,7 @@ describe('web notifications audio and push', () => {
 
         expect(dispatchFetch('https://app.test/api/friends').responded).toBeNull();
         expect(dispatchFetch('https://app.test/', { mode: 'navigate' }).responded).toBeNull();
-        expect(dispatchFetch('https://app.test/sounds/notify.wav', { range: true }).responded).toBeNull();
+        expect(dispatchFetch('https://app.test/sounds/notify.mp3', { range: true }).responded).toBeNull();
         expect(dispatchFetch('https://other.example/assets/x.js').responded).toBeNull();
 
         const firstAsset = dispatchFetch('https://app.test/assets/app-123.js');
@@ -286,10 +368,16 @@ describe('web notifications audio and push', () => {
         await secondAsset.responded;
         expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-        const soundFetch = dispatchFetch('https://app.test/sounds/notify.wav');
+        const soundFetch = dispatchFetch('https://app.test/sounds/notify.mp3');
         await soundFetch.responded;
         await Promise.all(soundFetch.pending);
         expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+        const themeInitFetch = dispatchFetch('https://app.test/theme-init.js');
+        expect(themeInitFetch.responded).not.toBeNull();
+        await themeInitFetch.responded;
+        await Promise.all(themeInitFetch.pending);
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
     });
 
     it('sanitizes push and notificationclick URLs in sw.js against open redirects and protects precached sounds during FIFO eviction', async () => {
@@ -429,12 +517,12 @@ describe('web notifications audio and push', () => {
             await assetResponse;
         }
 
-        const staticCache = cacheStores.get('keben-static-v2')!;
+        const staticCache = cacheStores.get('keben-static-v3')!;
         expect(staticCache.size).toBe(80);
-        expect(staticCache.has('https://app.test/sounds/notify.wav')).toBe(true);
-        expect(staticCache.has('https://app.test/sounds/pop.wav')).toBe(true);
-        expect(staticCache.has('https://app.test/sounds/send.wav')).toBe(true);
-        expect(staticCache.has('https://app.test/sounds/urgent.wav')).toBe(true);
+        expect(staticCache.has('https://app.test/sounds/notify.mp3')).toBe(true);
+        expect(staticCache.has('https://app.test/sounds/pop.mp3')).toBe(true);
+        expect(staticCache.has('https://app.test/sounds/send.mp3')).toBe(true);
+        expect(staticCache.has('https://app.test/sounds/urgent.mp3')).toBe(true);
         expect(staticCache.has('https://app.test/assets/chunk-0.js')).toBe(false);
     });
 
@@ -548,7 +636,7 @@ describe('web notifications audio and push', () => {
 
         resolveReady(activeReg);
         const outcome = await subscribeTask;
-        expect(outcome).toEqual({ ok: true, permission: 'granted' });
+        expect(outcome).toEqual({ ok: true, permission: 'granted', reason: 'subscribed' });
         expect(pendingSubscribeSpy).not.toHaveBeenCalled();
         expect(activeSubscribeSpy).toHaveBeenCalledTimes(1);
         expect(upsertSpy).toHaveBeenCalledWith({
@@ -574,10 +662,162 @@ describe('web notifications audio and push', () => {
             await vi.advanceTimersByTimeAsync(4_999);
             expect(timedOutSettled).toBe(false);
             await vi.advanceTimersByTimeAsync(1);
-            await expect(stalledTask).resolves.toEqual({ ok: true, permission: 'granted' });
+            await expect(stalledTask).resolves.toEqual({
+                ok: false,
+                permission: 'granted',
+                reason: 'subscribe_failed',
+            });
             expect(pendingSubscribeSpy).not.toHaveBeenCalled();
         } finally {
             vi.useRealTimers();
+        }
+    });
+
+    it('guards async web push subscribe/sync against session changes and propagates upsert failures', async () => {
+        const mockSub = {
+            endpoint: 'https://push.example/sub/session-guarded',
+            toJSON: () => ({
+                keys: {
+                    p256dh: 'BGuardKey',
+                    auth: 'GuardAuth123',
+                },
+            }),
+            getKey: () => null,
+            unsubscribe: vi.fn().mockResolvedValue(true),
+        };
+        const fakeReg = {
+            active: { state: 'activated' },
+            pushManager: {
+                getSubscription: vi.fn().mockResolvedValue(mockSub),
+                subscribe: vi.fn().mockResolvedValue(mockSub),
+            },
+        };
+
+        let resolvePermission!: (value: NotificationPermission) => void;
+        const requestPermissionMock = vi.fn(
+            () =>
+                new Promise<NotificationPermission>((resolve) => {
+                    resolvePermission = resolve;
+                }),
+        );
+        let resolveRegistration!: (value: typeof fakeReg) => void;
+        const getRegistrationMock = vi.fn(
+            () =>
+                new Promise<typeof fakeReg>((resolve) => {
+                    resolveRegistration = resolve;
+                }),
+        );
+
+        Object.defineProperty(window, 'Notification', {
+            configurable: true,
+            value: {
+                permission: 'default',
+                requestPermission: requestPermissionMock,
+            },
+        });
+        Object.defineProperty(window, 'PushManager', {
+            configurable: true,
+            value: function PushManager() {},
+        });
+        Object.defineProperty(navigator, 'serviceWorker', {
+            configurable: true,
+            value: {
+                getRegistration: getRegistrationMock,
+                register: vi.fn().mockResolvedValue(fakeReg),
+            },
+        });
+
+        let sessionEpoch = 1;
+        let activeToken: string | null = 'tok_user_a';
+        const upsertSpy = vi.fn().mockResolvedValue(undefined);
+        const guardedClient = {
+            getSessionEpoch: () => sessionEpoch,
+            getToken: () => activeToken,
+            getVAPIDPublicKey: vi.fn().mockResolvedValue('AQAB'),
+            upsertPushSubscription: upsertSpy,
+        } as never;
+
+        const subscribeTask = ensureWebPushSubscribed(guardedClient);
+        sessionEpoch = 2;
+        activeToken = 'tok_user_b';
+        resolvePermission('granted');
+        await expect(subscribeTask).resolves.toEqual({
+            ok: false,
+            permission: 'granted',
+            reason: 'session_changed',
+        });
+        expect(upsertSpy).not.toHaveBeenCalled();
+
+        Object.defineProperty(window, 'Notification', {
+            configurable: true,
+            value: {
+                permission: 'granted',
+                requestPermission: vi.fn().mockResolvedValue('granted'),
+            },
+        });
+
+        const syncTask = syncExistingWebPushSubscription(guardedClient);
+        sessionEpoch = 3;
+        activeToken = null;
+        resolveRegistration(fakeReg);
+        await expect(syncTask).resolves.toBe(false);
+        expect(upsertSpy).not.toHaveBeenCalled();
+
+        sessionEpoch = 4;
+        activeToken = 'tok_user_c';
+        getRegistrationMock.mockResolvedValue(fakeReg);
+        upsertSpy.mockRejectedValueOnce(new Error('server error'));
+        await expect(ensureWebPushSubscribed(guardedClient)).resolves.toEqual({
+            ok: false,
+            permission: 'granted',
+            reason: 'subscribe_failed',
+        });
+    });
+
+    it('keeps sound unlock listeners attached across non-activating keys and rejected play attempts until unlock resolves', async () => {
+        resetWebSoundStateForTests();
+        const created: Array<{ play: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn>; muted: boolean }> = [];
+        let shouldReject = true;
+        class FlakyUnlockAudio {
+            preload = '';
+            volume = 1;
+            currentTime = 0;
+            paused = true;
+            ended = false;
+            muted = false;
+            play = vi.fn(() => (shouldReject ? Promise.reject(new DOMException('blocked', 'NotAllowedError')) : Promise.resolve()));
+            pause = vi.fn();
+            constructor() {
+                created.push(this);
+            }
+        }
+        vi.stubGlobal('Audio', FlakyUnlockAudio);
+
+        const detach = initSoundUnlockListeners();
+        try {
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift' }));
+            expect(created).toHaveLength(0);
+
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(created).toHaveLength(4);
+            expect(created.every((item) => item.play.mock.calls.length === 1)).toBe(true);
+
+            shouldReject = false;
+            window.dispatchEvent(new Event('pointerdown'));
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(created.every((item) => item.play.mock.calls.length === 2)).toBe(true);
+            expect(created.every((item) => item.pause.mock.calls.length === 1)).toBe(true);
+
+            window.dispatchEvent(new Event('pointerdown'));
+            await Promise.resolve();
+            expect(created.every((item) => item.play.mock.calls.length === 2)).toBe(true);
+        } finally {
+            detach();
         }
     });
 
@@ -642,8 +882,8 @@ describe('web notifications audio and push', () => {
         const immutableResponse = await dispatchFetch('https://app.test/assets/app-quota.js');
         expect(immutableResponse).toMatchObject({ status: 200, url: 'https://app.test/assets/app-quota.js' });
 
-        const soundResponse = await dispatchFetch('https://app.test/sounds/notify.wav');
-        expect(soundResponse).toMatchObject({ status: 200, url: 'https://app.test/sounds/notify.wav' });
+        const soundResponse = await dispatchFetch('https://app.test/sounds/notify.mp3');
+        expect(soundResponse).toMatchObject({ status: 200, url: 'https://app.test/sounds/notify.mp3' });
         expect(fetchSpy).toHaveBeenCalledTimes(2);
 
         failingCaches.open.mockResolvedValue({
@@ -672,7 +912,7 @@ describe('web notifications audio and push', () => {
                 onDismiss: vi.fn(),
             }),
         );
-        const avatar = container.querySelector('.kb-toast-avatar');
+        const avatar = container.querySelector('.notification-banner-avatar');
         expect(avatar?.textContent).toBe('🌟');
 
         const unsubscribeMock = vi.fn().mockResolvedValue(true);

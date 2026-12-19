@@ -39,10 +39,10 @@ export function NotificationBanner({ item, onOpen, onDismiss }: NotificationBann
     const initial = Array.from(item?.avatarInitial?.trim() ?? '')[0]?.toUpperCase() || '';
 
     return (
-        <div className="kb-toast-region" role="status" aria-live="polite">
+        <div className="notification-banner-region" role="status" aria-live="polite">
             {item ? (
                 <div
-                    className="kb-toast-card"
+                    className="notification-banner-card"
                     onMouseEnter={() => setPaused(true)}
                     onMouseLeave={() => setPaused(false)}
                     onFocusCapture={() => setPaused(true)}
@@ -61,10 +61,10 @@ export function NotificationBanner({ item, onOpen, onDismiss }: NotificationBann
                 >
                     <button
                         type="button"
-                        className="kb-toast-main"
+                        className="notification-banner-main"
                         onClick={() => onOpen(item)}
                     >
-                        <span className={`kb-toast-avatar kb-toast-avatar--${item.kind}`} aria-hidden="true">
+                        <span className={`notification-banner-avatar notification-banner-avatar--${item.kind}`} aria-hidden="true">
                             {item.kind === 'friend' && initial ? (
                                 initial
                             ) : item.kind === 'friend' ? (
@@ -73,14 +73,14 @@ export function NotificationBanner({ item, onOpen, onDismiss }: NotificationBann
                                 <ShieldHalf size={18} />
                             )}
                         </span>
-                        <span className="kb-toast-copy">
-                            <strong className="kb-toast-title">{item.title}</strong>
-                            <span className="kb-toast-body">{item.body}</span>
+                        <span className="notification-banner-copy">
+                            <strong className="notification-banner-title">{item.title}</strong>
+                            <span className="notification-banner-body">{item.body}</span>
                         </span>
                     </button>
                     <button
                         type="button"
-                        className="kb-toast-close"
+                        className="notification-banner-close"
                         aria-label="Đóng thông báo"
                         onClick={onDismiss}
                     >

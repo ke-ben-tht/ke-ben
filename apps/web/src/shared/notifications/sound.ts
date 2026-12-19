@@ -1,10 +1,10 @@
 export type WebNotificationSoundKind = 'notify' | 'pop' | 'send' | 'urgent';
 
 const SOUND_PATHS: Record<WebNotificationSoundKind, string> = {
-    notify: '/sounds/notify.wav',
-    pop: '/sounds/pop.wav',
-    send: '/sounds/send.wav',
-    urgent: '/sounds/urgent.wav',
+    notify: '/sounds/notify.mp3',
+    pop: '/sounds/pop.mp3',
+    send: '/sounds/send.mp3',
+    urgent: '/sounds/urgent.mp3',
 };
 
 const SOUND_VOLUMES: Record<WebNotificationSoundKind, number> = {
@@ -22,14 +22,83 @@ const SOUND_COOLDOWN_MS: Record<WebNotificationSoundKind, number> = {
 };
 
 const ALL_SOUND_KINDS: readonly WebNotificationSoundKind[] = ['notify', 'pop', 'send', 'urgent'];
-
 const MUTE_STORAGE_PREFIX = 'keben:sound-muted:';
+const MAX_CONCURRENT_CLONES_PER_KIND = 3;
+const NON_ACTIVATING_KEYS = new Set([
+    'Tab',
+    'Shift',
+    'Control',
+    'Alt',
+    'Meta',
+    'Escape',
+    'CapsLock',
+    'NumLock',
+    'ScrollLock',
+    'Pause',
+    'PrintScreen',
+    'ContextMenu',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+    'Insert',
+]);
 
 let activeSoundMuted = false;
 let audioUnlocked = false;
 let unlockListenersAttached = false;
+let detachActiveUnlockListeners: (() => void) | null = null;
 const audioElements = new Map<WebNotificationSoundKind, HTMLAudioElement>();
+const activeClones = new Map<WebNotificationSoundKind, HTMLAudioElement[]>();
 const lastPlayedAt = new Map<WebNotificationSoundKind, number>();
+const playbackGenerations = new WeakMap<HTMLAudioElement, number>();
+const unlockingElements = new WeakSet<HTMLAudioElement>();
+
+function isActivatingGestureEvent(event: Event): boolean {
+    if (typeof navigator !== 'undefined') {
+        const userActivation = (
+            navigator as Navigator & { userActivation?: { isActive?: boolean } }
+        ).userActivation;
+        if (userActivation && userActivation.isActive === false) {
+            return false;
+        }
+    }
+    if (event.type !== 'keydown') {
+        return true;
+    }
+    const keyEvent = event as KeyboardEvent;
+    if (keyEvent.metaKey || keyEvent.ctrlKey || keyEvent.altKey) {
+        return false;
+    }
+    if (NON_ACTIVATING_KEYS.has(keyEvent.key) || /^F\d{1,2}$/.test(keyEvent.key)) {
+        return false;
+    }
+    return true;
+}
+
+function markAudioUnlocked(): void {
+    audioUnlocked = true;
+    detachActiveUnlockListeners?.();
+}
+
+function isJsdomAudioElement(element: HTMLAudioElement): boolean {
+    return (
+        typeof HTMLAudioElement !== 'undefined' &&
+        element instanceof HTMLAudioElement &&
+        typeof navigator !== 'undefined' &&
+        /jsdom/i.test(navigator.userAgent || '')
+    );
+}
+
+function nextPlaybackGeneration(element: HTMLAudioElement): number {
+    const next = (playbackGenerations.get(element) ?? 0) + 1;
+    playbackGenerations.set(element, next);
+    return next;
+}
 
 function createAudioElement(kind: WebNotificationSoundKind): HTMLAudioElement | null {
     if (typeof Audio === 'undefined') {
@@ -56,13 +125,118 @@ function getOrCreateAudioElement(kind: WebNotificationSoundKind): HTMLAudioEleme
     return created;
 }
 
-function preloadAudioOnGesture(): void {
-    if (audioUnlocked) {
+function stopAudioElement(element: HTMLAudioElement, releaseSource: boolean): void {
+    nextPlaybackGeneration(element);
+    if (isJsdomAudioElement(element)) {
         return;
     }
-    audioUnlocked = true;
+    try {
+        element.pause?.();
+    } catch {
+    }
+    try {
+        element.currentTime = 0;
+    } catch {
+    }
+    if (releaseSource) {
+        try {
+            element.src = '';
+            element.load?.();
+        } catch {
+        }
+    }
+}
+
+function releaseCloneElement(kind: WebNotificationSoundKind, clone: HTMLAudioElement): void {
+    const bucket = activeClones.get(kind);
+    if (bucket) {
+        const index = bucket.indexOf(clone);
+        if (index !== -1) {
+            bucket.splice(index, 1);
+        }
+        if (bucket.length === 0) {
+            activeClones.delete(kind);
+        }
+    }
+    stopAudioElement(clone, true);
+}
+
+function stopAllActiveAudio(): void {
+    for (const element of audioElements.values()) {
+        stopAudioElement(element, false);
+    }
+    for (const bucket of activeClones.values()) {
+        for (const clone of bucket) {
+            stopAudioElement(clone, true);
+        }
+    }
+    activeClones.clear();
+}
+
+function unlockAudioElementOnGesture(element: HTMLAudioElement): void {
+    if (
+        isJsdomAudioElement(element) ||
+        typeof element.play !== 'function' ||
+        unlockingElements.has(element)
+    ) {
+        return;
+    }
+    if (element.paused === false && !element.ended) {
+        return;
+    }
+    unlockingElements.add(element);
+    const generation = nextPlaybackGeneration(element);
+    const previousMuted = element.muted;
+    const restoreMuted = () => {
+        unlockingElements.delete(element);
+        if (playbackGenerations.get(element) === generation) {
+            element.muted = previousMuted;
+        }
+    };
+    try {
+        element.muted = true;
+        const playPromise = element.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+            void playPromise.then(
+                () => {
+                    unlockingElements.delete(element);
+                    markAudioUnlocked();
+                    if (playbackGenerations.get(element) !== generation) {
+                        return;
+                    }
+                    try {
+                        element.pause?.();
+                        element.currentTime = 0;
+                    } catch {
+                    }
+                    element.muted = previousMuted;
+                },
+                restoreMuted,
+            );
+        } else {
+            unlockingElements.delete(element);
+            markAudioUnlocked();
+            try {
+                element.pause?.();
+                element.currentTime = 0;
+            } catch {
+            }
+            element.muted = previousMuted;
+        }
+    } catch {
+        restoreMuted();
+    }
+}
+
+function preloadAudioOnGesture(): void {
+    if (audioUnlocked || activeSoundMuted) {
+        return;
+    }
     for (const kind of ALL_SOUND_KINDS) {
-        getOrCreateAudioElement(kind);
+        const element = getOrCreateAudioElement(kind);
+        if (element) {
+            unlockAudioElementOnGesture(element);
+        }
     }
 }
 
@@ -70,7 +244,7 @@ export function initSoundUnlockListeners(): () => void {
     if (typeof window === 'undefined') {
         return () => {};
     }
-    if (unlockListenersAttached) {
+    if (unlockListenersAttached || audioUnlocked) {
         return () => {};
     }
     unlockListenersAttached = true;
@@ -78,11 +252,17 @@ export function initSoundUnlockListeners(): () => void {
         window.removeEventListener('pointerdown', onGesture);
         window.removeEventListener('keydown', onGesture);
         unlockListenersAttached = false;
+        if (detachActiveUnlockListeners === detach) {
+            detachActiveUnlockListeners = null;
+        }
     };
-    const onGesture = () => {
+    const onGesture = (event: Event) => {
+        if (activeSoundMuted || !isActivatingGestureEvent(event)) {
+            return;
+        }
         preloadAudioOnGesture();
-        detach();
     };
+    detachActiveUnlockListeners = detach;
     window.addEventListener('pointerdown', onGesture, { passive: true });
     window.addEventListener('keydown', onGesture, { passive: true });
     return detach;
@@ -130,6 +310,9 @@ export function isActiveSoundMuted(): boolean {
 
 export function setActiveSoundMutedState(userId: string | null | undefined, muted: boolean): void {
     activeSoundMuted = Boolean(muted);
+    if (activeSoundMuted) {
+        stopAllActiveAudio();
+    }
     writeWebSoundMuted(userId, activeSoundMuted);
 }
 
@@ -143,6 +326,7 @@ function removeSoundStorageKey(storage: Storage, storageKey: string): void {
 
 export function resetActiveSoundState(userId?: string | null): void {
     activeSoundMuted = false;
+    stopAllActiveAudio();
     if (typeof window === 'undefined') {
         return;
     }
@@ -177,6 +361,46 @@ export function resetActiveSoundState(userId?: string | null): void {
     }
 }
 
+function acquireOverlapAudioElement(
+    kind: WebNotificationSoundKind,
+    baseElement: HTMLAudioElement,
+): HTMLAudioElement {
+    let bucket = activeClones.get(kind);
+    if (bucket) {
+        for (let index = bucket.length - 1; index >= 0; index -= 1) {
+            const candidate = bucket[index];
+            if (candidate.paused || candidate.ended) {
+                bucket.splice(index, 1);
+                stopAudioElement(candidate, true);
+            }
+        }
+        if (bucket.length === 0) {
+            activeClones.delete(kind);
+            bucket = undefined;
+        }
+    }
+
+    if (bucket && bucket.length >= MAX_CONCURRENT_CLONES_PER_KIND) {
+        const oldest = bucket.shift()!;
+        bucket.push(oldest);
+        return oldest;
+    }
+
+    const clone = createAudioElement(kind);
+    if (!clone) {
+        return baseElement;
+    }
+    if (!bucket) {
+        bucket = [];
+        activeClones.set(kind, bucket);
+    }
+    bucket.push(clone);
+    const cleanupClone = () => releaseCloneElement(kind, clone);
+    clone.addEventListener?.('ended', cleanupClone, { once: true });
+    clone.addEventListener?.('error', cleanupClone, { once: true });
+    return clone;
+}
+
 export function playNotificationSound(
     kind: WebNotificationSoundKind,
     options: { muted?: boolean; force?: boolean } = {},
@@ -199,32 +423,40 @@ export function playNotificationSound(
     if (!baseElement || typeof baseElement.play !== 'function') {
         return;
     }
-    if (
-        typeof HTMLAudioElement !== 'undefined' &&
-        baseElement instanceof HTMLAudioElement &&
-        typeof navigator !== 'undefined' &&
-        /jsdom/i.test(navigator.userAgent || '')
-    ) {
+    if (isJsdomAudioElement(baseElement)) {
         return;
     }
     const element =
-        baseElement.paused === false && !baseElement.ended
-            ? createAudioElement(kind) ?? baseElement
+        baseElement.paused === false && !baseElement.ended && !unlockingElements.has(baseElement)
+            ? acquireOverlapAudioElement(kind, baseElement)
             : baseElement;
+    unlockingElements.delete(element);
+    nextPlaybackGeneration(element);
     try {
+        element.muted = false;
         element.volume = SOUND_VOLUMES[kind];
         element.currentTime = 0;
         const promise = element.play();
-        if (promise && typeof promise.catch === 'function') {
-            promise.catch(() => {});
+        if (promise && typeof promise.then === 'function') {
+            void promise.then(
+                () => {
+                    markAudioUnlocked();
+                },
+                () => {},
+            );
         }
     } catch {
     }
 }
 
 export function resetWebSoundStateForTests(): void {
+    detachActiveUnlockListeners?.();
+    detachActiveUnlockListeners = null;
+    unlockListenersAttached = false;
+    stopAllActiveAudio();
     lastPlayedAt.clear();
     audioElements.clear();
+    activeClones.clear();
     audioUnlocked = false;
     activeSoundMuted = false;
 }

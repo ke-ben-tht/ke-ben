@@ -2,6 +2,22 @@ import type { ApiClient } from '../api/client';
 
 export type WebPushPermissionState = NotificationPermission | 'unsupported';
 
+export type WebPushSubscribeReason =
+    | 'subscribed'
+    | 'desktop_only'
+    | 'unsupported'
+    | 'permission_dismissed'
+    | 'permission_denied'
+    | 'vapid_unconfigured'
+    | 'session_changed'
+    | 'subscribe_failed';
+
+export interface WebPushSubscribeResult {
+    ok: boolean;
+    permission: WebPushPermissionState;
+    reason: WebPushSubscribeReason;
+}
+
 const SW_SCRIPT_PATH = '/sw.js';
 const SW_READY_TIMEOUT_MS = 5_000;
 
@@ -96,18 +112,44 @@ async function getOrRegisterServiceWorker(): Promise<ServiceWorkerRegistration |
     }
 }
 
+function captureSessionGuard(client: ApiClient): () => boolean {
+    const hasEpoch = typeof client.getSessionEpoch === 'function';
+    const hasToken = typeof client.getToken === 'function';
+    const startEpoch = hasEpoch ? client.getSessionEpoch() : null;
+    const startToken = hasToken ? client.getToken() : null;
+    return () => {
+        if (hasEpoch && client.getSessionEpoch() !== startEpoch) {
+            return false;
+        }
+        if (hasToken) {
+            const currentToken = client.getToken();
+            if (!currentToken || currentToken !== startToken) {
+                return false;
+            }
+        }
+        return true;
+    };
+}
+
 async function syncPushSubscriptionWithServer(
     client: ApiClient,
     registration: ServiceWorkerRegistration,
-): Promise<boolean> {
-    if (!registration.pushManager) {
-        return false;
+    isSameSession: () => boolean,
+): Promise<'subscribed' | 'vapid_unconfigured' | 'session_changed' | 'subscribe_failed'> {
+    if (!registration.pushManager || !isSameSession()) {
+        return !isSameSession() ? 'session_changed' : 'subscribe_failed';
     }
     let subscription = await registration.pushManager.getSubscription();
+    if (!isSameSession()) {
+        return 'session_changed';
+    }
     if (!subscription) {
         const publicKey = await client.getVAPIDPublicKey();
+        if (!isSameSession()) {
+            return 'session_changed';
+        }
         if (!publicKey) {
-            return false;
+            return 'vapid_unconfigured';
         }
         const keyBytes = urlBase64ToUint8Array(publicKey);
         const applicationServerKey = new Uint8Array(keyBytes.length);
@@ -116,26 +158,33 @@ async function syncPushSubscriptionWithServer(
             userVisibleOnly: true,
             applicationServerKey,
         });
+        if (!isSameSession()) {
+            return 'session_changed';
+        }
     }
     const json = typeof subscription.toJSON === 'function' ? subscription.toJSON() : null;
     const p256dh = json?.keys?.p256dh || arrayBufferToBase64Url(subscription.getKey('p256dh'));
     const auth = json?.keys?.auth || arrayBufferToBase64Url(subscription.getKey('auth'));
+    if (!isSameSession()) {
+        return 'session_changed';
+    }
     if (!subscription.endpoint || !p256dh || !auth) {
-        return false;
+        return 'subscribe_failed';
     }
     await client.upsertPushSubscription({
         endpoint: subscription.endpoint,
         keys: { p256dh, auth },
     });
-    return true;
+    return 'subscribed';
 }
 
 export async function ensureWebPushSubscribed(
     client: ApiClient,
-): Promise<{ ok: boolean; permission: WebPushPermissionState }> {
+): Promise<WebPushSubscribeResult> {
     if (!isDesktopNotificationSupported()) {
-        return { ok: false, permission: 'unsupported' };
+        return { ok: false, permission: 'unsupported', reason: 'unsupported' };
     }
+    const isSameSession = captureSessionGuard(client);
     let permission: NotificationPermission = Notification.permission;
     if (permission === 'default') {
         try {
@@ -144,21 +193,30 @@ export async function ensureWebPushSubscribed(
             permission = Notification.permission;
         }
     }
+    if (!isSameSession()) {
+        return { ok: false, permission, reason: 'session_changed' };
+    }
+    if (permission === 'denied') {
+        return { ok: false, permission, reason: 'permission_denied' };
+    }
     if (permission !== 'granted') {
-        return { ok: false, permission };
+        return { ok: false, permission, reason: 'permission_dismissed' };
     }
     if (!isWebPushSupported()) {
-        return { ok: true, permission };
+        return { ok: true, permission, reason: 'desktop_only' };
     }
     try {
         const registration = await getOrRegisterServiceWorker();
-        if (!registration) {
-            return { ok: true, permission };
+        if (!isSameSession()) {
+            return { ok: false, permission, reason: 'session_changed' };
         }
-        await syncPushSubscriptionWithServer(client, registration);
-        return { ok: true, permission };
+        if (!registration) {
+            return { ok: false, permission, reason: 'subscribe_failed' };
+        }
+        const reason = await syncPushSubscriptionWithServer(client, registration, isSameSession);
+        return { ok: reason === 'subscribed', permission, reason };
     } catch {
-        return { ok: true, permission };
+        return { ok: false, permission, reason: 'subscribe_failed' };
     }
 }
 
@@ -166,12 +224,16 @@ export async function syncExistingWebPushSubscription(client: ApiClient): Promis
     if (!isWebPushSupported() || Notification.permission !== 'granted') {
         return false;
     }
+    const isSameSession = captureSessionGuard(client);
+    if (!isSameSession()) {
+        return false;
+    }
     try {
         const registration = await getOrRegisterServiceWorker();
-        if (!registration) {
+        if (!registration || !isSameSession()) {
             return false;
         }
-        return await syncPushSubscriptionWithServer(client, registration);
+        return (await syncPushSubscriptionWithServer(client, registration, isSameSession)) === 'subscribed';
     } catch {
         return false;
     }
