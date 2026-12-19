@@ -28,15 +28,15 @@ var (
 )
 
 func borrowJSONByteSlice() *[]byte {
-	bp := jsonByteSlicePool.Get().(*[]byte)
-	*bp = (*bp)[:0]
-	return bp
+	bufPtr := jsonByteSlicePool.Get().(*[]byte)
+	*bufPtr = (*bufPtr)[:0]
+	return bufPtr
 }
 
-func releaseJSONByteSlice(bp *[]byte) {
-	if bp != nil && cap(*bp) <= maxPooledJSONBufCap {
-		*bp = (*bp)[:0]
-		jsonByteSlicePool.Put(bp)
+func releaseJSONByteSlice(bufPtr *[]byte) {
+	if bufPtr != nil && cap(*bufPtr) <= maxPooledJSONBufCap {
+		*bufPtr = (*bufPtr)[:0]
+		jsonByteSlicePool.Put(bufPtr)
 	}
 }
 
@@ -226,9 +226,9 @@ func appendCaseEventJSON(dst []byte, ev *CaseEvent) []byte {
 	return append(dst, '}')
 }
 
-func appendResyncPayloadJSON(dst []byte, typ, createdAt string) []byte {
+func appendResyncPayloadJSON(dst []byte, eventType, createdAt string) []byte {
 	dst = append(dst, `{"type":`...)
-	dst = appendJSONString(dst, typ)
+	dst = appendJSONString(dst, eventType)
 	dst = append(dst, `,"created_at":`...)
 	dst = appendJSONString(dst, createdAt)
 	return append(dst, '}')
@@ -439,70 +439,33 @@ func appendSSEPayloadJSON(dst []byte, payload any) ([]byte, bool) {
 			return append(dst, "null"...), true
 		}
 		return appendFriendshipUpdatedSSEJSON(dst, typed), true
-	case friendResyncSSEPayload:
-		return appendResyncPayloadJSON(dst, typed.Type, typed.CreatedAt), true
-	case *friendResyncSSEPayload:
-		if typed == nil {
-			return append(dst, "null"...), true
-		}
-		return appendResyncPayloadJSON(dst, typed.Type, typed.CreatedAt), true
 	default:
 		return nil, false
 	}
 }
 
 func encodeSSEPayloadPooled(payload any) ([]byte, *[]byte, *bytes.Buffer, error) {
-	bp := borrowJSONByteSlice()
-	if out, ok := appendSSEPayloadJSON(*bp, payload); ok {
-		*bp = out
-		return out, bp, nil, nil
+	bufPtr := borrowJSONByteSlice()
+	if out, ok := appendSSEPayloadJSON(*bufPtr, payload); ok {
+		*bufPtr = out
+		return out, bufPtr, nil, nil
 	}
-	releaseJSONByteSlice(bp)
-	buf := jsonBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
+	releaseJSONByteSlice(bufPtr)
+	buf := borrowJSONBuffer()
 	if err := jsonv2.MarshalWrite(buf, payload, jsonWriteOptsV1); err != nil {
-		releaseJSONBuf(buf)
+		releaseJSONBuffer(buf)
 		return nil, nil, nil, err
 	}
 	return buf.Bytes(), nil, buf, nil
 }
 
-func releaseSSEPayloadPooled(bp *[]byte, buf *bytes.Buffer) {
-	if bp != nil {
-		releaseJSONByteSlice(bp)
+func releaseSSEPayloadPooled(bufPtr *[]byte, buf *bytes.Buffer) {
+	if bufPtr != nil {
+		releaseJSONByteSlice(bufPtr)
 	}
 	if buf != nil {
-		releaseJSONBuf(buf)
+		releaseJSONBuffer(buf)
 	}
-}
-
-func encodeSSEPayloadBytes(payload any) ([]byte, error) {
-	bp := borrowJSONByteSlice()
-	if out, ok := appendSSEPayloadJSON(*bp, payload); ok {
-		*bp = out
-		raw := make([]byte, len(out))
-		copy(raw, out)
-		releaseJSONByteSlice(bp)
-		return raw, nil
-	}
-	releaseJSONByteSlice(bp)
-	buf := jsonBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	err := jsonv2.MarshalWrite(buf, payload, jsonWriteOptsV1)
-	if err != nil {
-		if buf.Cap() <= maxPooledJSONBufCap {
-			buf.Reset()
-			jsonBufferPool.Put(buf)
-		}
-		return nil, err
-	}
-	raw := make([]byte, buf.Len())
-	copy(raw, buf.Bytes())
-	if buf.Cap() <= maxPooledJSONBufCap {
-		buf.Reset()
-		jsonBufferPool.Put(buf)
-	}
-	return raw, nil
 }
 
 func appendFriendEntrySliceJSON(dst []byte, entries []store.FriendEntry) []byte {
@@ -666,9 +629,9 @@ func appendCaseAttachmentJSON(dst []byte, a *store.CaseAttachment) []byte {
 		dst = append(dst, `,"file_path":`...)
 		dst = appendJSONString(dst, a.FilePath)
 	}
-	if a.MimeType != "" {
+	if a.MIMEType != "" {
 		dst = append(dst, `,"mime_type":`...)
-		dst = appendJSONString(dst, a.MimeType)
+		dst = appendJSONString(dst, a.MIMEType)
 	}
 	if a.MetadataNote != "" {
 		dst = append(dst, `,"metadata_note":`...)
@@ -696,6 +659,9 @@ func appendCaseDetailJSON(dst []byte, d *store.CaseDetail) []byte {
 			dst = appendCaseMessageJSON(dst, &d.Messages[i])
 		}
 		dst = append(dst, ']')
+	}
+	if d.HasMoreMessages {
+		dst = append(dst, `,"has_more_messages":true`...)
 	}
 	dst = append(dst, `,"attachments":`...)
 	if d.Attachments == nil {
@@ -822,6 +788,21 @@ func appendWHO5ResultJSON(dst []byte, r *store.WHO5Result) []byte {
 	dst = strconv.AppendBool(dst, r.SuggestCounselor)
 	dst = append(dst, `,"guidance_note":`...)
 	dst = appendJSONString(dst, r.GuidanceNote)
+	if r.PreviousTotalScore != nil {
+		dst = append(dst, `,"previous_total_score":`...)
+		dst = strconv.AppendInt(dst, int64(*r.PreviousTotalScore), 10)
+	}
+	if r.PreviousCreatedAt != "" {
+		dst = append(dst, `,"previous_created_at":`...)
+		dst = appendJSONString(dst, r.PreviousCreatedAt)
+	}
+	if r.ScoreDelta != nil {
+		dst = append(dst, `,"score_delta":`...)
+		dst = strconv.AppendInt(dst, int64(*r.ScoreDelta), 10)
+	}
+	if r.Deteriorated {
+		dst = append(dst, `,"deteriorated":true`...)
+	}
 	return append(dst, '}')
 }
 
@@ -1000,19 +981,19 @@ func appendAdminManagedUserSliceJSON(dst []byte, users []store.AdminManagedUser)
 	return append(dst, ']')
 }
 
-func appendInviteCodeJSON(dst []byte, ic *store.InviteCode) []byte {
+func appendInviteCodeJSON(dst []byte, invite *store.InviteCode) []byte {
 	dst = append(dst, `{"code":`...)
-	dst = appendJSONString(dst, ic.Code)
+	dst = appendJSONString(dst, invite.Code)
 	dst = append(dst, `,"school_id":`...)
-	dst = appendJSONString(dst, ic.SchoolID)
+	dst = appendJSONString(dst, invite.SchoolID)
 	dst = append(dst, `,"max_uses":`...)
-	dst = strconv.AppendInt(dst, int64(ic.MaxUses), 10)
+	dst = strconv.AppendInt(dst, int64(invite.MaxUses), 10)
 	dst = append(dst, `,"used_count":`...)
-	dst = strconv.AppendInt(dst, int64(ic.UsedCount), 10)
+	dst = strconv.AppendInt(dst, int64(invite.UsedCount), 10)
 	dst = append(dst, `,"expires_at":`...)
-	dst = appendJSONString(dst, ic.ExpiresAt)
+	dst = appendJSONString(dst, invite.ExpiresAt)
 	dst = append(dst, `,"created_at":`...)
-	dst = appendJSONString(dst, ic.CreatedAt)
+	dst = appendJSONString(dst, invite.CreatedAt)
 	return append(dst, '}')
 }
 
@@ -1030,7 +1011,7 @@ func appendInviteCodeSliceJSON(dst []byte, codes []store.InviteCode) []byte {
 	return append(dst, ']')
 }
 
-func appendFastPayloadJSON(dst []byte, payload any) ([]byte, bool) {
+func appendPayloadJSON(dst []byte, payload any) ([]byte, bool) {
 	switch v := payload.(type) {
 	case *store.FriendMessagesResult:
 		if v == nil {
@@ -1247,7 +1228,7 @@ func estimateCaseBytes(c *store.Case) int {
 	return 576 + len(c.Description) + len(c.ResolutionNote) + len(c.IncidentLocation)
 }
 
-func estimateFastPayloadBytes(payload any) int {
+func estimatePayloadJSONBytes(payload any) int {
 	switch typed := payload.(type) {
 	case *store.FriendMessagesResult:
 		if typed == nil {
@@ -1302,9 +1283,9 @@ func estimateFastPayloadBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 64 + estimateCaseBytes(&typed.Case) + len(typed.Messages)*384 + len(typed.Attachments)*384
+		return 96 + estimateCaseBytes(&typed.Case) + len(typed.Messages)*384 + len(typed.Attachments)*384
 	case store.CaseDetail:
-		return 64 + estimateCaseBytes(&typed.Case) + len(typed.Messages)*384 + len(typed.Attachments)*384
+		return 96 + estimateCaseBytes(&typed.Case) + len(typed.Messages)*384 + len(typed.Attachments)*384
 	case *store.CaseMessage:
 		if typed == nil {
 			return 8
@@ -1440,11 +1421,11 @@ func estimateFastPayloadBytes(payload any) int {
 	}
 }
 
-func appendFastPayloadJSONLine(buf *bytes.Buffer, payload any) bool {
-	if est := estimateFastPayloadBytes(payload); est > 0 {
+func appendPayloadJSONLine(buf *bytes.Buffer, payload any) bool {
+	if est := estimatePayloadJSONBytes(payload); est > 0 {
 		buf.Grow(est)
 	}
-	out, ok := appendFastPayloadJSON(buf.AvailableBuffer(), payload)
+	out, ok := appendPayloadJSON(buf.AvailableBuffer(), payload)
 	if !ok {
 		return false
 	}
