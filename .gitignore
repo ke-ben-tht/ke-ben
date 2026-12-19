@@ -61,8 +61,18 @@ apps/landing/dist/
 *.dylib
 *.test
 *.out
+*.prof
+*.pprof
+*.cover
+*.coverprofile
+*.hprof
 coverage.txt
 coverage.html
+apps/web/coverage/
+apps/landing/coverage/
+test-results/
+.vscode/
+.idea/
 
 DerivedData/
 build/
