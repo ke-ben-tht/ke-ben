@@ -10,6 +10,7 @@ struct FriendsView: View {
     var vault: EvidenceVaultStore
     var isTabVisible: Bool
     @Binding var pendingOpenDestination: FriendDestination?
+    @Binding var pendingWHO5Handoff: WHO5ChatHandoff?
     var onOpenSettings: () -> Void = {}
     var onOpenProfile: () -> Void = {}
     var onTriggerRedReport: () -> Void = {}
@@ -48,6 +49,7 @@ struct FriendsView: View {
     @State private var searchResetToken = 0
     @State private var lastFriendSyncEvent: FriendSyncEvent?
     @State private var lastRealtimeSequence = 0
+    @State private var hasInitializedRealtimeSequence = false
     @State private var parsedDateByTimestamp: [String: Date] = [:]
     @State private var relativeTimeByFriendshipID: [String: String] = [:]
     @State private var needsRefreshOnReturn = false
@@ -138,6 +140,7 @@ struct FriendsView: View {
                         app: app,
                         sessionState: companionSession,
                         isTabVisible: isTabVisible && isUnlocked,
+                        pendingWHO5Handoff: $pendingWHO5Handoff,
                         onTriggerRedReport: onTriggerRedReport,
                         onOpenReport: onOpenReport,
                         onOpenCases: onOpenCases
@@ -180,7 +183,12 @@ struct FriendsView: View {
     private func applyLifecycleModifiers<Content: View>(to content: Content) -> some View {
         content
             .onAppear {
-                lastRealtimeSequence = app.friendRealtime.eventSequence
+                if !hasInitializedRealtimeSequence {
+                    hasInitializedRealtimeSequence = true
+                    lastRealtimeSequence = app.friendRealtime.eventSequence
+                } else {
+                    consumeRealtimeFriendEvents()
+                }
                 refreshFriendRelativeTimes()
                 if isUnlocked {
                     consumePendingOrResumedDestinationIfReady()
@@ -208,6 +216,7 @@ struct FriendsView: View {
                     hasAutoPromptedCurrentVisit = false
                     if !isUnlocked {
                         pendingOpenDestination = nil
+                        pendingWHO5Handoff = nil
                     }
                 }
             }
@@ -228,6 +237,7 @@ struct FriendsView: View {
                         clearUnlockedFriendsState(resetAutoPrompt: !isTabVisible)
                     } else {
                         resumeDestinationAfterUnlock = nil
+                        pendingWHO5Handoff = nil
                         companionSession.reset()
                         friendChatDrafts.removeAll()
                         clearUnlockedFriendsState(resetAutoPrompt: !isTabVisible)
@@ -259,8 +269,11 @@ struct FriendsView: View {
                     resumeDestinationAfterUnlock = nil
                     companionSession.reset()
                     friendChatDrafts.removeAll()
+                    lastRealtimeSequence = app.friendRealtime.eventSequence
+                    hasInitializedRealtimeSequence = false
                     clearUnlockedFriendsState(resetAutoPrompt: true)
                     pendingOpenDestination = nil
+                    pendingWHO5Handoff = nil
                 }
             }
             .onChange(of: pendingOpenDestination) { _, newValue in
@@ -634,9 +647,10 @@ struct FriendsView: View {
             }
 
             LazyVStack(spacing: 0) {
-                ForEach(Array(incomingRequests.enumerated()), id: \.element.id) { index, request in
+                let firstIncomingID = incomingRequests.first?.id
+                ForEach(incomingRequests) { request in
                     let isBusy = mutatingFriendshipIDs.contains(request.friendship_id)
-                    if index > 0 {
+                    if request.id != firstIncomingID {
                         Divider()
                     }
                     VStack(alignment: .leading, spacing: 12) {
@@ -729,7 +743,8 @@ struct FriendsView: View {
             }
 
             LazyVStack(spacing: 0) {
-                ForEach(Array(outgoingRequests.enumerated()), id: \.element.id) { index, request in
+                let lastOutgoingID = outgoingRequests.last?.id
+                ForEach(outgoingRequests) { request in
                     let isBusy = mutatingFriendshipIDs.contains(request.friendship_id)
                     Group {
                         if dynamicTypeSize.isAccessibilitySize {
@@ -747,7 +762,7 @@ struct FriendsView: View {
                     }
                     .padding(.vertical, 10)
 
-                    if index < outgoingCount - 1 {
+                    if request.id != lastOutgoingID {
                         Divider()
                     }
                 }
@@ -854,7 +869,8 @@ struct FriendsView: View {
                     Divider()
                         .padding(.leading, 62)
 
-                    ForEach(Array(acceptedFriends.enumerated()), id: \.element.id) { index, friend in
+                    let lastAcceptedID = acceptedFriends.last?.id
+                    ForEach(acceptedFriends) { friend in
                         NavigationLink(value: FriendDestination.friend(friend.friendship_id)) {
                             FriendConversationRow(
                                 friend: friend,
@@ -866,7 +882,7 @@ struct FriendsView: View {
                         }
                         .buttonStyle(CardPressButtonStyle(pressedScale: 0.985))
 
-                        if index < acceptedCount - 1 {
+                        if friend.id != lastAcceptedID {
                             Divider()
                                 .padding(.leading, 62)
                         }
@@ -966,6 +982,7 @@ struct FriendsView: View {
     private func lockFriends(resetAutoPrompt: Bool) {
         isManualLockInProgress = true
         resumeDestinationAfterUnlock = nil
+        pendingWHO5Handoff = nil
         companionSession.reset()
         friendChatDrafts.removeAll()
         app.lockPasscodeSession()
@@ -987,6 +1004,7 @@ struct FriendsView: View {
         acceptedToast = nil
         mutatingFriendshipIDs.removeAll()
         lastFriendSyncEvent = nil
+        hasInitializedRealtimeSequence = false
         needsRefreshOnReturn = false
         upsertedEpochByFriendshipID.removeAll()
         removedEpochByFriendshipID.removeAll()
@@ -1022,6 +1040,9 @@ struct FriendsView: View {
             pendingOpenDestination = destination
             Task { await requestUnlock() }
             return
+        }
+        if case .friend = destination {
+            pendingWHO5Handoff = nil
         }
         if navigationPath.last != destination {
             navigationPath = [destination]
@@ -1267,8 +1288,8 @@ struct FriendsView: View {
             switch event.type {
             case "friend_message":
                 guard let message = event.message else { continue }
-                let fid = event.friendship_id ?? message.friendship_id
-                if let existing = entriesByID[fid] {
+                let friendshipID = event.friendship_id ?? message.friendship_id
+                if let existing = entriesByID[friendshipID] {
                     let updated = FriendEntry(
                         friendship_id: existing.friendship_id,
                         friend_code: existing.friend_code,
@@ -1284,10 +1305,10 @@ struct FriendsView: View {
                     guard shouldApplyUpsert(updated, over: existing, dateCache: &dateCache) else {
                         continue
                     }
-                    entriesByID[fid] = updated
+                    entriesByID[friendshipID] = updated
                     mutationEpoch += 1
-                    upsertedEpochByFriendshipID[fid] = mutationEpoch
-                    removedEpochByFriendshipID.removeValue(forKey: fid)
+                    upsertedEpochByFriendshipID[friendshipID] = mutationEpoch
+                    removedEpochByFriendshipID.removeValue(forKey: friendshipID)
                     didMutateFriends = true
                     lastSyncEvent = FriendSyncEvent(id: mutationEpoch, kind: .upserted(updated))
                 } else {
@@ -1295,10 +1316,10 @@ struct FriendsView: View {
                 }
             case "friend_message_recalled":
                 guard event.is_latest_message == true,
-                      let fid = event.friendship_id ?? event.message?.friendship_id else {
+                      let friendshipID = event.friendship_id ?? event.message?.friendship_id else {
                     continue
                 }
-                if let existing = entriesByID[fid] {
+                if let existing = entriesByID[friendshipID] {
                     let nextUpdatedAt = event.recalled_at ?? event.message?.recalled_at ?? event.created_at ?? existing.updated_at
                     let updated = FriendEntry(
                         friendship_id: existing.friendship_id,
@@ -1315,40 +1336,40 @@ struct FriendsView: View {
                     guard shouldApplyUpsert(updated, over: existing, dateCache: &dateCache) else {
                         continue
                     }
-                    entriesByID[fid] = updated
+                    entriesByID[friendshipID] = updated
                     mutationEpoch += 1
-                    upsertedEpochByFriendshipID[fid] = mutationEpoch
-                    removedEpochByFriendshipID.removeValue(forKey: fid)
+                    upsertedEpochByFriendshipID[friendshipID] = mutationEpoch
+                    removedEpochByFriendshipID.removeValue(forKey: friendshipID)
                     didMutateFriends = true
                     lastSyncEvent = FriendSyncEvent(id: mutationEpoch, kind: .upserted(updated))
                 }
             case "friendship_updated":
                 if event.action == "removed" {
-                    if let fid = event.friendship_id {
-                        let wasPresent = entriesByID.removeValue(forKey: fid) != nil
+                    if let friendshipID = event.friendship_id {
+                        let wasPresent = entriesByID.removeValue(forKey: friendshipID) != nil
                         mutationEpoch += 1
-                        removedEpochByFriendshipID[fid] = mutationEpoch
-                        upsertedEpochByFriendshipID.removeValue(forKey: fid)
+                        removedEpochByFriendshipID[friendshipID] = mutationEpoch
+                        upsertedEpochByFriendshipID.removeValue(forKey: friendshipID)
                         if wasPresent {
                             didMutateFriends = true
                         }
-                        lastSyncEvent = FriendSyncEvent(id: mutationEpoch, kind: .removed(fid))
+                        lastSyncEvent = FriendSyncEvent(id: mutationEpoch, kind: .removed(friendshipID))
                     } else {
                         needsReload = true
                     }
                 } else if let updated = event.friendship {
-                    let fid = updated.friendship_id
-                    if let existing = entriesByID[fid] {
+                    let friendshipID = updated.friendship_id
+                    if let existing = entriesByID[friendshipID] {
                         guard shouldApplyUpsert(updated, over: existing, dateCache: &dateCache) else {
                             continue
                         }
                     } else {
-                        insertedOrder.append(fid)
+                        insertedOrder.append(friendshipID)
                     }
-                    entriesByID[fid] = updated
+                    entriesByID[friendshipID] = updated
                     mutationEpoch += 1
-                    upsertedEpochByFriendshipID[fid] = mutationEpoch
-                    removedEpochByFriendshipID.removeValue(forKey: fid)
+                    upsertedEpochByFriendshipID[friendshipID] = mutationEpoch
+                    removedEpochByFriendshipID.removeValue(forKey: friendshipID)
                     didMutateFriends = true
                     lastSyncEvent = FriendSyncEvent(id: mutationEpoch, kind: .upserted(updated))
                 } else {
@@ -1366,14 +1387,14 @@ struct FriendsView: View {
             nextFriends.reserveCapacity(entriesByID.count)
             var seenIDs: Set<String> = []
             seenIDs.reserveCapacity(entriesByID.count)
-            for fid in insertedOrder.reversed() {
-                if let entry = entriesByID[fid], seenIDs.insert(fid).inserted {
+            for friendshipID in insertedOrder.reversed() {
+                if let entry = entriesByID[friendshipID], seenIDs.insert(friendshipID).inserted {
                     nextFriends.append(entry)
                 }
             }
             for original in friends {
-                let fid = original.friendship_id
-                if let entry = entriesByID[fid], seenIDs.insert(fid).inserted {
+                let friendshipID = original.friendship_id
+                if let entry = entriesByID[friendshipID], seenIDs.insert(friendshipID).inserted {
                     nextFriends.append(entry)
                 }
             }
@@ -1503,12 +1524,12 @@ struct FriendsView: View {
         includedIDs.reserveCapacity(loaded.count + friends.count)
 
         for entry in loaded {
-            let fid = entry.friendship_id
-            if (removedEpochByFriendshipID[fid] ?? 0) > epochAtStart {
+            let friendshipID = entry.friendship_id
+            if (removedEpochByFriendshipID[friendshipID] ?? 0) > epochAtStart {
                 continue
             }
-            if (upsertedEpochByFriendshipID[fid] ?? 0) > epochAtStart,
-               let local = currentByID[fid] {
+            if (upsertedEpochByFriendshipID[friendshipID] ?? 0) > epochAtStart,
+               let local = currentByID[friendshipID] {
                 let loadedDate = Self.resolveSortDate(for: entry, cache: &dateCache)
                 let localDate = Self.resolveSortDate(for: local, cache: &dateCache)
                 let preferLoaded = loadedDate > localDate
@@ -1517,16 +1538,16 @@ struct FriendsView: View {
             } else {
                 merged.append(entry)
             }
-            includedIDs.insert(fid)
+            includedIDs.insert(friendshipID)
         }
 
         for local in friends {
-            let fid = local.friendship_id
-            if !includedIDs.contains(fid),
-               (upsertedEpochByFriendshipID[fid] ?? 0) > epochAtStart,
-               (removedEpochByFriendshipID[fid] ?? 0) <= epochAtStart {
+            let friendshipID = local.friendship_id
+            if !includedIDs.contains(friendshipID),
+               (upsertedEpochByFriendshipID[friendshipID] ?? 0) > epochAtStart,
+               (removedEpochByFriendshipID[friendshipID] ?? 0) <= epochAtStart {
                 merged.append(local)
-                includedIDs.insert(fid)
+                includedIDs.insert(friendshipID)
             }
         }
 
@@ -2210,7 +2231,7 @@ private struct FriendRowTimeLeaf: View {
     let notifications: MessageNotificationCenter
 
     var body: some View {
-        let isUnread = notifications.unreadFriendIDs.contains(friendshipID)
+        let isUnread = notifications.isFriendUnread(friendshipID)
         Text(relativeTime)
             .font(isUnread ? AppTheme.captionSemibold : AppTheme.caption)
             .foregroundStyle(isUnread ? AppTheme.accentText : .secondary)
@@ -2228,7 +2249,7 @@ private struct FriendRowSubtitleLeaf: View {
 
     var body: some View {
         let isPeerTyping = friendRealtime.isPeerTyping(friendshipID)
-        let isUnread = notifications.unreadFriendIDs.contains(friendshipID)
+        let isUnread = notifications.isFriendUnread(friendshipID)
         let text = isPeerTyping ? "Đang soạn tin…" : fallbackPreview
 
         Text(text)
@@ -2245,7 +2266,7 @@ private struct FriendRowUnreadDot: View {
     let notifications: MessageNotificationCenter
 
     var body: some View {
-        if notifications.unreadFriendIDs.contains(friendshipID) {
+        if notifications.isFriendUnread(friendshipID) {
             Circle()
                 .fill(AppTheme.accent)
                 .frame(width: 8, height: 8)
@@ -2394,6 +2415,7 @@ struct FriendChatView: View {
     @State private var isLoading = false
     @State private var isLoadingOlder = false
     @State private var olderMessagesTask: Task<Void, Never>?
+    @State private var refreshMessagesTask: Task<Void, Never>?
     @State private var olderMessagesGeneration = 0
     @State private var loadError: String?
     @State private var isUnavailable = false
@@ -2428,6 +2450,7 @@ struct FriendChatView: View {
     @State private var messageDateOrder: [String] = []
     @State private var inFlightFullLoadIDs: Set<UUID> = []
     @State private var lastRealtimeSequence = 0
+    @State private var hasInitializedRealtimeSequence = false
 
     @State private var typingFriendshipID: String?
     @State private var lastTypingTrueSentAt: Date = .distantPast
@@ -2565,7 +2588,7 @@ struct FriendChatView: View {
     }
 
     private var isActivelyViewingChat: Bool {
-        isTabVisible && scenePhase == .active
+        isViewVisible && isTabVisible && scenePhase == .active
     }
 
     private var canSend: Bool {
@@ -2612,19 +2635,29 @@ struct FriendChatView: View {
             }
 
             if let loadError, !displayItems.isEmpty {
-                HStack(spacing: 10) {
-                    NoticeBanner(
-                        symbol: "exclamationmark.triangle.fill",
-                        tint: AppTheme.statusWarning,
-                        text: loadError
-                    )
-                    if !isUnavailable {
-                        Button("Thử lại") {
-                            Task { await loadMessages(showSpinner: false) }
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 8) {
+                            NoticeBanner(
+                                symbol: "exclamationmark.triangle.fill",
+                                tint: AppTheme.statusWarning,
+                                text: loadError
+                            )
+                            if !isUnavailable {
+                                inlineLoadRetryButton(fullWidth: true)
+                            }
                         }
-                        .font(AppTheme.detailSemibold)
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
+                    } else {
+                        HStack(spacing: 10) {
+                            NoticeBanner(
+                                symbol: "exclamationmark.triangle.fill",
+                                tint: AppTheme.statusWarning,
+                                text: loadError
+                            )
+                            if !isUnavailable {
+                                inlineLoadRetryButton(fullWidth: false)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, AppLayout.pageHorizontal)
@@ -2756,7 +2789,7 @@ struct FriendChatView: View {
                     isUnavailable: isUnavailable,
                     isUnfriending: isUnfriending,
                     onRefresh: {
-                        Task { await loadMessages(showSpinner: false) }
+                        startRefreshMessagesTask(showSpinner: false)
                     },
                     onUnfriend: {
                         try await performUnfriend()
@@ -2880,15 +2913,43 @@ struct FriendChatView: View {
             .task(id: ChatPollKey(
                 friendshipID: friendshipID,
                 userID: app.session?.userID,
-                isActive: scenePhase == .active && isTabVisible && app.session != nil && !isUnavailable,
+                isActive: isActivelyViewingChat && app.session != nil && !isUnavailable,
                 isRealtimeConnected: app.friendRealtime.isConnected
             )) {
                 await runChatFallbackPolling()
             }
     }
 
+    private func inlineLoadRetryButton(fullWidth: Bool) -> some View {
+        Button {
+            startRefreshMessagesTask(showSpinner: false)
+        } label: {
+            Text("Thử lại")
+                .font(AppTheme.detailSemibold)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: AppLayout.minTouchTarget)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+    }
+
+    private func startRefreshMessagesTask(
+        showSpinner: Bool,
+        isBackgroundPoll: Bool = false,
+        resetInitialLoad: Bool = false
+    ) {
+        refreshMessagesTask?.cancel()
+        refreshMessagesTask = Task {
+            if resetInitialLoad {
+                hasLoadedInitialMessages = false
+            }
+            _ = await loadMessages(showSpinner: showSpinner, isBackgroundPoll: isBackgroundPoll)
+        }
+    }
+
     private func resetAndLoadThreadForFriendshipChange() async {
         stopOutgoingTyping(sendFalseIfActive: true)
+        refreshMessagesTask?.cancel()
+        refreshMessagesTask = nil
         olderMessagesGeneration += 1
         olderMessagesTask?.cancel()
         olderMessagesTask = nil
@@ -2923,6 +2984,7 @@ struct FriendChatView: View {
         lastAnchorBoundsHeight = 0
         pendingPrependAnchorID = nil
         pendingGreetingWithDraft = nil
+        hasInitializedRealtimeSequence = true
         lastRealtimeSequence = app.friendRealtime.eventSequence
         friendship = initialFriend
         messages = []
@@ -2951,8 +3013,7 @@ struct FriendChatView: View {
     }
 
     private func runChatFallbackPolling() async {
-        guard scenePhase == .active,
-              isTabVisible,
+        guard isActivelyViewingChat,
               app.session != nil,
               !isUnavailable,
               !app.friendRealtime.isConnected else {
@@ -2964,8 +3025,7 @@ struct FriendChatView: View {
             let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
             try? await Task.sleep(for: .seconds(jitteredSeconds))
             guard !Task.isCancelled,
-                  scenePhase == .active,
-                  isTabVisible,
+                  isActivelyViewingChat,
                   app.session != nil,
                   !isUnavailable,
                   !app.friendRealtime.isConnected else {
@@ -2980,7 +3040,13 @@ struct FriendChatView: View {
     private func applyLifecycleModifiers<Content: View>(to content: Content) -> some View {
         content
             .onAppear {
-                lastRealtimeSequence = app.friendRealtime.eventSequence
+                isViewVisible = true
+                if !hasInitializedRealtimeSequence {
+                    hasInitializedRealtimeSequence = true
+                    lastRealtimeSequence = app.friendRealtime.eventSequence
+                } else {
+                    consumeRealtimeEvents()
+                }
                 syncActiveNotificationThread()
                 markLatestLoadedMessageSeenIfVisible()
                 consumePendingReconnectRefreshIfVisible()
@@ -2990,9 +3056,9 @@ struct FriendChatView: View {
             }
             .onChange(of: app.friendRealtime.reconnectNonce) { _, _ in
                 guard app.session != nil, !isUnavailable else { return }
-                if scenePhase == .active && isTabVisible {
+                if isActivelyViewingChat {
                     needsReconnectRefresh = false
-                    Task { await loadMessages(showSpinner: false, isBackgroundPoll: true) }
+                    startRefreshMessagesTask(showSpinner: false, isBackgroundPoll: true)
                 } else {
                     needsReconnectRefresh = true
                 }
@@ -3032,9 +3098,6 @@ struct FriendChatView: View {
                     replyingToMessage = nil
                 }
             }
-            .onAppear {
-                isViewVisible = true
-            }
             .onDisappear {
                 handleViewDisappear()
             }
@@ -3043,7 +3106,10 @@ struct FriendChatView: View {
     private func handleViewDisappear() {
         isViewVisible = false
         app.notifications.clearActiveThread(ifMatching: .friend(friendshipID))
+        app.friendRealtime.clearPinnedFriendship(ifMatching: friendshipID)
         stopOutgoingTyping(sendFalseIfActive: true)
+        refreshMessagesTask?.cancel()
+        refreshMessagesTask = nil
         olderMessagesGeneration += 1
         olderMessagesTask?.cancel()
         olderMessagesTask = nil
@@ -3136,14 +3202,11 @@ struct FriendChatView: View {
                             )
                             if !isUnavailable {
                                 Button {
-                                    Task {
-                                        hasLoadedInitialMessages = false
-                                        await loadMessages(showSpinner: messages.isEmpty)
-                                    }
+                                    startRefreshMessagesTask(showSpinner: messages.isEmpty, resetInitialLoad: true)
                                 } label: {
                                     Label("Thử lại", systemImage: "arrow.clockwise")
                                         .font(AppTheme.detailSemibold)
-                                        .frame(minHeight: 44)
+                                        .frame(minHeight: AppLayout.minTouchTarget)
                                 }
                                 .buttonStyle(.bordered)
                                 .buttonBorderShape(.capsule)
@@ -3153,7 +3216,7 @@ struct FriendChatView: View {
                     }
 
                     if showsWelcomeState {
-                        welcomeHero
+                        welcomeHeader
                         if dynamicTypeSize.isAccessibilitySize {
                             quickGreetingStrip
                                 .padding(.top, 12)
@@ -3162,7 +3225,7 @@ struct FriendChatView: View {
                             friendshipID: friendshipID,
                             peerName: peerName,
                             isUnavailable: isUnavailable,
-                            isTabVisible: isTabVisible,
+                            isVisible: isTabVisible && isViewVisible,
                             hasMessages: false,
                             reduceMotion: reduceMotion,
                             friendRealtime: app.friendRealtime,
@@ -3342,7 +3405,7 @@ struct FriendChatView: View {
                         friendshipID: friendshipID,
                         peerName: peerName,
                         isUnavailable: isUnavailable,
-                        isTabVisible: isTabVisible,
+                        isVisible: isTabVisible && isViewVisible,
                         hasMessages: true,
                         reduceMotion: reduceMotion,
                         friendRealtime: app.friendRealtime,
@@ -3440,7 +3503,7 @@ struct FriendChatView: View {
         }
     }
 
-    private var welcomeHero: some View {
+    private var welcomeHeader: some View {
         VStack(spacing: 10) {
             FriendAvatarBadge(displayName: peerName, size: 76)
 
@@ -4262,7 +4325,11 @@ struct FriendChatView: View {
         }
 
         if needsResync && !isUnavailable {
-            Task { await loadMessages(showSpinner: false, isBackgroundPoll: true) }
+            if isActivelyViewingChat {
+                startRefreshMessagesTask(showSpinner: false, isBackgroundPoll: true)
+            } else {
+                needsReconnectRefresh = true
+            }
         }
     }
 
@@ -4692,12 +4759,12 @@ struct FriendChatView: View {
     ) -> FriendEntry {
         guard let latestMessage else { return snapshot }
         let shouldPreferLatestMessage: Bool
-        if let snapLastAt = snapshot.last_message_at,
+        if let snapshotLastMessageAt = snapshot.last_message_at,
            let latestDate = CaseTextFormat.parseTimestamp(latestMessage.created_at),
-           let snapDate = CaseTextFormat.parseTimestamp(snapLastAt) {
+           let snapshotDate = CaseTextFormat.parseTimestamp(snapshotLastMessageAt) {
             shouldPreferLatestMessage =
-                latestDate > snapDate ||
-                (latestDate == snapDate && latestMessage.recalled != (snapshot.last_message_recalled == true))
+                latestDate > snapshotDate ||
+                (latestDate == snapshotDate && latestMessage.recalled != (snapshot.last_message_recalled == true))
         } else {
             shouldPreferLatestMessage = snapshot.last_message_at == nil
         }
@@ -4783,11 +4850,11 @@ struct FriendChatView: View {
         guard !isLoadingOlder, olderMessagesTask == nil, hasMoreMessages else { return }
         olderMessagesTask?.cancel()
         olderMessagesGeneration += 1
-        let olderGen = olderMessagesGeneration
+        let olderGeneration = olderMessagesGeneration
         let activeGeneration = loadGeneration
         olderMessagesTask = Task {
-            await loadOlderMessages(activeGeneration: activeGeneration, olderGeneration: olderGen)
-            if olderMessagesGeneration == olderGen {
+            await loadOlderMessages(activeGeneration: activeGeneration, olderGeneration: olderGeneration)
+            if olderMessagesGeneration == olderGeneration {
                 olderMessagesTask = nil
             }
         }
@@ -5053,7 +5120,6 @@ struct FriendChatView: View {
                     }
                     pendingOutgoingMessages.removeAll { $0.id == localMessage.id }
                     if case .profanityBlocked = apiError {
-                        pendingOutgoingMessages.removeAll()
                         let noticeText = apiError.localizedDescription
                         withAnimation(AppTheme.motion(AppTheme.feedbackAnimation, reduceMotion: reduceMotion)) {
                             profanityBannerMessage = noticeText
@@ -5066,11 +5132,11 @@ struct FriendChatView: View {
                                 onDraftChanged(targetFriendshipID, localMessage.text)
                             }
                         }
-                        triggerRateLimitShake()
                         if isActivelyViewingChat {
+                            triggerRateLimitShake()
                             AccessibilityNotification.Announcement(noticeText).post()
                         }
-                        break
+                        continue
                     }
                     if case .server(404, _) = apiError {
                         isUnavailable = true
@@ -5118,8 +5184,8 @@ struct FriendChatView: View {
                         message: failedLocalMessage,
                         error: errorMessage
                     )
-                    sendErrorPulse += 1
                     if isActivelyViewingChat {
+                        sendErrorPulse += 1
                         AccessibilityNotification.Announcement(errorMessage).post()
                     }
                     if !isViewVisible && !hasNonEmptyDraft {
@@ -5161,8 +5227,8 @@ struct FriendChatView: View {
                         message: failedLocalMessage,
                         error: errorMessage
                     )
-                    sendErrorPulse += 1
                     if isActivelyViewingChat {
+                        sendErrorPulse += 1
                         AccessibilityNotification.Announcement(errorMessage).post()
                     }
                     if !isViewVisible && !hasNonEmptyDraft {
@@ -5176,10 +5242,12 @@ struct FriendChatView: View {
     }
 
     private func syncActiveNotificationThread() {
-        if scenePhase == .active && isTabVisible && app.session != nil && !isUnavailable {
+        if isActivelyViewingChat && app.session != nil && !isUnavailable {
             app.notifications.setActiveThread(.friend(friendshipID))
+            app.friendRealtime.setPinnedFriendship(friendshipID)
         } else {
             app.notifications.clearActiveThread(ifMatching: .friend(friendshipID))
+            app.friendRealtime.clearPinnedFriendship(ifMatching: friendshipID)
         }
     }
 
@@ -5217,14 +5285,13 @@ struct FriendChatView: View {
 
     private func consumePendingReconnectRefreshIfVisible() {
         guard needsReconnectRefresh,
-              scenePhase == .active,
-              isTabVisible,
+              isActivelyViewingChat,
               app.session != nil,
               !isUnavailable else {
             return
         }
         needsReconnectRefresh = false
-        Task { await loadMessages(showSpinner: false, isBackgroundPoll: true) }
+        startRefreshMessagesTask(showSpinner: false, isBackgroundPoll: true)
     }
 
     private func triggerRateLimitShake() {
@@ -5281,7 +5348,7 @@ private struct FriendChatTypingRow: View {
     let friendshipID: String
     let peerName: String
     let isUnavailable: Bool
-    let isTabVisible: Bool
+    let isVisible: Bool
     let hasMessages: Bool
     let reduceMotion: Bool
     let friendRealtime: FriendRealtimeHub
@@ -5293,10 +5360,10 @@ private struct FriendChatTypingRow: View {
             if isTyping {
                 HStack(alignment: .bottom, spacing: 8) {
                     FriendAvatarBadge(displayName: peerName, size: 28)
-                    MessengerTypingBubble(
+                    TypingIndicatorBubble(
                         reduceMotion: reduceMotion,
                         accessibilityLabelText: "\(peerName) đang soạn tin",
-                        isVisible: isTabVisible
+                        isVisible: isVisible
                     )
                     Spacer(minLength: 44)
                 }
@@ -5614,6 +5681,7 @@ private struct FriendQuickReactionBar: View {
             content
         }
         .fixedSize(horizontal: false, vertical: true)
+        .clipShape(Capsule())
         .background {
             Capsule()
                 .fill(AppTheme.cardBackground)
@@ -5718,7 +5786,7 @@ private struct FriendMessageBubble: View, Equatable {
 
             HStack(alignment: .bottom, spacing: 10) {
                 if isOutgoing {
-                    Spacer(minLength: canReact ? 8 : 52)
+                    Spacer(minLength: 52)
                 } else if showsAvatar {
                     FriendAvatarBadge(displayName: sender, size: 32)
                 } else {
@@ -5727,18 +5795,10 @@ private struct FriendMessageBubble: View, Equatable {
                         .accessibilityHidden(true)
                 }
 
-                HStack(spacing: 4) {
-                    if isOutgoing && canReact {
-                        messageActions
-                    }
-                    bubbleContent
-                    if !isOutgoing && canReact {
-                        messageActions
-                    }
-                }
+                bubbleContent
 
                 if !isOutgoing {
-                    Spacer(minLength: canReact ? 8 : 48)
+                    Spacer(minLength: 48)
                 }
             }
 
@@ -5757,44 +5817,6 @@ private struct FriendMessageBubble: View, Equatable {
                     .accessibilityHidden(true)
             }
         }
-    }
-
-    private var messageActions: some View {
-        HStack(spacing: 0) {
-            Button(action: onToggleReactionBar) {
-                Image(systemName: "face.smiling")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(showsReactionBar ? AppTheme.accentText : .secondary)
-                    .frame(width: AppLayout.minTouchTarget, height: AppLayout.minTouchTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Thả biểu cảm")
-
-            Menu {
-                Button(action: onReply) {
-                    Label("Trả lời", systemImage: "arrowshape.turn.up.left")
-                }
-                Button(action: onCopy) {
-                    Label("Sao chép tin nhắn", systemImage: "doc.on.doc")
-                }
-                if canRecall {
-                    Button(role: .destructive, action: onRecall) {
-                        Label("Thu hồi tin nhắn", systemImage: "arrow.uturn.backward")
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .rotationEffect(.degrees(90))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: AppLayout.minTouchTarget, height: AppLayout.minTouchTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Tùy chọn tin nhắn")
-        }
-        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
     @ViewBuilder
@@ -5891,19 +5913,42 @@ private struct FriendMessageBubble: View, Equatable {
             if canReact {
                 baseBubble
                     .contentShape(bubbleShape)
+                    .contentShape(.contextMenuPreview, bubbleShape)
                     .onTapGesture(count: 2) {
                         onSelectReaction("❤️")
                     }
                     .onTapGesture {
                         onTapBubble()
                     }
-                    .onLongPressGesture(minimumDuration: 0.3) {
-                        onToggleReactionBar()
+                    .contextMenu {
+                        Button(action: onToggleReactionBar) {
+                            Label("Thả biểu cảm", systemImage: "face.smiling")
+                        }
+                        Button(action: onReply) {
+                            Label("Trả lời", systemImage: "arrowshape.turn.up.left")
+                        }
+                        Button(action: onCopy) {
+                            Label("Sao chép tin nhắn", systemImage: "doc.on.doc")
+                        }
+                        if canRecall {
+                            Button(role: .destructive, action: onRecall) {
+                                Label("Thu hồi tin nhắn", systemImage: "arrow.uturn.backward")
+                            }
+                        }
                     }
-                    .accessibilityHint("Chạm giữ để mở biểu cảm")
+                    .accessibilityHint("Nhấn giữ để mở tùy chọn tin nhắn")
                     .accessibilityAction(named: Text("Trả lời tin nhắn")) {
                         onReply()
                     }
+                    .accessibilityAction(named: Text("Sao chép tin nhắn")) {
+                        onCopy()
+                    }
+                    .modifier(
+                        RecallMessageAccessibilityAction(
+                            canRecall: canRecall,
+                            onRecall: onRecall
+                        )
+                    )
                     .accessibilityAction(named: Text("Thả cảm xúc Thích")) {
                         onSelectReaction("👍")
                     }
@@ -5924,6 +5969,7 @@ private struct FriendMessageBubble: View, Equatable {
                     }
             } else {
                 baseBubble
+                    .contentShape(.contextMenuPreview, bubbleShape)
                     .textSelection(.enabled)
                     .contextMenu {
                         Button(action: onCopy) {
@@ -5990,6 +6036,21 @@ private struct ReplyJumpAccessibilityAction: ViewModifier {
         if let replyTo, !replyTo.recalled {
             content.accessibilityAction(named: Text("Đi tới tin nhắn gốc")) {
                 onTapReplyQuote(replyTo.messageID)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct RecallMessageAccessibilityAction: ViewModifier {
+    let canRecall: Bool
+    let onRecall: () -> Void
+
+    func body(content: Content) -> some View {
+        if canRecall {
+            content.accessibilityAction(named: Text("Thu hồi tin nhắn")) {
+                onRecall()
             }
         } else {
             content
@@ -6085,6 +6146,7 @@ private struct FriendProfileSheet: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(AppTheme.surfaceBackground.ignoresSafeArea())
+            .navigationTitle("Thông tin bạn bè")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

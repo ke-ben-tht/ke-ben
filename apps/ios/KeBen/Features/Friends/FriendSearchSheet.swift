@@ -30,7 +30,9 @@ struct FriendAvatarBadge: View {
                     .padding(4)
             } else {
                 Image(systemName: "person.fill")
-                    .font(.system(size: max(14, size * 0.42), weight: .semibold))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: max(14, size * 0.44), height: max(14, size * 0.44))
                     .foregroundStyle(tint)
             }
         }
@@ -294,6 +296,7 @@ struct FriendSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .title3) private var leadingActionIconWidth: CGFloat = 24
     @FocusState private var isQueryFocused: Bool
 
     @State private var query: String
@@ -305,6 +308,8 @@ struct FriendSearchSheet: View {
     @State private var feedbackMessage: String?
     @State private var showsQRScanner = false
     @State private var didAutoOpenScanner = false
+    @State private var didRunInitialLookup = false
+    @State private var pendingScannedCode: String?
     @State private var pendingDeleteTarget: FriendLookupResult?
     @State private var lookupTask: Task<Void, Never>?
     @State private var mutationTask: Task<Void, Never>?
@@ -445,10 +450,21 @@ struct FriendSearchSheet: View {
             )
         }
         .presentationDragIndicator(.visible)
-        .fullScreenCover(isPresented: $showsQRScanner) {
+        .fullScreenCover(
+            isPresented: $showsQRScanner,
+            onDismiss: {
+                if let scannedCode = pendingScannedCode {
+                    pendingScannedCode = nil
+                    didRunInitialLookup = true
+                    query = scannedCode
+                    startLookup(rawInput: scannedCode)
+                }
+            }
+        ) {
             QRScannerView { scannedCode in
+                didRunInitialLookup = true
+                pendingScannedCode = scannedCode
                 query = scannedCode
-                startLookup(rawInput: scannedCode)
             }
         }
         .confirmationDialog(
@@ -485,6 +501,8 @@ struct FriendSearchSheet: View {
         .task {
             let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
+                guard !didRunInitialLookup else { return }
+                didRunInitialLookup = true
                 lookupGeneration += 1
                 await performLookup(
                     rawInput: trimmed,
@@ -612,7 +630,7 @@ struct FriendSearchSheet: View {
             Image(systemName: "laptopcomputer")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 24)
+                .frame(minWidth: leadingActionIconWidth)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -626,6 +644,7 @@ struct FriendSearchSheet: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private var scanQRButton: some View {
@@ -638,7 +657,7 @@ struct FriendSearchSheet: View {
                 Image(systemName: "qrcode.viewfinder")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(AppTheme.accentText)
-                    .frame(width: 24)
+                    .frame(minWidth: leadingActionIconWidth)
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -683,6 +702,7 @@ struct FriendSearchSheet: View {
     }
 
     private func startLookup(rawInput: String) {
+        didRunInitialLookup = true
         lookupTask?.cancel()
         lookupGeneration += 1
         let activeGeneration = lookupGeneration

@@ -358,7 +358,6 @@ struct QRScannerView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .title) private var badgeIconSize: CGFloat = 34
 
     @State private var authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isRequestingPermission = false
@@ -625,7 +624,7 @@ struct QRScannerView: View {
         ScrollView {
             VStack(spacing: 14) {
                 Image(systemName: "laptopcomputer")
-                    .font(.system(size: min(badgeIconSize, 46), weight: .medium))
+                    .font(.largeTitle.weight(.medium))
                     .foregroundStyle(AppTheme.accentText)
                     .accessibilityHidden(true)
 
@@ -652,7 +651,7 @@ struct QRScannerView: View {
             VStack(spacing: 18) {
                 VStack(spacing: 10) {
                     Image(systemName: fallbackSymbol)
-                        .font(.system(size: min(badgeIconSize, 46), weight: .medium))
+                        .font(.largeTitle.weight(.medium))
                         .foregroundStyle(AppTheme.accentText)
                         .accessibilityHidden(true)
 
@@ -877,7 +876,9 @@ struct QRScannerView: View {
         }
 
         do {
-            guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
+            let loadedData = try await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled else { return }
+            guard let data = loadedData, !data.isEmpty else {
                 showScanFeedback("Không thể đọc ảnh đã chọn.")
                 return
             }
@@ -896,7 +897,10 @@ struct QRScannerView: View {
                 return
             }
             handleDetectedPayload(payload, fromPhoto: true)
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             warningFeedbackTrigger += 1
             showScanFeedback("Không thể đọc ảnh đã chọn. Vui lòng thử ảnh khác.")
         }
@@ -1460,6 +1464,25 @@ private final class QRCameraPreviewViewController: UIViewController {
     private var lastAppliedSafeAreaFrame: CGRect = .zero
     private var lastAppliedReticleGlobalFrame: CGRect?
     private var lastAppliedRotationAngle: CGFloat?
+    nonisolated(unsafe) private var orientationObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var isGeneratingOrientationNotifications = false
+
+    deinit {
+        if let existingObserver = orientationObserver {
+            NotificationCenter.default.removeObserver(existingObserver)
+        }
+        if isGeneratingOrientationNotifications {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                }
+            }
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -1496,6 +1519,7 @@ private final class QRCameraPreviewViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        installOrientationObserver()
         let didRotationChange = updatePreviewRotation()
         if isScanningActive {
             startSession()
@@ -1507,7 +1531,53 @@ private final class QRCameraPreviewViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        removeOrientationObserver()
         stopSession()
+    }
+
+    override func viewWillTransition(
+        to size: CGSize,
+        with coordinator: any UIViewControllerTransitionCoordinator
+    ) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.syncPreviewOrientationIfNeeded()
+        }, completion: { [weak self] _ in
+            self?.syncPreviewOrientationIfNeeded()
+        })
+    }
+
+    private func installOrientationObserver() {
+        guard orientationObserver == nil else { return }
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        isGeneratingOrientationNotifications = true
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncPreviewOrientationIfNeeded()
+            }
+        }
+    }
+
+    func removeOrientationObserver() {
+        if let existingObserver = orientationObserver {
+            NotificationCenter.default.removeObserver(existingObserver)
+            orientationObserver = nil
+        }
+        if isGeneratingOrientationNotifications {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            isGeneratingOrientationNotifications = false
+        }
+    }
+
+    private func syncPreviewOrientationIfNeeded() {
+        previewLayer?.frame = view.bounds
+        if updatePreviewRotation() {
+            syncMetadataRectOfInterest(force: true)
+        }
     }
 
     func startSession() {
@@ -1685,8 +1755,12 @@ private final class QRCameraPreviewViewController: UIViewController {
         case .landscapeRight: isFrontCamera ? 180 : 0
         default: 90
         }
+        guard connection.isVideoRotationAngleSupported(rotationAngle) else {
+            return false
+        }
         let didChange = lastAppliedRotationAngle != rotationAngle
-        if connection.isVideoRotationAngleSupported(rotationAngle) {
+            || connection.videoRotationAngle != rotationAngle
+        if didChange {
             connection.videoRotationAngle = rotationAngle
             lastAppliedRotationAngle = rotationAngle
         }
@@ -1745,6 +1819,7 @@ private struct QRCameraCaptureView: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ uiViewController: QRCameraPreviewViewController, coordinator: ()) {
+        uiViewController.removeOrientationObserver()
         uiViewController.stopSession()
     }
 }
