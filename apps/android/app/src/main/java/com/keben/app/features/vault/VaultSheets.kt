@@ -7,9 +7,6 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -157,6 +154,7 @@ import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.ProtectedEvidenceImage
 import com.keben.app.core.design.RateLimitCountdownBanner
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
 import com.keben.app.core.design.StatusToastData
@@ -165,6 +163,7 @@ import com.keben.app.core.design.StatusToastTone
 import com.keben.app.core.design.horizontalShake
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.design.launchHotlineDial
+import com.keben.app.core.media.MediaBitmapSupport
 import com.keben.app.core.models.CaseCategory
 import com.keben.app.core.models.CaseItem
 import com.keben.app.core.models.CaseLane
@@ -173,6 +172,7 @@ import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.security.AesGcmCrypto
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.core.security.PrivateClipboard
 import com.keben.app.features.cases.CaseEvidenceSupport
@@ -181,14 +181,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Arrays
 import java.util.Locale
-import kotlin.math.max
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -243,11 +240,6 @@ private val allowedBackendAttachmentMimeTypes: Set<String> = setOf(
     "text/plain",
 )
 
-private val hexCharacterTable: CharArray = charArrayOf(
-    '0', '1', '2', '3', '4', '5', '6', '7',
-    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-)
-
 internal sealed class VaultPlatformSelection {
     data object None : VaultPlatformSelection()
 
@@ -271,6 +263,8 @@ internal sealed class VaultPlatformSelection {
 
 private data class StagedVaultPickedMedia(
     val bytes: ByteArray?,
+    val sourceUri: Uri? = null,
+    val posterJpegBytes: ByteArray? = null,
     val sha256Hex: String,
     val byteCount: Long,
     val mimeType: String,
@@ -306,6 +300,10 @@ internal fun resolveImmediateSingleItemMetadataCandidate(
     if (item.isVideo && !CaseEvidenceSupport.isSupportedUploadVideoMime(normalizedItemMime)) {
         return SingleItemMetadataCandidate.UnsupportedFormat(targetCase)
     }
+    val knownByteSize = item.byteSize
+    if (item.isVideo && knownByteSize != null && knownByteSize > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong()) {
+        return SingleItemMetadataCandidate.Oversized(targetCase)
+    }
     return null
 }
 
@@ -324,17 +322,11 @@ private data class PickedUriMetadata(
     val extension: String,
 )
 
-private data class PickedStreamResult(
+internal data class PickedStreamResult(
     val sha256Hex: String,
     val byteCount: Long,
     val sniffedMime: String?,
     val capturedBytes: ByteArray?,
-)
-
-private data class DecodedDraftImage(
-    val bitmap: Bitmap?,
-    val validImage: Boolean,
-    val decodedMime: String?,
 )
 
 internal object VaultFormatters {
@@ -450,7 +442,7 @@ internal fun openAndroidSecuritySettings(context: Context) {
     }
 }
 
-internal fun deleteVaultTempFileAsync(file: File?) {
+internal fun deleteVaultTemporaryFileAsync(file: File?) {
     if (file == null) {
         return
     }
@@ -472,7 +464,7 @@ internal fun cleanupSharedVaultPdfDirectory(context: Context) {
         if (
             file.isFile &&
             file.name.startsWith("KeBen-BangChung-") &&
-            file.name.endsWith(".pdf")
+            (file.name.endsWith(".pdf") || file.name.endsWith(".tmp"))
         ) {
             try {
                 file.delete()
@@ -485,6 +477,7 @@ internal fun cleanupSharedVaultPdfDirectory(context: Context) {
 internal suspend fun shareVaultPdfFile(
     context: Context,
     exportedFile: File,
+    vault: EvidenceVaultStore? = null,
 ): File {
     val shareFile = try {
         withContext(Dispatchers.IO) {
@@ -497,12 +490,15 @@ internal suspend fun shareVaultPdfFile(
             val canonicalParent = exportedFile.canonicalFile.parentFile
             if (canonicalParent != null && canonicalParent == canonicalShareDir) {
                 if (!activeContext.isActive) {
-                    deleteVaultTempFileAsync(exportedFile)
+                    vault?.unregisterActiveTempFile(exportedFile)
+                    deleteVaultTemporaryFileAsync(exportedFile)
                     throw CancellationException()
                 }
+                vault?.registerActiveTempFile(exportedFile)
                 exportedFile
             } else {
                 val destination = File(shareDirectory, exportedFile.name)
+                vault?.registerActiveTempFile(destination)
                 try {
                     FileInputStream(exportedFile).use { input ->
                         FileOutputStream(destination).use { output ->
@@ -511,26 +507,31 @@ internal suspend fun shareVaultPdfFile(
                         }
                     }
                     if (!activeContext.isActive) {
-                        deleteVaultTempFileAsync(destination)
+                        vault?.unregisterActiveTempFile(destination)
+                        deleteVaultTemporaryFileAsync(destination)
                         throw CancellationException()
                     }
                     destination
                 } catch (error: Throwable) {
-                    deleteVaultTempFileAsync(destination)
+                    vault?.unregisterActiveTempFile(destination)
+                    deleteVaultTemporaryFileAsync(destination)
                     throw error
                 } finally {
-                    deleteVaultTempFileAsync(exportedFile)
+                    vault?.unregisterActiveTempFile(exportedFile)
+                    deleteVaultTemporaryFileAsync(exportedFile)
                 }
             }
         }
     } catch (cancellation: CancellationException) {
         withContext(NonCancellable + Dispatchers.IO) {
-            deleteVaultTempFileAsync(exportedFile)
+            vault?.unregisterActiveTempFile(exportedFile)
+            deleteVaultTemporaryFileAsync(exportedFile)
             val possibleDestination = File(
                 File(context.cacheDir, VAULT_SHARE_DIRECTORY_NAME),
                 exportedFile.name,
             )
-            deleteVaultTempFileAsync(possibleDestination)
+            vault?.unregisterActiveTempFile(possibleDestination)
+            deleteVaultTemporaryFileAsync(possibleDestination)
         }
         throw cancellation
     }
@@ -558,27 +559,30 @@ internal suspend fun shareVaultPdfFile(
         }
     } catch (cancellation: CancellationException) {
         withContext(NonCancellable + Dispatchers.IO) {
-            deleteVaultTempFileAsync(shareFile)
+            vault?.unregisterActiveTempFile(shareFile)
+            deleteVaultTemporaryFileAsync(shareFile)
         }
         throw cancellation
     } catch (error: ActivityNotFoundException) {
         withContext(NonCancellable + Dispatchers.IO) {
-            deleteVaultTempFileAsync(shareFile)
+            vault?.unregisterActiveTempFile(shareFile)
+            deleteVaultTemporaryFileAsync(shareFile)
         }
         throw IllegalStateException("Không tìm thấy ứng dụng hỗ trợ chia sẻ tệp PDF.", error)
     } catch (error: SecurityException) {
         withContext(NonCancellable + Dispatchers.IO) {
-            deleteVaultTempFileAsync(shareFile)
+            vault?.unregisterActiveTempFile(shareFile)
+            deleteVaultTemporaryFileAsync(shareFile)
         }
         throw IllegalStateException("Không có quyền chia sẻ tệp PDF trên thiết bị này.", error)
     } catch (error: IllegalArgumentException) {
         withContext(NonCancellable + Dispatchers.IO) {
-            deleteVaultTempFileAsync(shareFile)
+            deleteVaultTemporaryFileAsync(shareFile)
         }
         throw IllegalStateException("Không thể tạo liên kết chia sẻ tệp PDF.", error)
     } catch (error: Throwable) {
         withContext(NonCancellable + Dispatchers.IO) {
-            deleteVaultTempFileAsync(shareFile)
+            deleteVaultTemporaryFileAsync(shareFile)
         }
         throw error
     }
@@ -967,9 +971,9 @@ fun AddEvidenceSheet(
     vault: EvidenceVaultStore,
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
-    onSensitiveBlocked: (sha256: String, note: String) -> Unit = { _, _ -> },
     onTriggerSensitiveRedReport: (sha256: String, note: String) -> Unit,
     modifier: Modifier = Modifier,
+    onSensitiveBlocked: (sha256: String, note: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -987,6 +991,8 @@ fun AddEvidenceSheet(
     val isVaultUnlocked by vault.isUnlocked.collectAsStateWithLifecycle()
 
     var pickedMediaBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var pickedMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var pickedPosterJpegBytes by remember { mutableStateOf<ByteArray?>(null) }
     var pickedClearPreview by remember { mutableStateOf<ImageBitmap?>(null) }
     var pickedBlurredPreview by remember { mutableStateOf<ImageBitmap?>(null) }
     var pickedSha256Hash by remember { mutableStateOf<String?>(null) }
@@ -997,6 +1003,7 @@ fun AddEvidenceSheet(
     var pickedIsVideo by remember { mutableStateOf(false) }
     var isLoadingMedia by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
+    var wipedDuringSave by remember { mutableStateOf(false) }
     var mediaLoadJob by remember { mutableStateOf<Job?>(null) }
     var mediaLoadGeneration by remember { mutableIntStateOf(0) }
 
@@ -1022,7 +1029,7 @@ fun AddEvidenceSheet(
     val hasStagedMedia = if (isSensitiveUnder18) {
         pickedSha256Hash != null
     } else {
-        pickedMediaBytes != null
+        pickedMediaBytes != null || pickedMediaUri != null
     }
 
     val hasUnsavedDraft = blockedSensitiveResult == null && (
@@ -1036,6 +1043,9 @@ fun AddEvidenceSheet(
     fun wipeRawBytesKeepingMetadata() {
         pickedMediaBytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
         pickedMediaBytes = null
+        pickedMediaUri = null
+        pickedPosterJpegBytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
+        pickedPosterJpegBytes = null
         pickedClearPreview = null
         pickedBlurredPreview = null
         revealDraftPreview = false
@@ -1052,6 +1062,7 @@ fun AddEvidenceSheet(
     }
 
     fun wipeAllTemporaryMedia() {
+        wipedDuringSave = true
         mediaLoadGeneration += 1
         mediaLoadJob?.cancel()
         mediaLoadJob = null
@@ -1096,10 +1107,12 @@ fun AddEvidenceSheet(
                 )
                 if (mediaLoadGeneration != generation) {
                     staged.bytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
+                    staged.posterJpegBytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
                     return@launch
                 }
                 if (sensitiveAtPick && !isSensitiveUnder18) {
                     staged.bytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
+                    staged.posterJpegBytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
                     clearMediaDraft()
                     return@launch
                 }
@@ -1111,11 +1124,16 @@ fun AddEvidenceSheet(
                 pickedExceedsServerLimit = if (isSensitiveUnder18) false else staged.exceedsServerLimit
                 if (isSensitiveUnder18) {
                     staged.bytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
+                    staged.posterJpegBytes?.let { raw -> Arrays.fill(raw, 0.toByte()) }
                     pickedMediaBytes = null
+                    pickedMediaUri = null
+                    pickedPosterJpegBytes = null
                     pickedClearPreview = null
                     pickedBlurredPreview = null
                 } else {
                     pickedMediaBytes = staged.bytes
+                    pickedMediaUri = staged.sourceUri
+                    pickedPosterJpegBytes = staged.posterJpegBytes
                     pickedClearPreview = staged.clearPreview
                     pickedBlurredPreview = staged.blurredPreview
                 }
@@ -1144,8 +1162,14 @@ fun AddEvidenceSheet(
         focusManager.clearFocus()
         keyboardController?.hide()
         isSaving = true
+        wipedDuringSave = false
         errorMessage = null
         val capturedData = pickedMediaBytes
+        val capturedUri = pickedMediaUri
+        val capturedPosterJpeg = pickedPosterJpegBytes
+        pickedMediaBytes = null
+        pickedMediaUri = null
+        pickedPosterJpegBytes = null
         val capturedSha = pickedSha256Hash
         val capturedFilename = pickedFilename
         val capturedMime = pickedMimeType
@@ -1157,7 +1181,25 @@ fun AddEvidenceSheet(
 
         coroutineScope.launch {
             try {
-                val result = if (capturedData != null && !capturedSensitive) {
+                val result = if (capturedUri != null && !capturedSensitive) {
+                    withContext(Dispatchers.IO) {
+                        val openedStream = context.contentResolver.openInputStream(capturedUri)
+                            ?: throw IllegalArgumentException("Không thể đọc tệp ảnh hoặc video đã chọn.")
+                        openedStream.use { stream ->
+                            vault.addEvidence(
+                                inputStream = stream,
+                                filename = capturedFilename,
+                                mimeType = capturedMime,
+                                who = capturedWho,
+                                platform = capturedPlatform,
+                                occurredNote = capturedNote,
+                                isSensitiveUnder18 = false,
+                                precomputedSha256 = capturedSha,
+                                precomputedPosterJpeg = capturedPosterJpeg,
+                            )
+                        }
+                    }
+                } else if (capturedData != null && !capturedSensitive) {
                     vault.addEvidence(
                         data = capturedData,
                         filename = capturedFilename,
@@ -1199,9 +1241,20 @@ fun AddEvidenceSheet(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
+                if (!wipedDuringSave) {
+                    pickedMediaBytes = capturedData
+                    pickedMediaUri = capturedUri
+                    pickedPosterJpegBytes = capturedPosterJpeg
+                }
                 AppHaptics.error(view)
                 errorMessage = resolveVaultErrorMessage(error)
             } finally {
+                if (capturedData != null && pickedMediaBytes !== capturedData) {
+                    Arrays.fill(capturedData, 0.toByte())
+                }
+                if (capturedPosterJpeg != null && pickedPosterJpegBytes !== capturedPosterJpeg) {
+                    Arrays.fill(capturedPosterJpeg, 0.toByte())
+                }
                 isSaving = false
             }
         }
@@ -1416,7 +1469,7 @@ fun AddEvidenceSheet(
                                                 wipeRawBytesKeepingMetadata()
                                                 pickedExceedsServerLimit = false
                                                 errorMessage = null
-                                            } else if (pickedMediaBytes == null && pickedSha256Hash != null) {
+                                            } else if (pickedMediaBytes == null && pickedMediaUri == null && pickedSha256Hash != null) {
                                                 clearMediaDraft()
                                                 errorMessage = "Tệp cũ không giữ dữ liệu gốc để bảo vệ quyền riêng tư; hãy chọn lại tệp nếu bạn muốn lưu vào Két."
                                             }
@@ -2158,8 +2211,8 @@ fun VaultItemDetailSheet(
     onSendToCase: (VaultItem) -> Unit,
     onRequestDelete: (VaultItem) -> Unit,
     onDismiss: () -> Unit,
-    isTabVisible: Boolean = true,
     modifier: Modifier = Modifier,
+    isTabVisible: Boolean = true,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -2310,7 +2363,7 @@ fun VaultItemDetailSheet(
                     return@launch
                 }
                 val previousFile = lastExportedPdfFile
-                val sharedFile = shareVaultPdfFile(context, exportedFile)
+                val sharedFile = shareVaultPdfFile(context, exportedFile, vault)
                 lastExportedPdfFile = sharedFile
                 if (previousFile != null && previousFile != sharedFile) {
                     vault.deleteTemporaryFileAsync(previousFile)
@@ -2580,7 +2633,7 @@ fun VaultItemDetailSheet(
                                                 modifier = Modifier.fillMaxSize(),
                                             )
 
-                                            if (activeItem.isVideo && isRevealed && playingVideoPlayer == null) {
+                                            if (activeItem.isVideo && isRevealed) {
                                                 Surface(
                                                     onClick = { startVideoPlayback(activeItem) },
                                                     enabled = !isPreparingVideo,
@@ -3880,66 +3933,75 @@ fun SendVaultItemToCaseSheet(
 
         isUploading = true
         coroutineScope.launch {
-            var decryptedBytes: ByteArray? = null
+            var tempUploadFile: File? = null
             var uploadData: ByteArray? = null
             try {
-                decryptedBytes = vault.decryptedData(item)
-                var effectiveData = decryptedBytes
-                var effectiveMime = item.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
-                var effectiveFilename = item.filename
-                var effectiveSha256 = item.sha256Hash
-
-                if (
-                    !item.isVideo &&
-                    (
-                        effectiveMime !in EvidenceVaultStore.ALLOWED_ORIGINAL_IMAGE_MIME_TYPES ||
-                            effectiveData.size > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES
-                        )
-                ) {
-                    val sourceBytes = effectiveData
-                    val transcoded = withContext(Dispatchers.Default) {
-                        val jpegBytes = DefaultVaultImageProcessor().transcodeToJpeg(
-                            imageData = sourceBytes,
-                            maxBytes = EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES,
-                        )
-                        if (jpegBytes != null) {
-                            jpegBytes to AesGcmCrypto.sha256Hex(jpegBytes)
-                        } else {
-                            null
-                        }
-                    }
-                    if (transcoded != null) {
-                        effectiveData = transcoded.first
-                        uploadData = transcoded.first
-                        effectiveMime = "image/jpeg"
-                        effectiveFilename = "bang-chung.jpg"
-                        effectiveSha256 = transcoded.second
-                    } else {
+                if (item.isVideo) {
+                    val estimatedSize = vault.estimatePlaintextByteSize(item)
+                    if (estimatedSize != null && estimatedSize > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong()) {
                         metadataOnlyCandidate = SingleItemMetadataCandidate.Oversized(targetCase)
                         return@launch
                     }
                 }
 
-                if (effectiveData.size > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES) {
-                    metadataOnlyCandidate = SingleItemMetadataCandidate.Oversized(targetCase)
-                    return@launch
-                }
-
+                val decryptedFile = vault.decryptToTemporaryFile(item, prefix = "keben-upload-")
+                tempUploadFile = decryptedFile
+                val effectiveMime = item.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+                val decryptedLength = decryptedFile.length()
                 val boundedNote = CaseTextFormat.truncateUnicodeScalars(
                     item.combinedMetadataNote,
                     EvidenceVaultStore.MAX_METADATA_NOTE_SCALARS,
                 )
-                appState.authorized { auth ->
-                    appState.api.uploadCaseAttachmentMultipart(
-                        caseId = targetCase.id,
-                        fileData = effectiveData,
-                        filename = effectiveFilename,
-                        mimeType = effectiveMime,
-                        metadataNote = boundedNote,
-                        sha256Hash = effectiveSha256,
-                        sensitiveUnder18 = false,
-                        auth = auth,
-                    )
+
+                if (item.isVideo) {
+                    if (decryptedLength > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong()) {
+                        metadataOnlyCandidate = SingleItemMetadataCandidate.Oversized(targetCase)
+                        return@launch
+                    }
+                    appState.authorized { auth ->
+                        appState.api.uploadCaseAttachmentMultipart(
+                            caseId = targetCase.id,
+                            file = decryptedFile,
+                            filename = item.filename,
+                            mimeType = effectiveMime,
+                            metadataNote = boundedNote,
+                            sha256Hash = item.sha256Hash,
+                            sensitiveUnder18 = false,
+                            auth = auth,
+                        )
+                    }
+                } else {
+                    val sanitized = withContext(Dispatchers.Default) {
+                        val activeContext = currentCoroutineContext()
+                        MediaBitmapSupport.sanitizeImageFileForUpload(
+                            imageFile = decryptedFile,
+                            suggestedMime = effectiveMime,
+                            maxBytes = EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES,
+                            preferredMaxBytes = EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES,
+                            dimensions = MediaBitmapSupport.DEFAULT_TRANSCODE_DIMENSIONS,
+                            qualities = MediaBitmapSupport.VAULT_TRANSCODE_QUALITIES,
+                            sha256Provider = AesGcmCrypto::sha256Hex,
+                            checkCancellation = { activeContext.ensureActive() },
+                        )
+                    }
+                    if (sanitized == null || sanitized.bytes.size > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES) {
+                        sanitized?.bytes?.let { bytes -> Arrays.fill(bytes, 0.toByte()) }
+                        metadataOnlyCandidate = SingleItemMetadataCandidate.Oversized(targetCase)
+                        return@launch
+                    }
+                    uploadData = sanitized.bytes
+                    appState.authorized { auth ->
+                        appState.api.uploadCaseAttachmentMultipart(
+                            caseId = targetCase.id,
+                            fileData = sanitized.bytes,
+                            filename = sanitized.filename,
+                            mimeType = sanitized.mimeType,
+                            metadataNote = boundedNote,
+                            sha256Hash = sanitized.sha256Hex,
+                            sensitiveUnder18 = false,
+                            auth = auth,
+                        )
+                    }
                 }
                 appState.invalidateCasesCache()
                 AppHaptics.success(view)
@@ -3952,7 +4014,7 @@ fun SendVaultItemToCaseSheet(
                 errorMessage = resolveVaultErrorMessage(error, appState)
             } finally {
                 uploadData?.let { bytes -> Arrays.fill(bytes, 0.toByte()) }
-                decryptedBytes?.let { bytes -> Arrays.fill(bytes, 0.toByte()) }
+                vault.deleteTemporaryFileAsync(tempUploadFile)
                 isUploading = false
             }
         }
@@ -4391,10 +4453,10 @@ fun SendVaultItemToCaseSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SendVaultEvidenceToCaseSheet(
+fun SendVaultPdfPackToCaseSheet(
     appState: AppState,
     vault: EvidenceVaultStore,
-    items: List<VaultItem>,
+    items: StableList<VaultItem>,
     onCreateNewReport: () -> Unit,
     onAttached: (caseCode: String) -> Unit,
     onDismiss: () -> Unit,
@@ -4535,12 +4597,17 @@ fun SendVaultEvidenceToCaseSheet(
 
         isUploading = true
         coroutineScope.launch {
+            var exportedTempFile: File? = null
             try {
-                val compiled = vault.exportPackagePdfData(items)
-                if (compiled.data.size > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES) {
+                val compiled = vault.exportPackagePdfFile(
+                    items = items,
+                    maxBytes = EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong(),
+                )
+                exportedTempFile = compiled.file
+                if (compiled.exceedsMaxBytes || compiled.file == null) {
                     metadataCandidate = PdfPackMetadataCandidate.Oversized(
                         caseItem = targetCase,
-                        byteCount = compiled.data.size.toLong(),
+                        byteCount = compiled.byteCount,
                         sha256 = compiled.sha256,
                     )
                     return@launch
@@ -4550,7 +4617,7 @@ fun SendVaultEvidenceToCaseSheet(
                 appState.authorized { auth ->
                     appState.api.uploadCaseAttachmentMultipart(
                         caseId = targetCase.id,
-                        fileData = compiled.data,
+                        file = compiled.file,
                         filename = compiled.filename,
                         mimeType = "application/pdf",
                         metadataNote = summary,
@@ -4569,6 +4636,7 @@ fun SendVaultEvidenceToCaseSheet(
                 AppHaptics.error(view)
                 errorMessage = resolveVaultErrorMessage(error, appState)
             } finally {
+                vault.deleteTemporaryFileAsync(exportedTempFile)
                 isUploading = false
             }
         }
@@ -5010,6 +5078,8 @@ fun VaultEvidencePickerSheet(
                         activity = hostActivity,
                         title = "Mở khóa Két bằng chứng",
                         subtitle = "Xác thực sinh trắc học để chọn bằng chứng từ Két.",
+                        requireUnchangedEnrollment = hasPin,
+                        domain = BiometricGateDomain.VAULT,
                     )
                     biometricOutcome = outcome
                     outcome
@@ -5028,7 +5098,7 @@ fun VaultEvidencePickerSheet(
                     }
                     biometricOutcome == BiometricOutcome.CANCELLED -> Unit
                     biometricOutcome == BiometricOutcome.UNAVAILABLE -> {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                         unlockError = biometrics.lastErrorMessage()
                             ?.takeIf { message -> message.isNotBlank() }
                             ?: "${biometrics.label()} hiện không khả dụng trên thiết bị này."
@@ -5109,7 +5179,7 @@ fun VaultEvidencePickerSheet(
 
     LaunchedEffect(vault) {
         vault.hydrateInitialStateIfNeeded()
-        vault.refreshBiometryStateAsync()
+        vault.refreshBiometricsStateAsync()
         vault.refreshLockoutState()
     }
 
@@ -5152,7 +5222,7 @@ fun VaultEvidencePickerSheet(
                 Lifecycle.Event.ON_RESUME -> {
                     vault.refreshLockoutState()
                     coroutineScope.launch {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                     }
                 }
                 Lifecycle.Event.ON_PAUSE,
@@ -5587,8 +5657,11 @@ private suspend fun stageVaultPickedUri(
             streamPickedUriDigest(
                 context = context,
                 uri = uri,
+                metadata = metadata,
                 maxBufferBytes = 0,
+                maxLimitBytes = EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES,
                 enforceLocalLimit = false,
+                streamVideosWithoutBuffering = true,
             )
         }
         currentCoroutineContext().ensureActive()
@@ -5601,6 +5674,8 @@ private suspend fun stageVaultPickedUri(
         val isVideo = resolvedMime.startsWith("video/")
         return StagedVaultPickedMedia(
             bytes = null,
+            sourceUri = null,
+            posterJpegBytes = null,
             sha256Hex = streamed.sha256Hex,
             byteCount = streamed.byteCount,
             mimeType = resolvedMime,
@@ -5616,13 +5691,15 @@ private suspend fun stageVaultPickedUri(
         streamPickedUriDigest(
             context = context,
             uri = uri,
-            maxBufferBytes = EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES,
+            metadata = metadata,
+            maxBufferBytes = 0,
+            maxLimitBytes = EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES,
             enforceLocalLimit = true,
+            streamVideosWithoutBuffering = true,
         )
     }
     currentCoroutineContext().ensureActive()
 
-    val rawBytes = streamed.capturedBytes ?: throw VaultError.UnsupportedMedia
     val resolvedMime = resolvePickedMime(
         declaredMime = metadata.declaredMime,
         extension = metadata.extension,
@@ -5632,14 +5709,22 @@ private suspend fun stageVaultPickedUri(
     val isVideo = resolvedMime.startsWith("video/")
 
     if (isVideo) {
+        streamed.capturedBytes?.let { unused -> Arrays.fill(unused, 0.toByte()) }
         val posterBitmap = withContext(Dispatchers.IO) {
-            extractVideoPosterBitmap(
+            MediaBitmapSupport.extractVideoPosterBitmap(
                 context = context,
                 uri = uri,
                 maxDimension = EvidenceVaultStore.PERSISTED_VIDEO_POSTER_DIMENSION,
             )
         }
         currentCoroutineContext().ensureActive()
+        val posterJpegBytes = if (posterBitmap != null) {
+            withContext(Dispatchers.Default) {
+                MediaBitmapSupport.compressBitmapToJpeg(posterBitmap, 82)
+            }
+        } else {
+            null
+        }
         val blurredBitmap = if (posterBitmap != null) {
             withContext(Dispatchers.Default) {
                 createBlurredPreviewBitmap(posterBitmap)
@@ -5649,7 +5734,9 @@ private suspend fun stageVaultPickedUri(
         }
         currentCoroutineContext().ensureActive()
         return StagedVaultPickedMedia(
-            bytes = rawBytes,
+            bytes = null,
+            sourceUri = uri,
+            posterJpegBytes = posterJpegBytes,
             sha256Hex = streamed.sha256Hex,
             byteCount = streamed.byteCount,
             mimeType = resolvedMime,
@@ -5661,201 +5748,130 @@ private suspend fun stageVaultPickedUri(
         )
     }
 
-    return withContext(Dispatchers.Default) {
-        prepareVaultImageBytes(
-            rawBytes = rawBytes,
-            rawSha256 = streamed.sha256Hex,
-            suggestedMime = resolvedMime,
-        )
-    }
+    return prepareVaultImageFromUri(
+        context = context,
+        uri = uri,
+        rawSha256 = streamed.sha256Hex,
+        rawByteCount = streamed.byteCount,
+        suggestedMime = resolvedMime,
+    )
 }
 
-private fun prepareVaultImageBytes(
-    rawBytes: ByteArray,
+private suspend fun prepareVaultImageFromUri(
+    context: Context,
+    uri: Uri,
     rawSha256: String,
+    rawByteCount: Long,
     suggestedMime: String,
 ): StagedVaultPickedMedia {
-    val imageProcessor = DefaultVaultImageProcessor()
-    val decodedDraft = decodeDraftPreviewImage(
-        rawBytes = rawBytes,
-        maxDimension = VAULT_DRAFT_PREVIEW_DIMENSION,
-    )
+    val decodedPreview = withContext(Dispatchers.IO) {
+        MediaBitmapSupport.decodeScaledBitmap(
+            context = context,
+            uri = uri,
+            maxDimension = VAULT_DRAFT_PREVIEW_DIMENSION,
+        )
+    }
+    currentCoroutineContext().ensureActive()
 
-    if (!decodedDraft.validImage) {
-        decodedDraft.bitmap?.recycle()
-        Arrays.fill(rawBytes, 0.toByte())
+    if (decodedPreview == null) {
         throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
     }
 
-    val resolvedDecodedMime = decodedDraft.decodedMime
+    val resolvedDecodedMime = decodedPreview.mimeType
     val detectedMime = when {
         resolvedDecodedMime != null && resolvedDecodedMime.startsWith("image/") -> resolvedDecodedMime
         suggestedMime.startsWith("image/") -> suggestedMime
         else -> "image/jpeg"
     }
 
-    val clearBitmap = decodedDraft.bitmap
-    val blurredBitmap = clearBitmap?.let { preview ->
-        imageProcessor.blurToBitmap(source = preview)
+    val clearBitmap = decodedPreview.bitmap
+    val blurredBitmap = withContext(Dispatchers.Default) {
+        createBlurredPreviewBitmap(clearBitmap)
+    }
+    currentCoroutineContext().ensureActive()
+
+    if (detectedMime in EvidenceVaultStore.ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
+        val thumbnailJpeg = withContext(Dispatchers.Default) {
+            val scaledThumb = MediaBitmapSupport.scaleBitmapDownIfNeeded(
+                clearBitmap,
+                EvidenceVaultStore.PERSISTED_THUMBNAIL_DIMENSION,
+            )
+            try {
+                MediaBitmapSupport.compressBitmapToJpeg(scaledThumb, 78)
+            } finally {
+                if (scaledThumb !== clearBitmap) {
+                    scaledThumb.recycle()
+                }
+            }
+        }
+        return StagedVaultPickedMedia(
+            bytes = null,
+            sourceUri = uri,
+            posterJpegBytes = thumbnailJpeg,
+            sha256Hex = rawSha256,
+            byteCount = rawByteCount,
+            mimeType = detectedMime,
+            filename = defaultPickedFilename(detectedMime),
+            isVideo = false,
+            clearPreview = clearBitmap.asImageBitmap(),
+            blurredPreview = blurredBitmap?.asImageBitmap(),
+            exceedsServerLimit = rawByteCount > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong(),
+        )
     }
 
-    val finalBytes: ByteArray
-    val finalMime: String
-    val finalSha256: String
-    if (detectedMime in EvidenceVaultStore.ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
-        finalBytes = rawBytes
-        finalMime = detectedMime
-        finalSha256 = rawSha256
-    } else {
-        val transcoded = imageProcessor.transcodeToJpeg(
-            imageData = rawBytes,
-            maxBytes = EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES,
-        )
-        Arrays.fill(rawBytes, 0.toByte())
-        if (transcoded == null) {
-            clearBitmap?.recycle()
-            blurredBitmap?.recycle()
-            throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
-        }
-        if (transcoded.size > EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES) {
-            Arrays.fill(transcoded, 0.toByte())
-            clearBitmap?.recycle()
-            blurredBitmap?.recycle()
-            throw VaultError.FileTooLarge
-        }
-        finalBytes = transcoded
-        finalMime = "image/jpeg"
-        finalSha256 = AesGcmCrypto.sha256Hex(finalBytes)
+    val transcodedBitmap = withContext(Dispatchers.IO) {
+        MediaBitmapSupport.decodeScaledBitmap(
+            context = context,
+            uri = uri,
+            maxDimension = MediaBitmapSupport.DEFAULT_MAX_TRANSCODE_DIMENSION,
+        )?.bitmap
+    }
+    currentCoroutineContext().ensureActive()
+    if (transcodedBitmap == null) {
+        clearBitmap.recycle()
+        blurredBitmap?.recycle()
+        throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
+    }
+
+    val transcoded = withContext(Dispatchers.Default) {
+        val activeContext = currentCoroutineContext()
+        MediaBitmapSupport.transcodeBitmapToJpegProgressive(
+            initialBitmap = transcodedBitmap,
+            preferredMaxBytes = EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES,
+            hardMaxBytes = EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES,
+            dimensions = MediaBitmapSupport.DEFAULT_TRANSCODE_DIMENSIONS,
+            qualities = MediaBitmapSupport.VAULT_TRANSCODE_QUALITIES,
+            checkCancellation = { activeContext.ensureActive() },
+        ).jpegBytes
+    }
+    if (transcoded == null) {
+        clearBitmap.recycle()
+        blurredBitmap?.recycle()
+        throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
+    }
+    if (transcoded.size > EvidenceVaultStore.MAX_LOCAL_VAULT_BYTES) {
+        Arrays.fill(transcoded, 0.toByte())
+        clearBitmap.recycle()
+        blurredBitmap?.recycle()
+        throw VaultError.FileTooLarge
+    }
+    val finalSha256 = withContext(Dispatchers.Default) {
+        AesGcmCrypto.sha256Hex(transcoded)
     }
 
     return StagedVaultPickedMedia(
-        bytes = finalBytes,
+        bytes = transcoded,
+        sourceUri = null,
+        posterJpegBytes = null,
         sha256Hex = finalSha256,
-        byteCount = finalBytes.size.toLong(),
-        mimeType = finalMime,
-        filename = defaultPickedFilename(finalMime),
+        byteCount = transcoded.size.toLong(),
+        mimeType = "image/jpeg",
+        filename = defaultPickedFilename("image/jpeg"),
         isVideo = false,
-        clearPreview = clearBitmap?.asImageBitmap(),
+        clearPreview = clearBitmap.asImageBitmap(),
         blurredPreview = blurredBitmap?.asImageBitmap(),
-        exceedsServerLimit = finalBytes.size > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES,
+        exceedsServerLimit = transcoded.size > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES,
     )
-}
-
-private fun decodeDraftPreviewImage(
-    rawBytes: ByteArray,
-    maxDimension: Int,
-): DecodedDraftImage {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        var validImage = false
-        var decodedMime: String? = null
-        val decoded = try {
-            val source = ImageDecoder.createSource(ByteBuffer.wrap(rawBytes))
-            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                val width = info.size.width
-                val height = info.size.height
-                if (width > 0 && height > 0) {
-                    validImage = true
-                }
-                val infoMime = info.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
-                if (infoMime.isNotEmpty()) {
-                    decodedMime = infoMime
-                }
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val longestSide = max(width, height)
-                if (longestSide > maxDimension && width > 0 && height > 0) {
-                    val scale = maxDimension.toFloat() / longestSide.toFloat()
-                    val targetWidth = (width * scale).roundToInt().coerceAtLeast(1)
-                    val targetHeight = (height * scale).roundToInt().coerceAtLeast(1)
-                    decoder.setTargetSize(targetWidth, targetHeight)
-                }
-            }
-        } catch (_: Throwable) {
-            null
-        }
-        if (decoded != null && validImage) {
-            return DecodedDraftImage(
-                bitmap = decoded,
-                validImage = true,
-                decodedMime = decodedMime,
-            )
-        }
-        decoded?.recycle()
-    }
-
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-    val rawWidth = bounds.outWidth
-    val rawHeight = bounds.outHeight
-    if (rawWidth <= 0 || rawHeight <= 0) {
-        return DecodedDraftImage(
-            bitmap = null,
-            validImage = false,
-            decodedMime = null,
-        )
-    }
-
-    val decodedMime = bounds.outMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-        ?.takeIf { text -> text.isNotEmpty() }
-    var sampleSize = 1
-    while (max(rawWidth / (sampleSize * 2), rawHeight / (sampleSize * 2)) >= maxDimension) {
-        sampleSize *= 2
-    }
-    val decodeOptions = BitmapFactory.Options().apply {
-        inSampleSize = sampleSize
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
-    val decoded = try {
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOptions)
-    } catch (_: Throwable) {
-        null
-    } ?: return DecodedDraftImage(
-        bitmap = null,
-        validImage = true,
-        decodedMime = decodedMime,
-    )
-
-    var currentBitmap = decoded
-    return try {
-        val scaled = scaleVaultBitmapDownIfNeeded(currentBitmap, maxDimension)
-        if (scaled !== currentBitmap) {
-            currentBitmap.recycle()
-            currentBitmap = scaled
-        }
-        val exifOrientation = CaseEvidenceSupport.readJpegExifOrientation(rawBytes)
-        val oriented = CaseEvidenceSupport.applyJpegOrientationIfNeeded(currentBitmap, exifOrientation)
-        if (oriented !== currentBitmap) {
-            currentBitmap.recycle()
-            currentBitmap = oriented
-        }
-        DecodedDraftImage(
-            bitmap = currentBitmap,
-            validImage = true,
-            decodedMime = decodedMime,
-        )
-    } catch (_: Throwable) {
-        currentBitmap.recycle()
-        DecodedDraftImage(
-            bitmap = null,
-            validImage = true,
-            decodedMime = decodedMime,
-        )
-    }
-}
-
-private fun scaleVaultBitmapDownIfNeeded(
-    source: Bitmap,
-    maxDimension: Int,
-): Bitmap {
-    val width = source.width
-    val height = source.height
-    val longestSide = max(width, height)
-    if (maxDimension <= 0 || longestSide <= maxDimension || width <= 0 || height <= 0) {
-        return source
-    }
-    val scale = maxDimension.toFloat() / longestSide.toFloat()
-    val targetWidth = (width * scale).roundToInt().coerceAtLeast(1)
-    val targetHeight = (height * scale).roundToInt().coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true)
 }
 
 private fun queryPickedUriMetadata(context: Context, uri: Uri): PickedUriMetadata {
@@ -5895,11 +5911,115 @@ private fun queryPickedUriMetadata(context: Context, uri: Uri): PickedUriMetadat
     )
 }
 
+internal suspend fun streamPickedStreamDigest(
+    stream: java.io.InputStream,
+    declaredMime: String?,
+    extension: String,
+    maxBufferBytes: Int,
+    maxLimitBytes: Int,
+    enforceLocalLimit: Boolean,
+    streamVideosWithoutBuffering: Boolean,
+): PickedStreamResult {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val chunkBuffer = ByteArray(AesGcmCrypto.STREAM_BUFFER_SIZE_BYTES)
+    val headerBuffer = ByteArray(MediaBitmapSupport.HEADER_SNIFF_BYTES)
+    var headerFilled = 0
+    var totalBytes = 0L
+    var output: ByteArrayOutputStream? = null
+    var bufferingDecided = maxBufferBytes <= 0
+    val cleanDeclared = declaredMime?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        ?.takeIf { mime -> mime.isNotEmpty() }
+    val preDetectedVideo = streamVideosWithoutBuffering &&
+        cleanDeclared != null &&
+        cleanDeclared != "application/octet-stream" &&
+        cleanDeclared.startsWith("video/")
+    if (preDetectedVideo) {
+        bufferingDecided = true
+    }
+
+    try {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val bytesRead = stream.read(chunkBuffer)
+            if (bytesRead < 0) {
+                break
+            }
+            if (bytesRead == 0) {
+                continue
+            }
+            totalBytes += bytesRead.toLong()
+            if (enforceLocalLimit && totalBytes > maxLimitBytes.toLong()) {
+                throw VaultError.FileTooLarge
+            }
+            digest.update(chunkBuffer, 0, bytesRead)
+            val previousHeaderFilled = headerFilled
+            if (headerFilled < MediaBitmapSupport.HEADER_SNIFF_BYTES) {
+                val toCopy = minOf(MediaBitmapSupport.HEADER_SNIFF_BYTES - headerFilled, bytesRead)
+                System.arraycopy(chunkBuffer, 0, headerBuffer, headerFilled, toCopy)
+                headerFilled += toCopy
+            }
+            if (!bufferingDecided && headerFilled >= MediaBitmapSupport.HEADER_SNIFF_BYTES) {
+                val sniffed = MediaBitmapSupport.detectMimeFromMagicBytes(headerBuffer, headerFilled)
+                val detectedMime = resolvePickedMime(
+                    declaredMime = declaredMime,
+                    extension = extension,
+                    sniffedMime = sniffed,
+                    isSensitive = false,
+                )
+                bufferingDecided = true
+                if (!streamVideosWithoutBuffering || !detectedMime.startsWith("video/")) {
+                    output = ByteArrayOutputStream().apply {
+                        if (previousHeaderFilled > 0) {
+                            write(headerBuffer, 0, previousHeaderFilled)
+                        }
+                        write(chunkBuffer, 0, bytesRead)
+                    }
+                }
+            } else if (output != null) {
+                output.write(chunkBuffer, 0, bytesRead)
+            }
+        }
+        if (totalBytes <= 0L) {
+            throw IllegalArgumentException("Không thể đọc tệp ảnh hoặc video đã chọn.")
+        }
+        val sniffedMime = MediaBitmapSupport.detectMimeFromMagicBytes(headerBuffer, headerFilled)
+        val capturedBytes = if (output != null) {
+            output.toByteArray()
+        } else if (!bufferingDecided && maxBufferBytes > 0 && headerFilled > 0) {
+            val detectedMime = resolvePickedMime(
+                declaredMime = declaredMime,
+                extension = extension,
+                sniffedMime = sniffedMime,
+                isSensitive = false,
+            )
+            if (streamVideosWithoutBuffering && detectedMime.startsWith("video/")) {
+                null
+            } else {
+                headerBuffer.copyOf(headerFilled)
+            }
+        } else {
+            null
+        }
+        return PickedStreamResult(
+            sha256Hex = MediaBitmapSupport.bytesToHex(digest.digest()),
+            byteCount = totalBytes,
+            sniffedMime = sniffedMime,
+            capturedBytes = capturedBytes,
+        )
+    } finally {
+        Arrays.fill(chunkBuffer, 0.toByte())
+        Arrays.fill(headerBuffer, 0.toByte())
+    }
+}
+
 private suspend fun streamPickedUriDigest(
     context: Context,
     uri: Uri,
+    metadata: PickedUriMetadata,
     maxBufferBytes: Int,
+    maxLimitBytes: Int,
     enforceLocalLimit: Boolean,
+    streamVideosWithoutBuffering: Boolean,
 ): PickedStreamResult {
     val inputStream = try {
         context.contentResolver.openInputStream(uri)
@@ -5910,48 +6030,15 @@ private suspend fun streamPickedUriDigest(
     } ?: throw IllegalArgumentException("Không thể đọc tệp ảnh hoặc video đã chọn.")
 
     return inputStream.use { stream ->
-        val digest = MessageDigest.getInstance("SHA-256")
-        val chunkBuffer = ByteArray(AesGcmCrypto.STREAM_BUFFER_SIZE_BYTES)
-        val headerBuffer = ByteArray(CaseEvidenceSupport.HEADER_SNIFF_BYTES)
-        var headerFilled = 0
-        var totalBytes = 0L
-        val output = if (maxBufferBytes > 0) ByteArrayOutputStream() else null
-
-        try {
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val bytesRead = stream.read(chunkBuffer)
-                if (bytesRead < 0) {
-                    break
-                }
-                if (bytesRead == 0) {
-                    continue
-                }
-                totalBytes += bytesRead.toLong()
-                if (enforceLocalLimit && totalBytes > maxBufferBytes.toLong()) {
-                    throw VaultError.FileTooLarge
-                }
-                digest.update(chunkBuffer, 0, bytesRead)
-                if (headerFilled < CaseEvidenceSupport.HEADER_SNIFF_BYTES) {
-                    val toCopy = minOf(CaseEvidenceSupport.HEADER_SNIFF_BYTES - headerFilled, bytesRead)
-                    System.arraycopy(chunkBuffer, 0, headerBuffer, headerFilled, toCopy)
-                    headerFilled += toCopy
-                }
-                output?.write(chunkBuffer, 0, bytesRead)
-            }
-            if (totalBytes <= 0L) {
-                throw IllegalArgumentException("Không thể đọc tệp ảnh hoặc video đã chọn.")
-            }
-            PickedStreamResult(
-                sha256Hex = bytesToHex(digest.digest()),
-                byteCount = totalBytes,
-                sniffedMime = CaseEvidenceSupport.detectMimeFromMagicBytes(headerBuffer, headerFilled),
-                capturedBytes = output?.toByteArray(),
-            )
-        } finally {
-            Arrays.fill(chunkBuffer, 0.toByte())
-            Arrays.fill(headerBuffer, 0.toByte())
-        }
+        streamPickedStreamDigest(
+            stream = stream,
+            declaredMime = metadata.declaredMime,
+            extension = metadata.extension,
+            maxBufferBytes = maxBufferBytes,
+            maxLimitBytes = maxLimitBytes,
+            enforceLocalLimit = enforceLocalLimit,
+            streamVideosWithoutBuffering = streamVideosWithoutBuffering,
+        )
     }
 }
 
@@ -5982,11 +6069,14 @@ internal fun resolvePickedMime(
             else -> videoMimeForExtension(extension)
         }
     }
-    if (extension in EvidenceVaultStore.ALLOWED_VIDEO_EXTENSIONS) {
-        return videoMimeForExtension(extension)
-    }
     if (candidate != null && candidate in EvidenceVaultStore.ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
         return candidate
+    }
+    if (candidate != null && candidate.startsWith("image/")) {
+        return candidate
+    }
+    if (extension in EvidenceVaultStore.ALLOWED_VIDEO_EXTENSIONS) {
+        return videoMimeForExtension(extension)
     }
     if (isSensitive) {
         return "application/octet-stream"
@@ -6047,65 +6137,10 @@ private fun defaultPickedFilename(mimeType: String): String {
     return "bang-chung.$extension"
 }
 
-private fun extractVideoPosterBitmap(
-    context: Context,
-    uri: Uri,
-    maxDimension: Int,
-): Bitmap? {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        val attached = try {
-            retriever.setDataSource(context, uri)
-            true
-        } catch (_: Throwable) {
-            context.contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
-                retriever.setDataSource(descriptor.fileDescriptor)
-                true
-            } ?: false
-        }
-        if (!attached) {
-            return null
-        }
-        val rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(
-                0L,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                maxDimension,
-                maxDimension,
-            )
-        } else {
-            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        } ?: return null
-        try {
-            val scaled = scaleVaultBitmapDownIfNeeded(rawFrame, maxDimension)
-            if (scaled !== rawFrame) {
-                rawFrame.recycle()
-            }
-            scaled
-        } catch (error: Throwable) {
-            rawFrame.recycle()
-            throw error
-        }
-    } catch (_: Throwable) {
-        null
-    } finally {
-        try {
-            retriever.release()
-        } catch (_: Throwable) {
-        }
-    }
-}
-
 private fun createBlurredPreviewBitmap(source: Bitmap): Bitmap? {
-    return DefaultVaultImageProcessor().blurToBitmap(source = source)
-}
-
-private fun bytesToHex(bytes: ByteArray): String {
-    val chars = CharArray(bytes.size * 2)
-    for (index in bytes.indices) {
-        val unsignedByte = bytes[index].toInt() and 0xFF
-        chars[index * 2] = hexCharacterTable[unsignedByte ushr 4]
-        chars[index * 2 + 1] = hexCharacterTable[unsignedByte and 0x0F]
-    }
-    return String(chars)
+    return MediaBitmapSupport.createBlurredBitmap(
+        source = source,
+        maxDimension = EvidenceVaultStore.BLURRED_THUMBNAIL_DIMENSION,
+        blurRadius = EvidenceVaultStore.BLURRED_THUMBNAIL_RADIUS,
+    )
 }

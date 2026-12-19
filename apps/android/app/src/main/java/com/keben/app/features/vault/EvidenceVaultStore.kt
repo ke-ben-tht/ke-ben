@@ -2,13 +2,11 @@ package com.keben.app.features.vault
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.Stable
+import com.keben.app.core.media.MediaBitmapSupport
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.security.AesGcmCrypto
@@ -27,7 +25,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -38,14 +35,14 @@ import java.util.Arrays
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -57,7 +54,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,6 +84,7 @@ data class VaultItem(
     val who: String = "",
     val platform: String = "",
     val occurredNote: String = "",
+    val byteSize: Long? = null,
 ) {
     val isVideo: Boolean
         get() = mimeType.trim().lowercase(Locale.ROOT).startsWith("video/")
@@ -188,6 +188,8 @@ data class StoredPinThrottleRecord(
     val recordedMonotonicMs: Long? = null,
     @JsonNames("locked_until_monotonic_ms")
     val lockedUntilMonotonicMs: Long? = null,
+    @JsonNames("boot_time_wall_ms")
+    val bootTimeWallMs: Long? = null,
 )
 
 class VerifiedPinRemovalToken internal constructor(
@@ -225,12 +227,40 @@ data class ExportedPdfData(
     }
 }
 
+data class ExportedPdfFile(
+    val file: File?,
+    val byteCount: Long,
+    val sha256: String,
+    val filename: String,
+    val exceedsMaxBytes: Boolean,
+)
+
 interface VaultImageProcessor {
     fun downscaleToJpeg(
         imageData: ByteArray,
         maxDimension: Int,
         quality: Int = 78,
     ): ByteArray?
+
+    fun downscaleFileToJpeg(
+        imageFile: File,
+        maxDimension: Int,
+        quality: Int = 78,
+    ): ByteArray? {
+        if (!imageFile.isFile || maxDimension <= 0) {
+            return null
+        }
+        val raw = imageFile.readBytes()
+        var result: ByteArray? = null
+        return try {
+            result = downscaleToJpeg(raw, maxDimension, quality)
+            result
+        } finally {
+            if (result !== raw) {
+                Arrays.fill(raw, 0.toByte())
+            }
+        }
+    }
 
     fun blurToJpeg(
         imageData: ByteArray,
@@ -256,6 +286,27 @@ interface VaultImageProcessor {
         maxDimension: Int = 1200,
         quality: Int = 78,
     ): ByteArray?
+
+    fun preparePdfJpegFromFile(
+        imageFile: File,
+        mimeType: String,
+        maxDimension: Int = 1200,
+        quality: Int = 78,
+    ): ByteArray? {
+        if (!imageFile.isFile || maxDimension <= 0) {
+            return null
+        }
+        val raw = imageFile.readBytes()
+        var result: ByteArray? = null
+        return try {
+            result = preparePdfJpeg(raw, mimeType, maxDimension, quality)
+            result
+        } finally {
+            if (result !== raw) {
+                Arrays.fill(raw, 0.toByte())
+            }
+        }
+    }
 }
 
 class DefaultVaultImageProcessor : VaultImageProcessor {
@@ -268,11 +319,30 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             return null
         }
         if (Build.VERSION.SDK_INT == 0) {
-            return if (isLikelyEncodedImage(imageData)) imageData.copyOf() else null
+            return if (MediaBitmapSupport.isLikelyEncodedImage(imageData)) imageData.copyOf() else null
         }
-        val decoded = decodeScaledBitmap(imageData, maxDimension) ?: return null
+        val decoded = MediaBitmapSupport.decodeScaledBitmap(imageData, maxDimension)?.bitmap ?: return null
         return try {
-            compressJpeg(decoded, quality)
+            MediaBitmapSupport.compressBitmapToJpeg(decoded, quality)
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    override fun downscaleFileToJpeg(
+        imageFile: File,
+        maxDimension: Int,
+        quality: Int,
+    ): ByteArray? {
+        if (!imageFile.isFile || maxDimension <= 0) {
+            return null
+        }
+        if (Build.VERSION.SDK_INT == 0) {
+            return super.downscaleFileToJpeg(imageFile, maxDimension, quality)
+        }
+        val decoded = MediaBitmapSupport.decodeScaledBitmap(imageFile, maxDimension)?.bitmap ?: return null
+        return try {
+            MediaBitmapSupport.compressBitmapToJpeg(decoded, quality)
         } finally {
             decoded.recycle()
         }
@@ -288,16 +358,16 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             return null
         }
         if (Build.VERSION.SDK_INT == 0) {
-            return if (isLikelyEncodedImage(imageData)) imageData.copyOf() else null
+            return if (MediaBitmapSupport.isLikelyEncodedImage(imageData)) imageData.copyOf() else null
         }
-        val scaled = decodeScaledBitmap(imageData, maxDimension) ?: return null
+        val scaled = MediaBitmapSupport.decodeScaledBitmap(imageData, maxDimension)?.bitmap ?: return null
         val blurred = try {
-            applyGaussianBlur(scaled, blurRadius.coerceAtLeast(1))
+            MediaBitmapSupport.applyAlphaPreservingGaussianBlur(scaled, blurRadius.coerceAtLeast(1))
         } finally {
             scaled.recycle()
         } ?: return null
         return try {
-            compressJpeg(blurred, quality)
+            MediaBitmapSupport.compressBitmapToJpeg(blurred, quality)
         } finally {
             blurred.recycle()
         }
@@ -318,7 +388,7 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             blurRadius = blurRadius,
         ) ?: return ByteArray(0)
         return try {
-            compressJpeg(blurred, quality) ?: ByteArray(0)
+            MediaBitmapSupport.compressBitmapToJpeg(blurred, quality) ?: ByteArray(0)
         } finally {
             blurred.recycle()
         }
@@ -329,28 +399,11 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
         maxDimension: Int = EvidenceVaultStore.BLURRED_THUMBNAIL_DIMENSION,
         blurRadius: Int = EvidenceVaultStore.BLURRED_THUMBNAIL_RADIUS,
     ): Bitmap? {
-        if (Build.VERSION.SDK_INT == 0 || maxDimension <= 0 || source.width <= 0 || source.height <= 0) {
-            return null
-        }
-        val softwareSource = if (source.config != Bitmap.Config.ARGB_8888) {
-            source.copy(Bitmap.Config.ARGB_8888, false) ?: return null
-        } else {
-            source
-        }
-        val ownsSoftwareSource = softwareSource !== source
-        var scaled: Bitmap? = null
-        return try {
-            val resized = scaleBitmapDownIfNeeded(softwareSource, maxDimension)
-            scaled = resized
-            applyGaussianBlur(resized, blurRadius.coerceAtLeast(1))
-        } finally {
-            if (scaled != null && scaled !== softwareSource) {
-                scaled.recycle()
-            }
-            if (ownsSoftwareSource) {
-                softwareSource.recycle()
-            }
-        }
+        return MediaBitmapSupport.createBlurredBitmap(
+            source = source,
+            maxDimension = maxDimension,
+            blurRadius = blurRadius,
+        )
     }
 
     internal data class ThumbnailAndBlurResult(
@@ -377,19 +430,72 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             }
             return ThumbnailAndBlurResult(thumb, blur, null)
         }
-        val thumbBitmap = decodeScaledBitmap(imageData, thumbnailMaxDimension)
+        val thumbBitmap = MediaBitmapSupport.decodeScaledBitmap(imageData, thumbnailMaxDimension)?.bitmap
             ?: return ThumbnailAndBlurResult(null, null, null)
+        return encodeThumbnailAndBlur(
+            thumbBitmap = thumbBitmap,
+            blurMaxDimension = blurMaxDimension,
+            blurRadius = blurRadius,
+            thumbnailQuality = thumbnailQuality,
+            blurQuality = blurQuality,
+        )
+    }
+
+    internal fun createThumbnailAndBlurFromFile(
+        imageFile: File,
+        thumbnailMaxDimension: Int,
+        blurMaxDimension: Int,
+        blurRadius: Int,
+        thumbnailQuality: Int = 78,
+        blurQuality: Int = 72,
+    ): ThumbnailAndBlurResult {
+        if (!imageFile.isFile || thumbnailMaxDimension <= 0) {
+            return ThumbnailAndBlurResult(null, null, null)
+        }
+        if (Build.VERSION.SDK_INT == 0) {
+            val raw = imageFile.readBytes()
+            return try {
+                createThumbnailAndBlur(
+                    imageData = raw,
+                    thumbnailMaxDimension = thumbnailMaxDimension,
+                    blurMaxDimension = blurMaxDimension,
+                    blurRadius = blurRadius,
+                    thumbnailQuality = thumbnailQuality,
+                    blurQuality = blurQuality,
+                )
+            } finally {
+                Arrays.fill(raw, 0.toByte())
+            }
+        }
+        val thumbBitmap = MediaBitmapSupport.decodeScaledBitmap(imageFile, thumbnailMaxDimension)?.bitmap
+            ?: return ThumbnailAndBlurResult(null, null, null)
+        return encodeThumbnailAndBlur(
+            thumbBitmap = thumbBitmap,
+            blurMaxDimension = blurMaxDimension,
+            blurRadius = blurRadius,
+            thumbnailQuality = thumbnailQuality,
+            blurQuality = blurQuality,
+        )
+    }
+
+    private fun encodeThumbnailAndBlur(
+        thumbBitmap: Bitmap,
+        blurMaxDimension: Int,
+        blurRadius: Int,
+        thumbnailQuality: Int,
+        blurQuality: Int,
+    ): ThumbnailAndBlurResult {
         var blurredBitmap: Bitmap? = null
         return try {
             val outputBuffer = ByteArrayOutputStream(64 * 1024)
-            val thumbnailBytes = compressJpegWithBuffer(thumbBitmap, thumbnailQuality, outputBuffer)
+            val thumbnailBytes = MediaBitmapSupport.compressBitmapToJpeg(thumbBitmap, thumbnailQuality, outputBuffer)
             blurredBitmap = blurToBitmap(
                 source = thumbBitmap,
                 maxDimension = blurMaxDimension,
                 blurRadius = blurRadius,
             )
             val blurredBytes = blurredBitmap?.let { bitmap ->
-                compressJpegWithBuffer(bitmap, blurQuality, outputBuffer)
+                MediaBitmapSupport.compressBitmapToJpeg(bitmap, blurQuality, outputBuffer)
             }
             if (blurredBytes == null) {
                 blurredBitmap?.recycle()
@@ -413,98 +519,51 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
         maxDimension: Int,
         quality: Int,
     ): ByteArray? {
-        if (!videoFile.exists() || maxDimension <= 0 || Build.VERSION.SDK_INT == 0) {
-            return null
-        }
-        val retriever = MediaMetadataRetriever()
-        var frame: Bitmap? = null
-        var scaled: Bitmap? = null
-        return try {
-            retriever.setDataSource(videoFile.absolutePath)
-            frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    maxDimension,
-                    maxDimension,
-                )
-            } else {
-                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
-            val rawFrame = frame ?: return null
-            scaled = scaleBitmapDownIfNeeded(rawFrame, maxDimension)
-            compressJpeg(scaled, quality)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            if (scaled != null && scaled !== frame) {
-                scaled.recycle()
-            }
-            frame?.recycle()
-            try {
-                retriever.release()
-            } catch (_: Throwable) {
-            }
-        }
+        return MediaBitmapSupport.extractVideoPosterJpeg(
+            videoFile = videoFile,
+            maxDimension = maxDimension,
+            quality = quality,
+        )
     }
 
     override fun transcodeToJpeg(
         imageData: ByteArray,
         maxBytes: Int,
     ): ByteArray? {
+        return transcodeToJpegCancellable(
+            imageData = imageData,
+            maxBytes = maxBytes,
+            checkCancellation = {
+                if (Thread.currentThread().isInterrupted) {
+                    throw CancellationException()
+                }
+            },
+        )
+    }
+
+    internal fun transcodeToJpegCancellable(
+        imageData: ByteArray,
+        maxBytes: Int,
+        checkCancellation: () -> Unit = {},
+    ): ByteArray? {
         if (imageData.isEmpty() || maxBytes <= 0) {
             return null
         }
         if (Build.VERSION.SDK_INT == 0) {
-            return if (isLikelyEncodedImage(imageData) && imageData.size <= maxBytes) {
+            return if (MediaBitmapSupport.isLikelyEncodedImage(imageData) && imageData.size <= maxBytes) {
                 imageData.copyOf()
             } else {
                 null
             }
         }
-        val initialDimension = TRANSCODE_DIMENSIONS.first()
-        var currentBitmap = decodeScaledBitmap(imageData, initialDimension) ?: return null
-        val outputBuffer = ByteArrayOutputStream(TRANSCODE_BUFFER_INITIAL_BYTES)
-        try {
-            val initialMatch = tryEncodeUnderLimit(currentBitmap, maxBytes, outputBuffer)
-            if (initialMatch != null) {
-                return initialMatch
-            }
-            for (dimension in TRANSCODE_DIMENSIONS) {
-                val currentLongest = max(currentBitmap.width, currentBitmap.height)
-                if (dimension >= currentLongest) {
-                    continue
-                }
-                val scaled = scaleBitmapDownIfNeeded(currentBitmap, dimension)
-                if (scaled !== currentBitmap) {
-                    currentBitmap.recycle()
-                    currentBitmap = scaled
-                }
-                val match = tryEncodeUnderLimit(currentBitmap, maxBytes, outputBuffer)
-                if (match != null) {
-                    return match
-                }
-            }
-            return null
-        } finally {
-            currentBitmap.recycle()
-        }
-    }
-
-    private fun tryEncodeUnderLimit(
-        bitmap: Bitmap,
-        maxBytes: Int,
-        outputBuffer: ByteArrayOutputStream,
-    ): ByteArray? {
-        for (quality in TRANSCODE_QUALITIES) {
-            outputBuffer.reset()
-            val clampedQuality = quality.coerceIn(1, 100)
-            val succeeded = bitmap.compress(Bitmap.CompressFormat.JPEG, clampedQuality, outputBuffer)
-            if (succeeded && outputBuffer.size() in 1..maxBytes) {
-                return outputBuffer.toByteArray()
-            }
-        }
-        return null
+        return MediaBitmapSupport.transcodeBytesToJpeg(
+            imageData = imageData,
+            maxBytes = maxBytes,
+            preferredMaxBytes = maxBytes,
+            dimensions = MediaBitmapSupport.DEFAULT_TRANSCODE_DIMENSIONS,
+            qualities = MediaBitmapSupport.VAULT_TRANSCODE_QUALITIES,
+            checkCancellation = checkCancellation,
+        ).jpegBytes
     }
 
     override fun preparePdfJpeg(
@@ -517,7 +576,7 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             return null
         }
         if (Build.VERSION.SDK_INT == 0) {
-            return if (isLikelyEncodedImage(imageData)) imageData.copyOf() else null
+            return if (MediaBitmapSupport.isLikelyEncodedImage(imageData)) imageData.copyOf() else null
         }
         val normalizedMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
         if (normalizedMime == "image/jpeg" && imageData.size <= PDF_PASSTHROUGH_MAX_BYTES) {
@@ -525,7 +584,7 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             BitmapFactory.decodeByteArray(imageData, 0, imageData.size, bounds)
             val width = bounds.outWidth
             val height = bounds.outHeight
-            val orientation = readJpegExifOrientation(imageData)
+            val orientation = MediaBitmapSupport.readJpegExifOrientation(imageData)
             if (orientation == 1 && width > 0 && height > 0 && max(width, height) <= maxDimension) {
                 return imageData.copyOf()
             }
@@ -533,359 +592,38 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
         return downscaleToJpeg(imageData, maxDimension, quality)
     }
 
-    private fun decodeScaledBitmap(imageData: ByteArray, maxDimension: Int): Bitmap? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val decoded = decodeWithImageDecoder(imageData, maxDimension)
-            if (decoded != null) {
-                return decoded
-            }
-        }
-        return decodeWithBitmapFactory(imageData, maxDimension)
-    }
-
-    private fun decodeWithImageDecoder(imageData: ByteArray, maxDimension: Int): Bitmap? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            return null
-        }
-        return try {
-            val source = ImageDecoder.createSource(ByteBuffer.wrap(imageData))
-            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val width = info.size.width
-                val height = info.size.height
-                val longestSide = max(width, height)
-                if (longestSide > maxDimension && longestSide > 0) {
-                    val scale = maxDimension.toFloat() / longestSide.toFloat()
-                    val targetWidth = max(1, (width * scale).roundToInt())
-                    val targetHeight = max(1, (height * scale).roundToInt())
-                    decoder.setTargetSize(targetWidth, targetHeight)
-                }
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun decodeWithBitmapFactory(imageData: ByteArray, maxDimension: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(imageData, 0, imageData.size, bounds)
-        val rawWidth = bounds.outWidth
-        val rawHeight = bounds.outHeight
-        if (rawWidth <= 0 || rawHeight <= 0) {
-            return null
-        }
-        var sampleSize = 1
-        while (max(rawWidth / (sampleSize * 2), rawHeight / (sampleSize * 2)) >= maxDimension) {
-            sampleSize *= 2
-        }
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = BitmapFactory.decodeByteArray(imageData, 0, imageData.size, decodeOptions)
-            ?: return null
-        val oriented = applyJpegOrientationIfNeeded(decoded, readJpegExifOrientation(imageData))
-        if (oriented !== decoded) {
-            decoded.recycle()
-        }
-        val scaled = scaleBitmapDownIfNeeded(oriented, maxDimension)
-        if (scaled !== oriented) {
-            oriented.recycle()
-        }
-        return scaled
-    }
-
-    private fun scaleBitmapDownIfNeeded(source: Bitmap, maxDimension: Int): Bitmap {
-        val width = source.width
-        val height = source.height
-        val longestSide = max(width, height)
-        if (longestSide <= maxDimension || longestSide <= 0) {
-            return source
-        }
-        val scale = maxDimension.toFloat() / longestSide.toFloat()
-        val targetWidth = max(1, (width * scale).roundToInt())
-        val targetHeight = max(1, (height * scale).roundToInt())
-        return Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true)
-    }
-
-    private fun applyJpegOrientationIfNeeded(bitmap: Bitmap, orientation: Int): Bitmap {
-        val matrix = Matrix()
-        when (orientation) {
-            2 -> matrix.setScale(-1f, 1f)
-            3 -> matrix.setRotate(180f)
-            4 -> matrix.setScale(1f, -1f)
-            5 -> {
-                matrix.setRotate(90f)
-                matrix.postScale(-1f, 1f)
-            }
-            6 -> matrix.setRotate(90f)
-            7 -> {
-                matrix.setRotate(-90f)
-                matrix.postScale(-1f, 1f)
-            }
-            8 -> matrix.setRotate(-90f)
-            else -> return bitmap
-        }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-    }
-
-    private fun applyGaussianBlur(source: Bitmap, radius: Int): Bitmap? {
-        val width = source.width
-        val height = source.height
-        if (width <= 0 || height <= 0) {
-            return null
-        }
-        val inputPixels = IntArray(width * height)
-        source.getPixels(inputPixels, 0, width, 0, 0, width, height)
-        val kernel = buildGaussianKernel(radius)
-        val horizontalPixels = IntArray(width * height)
-        val outputPixels = IntArray(width * height)
-
-        for (row in 0 until height) {
-            val rowOffset = row * width
-            for (column in 0 until width) {
-                var redSum = 0f
-                var greenSum = 0f
-                var blueSum = 0f
-                for (offset in -radius..radius) {
-                    val sampleColumn = (column + offset).coerceIn(0, width - 1)
-                    val pixel = inputPixels[rowOffset + sampleColumn]
-                    val weight = kernel[offset + radius]
-                    redSum += ((pixel ushr 16) and 0xFF) * weight
-                    greenSum += ((pixel ushr 8) and 0xFF) * weight
-                    blueSum += (pixel and 0xFF) * weight
-                }
-                val red = redSum.roundToInt().coerceIn(0, 255)
-                val green = greenSum.roundToInt().coerceIn(0, 255)
-                val blue = blueSum.roundToInt().coerceIn(0, 255)
-                horizontalPixels[rowOffset + column] =
-                    (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
-            }
-        }
-
-        for (row in 0 until height) {
-            val rowOffset = row * width
-            for (column in 0 until width) {
-                var redSum = 0f
-                var greenSum = 0f
-                var blueSum = 0f
-                for (offset in -radius..radius) {
-                    val sampleRow = (row + offset).coerceIn(0, height - 1)
-                    val pixel = horizontalPixels[sampleRow * width + column]
-                    val weight = kernel[offset + radius]
-                    redSum += ((pixel ushr 16) and 0xFF) * weight
-                    greenSum += ((pixel ushr 8) and 0xFF) * weight
-                    blueSum += (pixel and 0xFF) * weight
-                }
-                val red = redSum.roundToInt().coerceIn(0, 255)
-                val green = greenSum.roundToInt().coerceIn(0, 255)
-                val blue = blueSum.roundToInt().coerceIn(0, 255)
-                outputPixels[rowOffset + column] =
-                    (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
-            }
-        }
-
-        val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        result.setPixels(outputPixels, 0, width, 0, 0, width, height)
-        return result
-    }
-
-    private fun buildGaussianKernel(radius: Int): FloatArray {
-        val sigma = max(1f, radius / 2f)
-        val twoSigmaSquared = 2f * sigma * sigma
-        val kernel = FloatArray(radius * 2 + 1)
-        var sum = 0f
-        for (offset in -radius..radius) {
-            val weight = exp(-(offset * offset) / twoSigmaSquared)
-            kernel[offset + radius] = weight
-            sum += weight
-        }
-        if (sum > 0f) {
-            for (index in kernel.indices) {
-                kernel[index] /= sum
-            }
-        }
-        return kernel
-    }
-
-    private fun compressJpeg(bitmap: Bitmap, quality: Int): ByteArray? {
-        return compressJpegWithBuffer(bitmap, quality, ByteArrayOutputStream())
-    }
-
-    private fun compressJpegWithBuffer(
-        bitmap: Bitmap,
+    override fun preparePdfJpegFromFile(
+        imageFile: File,
+        mimeType: String,
+        maxDimension: Int,
         quality: Int,
-        output: ByteArrayOutputStream,
     ): ByteArray? {
-        output.reset()
-        val clampedQuality = quality.coerceIn(1, 100)
-        val succeeded = bitmap.compress(Bitmap.CompressFormat.JPEG, clampedQuality, output)
-        if (!succeeded || output.size() <= 0) {
+        if (!imageFile.isFile || maxDimension <= 0) {
             return null
         }
-        return output.toByteArray()
+        if (Build.VERSION.SDK_INT == 0) {
+            return super.preparePdfJpegFromFile(imageFile, mimeType, maxDimension, quality)
+        }
+        val normalizedMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+        if (normalizedMime == "image/jpeg" && imageFile.length() in 1L..PDF_PASSTHROUGH_MAX_BYTES.toLong()) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
+            val width = bounds.outWidth
+            val height = bounds.outHeight
+            val orientation = MediaBitmapSupport.readJpegExifOrientation(imageFile)
+            if (orientation == 1 && width > 0 && height > 0 && max(width, height) <= maxDimension) {
+                return imageFile.readBytes()
+            }
+        }
+        return downscaleFileToJpeg(imageFile, maxDimension, quality)
     }
 
     internal fun readJpegExifOrientation(bytes: ByteArray): Int {
-        if (bytes.size < 12 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) {
-            return 1
-        }
-        var position = 2
-        while (position < bytes.size) {
-            if (bytes[position] != 0xFF.toByte()) {
-                return 1
-            }
-            while (position < bytes.size && bytes[position] == 0xFF.toByte()) {
-                position += 1
-            }
-            if (position >= bytes.size) {
-                return 1
-            }
-            val marker = bytes[position].toInt() and 0xFF
-            position += 1
-            if (marker == 0xD9 || marker == 0xDA || marker == 0x00) {
-                return 1
-            }
-            if (marker == 0x01 || marker in 0xD0..0xD8) {
-                continue
-            }
-            if (position + 2 > bytes.size) {
-                return 1
-            }
-            val segmentLength = ((bytes[position].toInt() and 0xFF) shl 8) or
-                (bytes[position + 1].toInt() and 0xFF)
-            val segmentEndLong = position.toLong() + segmentLength.toLong()
-            if (segmentLength < 2 || segmentEndLong > bytes.size.toLong()) {
-                return 1
-            }
-            val segmentEnd = segmentEndLong.toInt()
-            if (marker == 0xE1 && segmentLength >= 14) {
-                val exifStart = position + 2
-                if (
-                    bytes[exifStart] == 'E'.code.toByte() &&
-                    bytes[exifStart + 1] == 'x'.code.toByte() &&
-                    bytes[exifStart + 2] == 'i'.code.toByte() &&
-                    bytes[exifStart + 3] == 'f'.code.toByte() &&
-                    bytes[exifStart + 4] == 0.toByte() &&
-                    bytes[exifStart + 5] == 0.toByte()
-                ) {
-                    return parseTiffOrientation(
-                        bytes = bytes,
-                        tiffStart = exifStart + 6,
-                        limit = segmentEnd,
-                    )
-                }
-            }
-            position = segmentEnd
-        }
-        return 1
-    }
-
-    private fun parseTiffOrientation(bytes: ByteArray, tiffStart: Int, limit: Int): Int {
-        if (tiffStart < 0 || limit > bytes.size || tiffStart.toLong() + 8L > limit.toLong()) {
-            return 1
-        }
-        val littleEndian = when {
-            bytes[tiffStart] == 'I'.code.toByte() && bytes[tiffStart + 1] == 'I'.code.toByte() -> true
-            bytes[tiffStart] == 'M'.code.toByte() && bytes[tiffStart + 1] == 'M'.code.toByte() -> false
-            else -> return 1
-        }
-        val ifdOffset = readInt32(bytes, tiffStart + 4, littleEndian).toLong() and 0xFFFFFFFFL
-        if (ifdOffset < 8L || tiffStart.toLong() + ifdOffset + 2L > limit.toLong()) {
-            return 1
-        }
-        val entryStart = (tiffStart.toLong() + ifdOffset).toInt()
-        val entryCount = readUInt16(bytes, entryStart, littleEndian)
-        var current = entryStart.toLong() + 2L
-        for (index in 0 until entryCount) {
-            if (current + 12L > limit.toLong()) {
-                return 1
-            }
-            val currentOffset = current.toInt()
-            val tag = readUInt16(bytes, currentOffset, littleEndian)
-            if (tag == 0x0112) {
-                return readUInt16(bytes, currentOffset + 8, littleEndian)
-                    .takeIf { orientation -> orientation in 1..8 } ?: 1
-            }
-            current += 12L
-        }
-        return 1
-    }
-
-    private fun readUInt16(bytes: ByteArray, offset: Int, littleEndian: Boolean): Int {
-        val first = bytes[offset].toInt() and 0xFF
-        val second = bytes[offset + 1].toInt() and 0xFF
-        return if (littleEndian) (second shl 8) or first else (first shl 8) or second
-    }
-
-    private fun readInt32(bytes: ByteArray, offset: Int, littleEndian: Boolean): Int {
-        val firstByte = bytes[offset].toInt() and 0xFF
-        val secondByte = bytes[offset + 1].toInt() and 0xFF
-        val thirdByte = bytes[offset + 2].toInt() and 0xFF
-        val fourthByte = bytes[offset + 3].toInt() and 0xFF
-        return if (littleEndian) {
-            (fourthByte shl 24) or (thirdByte shl 16) or (secondByte shl 8) or firstByte
-        } else {
-            (firstByte shl 24) or (secondByte shl 16) or (thirdByte shl 8) or fourthByte
-        }
-    }
-
-    private fun isLikelyEncodedImage(bytes: ByteArray): Boolean {
-        if (bytes.size >= 8 &&
-            bytes[0] == 0x89.toByte() &&
-            bytes[1] == 0x50.toByte() &&
-            bytes[2] == 0x4E.toByte() &&
-            bytes[3] == 0x47.toByte()
-        ) {
-            return true
-        }
-        if (bytes.size >= 3 &&
-            bytes[0] == 0xFF.toByte() &&
-            bytes[1] == 0xD8.toByte() &&
-            bytes[2] == 0xFF.toByte()
-        ) {
-            return true
-        }
-        if (bytes.size >= 6 &&
-            bytes[0] == 'G'.code.toByte() &&
-            bytes[1] == 'I'.code.toByte() &&
-            bytes[2] == 'F'.code.toByte() &&
-            bytes[3] == '8'.code.toByte()
-        ) {
-            return true
-        }
-        if (bytes.size >= 12 &&
-            bytes[0] == 'R'.code.toByte() &&
-            bytes[1] == 'I'.code.toByte() &&
-            bytes[2] == 'F'.code.toByte() &&
-            bytes[3] == 'F'.code.toByte() &&
-            bytes[8] == 'W'.code.toByte() &&
-            bytes[9] == 'E'.code.toByte() &&
-            bytes[10] == 'B'.code.toByte() &&
-            bytes[11] == 'P'.code.toByte()
-        ) {
-            return true
-        }
-        if (bytes.size >= 12 &&
-            bytes[4] == 'f'.code.toByte() &&
-            bytes[5] == 't'.code.toByte() &&
-            bytes[6] == 'y'.code.toByte() &&
-            bytes[7] == 'p'.code.toByte()
-        ) {
-            val brand = String(bytes, 8, 4, Charsets.US_ASCII)
-            if (brand in HEIF_BRANDS) {
-                return true
-            }
-        }
-        return false
+        return MediaBitmapSupport.readJpegExifOrientation(bytes)
     }
 
     companion object {
         private const val PDF_PASSTHROUGH_MAX_BYTES = 1_500_000
-        private const val TRANSCODE_BUFFER_INITIAL_BYTES = 256 * 1024
-        private val TRANSCODE_DIMENSIONS = intArrayOf(4096, 2560, 2048, 1600, 1280)
-        private val TRANSCODE_QUALITIES = intArrayOf(88, 78, 66)
-        private val HEIF_BRANDS = setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1")
     }
 }
 
@@ -1112,9 +850,9 @@ private class SharedMediaLoad(
 )
 
 @Stable
-class EvidenceVaultStore(
-    rootDir: File,
-    private val tempDir: File,
+class EvidenceVaultStore internal constructor(
+    private val rootDirProvider: () -> File,
+    private val tempDirProvider: () -> File,
     private val secureStore: SecureKeyValueStore,
     userScope: String? = null,
     private val biometricsAvailable: () -> Boolean = { false },
@@ -1125,14 +863,50 @@ class EvidenceVaultStore(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     deferInitialProbe: Boolean = false,
-    private val shareDir: File? = null,
+    private val shareDirProvider: () -> File? = { null },
+    private val onPinUnlocked: suspend () -> Unit = {},
 ) {
+    constructor(
+        rootDir: File,
+        tempDir: File,
+        secureStore: SecureKeyValueStore,
+        userScope: String? = null,
+        biometricsAvailable: () -> Boolean = { false },
+        wallClockMillis: () -> Long = { System.currentTimeMillis() },
+        monotonicClockMillis: () -> Long = { defaultMonotonicClockMillis() },
+        imageProcessor: VaultImageProcessor = DefaultVaultImageProcessor(),
+        pdfExporter: VaultPdfExporter = VaultPdfExporter(),
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        deferInitialProbe: Boolean = false,
+        shareDir: File? = null,
+    ) : this(
+        rootDirProvider = { rootDir },
+        tempDirProvider = { tempDir },
+        secureStore = secureStore,
+        userScope = userScope,
+        biometricsAvailable = biometricsAvailable,
+        wallClockMillis = wallClockMillis,
+        monotonicClockMillis = monotonicClockMillis,
+        imageProcessor = imageProcessor,
+        pdfExporter = pdfExporter,
+        ioDispatcher = ioDispatcher,
+        defaultDispatcher = defaultDispatcher,
+        deferInitialProbe = deferInitialProbe,
+        shareDirProvider = { shareDir },
+    )
+
     private val cleanUserScope: String? = sanitizedScope(userScope)
-    private val vaultRootDir: File = if (cleanUserScope != null) {
-        File(rootDir, cleanUserScope)
-    } else {
-        rootDir
+    private val vaultRootDir: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val baseDir = rootDirProvider()
+        if (cleanUserScope != null) {
+            File(baseDir, cleanUserScope)
+        } else {
+            baseDir
+        }
     }
+    private val tempDir: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tempDirProvider() }
+    private val shareDir: File? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { shareDirProvider() }
     private val canonicalVaultRootPath: String by lazy { vaultRootDir.canonicalFile.path }
     private val usesInMemoryExternalStore: Boolean =
         Build.VERSION.SDK_INT == 0 && secureStore !is AndroidKeystoreKeyValueStore
@@ -1185,6 +959,14 @@ class EvidenceVaultStore(
     )
     private val inFlightThumbnails = HashMap<String, SharedMediaLoad>()
     private val inFlightBlurred = HashMap<String, SharedMediaLoad>()
+    private val activeUnlockedJobs = HashSet<Job>()
+    private val activeTempFilePaths = ConcurrentHashMap.newKeySet<String>()
+
+    private val _isInitialProbePending = MutableStateFlow(true)
+    val isInitialProbePending: StateFlow<Boolean> = _isInitialProbePending.asStateFlow()
+
+    internal val isBackgroundScopeActive: Boolean
+        get() = backgroundScope.isActive
 
     private val _isUnlocked = MutableStateFlow(false)
     val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
@@ -1221,18 +1003,11 @@ class EvidenceVaultStore(
 
     init {
         if (!deferInitialProbe) {
-            _hasPin.value = loadPinRecordOrNull(pinAccount) != null
-            _hasSharedPasscode.value = loadPinRecordOrNull(sharedPasscodeAccount) != null
-            _hasExistingVaultData.value = hasExistingProtectedVaultData(vaultRootDir)
-            _canUseBiometrics.value = safeBiometricsAvailable()
-            cachedPinThrottle = toCachedThrottleRecord(loadThrottleRecordOrNull(pinThrottleAccount))
-            cachedSharedPasscodeThrottle = toCachedThrottleRecord(
-                loadThrottleRecordOrNull(sharedPasscodeThrottleAccount),
+            val probed = probeInitialState()
+            applyInitialProbeResult(
+                probed = probed,
+                sharedEpochAtStart = sharedPasscodeEpoch.get(),
             )
-            pinThrottleLoaded = true
-            sharedPasscodeThrottleLoaded = true
-            hasCompletedInitialProbe.set(true)
-            refreshLockoutState()
         }
     }
 
@@ -1250,47 +1025,75 @@ class EvidenceVaultStore(
             }
             val sharedEpochAtStart = sharedPasscodeEpoch.get()
             val probed = withContext(ioDispatcher) {
-                val pinPresent = loadPinRecordOrNull(pinAccount) != null
-                val sharedPresent = loadPinRecordOrNull(sharedPasscodeAccount) != null
-                val vaultDataPresent = hasExistingProtectedVaultData(vaultRootDir)
-                val bioAvailable = safeBiometricsAvailable()
-                val pinThrottle = toCachedThrottleRecord(loadThrottleRecordOrNull(pinThrottleAccount))
-                val sharedThrottle = toCachedThrottleRecord(
-                    loadThrottleRecordOrNull(sharedPasscodeThrottleAccount),
-                )
-                InitialProbeResult(
-                    hasPin = pinPresent,
-                    hasSharedPasscode = sharedPresent,
-                    hasExistingVaultData = vaultDataPresent,
-                    biometricsAvailable = bioAvailable,
-                    pinThrottle = pinThrottle,
-                    sharedPasscodeThrottle = sharedThrottle,
-                )
+                probeInitialState()
             }
             if (!hasCompletedInitialProbe.get()) {
-                synchronized(stateLock) {
-                    if (!pinThrottleLoaded) {
-                        cachedPinThrottle = probed.pinThrottle
-                        pinThrottleLoaded = true
-                    }
-                    if (!sharedPasscodeThrottleLoaded) {
-                        cachedSharedPasscodeThrottle = probed.sharedPasscodeThrottle
-                        sharedPasscodeThrottleLoaded = true
-                    }
-                }
-                _hasPin.value = _hasPin.value || probed.hasPin
-                if (sharedPasscodeEpoch.get() == sharedEpochAtStart) {
-                    _hasSharedPasscode.value = _hasSharedPasscode.value || probed.hasSharedPasscode
-                }
-                _hasExistingVaultData.value = _hasExistingVaultData.value || probed.hasExistingVaultData
-                _canUseBiometrics.value = probed.biometricsAvailable
-                hasCompletedInitialProbe.set(true)
-                refreshLockoutState()
+                applyInitialProbeResult(
+                    probed = probed,
+                    sharedEpochAtStart = sharedEpochAtStart,
+                )
             }
         }
     }
 
-    fun refreshBiometryState() {
+    private fun probeInitialState(): InitialProbeResult {
+        val pinProbe = probePinRecord(pinAccount)
+        val sharedProbe = probePinRecord(sharedPasscodeAccount)
+        val vaultDataPresent = hasExistingProtectedVaultData(vaultRootDir)
+        val biometricsAvailable = safeBiometricsAvailable()
+        val pinThrottleProbe = probeThrottleRecord(pinThrottleAccount)
+        val sharedThrottleProbe = probeThrottleRecord(sharedPasscodeThrottleAccount)
+        return InitialProbeResult(
+            pinProbe = pinProbe,
+            sharedProbe = sharedProbe,
+            hasExistingVaultData = vaultDataPresent,
+            biometricsAvailable = biometricsAvailable,
+            pinThrottleProbe = pinThrottleProbe,
+            sharedPasscodeThrottleProbe = sharedThrottleProbe,
+        )
+    }
+
+    private fun applyInitialProbeResult(
+        probed: InitialProbeResult,
+        sharedEpochAtStart: Long,
+    ) {
+        synchronized(stateLock) {
+            if (!pinThrottleLoaded && probed.pinThrottleProbe !is StoreReadResult.Locked) {
+                cachedPinThrottle = toCachedThrottleRecord(
+                    (probed.pinThrottleProbe as? StoreReadResult.Found)?.value,
+                )
+                pinThrottleLoaded = true
+            }
+            if (!sharedPasscodeThrottleLoaded && probed.sharedPasscodeThrottleProbe !is StoreReadResult.Locked) {
+                cachedSharedPasscodeThrottle = toCachedThrottleRecord(
+                    (probed.sharedPasscodeThrottleProbe as? StoreReadResult.Found)?.value,
+                )
+                sharedPasscodeThrottleLoaded = true
+            }
+        }
+        if (probed.pinProbe is StoreReadResult.Found) {
+            _hasPin.value = true
+        }
+        if (
+            sharedPasscodeEpoch.get() == sharedEpochAtStart &&
+            probed.sharedProbe is StoreReadResult.Found
+        ) {
+            _hasSharedPasscode.value = true
+        }
+        _hasExistingVaultData.value = _hasExistingVaultData.value || probed.hasExistingVaultData
+        _canUseBiometrics.value = probed.biometricsAvailable
+        val anyLocked = probed.pinProbe is StoreReadResult.Locked ||
+            probed.sharedProbe is StoreReadResult.Locked ||
+            probed.pinThrottleProbe is StoreReadResult.Locked ||
+            probed.sharedPasscodeThrottleProbe is StoreReadResult.Locked
+        if (!anyLocked) {
+            hasCompletedInitialProbe.set(true)
+            _isInitialProbePending.value = false
+        }
+        refreshLockoutState()
+    }
+
+    fun refreshBiometricsState() {
         _canUseBiometrics.value = safeBiometricsAvailable()
         val existingData = hasExistingProtectedVaultData(vaultRootDir)
         if (_hasExistingVaultData.value != existingData) {
@@ -1298,11 +1101,11 @@ class EvidenceVaultStore(
         }
     }
 
-    suspend fun refreshBiometryStateAsync() {
-        val (bioAvailable, existingData) = withContext(ioDispatcher) {
+    suspend fun refreshBiometricsStateAsync() {
+        val (biometricsAvailable, existingData) = withContext(ioDispatcher) {
             safeBiometricsAvailable() to hasExistingProtectedVaultData(vaultRootDir)
         }
-        _canUseBiometrics.value = bioAvailable
+        _canUseBiometrics.value = biometricsAvailable
         if (_hasExistingVaultData.value != existingData) {
             _hasExistingVaultData.value = existingData
         }
@@ -1327,6 +1130,18 @@ class EvidenceVaultStore(
     }
 
     fun lock() {
+        lockInternal(scheduleCleanup = true)
+    }
+
+    fun close() {
+        lockInternal(scheduleCleanup = false)
+        backgroundScope.cancel()
+        if (!isOnAndroidMainThread()) {
+            purgeAllTemporaryArtifacts()
+        }
+    }
+
+    private fun lockInternal(scheduleCleanup: Boolean) {
         synchronized(stateLock) {
             unlockEpoch.incrementAndGet()
             _isUnlocked.value = false
@@ -1337,19 +1152,25 @@ class EvidenceVaultStore(
             cachedMasterKey = null
             pendingPinRemovalTokenId = null
         }
-        val jobsToCancel = mutableListOf<Deferred<ByteArray?>>()
+        val jobsToCancel = mutableListOf<Job>()
         synchronized(inFlightLock) {
             inFlightThumbnails.values.forEach { load -> jobsToCancel.add(load.deferred) }
             inFlightThumbnails.clear()
             inFlightBlurred.values.forEach { load -> jobsToCancel.add(load.deferred) }
             inFlightBlurred.clear()
+            jobsToCancel.addAll(activeUnlockedJobs)
+            activeUnlockedJobs.clear()
         }
-        jobsToCancel.forEach { deferred -> deferred.cancel() }
+        activeTempFilePaths.clear()
+        jobsToCancel.forEach { job -> job.cancel() }
         mediaCache.clear()
-        scheduleOrRunCleanup(olderThanMillis = 0L, includeMediaTemps = true)
+        if (scheduleCleanup) {
+            scheduleOrRunCleanup(olderThanMillis = 0L, includeMediaTemps = true)
+        }
     }
 
     fun purgeAllTemporaryArtifacts() {
+        activeTempFilePaths.clear()
         val nowMillis = wallClockMillis()
         performTemporaryCleanup(
             directory = tempDir,
@@ -1368,10 +1189,49 @@ class EvidenceVaultStore(
         }
     }
 
+    fun purgeStaleTemporaryArtifacts(modifiedBeforeMillis: Long) {
+        val protectedPaths = activeTempFilePaths.toSet()
+        val nowMillis = wallClockMillis()
+        performTemporaryCleanup(
+            directory = tempDir,
+            olderThanMillis = 0L,
+            includeMediaTemps = true,
+            nowMillis = nowMillis,
+            modifiedBeforeMillis = modifiedBeforeMillis,
+            protectedPaths = protectedPaths,
+        )
+        val secondaryShareDir = shareDir
+        if (secondaryShareDir != null && secondaryShareDir != tempDir) {
+            performTemporaryCleanup(
+                directory = secondaryShareDir,
+                olderThanMillis = 0L,
+                includeMediaTemps = true,
+                nowMillis = nowMillis,
+                modifiedBeforeMillis = modifiedBeforeMillis,
+                protectedPaths = protectedPaths,
+            )
+        }
+        sweepOrphanedVaultStagingFiles(
+            directory = vaultRootDir,
+            modifiedBeforeMillis = modifiedBeforeMillis,
+        )
+    }
+
+    internal fun snapshotActiveTempFilePaths(): Set<String> = activeTempFilePaths.toSet()
+
+    internal fun registerActiveTempFile(file: File) {
+        activeTempFilePaths.add(file.absolutePath)
+    }
+
+    internal fun unregisterActiveTempFile(file: File) {
+        activeTempFilePaths.remove(file.absolutePath)
+    }
+
     fun deleteTemporaryFileAsync(file: File?) {
         if (file == null) {
             return
         }
+        activeTempFilePaths.remove(file.absolutePath)
         runTemporaryCleanupAsync {
             deleteFilesBestEffort(file)
         }
@@ -1380,7 +1240,8 @@ class EvidenceVaultStore(
     internal fun runTemporaryCleanupAsync(cleanupAction: () -> Unit) {
         synchronized(stateLock) {
             val previous = cleanupJob
-            cleanupJob = backgroundScope.launch(ioDispatcher) {
+            val targetScope = if (backgroundScope.isActive) backgroundScope else fallbackCleanupScope
+            cleanupJob = targetScope.launch(ioDispatcher) {
                 previous?.join()
                 try {
                     cleanupAction()
@@ -1428,15 +1289,7 @@ class EvidenceVaultStore(
     suspend fun authenticateBiometrics(
         authenticate: suspend () -> BiometricOutcome,
     ): BiometricOutcome {
-        val outcome = authenticate()
-        if (outcome == BiometricOutcome.SUCCESS) {
-            withContext(ioDispatcher) {
-                resetThrottle(pinThrottleAccount)
-                resetThrottle(sharedPasscodeThrottleAccount)
-            }
-            refreshLockoutState()
-        }
-        return outcome
+        return authenticate()
     }
 
     suspend fun unlockWithBiometrics(
@@ -1451,11 +1304,6 @@ class EvidenceVaultStore(
             BiometricOutcome.SUCCESS -> {
                 try {
                     completeUnlock(expectedEpoch = epochAtStart)
-                    withContext(ioDispatcher) {
-                        resetThrottle(pinThrottleAccount)
-                        resetThrottle(sharedPasscodeThrottleAccount)
-                    }
-                    refreshLockoutState()
                     VaultUnlockResult.Unlocked
                 } catch (_: VaultError.Locked) {
                     VaultUnlockResult.Failed
@@ -1483,6 +1331,9 @@ class EvidenceVaultStore(
             PinVerificationOutcome.Matched -> {
                 try {
                     completeUnlock(expectedEpoch = epochAtStart)
+                    withContext(ioDispatcher) {
+                        onPinUnlocked()
+                    }
                     VaultUnlockResult.Unlocked
                 } catch (_: VaultError.Locked) {
                     VaultUnlockResult.Failed
@@ -1511,7 +1362,7 @@ class EvidenceVaultStore(
         if (_hasPin.value) {
             throw VaultError.Locked
         }
-        val (existingPinRecord, bioAvailable, existingVaultData) = withContext(ioDispatcher) {
+        val (existingPinRecord, biometricsAvailable, existingVaultData) = withContext(ioDispatcher) {
             Triple(
                 loadPinRecordStrict(pinAccount),
                 safeBiometricsAvailable(),
@@ -1522,11 +1373,11 @@ class EvidenceVaultStore(
             _hasPin.value = true
             throw VaultError.Locked
         }
-        _canUseBiometrics.value = bioAvailable
+        _canUseBiometrics.value = biometricsAvailable
         if (_hasExistingVaultData.value != existingVaultData) {
             _hasExistingVaultData.value = existingVaultData
         }
-        if (bioAvailable) {
+        if (biometricsAvailable) {
             throw VaultError.ExistingDataRequiresAuth
         }
         if (!_isUnlocked.value && existingVaultData) {
@@ -1547,6 +1398,9 @@ class EvidenceVaultStore(
             throw VaultError.Locked
         }
         completeUnlock(expectedEpoch = epochAtStart)
+        withContext(ioDispatcher) {
+            onPinUnlocked()
+        }
     }
 
     suspend fun setPin(pin: String) {
@@ -1555,7 +1409,7 @@ class EvidenceVaultStore(
             if (_hasPin.value) {
                 throw VaultError.Locked
             }
-            val (existingPinRecord, bioAvailable, existingVaultData) = withContext(ioDispatcher) {
+            val (existingPinRecord, biometricsAvailable, existingVaultData) = withContext(ioDispatcher) {
                 Triple(
                     loadPinRecordStrict(pinAccount),
                     safeBiometricsAvailable(),
@@ -1566,11 +1420,11 @@ class EvidenceVaultStore(
                 _hasPin.value = true
                 throw VaultError.Locked
             }
-            _canUseBiometrics.value = bioAvailable
+            _canUseBiometrics.value = biometricsAvailable
             if (_hasExistingVaultData.value != existingVaultData) {
                 _hasExistingVaultData.value = existingVaultData
             }
-            if (bioAvailable || existingVaultData) {
+            if (biometricsAvailable || existingVaultData) {
                 throw VaultError.ExistingDataRequiresAuth
             }
         }
@@ -1585,6 +1439,9 @@ class EvidenceVaultStore(
         }
         _hasPin.value = true
         refreshLockoutState()
+        withContext(ioDispatcher) {
+            onPinUnlocked()
+        }
     }
 
     suspend fun configurePinFromSettings(currentPin: String?, newPin: String) {
@@ -1616,14 +1473,14 @@ class EvidenceVaultStore(
                 PinVerificationOutcome.Failed -> throw VaultError.CorruptedData
             }
         } else if (!_isUnlocked.value) {
-            val (bioAvailable, existingVaultData) = withContext(ioDispatcher) {
+            val (biometricsAvailable, existingVaultData) = withContext(ioDispatcher) {
                 safeBiometricsAvailable() to hasExistingProtectedVaultData(vaultRootDir)
             }
-            _canUseBiometrics.value = bioAvailable
+            _canUseBiometrics.value = biometricsAvailable
             if (_hasExistingVaultData.value != existingVaultData) {
                 _hasExistingVaultData.value = existingVaultData
             }
-            if (bioAvailable || existingVaultData) {
+            if (biometricsAvailable || existingVaultData) {
                 throw VaultError.ExistingDataRequiresAuth
             }
         }
@@ -1638,6 +1495,9 @@ class EvidenceVaultStore(
         }
         _hasPin.value = true
         refreshLockoutState()
+        withContext(ioDispatcher) {
+            onPinUnlocked()
+        }
     }
 
     suspend fun removePin(currentPin: String) {
@@ -1648,12 +1508,12 @@ class EvidenceVaultStore(
     }
 
     suspend fun verifyPinForRemoval(currentPin: String): VerifiedPinRemovalToken {
-        val bioAvailableBefore = withContext(ioDispatcher) {
+        val biometricsAvailableBefore = withContext(ioDispatcher) {
             ensureThrottleLoaded(pinThrottleAccount)
             safeBiometricsAvailable()
         }
-        _canUseBiometrics.value = bioAvailableBefore
-        if (!bioAvailableBefore) {
+        _canUseBiometrics.value = biometricsAvailableBefore
+        if (!biometricsAvailableBefore) {
             throw VaultError.BiometricsRequiredToRemovePin
         }
         val remaining = _pinLockout.refresh()
@@ -1671,11 +1531,11 @@ class EvidenceVaultStore(
         if (unlockEpoch.get() != epochAtStart) {
             throw VaultError.Locked
         }
-        val bioAvailableAfter = withContext(ioDispatcher) {
+        val biometricsAvailableAfter = withContext(ioDispatcher) {
             safeBiometricsAvailable()
         }
-        _canUseBiometrics.value = bioAvailableAfter
-        if (!bioAvailableAfter) {
+        _canUseBiometrics.value = biometricsAvailableAfter
+        if (!biometricsAvailableAfter) {
             throw VaultError.BiometricsRequiredToRemovePin
         }
         val token = VerifiedPinRemovalToken(UUID.randomUUID().toString())
@@ -1686,9 +1546,9 @@ class EvidenceVaultStore(
     }
 
     fun completePinRemoval(token: VerifiedPinRemovalToken) {
-        val bioAvailable = safeBiometricsAvailable()
-        _canUseBiometrics.value = bioAvailable
-        if (!bioAvailable) {
+        val biometricsAvailable = safeBiometricsAvailable()
+        _canUseBiometrics.value = biometricsAvailable
+        if (!biometricsAvailable) {
             synchronized(stateLock) {
                 pendingPinRemovalTokenId = null
             }
@@ -1755,8 +1615,14 @@ class EvidenceVaultStore(
             Arrays.fill(candidateMac, 0.toByte())
             return
         }
-        val existingRecord = withContext(ioDispatcher) {
-            loadPinRecordOrNull(sharedPasscodeAccount)
+        val existingRecord = when (
+            val probe = withContext(ioDispatcher) {
+                probePinRecord(sharedPasscodeAccount)
+            }
+        ) {
+            is StoreReadResult.Found -> probe.value
+            StoreReadResult.NotFound,
+            StoreReadResult.Locked -> null
         }
         if (existingRecord != null) {
             val match = verifyDigestOffMain(clean, existingRecord)
@@ -1825,9 +1691,15 @@ class EvidenceVaultStore(
             if (!isValidDigits(clean, minLength = 4, maxLength = 4)) {
                 return@withLock false
             }
-            val record = withContext(ioDispatcher) {
-                loadPinRecordOrNull(sharedPasscodeAccount)
-            } ?: return@withLock false
+            val record = when (
+                val probe = withContext(ioDispatcher) {
+                    probePinRecord(sharedPasscodeAccount)
+                }
+            ) {
+                is StoreReadResult.Found -> probe.value
+                StoreReadResult.NotFound,
+                StoreReadResult.Locked -> return@withLock false
+            }
             val match = verifyDigestOffMain(clean, record) ?: return@withLock false
             if (!match.matched) {
                 withContext(ioDispatcher) {
@@ -1894,13 +1766,15 @@ class EvidenceVaultStore(
         platform: String = "",
         occurredNote: String = "",
         isSensitiveUnder18: Boolean = false,
+        precomputedSha256: String? = null,
+        precomputedPosterJpeg: ByteArray? = null,
     ): AddEvidenceResult {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
+        val epochAtStart = requireUnlockedEpoch()
         val cleanWho = sanitizeScalarField(who, MAX_WHO_SCALARS)
         val cleanPlatform = sanitizeScalarField(platform, MAX_PLATFORM_SCALARS)
         val cleanNote = sanitizeScalarField(occurredNote, MAX_OCCURRED_NOTE_SCALARS)
+        val cleanPrecomputedSha256 = precomputedSha256?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { hash -> isValidSha256Hex(hash) }
 
         if (isSensitiveUnder18) {
             val (sha256Hex, totalBytes) = withContext(ioDispatcher) {
@@ -1909,7 +1783,7 @@ class EvidenceVaultStore(
             if (totalBytes <= 0L) {
                 throw VaultError.UnsupportedMedia
             }
-            if (!_isUnlocked.value) {
+            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
                 throw VaultError.Locked
             }
             return AddEvidenceResult.BlockedSensitiveUnder18(
@@ -1929,102 +1803,169 @@ class EvidenceVaultStore(
             throw VaultError.UnsupportedMedia
         }
 
-        if (isVideo) {
-            val itemId = UUID.randomUUID().toString()
-            val relativePath = "$ITEMS_SUBDIR/$itemId.enc"
-            val cleanFilename = sanitizedFilename(filename, itemId, requestedMime)
-            val videoExt = cleanFilename.substringAfterLast('.', "")
-            val epochAtStart = unlockEpoch.get()
+        val canStreamDirectly = isVideo || (isImage && requestedMime in ALLOWED_ORIGINAL_IMAGE_MIME_TYPES)
+        if (canStreamDirectly) {
+            return withTrackedUnlockedJob(epochAtStart) {
+                val itemId = UUID.randomUUID().toString()
+                val relativePath = "$ITEMS_SUBDIRECTORY/$itemId.enc"
+                val cleanFilename = sanitizedFilename(filename, itemId, requestedMime)
+                val videoExt = cleanFilename.substringAfterLast('.', "")
 
-            val writeOutcome = withContext(ioDispatcher) {
-                val firstByte = inputStream.read()
-                if (firstByte < 0) {
-                    throw VaultError.UnsupportedMedia
-                }
-                ensureVaultDirectories(vaultRootDir)
-                val destinationFile = resolvedFile(relativePath)
-                val thumbFile = resolvedFile(thumbnailRelativePath(itemId))
-                val blurFile = resolvedFile(blurredThumbnailRelativePath(itemId))
-                val keyCopy = acquireMasterKeyCopy(allowCreate = true)
-                var blurredBitmap: Bitmap? = null
-                try {
-                    val boundedStream = PrependedBoundedInputStream(
-                        firstByte = firstByte,
-                        delegate = inputStream,
-                        maxBytes = MAX_LOCAL_VAULT_BYTES.toLong(),
-                    )
-                    val sealResult = AesGcmCrypto.sealToFile(
-                        input = boundedStream,
-                        key = keyCopy,
-                        destination = destinationFile,
-                        syncToDisk = true,
-                    )
-                    val thumbnailBytes = extractVideoPosterFromEncryptedFile(
-                        encryptedVideoFile = destinationFile,
-                        masterKey = keyCopy,
-                        fileExtension = videoExt,
-                        maxDimension = PERSISTED_VIDEO_POSTER_DIMENSION,
-                    )
-                    if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
-                        try {
-                            writeFileAtomically(
-                                targetFile = thumbFile,
-                                bytes = AesGcmCrypto.seal(thumbnailBytes, keyCopy),
-                                syncToDisk = false,
-                            )
-                        } catch (_: Exception) {
+                val pendingOutcomeRef = AtomicReference<WriteEvidenceOutcome?>(null)
+                val writeOutcome = try {
+                    withContext(ioDispatcher) {
+                        val activeContext = currentCoroutineContext()
+                        val firstByte = inputStream.read()
+                        if (firstByte < 0) {
+                            throw VaultError.UnsupportedMedia
                         }
-                    }
-                    val blurredBytes = thumbnailBytes?.let { thumb ->
-                        imageProcessor.blurToJpeg(
-                            imageData = thumb,
-                            maxDimension = BLURRED_THUMBNAIL_DIMENSION,
-                            blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                        ensureVaultDirectories(vaultRootDir)
+                        val destinationFile = resolvedFile(relativePath)
+                        val thumbFile = resolvedFile(thumbnailRelativePath(itemId))
+                        val blurFile = resolvedFile(blurredThumbnailRelativePath(itemId))
+                        val keyCopy = acquireMasterKeyCopy(
+                            allowCreate = true,
+                            expectedEpoch = epochAtStart,
                         )
-                    }
-                    if (blurredBytes != null && blurredBytes.isNotEmpty()) {
+                        var blurredBitmap: Bitmap? = null
                         try {
-                            writeFileAtomically(
-                                targetFile = blurFile,
-                                bytes = AesGcmCrypto.seal(blurredBytes, keyCopy),
-                                syncToDisk = false,
+                            val boundedStream = PrependedBoundedInputStream(
+                                firstByte = firstByte,
+                                delegate = inputStream,
+                                maxBytes = MAX_LOCAL_VAULT_BYTES.toLong(),
                             )
-                        } catch (_: Exception) {
-                        }
-                        blurredBitmap = decodeBitmapOnAndroid(blurredBytes)
-                    }
-                    val resultBitmap = blurredBitmap
-                    blurredBitmap = null
-                    WriteEvidenceOutcome(
-                        masterKeyCopy = keyCopy.copyOf(),
-                        destinationFile = destinationFile,
-                        thumbFile = thumbFile,
-                        blurFile = blurFile,
-                        blurredBytes = blurredBytes,
-                        blurredBitmap = resultBitmap,
-                        sha256Hex = sealResult.sha256Hex,
-                    )
-                } catch (error: Throwable) {
-                    blurredBitmap?.recycle()
-                    deleteFilesBestEffort(destinationFile, thumbFile, blurFile)
-                    throw error
-                } finally {
-                    Arrays.fill(keyCopy, 0.toByte())
-                }
-            }
+                            val itemAad = itemPayloadAad(itemId)
+                            val sealResult = AesGcmCrypto.sealToFile(
+                                input = boundedStream,
+                                key = keyCopy,
+                                destination = destinationFile,
+                                syncToDisk = true,
+                                associatedData = itemAad,
+                                checkCancellation = { activeContext.ensureActive() },
+                            )
+                            if (cleanPrecomputedSha256 != null && cleanPrecomputedSha256 != sealResult.sha256Hex) {
+                                throw VaultError.CorruptedData
+                            }
+                            val thumbnailBytes: ByteArray?
+                            val blurredBytes: ByteArray?
+                            if (isVideo) {
+                                thumbnailBytes = precomputedPosterJpeg?.takeIf { bytes -> bytes.isNotEmpty() }
+                                    ?: extractVideoPosterFromEncryptedFile(
+                                        encryptedVideoFile = destinationFile,
+                                        itemId = itemId,
+                                        masterKey = keyCopy,
+                                        fileExtension = videoExt,
+                                        maxDimension = PERSISTED_VIDEO_POSTER_DIMENSION,
+                                        checkCancellation = { activeContext.ensureActive() },
+                                    )
+                                blurredBytes = thumbnailBytes?.let { thumb ->
+                                    imageProcessor.blurToJpeg(
+                                        imageData = thumb,
+                                        maxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                                        blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                                    )
+                                }
+                                blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
+                            } else if (precomputedPosterJpeg != null && precomputedPosterJpeg.isNotEmpty()) {
+                                thumbnailBytes = precomputedPosterJpeg
+                                blurredBytes = imageProcessor.blurToJpeg(
+                                    imageData = precomputedPosterJpeg,
+                                    maxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                                    blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                                )
+                                blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
+                            } else {
+                                val derivedPair = deriveImageThumbnailAndBlurFromEncryptedFile(
+                                    encryptedImageFile = destinationFile,
+                                    itemId = itemId,
+                                    masterKey = keyCopy,
+                                    checkCancellation = { activeContext.ensureActive() },
+                                )
+                                thumbnailBytes = derivedPair.thumbnailBytes
+                                blurredBytes = derivedPair.blurredBytes
+                                blurredBitmap = derivedPair.blurredBitmap
+                            }
 
-            return commitWrittenEvidence(
-                itemId = itemId,
-                relativePath = relativePath,
-                sha256Hex = writeOutcome.sha256Hex,
-                effectiveMime = requestedMime,
-                cleanFilename = cleanFilename,
-                cleanWho = cleanWho,
-                cleanPlatform = cleanPlatform,
-                cleanNote = cleanNote,
-                epochAtStart = epochAtStart,
-                writeOutcome = writeOutcome,
-            )
+                            if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
+                                try {
+                                    writeFileAtomically(
+                                        targetFile = thumbFile,
+                                        bytes = AesGcmCrypto.seal(
+                                            plaintext = thumbnailBytes,
+                                            key = keyCopy,
+                                            associatedData = itemThumbnailAad(itemId),
+                                        ),
+                                        syncToDisk = false,
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            }
+                            if (blurredBytes != null && blurredBytes.isNotEmpty()) {
+                                try {
+                                    writeFileAtomically(
+                                        targetFile = blurFile,
+                                        bytes = AesGcmCrypto.seal(
+                                            plaintext = blurredBytes,
+                                            key = keyCopy,
+                                            associatedData = itemBlurredAad(itemId),
+                                        ),
+                                        syncToDisk = false,
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            }
+                            activeContext.ensureActive()
+                            val resultBitmap = blurredBitmap
+                            blurredBitmap = null
+                            val outcome = WriteEvidenceOutcome(
+                                masterKeyCopy = keyCopy.copyOf(),
+                                destinationFile = destinationFile,
+                                thumbFile = thumbFile,
+                                blurFile = blurFile,
+                                blurredBytes = blurredBytes,
+                                blurredBitmap = resultBitmap,
+                                sha256Hex = sealResult.sha256Hex,
+                                byteSize = sealResult.byteCount,
+                            )
+                            pendingOutcomeRef.set(outcome)
+                            outcome
+                        } catch (error: Throwable) {
+                            blurredBitmap?.recycle()
+                            deleteFilesBestEffort(destinationFile, thumbFile, blurFile)
+                            throw error
+                        } finally {
+                            Arrays.fill(keyCopy, 0.toByte())
+                        }
+                    }
+                } catch (error: Throwable) {
+                    pendingOutcomeRef.getAndSet(null)?.let { leaked ->
+                        leaked.blurredBitmap?.recycle()
+                        Arrays.fill(leaked.masterKeyCopy, 0.toByte())
+                        withContext(NonCancellable + ioDispatcher) {
+                            deleteFilesBestEffort(
+                                leaked.destinationFile,
+                                leaked.thumbFile,
+                                leaked.blurFile,
+                            )
+                        }
+                    }
+                    throw error
+                }
+                pendingOutcomeRef.set(null)
+
+                commitWrittenEvidence(
+                    itemId = itemId,
+                    relativePath = relativePath,
+                    sha256Hex = writeOutcome.sha256Hex,
+                    effectiveMime = requestedMime,
+                    cleanFilename = cleanFilename,
+                    cleanWho = cleanWho,
+                    cleanPlatform = cleanPlatform,
+                    cleanNote = cleanNote,
+                    epochAtStart = epochAtStart,
+                    writeOutcome = writeOutcome,
+                )
+            }
         }
 
         val (bufferedBytes, sha256Hex) = withContext(ioDispatcher) {
@@ -2055,9 +1996,7 @@ class EvidenceVaultStore(
         isSensitiveUnder18: Boolean = false,
         precomputedSha256: String? = null,
     ): AddEvidenceResult {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
+        val epochAtStart = requireUnlockedEpoch()
         if (data.isEmpty()) {
             throw VaultError.UnsupportedMedia
         }
@@ -2067,7 +2006,7 @@ class EvidenceVaultStore(
 
         if (isSensitiveUnder18) {
             val sha256Hex = resolveOrComputeSha256(data, precomputedSha256)
-            if (!_isUnlocked.value) {
+            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
                 throw VaultError.Locked
             }
             return AddEvidenceResult.BlockedSensitiveUnder18(
@@ -2091,147 +2030,195 @@ class EvidenceVaultStore(
             throw VaultError.UnsupportedMedia
         }
 
-        val effectiveBytes: ByteArray
-        val effectiveMime: String
-        val cleanPrecomputedSha256: String?
-        if (isImage && requestedMime !in ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
-            val transcoded = withContext(defaultDispatcher) {
-                imageProcessor.transcodeToJpeg(data, MAX_LOCAL_VAULT_BYTES)
-            } ?: throw VaultError.UnsupportedMedia
-            if (transcoded.size > MAX_LOCAL_VAULT_BYTES) {
-                throw VaultError.FileTooLarge
+        return withTrackedUnlockedJob(epochAtStart) {
+            val effectiveBytes: ByteArray
+            val effectiveMime: String
+            val cleanPrecomputedSha256: String?
+            if (isImage && requestedMime !in ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
+                val transcoded = withContext(defaultDispatcher) {
+                    val activeContext = currentCoroutineContext()
+                    if (imageProcessor is DefaultVaultImageProcessor) {
+                        imageProcessor.transcodeToJpegCancellable(
+                            imageData = data,
+                            maxBytes = MAX_LOCAL_VAULT_BYTES,
+                            checkCancellation = { activeContext.ensureActive() },
+                        )
+                    } else {
+                        imageProcessor.transcodeToJpeg(data, MAX_LOCAL_VAULT_BYTES)
+                    }
+                } ?: throw VaultError.UnsupportedMedia
+                if (transcoded.size > MAX_LOCAL_VAULT_BYTES) {
+                    throw VaultError.FileTooLarge
+                }
+                effectiveBytes = transcoded
+                effectiveMime = "image/jpeg"
+                cleanPrecomputedSha256 = null
+            } else {
+                effectiveBytes = data
+                effectiveMime = requestedMime
+                cleanPrecomputedSha256 = precomputedSha256?.trim()?.lowercase(Locale.ROOT)
+                    ?.takeIf { hash -> isValidSha256Hex(hash) }
             }
-            effectiveBytes = transcoded
-            effectiveMime = "image/jpeg"
-            cleanPrecomputedSha256 = null
-        } else {
-            effectiveBytes = data
-            effectiveMime = requestedMime
-            cleanPrecomputedSha256 = precomputedSha256?.trim()?.lowercase(Locale.ROOT)
-                ?.takeIf { hash -> isValidSha256Hex(hash) }
-        }
 
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
+            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                throw VaultError.Locked
+            }
 
-        val itemId = UUID.randomUUID().toString()
-        val relativePath = "$ITEMS_SUBDIR/$itemId.enc"
-        val cleanFilename = sanitizedFilename(filename, itemId, effectiveMime)
-        val videoExt = cleanFilename.substringAfterLast('.', "")
-        val epochAtStart = unlockEpoch.get()
+            val itemId = UUID.randomUUID().toString()
+            val relativePath = "$ITEMS_SUBDIRECTORY/$itemId.enc"
+            val cleanFilename = sanitizedFilename(filename, itemId, effectiveMime)
+            val videoExt = cleanFilename.substringAfterLast('.', "")
 
-        val writeOutcome = withContext(ioDispatcher) {
-            ensureVaultDirectories(vaultRootDir)
-            val destinationFile = resolvedFile(relativePath)
-            val thumbFile = resolvedFile(thumbnailRelativePath(itemId))
-            val blurFile = resolvedFile(blurredThumbnailRelativePath(itemId))
-            val keyCopy = acquireMasterKeyCopy(allowCreate = true)
-            var blurredBitmap: Bitmap? = null
-            try {
-                val sealResult = AesGcmCrypto.sealToFile(
-                    input = ByteArrayInputStream(effectiveBytes),
-                    key = keyCopy,
-                    destination = destinationFile,
-                    syncToDisk = true,
-                )
-                val finalSha256 = cleanPrecomputedSha256 ?: sealResult.sha256Hex
-
-                val thumbnailBytes: ByteArray?
-                val blurredBytes: ByteArray?
-                if (isVideo) {
-                    thumbnailBytes = extractVideoPosterFromBytes(
-                        videoData = effectiveBytes,
-                        fileExtension = videoExt,
-                        maxDimension = PERSISTED_VIDEO_POSTER_DIMENSION,
+            val pendingOutcomeRef = AtomicReference<WriteEvidenceOutcome?>(null)
+            val writeOutcome = try {
+                withContext(ioDispatcher) {
+                    val activeContext = currentCoroutineContext()
+                    ensureVaultDirectories(vaultRootDir)
+                    val destinationFile = resolvedFile(relativePath)
+                    val thumbFile = resolvedFile(thumbnailRelativePath(itemId))
+                    val blurFile = resolvedFile(blurredThumbnailRelativePath(itemId))
+                    val keyCopy = acquireMasterKeyCopy(
+                        allowCreate = true,
+                        expectedEpoch = epochAtStart,
                     )
-                    blurredBytes = thumbnailBytes?.let { thumb ->
-                        imageProcessor.blurToJpeg(
-                            imageData = thumb,
-                            maxDimension = BLURRED_THUMBNAIL_DIMENSION,
-                            blurRadius = BLURRED_THUMBNAIL_RADIUS,
-                        )
-                    }
-                    blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
-                } else if (imageProcessor is DefaultVaultImageProcessor) {
-                    val mediaPair = imageProcessor.createThumbnailAndBlur(
-                        imageData = effectiveBytes,
-                        thumbnailMaxDimension = PERSISTED_THUMBNAIL_DIMENSION,
-                        blurMaxDimension = BLURRED_THUMBNAIL_DIMENSION,
-                        blurRadius = BLURRED_THUMBNAIL_RADIUS,
-                    )
-                    thumbnailBytes = mediaPair.thumbnailBytes
-                    blurredBytes = mediaPair.blurredBytes
-                    blurredBitmap = mediaPair.blurredBitmap
-                } else {
-                    thumbnailBytes = imageProcessor.downscaleToJpeg(
-                        imageData = effectiveBytes,
-                        maxDimension = PERSISTED_THUMBNAIL_DIMENSION,
-                    )
-                    blurredBytes = thumbnailBytes?.let { thumb ->
-                        imageProcessor.blurToJpeg(
-                            imageData = thumb,
-                            maxDimension = BLURRED_THUMBNAIL_DIMENSION,
-                            blurRadius = BLURRED_THUMBNAIL_RADIUS,
-                        )
-                    }
-                    blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
-                }
-
-                if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
+                    var blurredBitmap: Bitmap? = null
                     try {
-                        writeFileAtomically(
-                            targetFile = thumbFile,
-                            bytes = AesGcmCrypto.seal(thumbnailBytes, keyCopy),
-                            syncToDisk = false,
+                        val sealResult = AesGcmCrypto.sealToFile(
+                            input = ByteArrayInputStream(effectiveBytes),
+                            key = keyCopy,
+                            destination = destinationFile,
+                            syncToDisk = true,
+                            associatedData = itemPayloadAad(itemId),
+                            checkCancellation = { activeContext.ensureActive() },
                         )
-                    } catch (_: Exception) {
+                        if (cleanPrecomputedSha256 != null && cleanPrecomputedSha256 != sealResult.sha256Hex) {
+                            throw VaultError.CorruptedData
+                        }
+                        val finalSha256 = sealResult.sha256Hex
+
+                        val thumbnailBytes: ByteArray?
+                        val blurredBytes: ByteArray?
+                        if (isVideo) {
+                            thumbnailBytes = extractVideoPosterFromBytes(
+                                videoData = effectiveBytes,
+                                fileExtension = videoExt,
+                                maxDimension = PERSISTED_VIDEO_POSTER_DIMENSION,
+                            )
+                            blurredBytes = thumbnailBytes?.let { thumb ->
+                                imageProcessor.blurToJpeg(
+                                    imageData = thumb,
+                                    maxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                                    blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                                )
+                            }
+                            blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
+                        } else if (imageProcessor is DefaultVaultImageProcessor) {
+                            val mediaPair = imageProcessor.createThumbnailAndBlur(
+                                imageData = effectiveBytes,
+                                thumbnailMaxDimension = PERSISTED_THUMBNAIL_DIMENSION,
+                                blurMaxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                                blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                            )
+                            thumbnailBytes = mediaPair.thumbnailBytes
+                            blurredBytes = mediaPair.blurredBytes
+                            blurredBitmap = mediaPair.blurredBitmap
+                        } else {
+                            thumbnailBytes = imageProcessor.downscaleToJpeg(
+                                imageData = effectiveBytes,
+                                maxDimension = PERSISTED_THUMBNAIL_DIMENSION,
+                            )
+                            blurredBytes = thumbnailBytes?.let { thumb ->
+                                imageProcessor.blurToJpeg(
+                                    imageData = thumb,
+                                    maxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                                    blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                                )
+                            }
+                            blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
+                        }
+
+                        if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
+                            try {
+                                writeFileAtomically(
+                                    targetFile = thumbFile,
+                                    bytes = AesGcmCrypto.seal(
+                                        plaintext = thumbnailBytes,
+                                        key = keyCopy,
+                                        associatedData = itemThumbnailAad(itemId),
+                                    ),
+                                    syncToDisk = false,
+                                )
+                            } catch (_: Exception) {
+                            }
+                        }
+
+                        if (blurredBytes != null && blurredBytes.isNotEmpty()) {
+                            try {
+                                writeFileAtomically(
+                                    targetFile = blurFile,
+                                    bytes = AesGcmCrypto.seal(
+                                        plaintext = blurredBytes,
+                                        key = keyCopy,
+                                        associatedData = itemBlurredAad(itemId),
+                                    ),
+                                    syncToDisk = false,
+                                )
+                            } catch (_: Exception) {
+                            }
+                        }
+
+                        activeContext.ensureActive()
+                        val resultBitmap = blurredBitmap
+                        blurredBitmap = null
+                        val outcome = WriteEvidenceOutcome(
+                            masterKeyCopy = keyCopy.copyOf(),
+                            destinationFile = destinationFile,
+                            thumbFile = thumbFile,
+                            blurFile = blurFile,
+                            blurredBytes = blurredBytes,
+                            blurredBitmap = resultBitmap,
+                            sha256Hex = finalSha256,
+                            byteSize = sealResult.byteCount,
+                        )
+                        pendingOutcomeRef.set(outcome)
+                        outcome
+                    } catch (error: Throwable) {
+                        blurredBitmap?.recycle()
+                        deleteFilesBestEffort(destinationFile, thumbFile, blurFile)
+                        throw error
+                    } finally {
+                        Arrays.fill(keyCopy, 0.toByte())
                     }
                 }
-
-                if (blurredBytes != null && blurredBytes.isNotEmpty()) {
-                    try {
-                        writeFileAtomically(
-                            targetFile = blurFile,
-                            bytes = AesGcmCrypto.seal(blurredBytes, keyCopy),
-                            syncToDisk = false,
-                        )
-                    } catch (_: Exception) {
-                    }
-                }
-
-                val resultBitmap = blurredBitmap
-                blurredBitmap = null
-                WriteEvidenceOutcome(
-                    masterKeyCopy = keyCopy.copyOf(),
-                    destinationFile = destinationFile,
-                    thumbFile = thumbFile,
-                    blurFile = blurFile,
-                    blurredBytes = blurredBytes,
-                    blurredBitmap = resultBitmap,
-                    sha256Hex = finalSha256,
-                )
             } catch (error: Throwable) {
-                blurredBitmap?.recycle()
-                deleteFilesBestEffort(destinationFile, thumbFile, blurFile)
+                pendingOutcomeRef.getAndSet(null)?.let { leaked ->
+                    leaked.blurredBitmap?.recycle()
+                    Arrays.fill(leaked.masterKeyCopy, 0.toByte())
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteFilesBestEffort(
+                            leaked.destinationFile,
+                            leaked.thumbFile,
+                            leaked.blurFile,
+                        )
+                    }
+                }
                 throw error
-            } finally {
-                Arrays.fill(keyCopy, 0.toByte())
             }
-        }
+            pendingOutcomeRef.set(null)
 
-        return commitWrittenEvidence(
-            itemId = itemId,
-            relativePath = relativePath,
-            sha256Hex = writeOutcome.sha256Hex,
-            effectiveMime = effectiveMime,
-            cleanFilename = cleanFilename,
-            cleanWho = cleanWho,
-            cleanPlatform = cleanPlatform,
-            cleanNote = cleanNote,
-            epochAtStart = epochAtStart,
-            writeOutcome = writeOutcome,
-        )
+            commitWrittenEvidence(
+                itemId = itemId,
+                relativePath = relativePath,
+                sha256Hex = writeOutcome.sha256Hex,
+                effectiveMime = effectiveMime,
+                cleanFilename = cleanFilename,
+                cleanWho = cleanWho,
+                cleanPlatform = cleanPlatform,
+                cleanNote = cleanNote,
+                epochAtStart = epochAtStart,
+                writeOutcome = writeOutcome,
+            )
+        }
     }
 
     private suspend fun commitWrittenEvidence(
@@ -2247,15 +2234,9 @@ class EvidenceVaultStore(
         writeOutcome: WriteEvidenceOutcome,
     ): AddEvidenceResult {
         var cachedBlurredBitmap = false
+        var manifestPersisted = false
         try {
             if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                withContext(ioDispatcher) {
-                    deleteFilesBestEffort(
-                        writeOutcome.destinationFile,
-                        writeOutcome.thumbFile,
-                        writeOutcome.blurFile,
-                    )
-                }
                 throw VaultError.Locked
             }
 
@@ -2269,44 +2250,24 @@ class EvidenceVaultStore(
                 who = cleanWho,
                 platform = cleanPlatform,
                 occurredNote = cleanNote,
+                byteSize = writeOutcome.byteSize,
             )
 
             manifestMutationMutex.withLock {
                 if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                    withContext(ioDispatcher) {
-                        deleteFilesBestEffort(
-                            writeOutcome.destinationFile,
-                            writeOutcome.thumbFile,
-                            writeOutcome.blurFile,
-                        )
-                    }
                     throw VaultError.Locked
                 }
                 val updatedItems = listOf(createdItem) + _items.value
-                var manifestPersisted = false
-                try {
-                    withContext(ioDispatcher) {
-                        saveManifest(updatedItems, vaultRootDir, writeOutcome.masterKeyCopy)
-                    }
-                    manifestPersisted = true
-                    _hasExistingVaultData.value = true
-                    if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                        throw VaultError.Locked
-                    }
-                    cacheMasterKeyIfUnlocked(writeOutcome.masterKeyCopy, epochAtStart)
-                    _items.value = updatedItems
-                } catch (error: Throwable) {
-                    if (!manifestPersisted) {
-                        withContext(ioDispatcher) {
-                            deleteFilesBestEffort(
-                                writeOutcome.destinationFile,
-                                writeOutcome.thumbFile,
-                                writeOutcome.blurFile,
-                            )
-                        }
-                    }
-                    throw error
+                withContext(ioDispatcher) {
+                    saveManifest(updatedItems, vaultRootDir, writeOutcome.masterKeyCopy)
                 }
+                manifestPersisted = true
+                _hasExistingVaultData.value = true
+                if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                    throw VaultError.Locked
+                }
+                cacheMasterKeyIfUnlocked(writeOutcome.masterKeyCopy, epochAtStart)
+                _items.value = updatedItems
             }
 
             writeOutcome.blurredBytes?.let { blurred ->
@@ -2315,6 +2276,17 @@ class EvidenceVaultStore(
             }
 
             return AddEvidenceResult.Saved(createdItem)
+        } catch (error: Throwable) {
+            if (!manifestPersisted) {
+                withContext(NonCancellable + ioDispatcher) {
+                    deleteFilesBestEffort(
+                        writeOutcome.destinationFile,
+                        writeOutcome.thumbFile,
+                        writeOutcome.blurFile,
+                    )
+                }
+            }
+            throw error
         } finally {
             if (!cachedBlurredBitmap) {
                 writeOutcome.blurredBitmap?.recycle()
@@ -2323,29 +2295,161 @@ class EvidenceVaultStore(
         }
     }
 
-    suspend fun decryptedData(item: VaultItem): ByteArray {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
+    suspend fun estimatePlaintextByteSize(item: VaultItem): Long? {
+        item.byteSize?.takeIf { size -> size >= 0L }?.let { return it }
+        requireUnlockedEpoch()
+        return withContext(ioDispatcher) {
+            val targetFile = runCatching { resolvedFile(item.encryptedRelPath) }.getOrNull() ?: return@withContext null
+            AesGcmCrypto.estimatePlaintextByteSize(targetFile)
         }
-        val epochAtStart = unlockEpoch.get()
-        val plaintext = withContext(ioDispatcher) {
-            val targetFile = resolvedFile(item.encryptedRelPath)
-            val keyCopy = acquireMasterKeyCopy(allowCreate = false)
+    }
+
+    suspend fun decryptToTemporaryFile(
+        item: VaultItem,
+        prefix: String = "keben-upload-",
+    ): File {
+        val epochAtStart = requireUnlockedEpoch()
+        val rawExtension = item.filename.substringAfterLast('.', "")
+        val safeExtension = if (item.isVideo) {
+            sanitizedVideoExtension(rawExtension)
+        } else {
+            rawExtension.trim().lowercase(Locale.ROOT)
+                .filter { character -> character in 'a'..'z' || character in '0'..'9' }
+                .takeIf { ext -> ext.length in 1..6 }
+                ?: "bin"
+        }
+        val targetTempFile = File(tempDir, "$prefix${UUID.randomUUID()}.$safeExtension")
+        return withTrackedUnlockedJob(epochAtStart) {
             try {
-                if (!targetFile.exists()) {
-                    throw FileNotFoundException("Không tìm thấy tệp bằng chứng trên thiết bị.")
+                withContext(ioDispatcher) {
+                    val activeContext = currentCoroutineContext()
+                    val sourceFile = resolvedFile(item.encryptedRelPath)
+                    if (!sourceFile.exists()) {
+                        throw FileNotFoundException("Không tìm thấy tệp bằng chứng trên thiết bị.")
+                    }
+                    val keyCopy = acquireMasterKeyCopy(
+                        allowCreate = false,
+                        expectedEpoch = epochAtStart,
+                    )
+                    try {
+                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            throw VaultError.Locked
+                        }
+                        if (!tempDir.exists()) {
+                            tempDir.mkdirs()
+                        }
+                        val expectedHash = item.sha256Hash.trim().lowercase(Locale.ROOT)
+                        if (!isValidSha256Hex(expectedHash)) {
+                            throw VaultError.CorruptedData
+                        }
+                        activeTempFilePaths.add(targetTempFile.absolutePath)
+                        try {
+                            AesGcmCrypto.openToFile(
+                                source = sourceFile,
+                                key = keyCopy,
+                                destination = targetTempFile,
+                                syncToDisk = false,
+                                associatedData = itemPayloadAad(item.id),
+                                expectedSha256Hex = expectedHash,
+                                onStagingFileCreated = { staging ->
+                                    activeTempFilePaths.add(staging.absolutePath)
+                                },
+                                onStagingFileFinished = { staging ->
+                                    activeTempFilePaths.remove(staging.absolutePath)
+                                },
+                                checkCancellation = { activeContext.ensureActive() },
+                            )
+                        } catch (_: KeystoreCorruptionException) {
+                            throw VaultError.CorruptedData
+                        }
+                        if (!activeContext.isActive) {
+                            activeTempFilePaths.remove(targetTempFile.absolutePath)
+                            deleteFilesBestEffort(targetTempFile)
+                            throw CancellationException()
+                        }
+                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            activeTempFilePaths.remove(targetTempFile.absolutePath)
+                            deleteFilesBestEffort(targetTempFile)
+                            throw VaultError.Locked
+                        }
+                    } catch (error: Throwable) {
+                        activeTempFilePaths.remove(targetTempFile.absolutePath)
+                        deleteFilesBestEffort(targetTempFile)
+                        throw error
+                    } finally {
+                        Arrays.fill(keyCopy, 0.toByte())
+                    }
                 }
-                val encrypted = targetFile.readBytes()
-                decryptPayload(encrypted, keyCopy)
-            } finally {
-                Arrays.fill(keyCopy, 0.toByte())
+                if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                    activeTempFilePaths.remove(targetTempFile.absolutePath)
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteFilesBestEffort(targetTempFile)
+                    }
+                    throw VaultError.Locked
+                }
+                targetTempFile
+            } catch (cancellation: CancellationException) {
+                activeTempFilePaths.remove(targetTempFile.absolutePath)
+                withContext(NonCancellable + ioDispatcher) {
+                    deleteFilesBestEffort(targetTempFile)
+                }
+                throw cancellation
             }
         }
-        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-            Arrays.fill(plaintext, 0.toByte())
-            throw VaultError.Locked
+    }
+
+    suspend fun decryptedData(item: VaultItem): ByteArray {
+        val epochAtStart = requireUnlockedEpoch()
+        return withTrackedUnlockedJob(epochAtStart) {
+            val plaintext = withContext(ioDispatcher) {
+                val activeContext = currentCoroutineContext()
+                val targetFile = resolvedFile(item.encryptedRelPath)
+                val keyCopy = acquireMasterKeyCopy(
+                    allowCreate = false,
+                    expectedEpoch = epochAtStart,
+                )
+                try {
+                    if (!targetFile.exists()) {
+                        throw FileNotFoundException("Không tìm thấy tệp bằng chứng trên thiết bị.")
+                    }
+                    val expectedHash = item.sha256Hash.trim().lowercase(Locale.ROOT)
+                    if (!isValidSha256Hex(expectedHash)) {
+                        throw VaultError.CorruptedData
+                    }
+                    val decryptedBytes = try {
+                        AesGcmCrypto.openFileToBytes(
+                            source = targetFile,
+                            key = keyCopy,
+                            associatedData = itemPayloadAad(item.id),
+                            checkCancellation = { activeContext.ensureActive() },
+                        )
+                    } catch (_: KeystoreCorruptionException) {
+                        throw VaultError.CorruptedData
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: Exception) {
+                        throw VaultError.CorruptedData
+                    }
+                    val actualHash = AesGcmCrypto.sha256Hex(decryptedBytes)
+                    val hashMatches = MessageDigest.isEqual(
+                        actualHash.toByteArray(Charsets.US_ASCII),
+                        expectedHash.toByteArray(Charsets.US_ASCII),
+                    )
+                    if (!hashMatches) {
+                        Arrays.fill(decryptedBytes, 0.toByte())
+                        throw VaultError.CorruptedData
+                    }
+                    decryptedBytes
+                } finally {
+                    Arrays.fill(keyCopy, 0.toByte())
+                }
+            }
+            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                Arrays.fill(plaintext, 0.toByte())
+                throw VaultError.Locked
+            }
+            plaintext
         }
-        return plaintext
     }
 
     suspend fun updateItemMetadata(
@@ -2354,10 +2458,7 @@ class EvidenceVaultStore(
         platform: String,
         occurredNote: String,
     ): VaultItem {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
-        val epochAtStart = unlockEpoch.get()
+        val epochAtStart = requireUnlockedEpoch()
         val cleanWho = sanitizeScalarField(who, MAX_WHO_SCALARS)
         val cleanPlatform = sanitizeScalarField(platform, MAX_PLATFORM_SCALARS)
         val cleanNote = sanitizeScalarField(occurredNote, MAX_OCCURRED_NOTE_SCALARS)
@@ -2381,7 +2482,10 @@ class EvidenceVaultStore(
                 this[index] = updatedItem
             }
             withContext(ioDispatcher) {
-                val keyCopy = acquireMasterKeyCopy(allowCreate = false)
+                val keyCopy = acquireMasterKeyCopy(
+                    allowCreate = false,
+                    expectedEpoch = epochAtStart,
+                )
                 try {
                     saveManifest(updatedItems, vaultRootDir, keyCopy)
                 } finally {
@@ -2397,10 +2501,7 @@ class EvidenceVaultStore(
     }
 
     suspend fun deleteItem(item: VaultItem) {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
-        val epochAtStart = unlockEpoch.get()
+        val epochAtStart = requireUnlockedEpoch()
 
         manifestMutationMutex.withLock {
             if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
@@ -2411,7 +2512,10 @@ class EvidenceVaultStore(
                 val targetFile = runCatching { resolvedFile(item.encryptedRelPath) }.getOrNull()
                 val thumbFile = runCatching { resolvedFile(thumbnailRelativePath(item.id)) }.getOrNull()
                 val blurFile = runCatching { resolvedFile(blurredThumbnailRelativePath(item.id)) }.getOrNull()
-                val keyCopy = acquireMasterKeyCopy(allowCreate = false)
+                val keyCopy = acquireMasterKeyCopy(
+                    allowCreate = false,
+                    expectedEpoch = epochAtStart,
+                )
                 try {
                     saveManifest(remaining, vaultRootDir, keyCopy)
                     deleteFilesBestEffort(targetFile, thumbFile, blurFile)
@@ -2430,65 +2534,89 @@ class EvidenceVaultStore(
     }
 
     suspend fun temporaryVideoPlaybackFile(item: VaultItem): File {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
+        val epochAtStart = requireUnlockedEpoch()
         if (!item.isVideo) {
             throw VaultError.UnsupportedMedia
         }
-        val epochAtStart = unlockEpoch.get()
         val rawExtension = item.filename.substringAfterLast('.', "")
         val safeExtension = sanitizedVideoExtension(rawExtension)
         val playbackFile = File(tempDir, "keben-vplay-${UUID.randomUUID()}.$safeExtension")
-        try {
-            withContext(ioDispatcher) {
-                val activeContext = currentCoroutineContext()
-                val sourceFile = resolvedFile(item.encryptedRelPath)
-                if (!sourceFile.exists()) {
-                    throw FileNotFoundException("Không tìm thấy tệp bằng chứng trên thiết bị.")
-                }
-                if (!tempDir.exists()) {
-                    tempDir.mkdirs()
-                }
-                val keyCopy = acquireMasterKeyCopy(allowCreate = false)
-                try {
+        return withTrackedUnlockedJob(epochAtStart) {
+            try {
+                withContext(ioDispatcher) {
+                    val activeContext = currentCoroutineContext()
+                    val sourceFile = resolvedFile(item.encryptedRelPath)
+                    if (!sourceFile.exists()) {
+                        throw FileNotFoundException("Không tìm thấy tệp bằng chứng trên thiết bị.")
+                    }
+                    val keyCopy = acquireMasterKeyCopy(
+                        allowCreate = false,
+                        expectedEpoch = epochAtStart,
+                    )
                     try {
-                        AesGcmCrypto.openToFile(
-                            source = sourceFile,
-                            key = keyCopy,
-                            destination = playbackFile,
-                            syncToDisk = false,
-                        )
-                    } catch (_: KeystoreCorruptionException) {
-                        throw VaultError.CorruptedData
-                    }
-                    if (!activeContext.isActive) {
+                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            throw VaultError.Locked
+                        }
+                        if (!tempDir.exists()) {
+                            tempDir.mkdirs()
+                        }
+                        val expectedHash = item.sha256Hash.trim().lowercase(Locale.ROOT)
+                        if (!isValidSha256Hex(expectedHash)) {
+                            throw VaultError.CorruptedData
+                        }
+                        activeTempFilePaths.add(playbackFile.absolutePath)
+                        try {
+                            AesGcmCrypto.openToFile(
+                                source = sourceFile,
+                                key = keyCopy,
+                                destination = playbackFile,
+                                syncToDisk = false,
+                                associatedData = itemPayloadAad(item.id),
+                                expectedSha256Hex = expectedHash,
+                                onStagingFileCreated = { staging ->
+                                    activeTempFilePaths.add(staging.absolutePath)
+                                },
+                                onStagingFileFinished = { staging ->
+                                    activeTempFilePaths.remove(staging.absolutePath)
+                                },
+                                checkCancellation = { activeContext.ensureActive() },
+                            )
+                        } catch (_: KeystoreCorruptionException) {
+                            throw VaultError.CorruptedData
+                        }
+                        if (!activeContext.isActive) {
+                            activeTempFilePaths.remove(playbackFile.absolutePath)
+                            deleteFilesBestEffort(playbackFile)
+                            throw CancellationException()
+                        }
+                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            activeTempFilePaths.remove(playbackFile.absolutePath)
+                            deleteFilesBestEffort(playbackFile)
+                            throw VaultError.Locked
+                        }
+                    } catch (error: Throwable) {
+                        activeTempFilePaths.remove(playbackFile.absolutePath)
                         deleteFilesBestEffort(playbackFile)
-                        throw CancellationException()
+                        throw error
+                    } finally {
+                        Arrays.fill(keyCopy, 0.toByte())
                     }
-                    if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                        deleteFilesBestEffort(playbackFile)
-                        throw VaultError.Locked
-                    }
-                } catch (error: Throwable) {
-                    deleteFilesBestEffort(playbackFile)
-                    throw error
-                } finally {
-                    Arrays.fill(keyCopy, 0.toByte())
                 }
-            }
-            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                    activeTempFilePaths.remove(playbackFile.absolutePath)
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteFilesBestEffort(playbackFile)
+                    }
+                    throw VaultError.Locked
+                }
+                playbackFile
+            } catch (cancellation: CancellationException) {
+                activeTempFilePaths.remove(playbackFile.absolutePath)
                 withContext(NonCancellable + ioDispatcher) {
                     deleteFilesBestEffort(playbackFile)
                 }
-                throw VaultError.Locked
+                throw cancellation
             }
-            return playbackFile
-        } catch (cancellation: CancellationException) {
-            withContext(NonCancellable + ioDispatcher) {
-                deleteFilesBestEffort(playbackFile)
-            }
-            throw cancellation
         }
     }
 
@@ -2603,12 +2731,19 @@ class EvidenceVaultStore(
                         val deferred = backgroundScope.async(ioDispatcher, start = CoroutineStart.LAZY) {
                             val mediaFile = resolvedFile(item.encryptedRelPath)
                             val thumbFile = runCatching { resolvedFile(thumbnailRelativePath(item.id)) }.getOrNull()
-                            val keyCopy = acquireMasterKeyCopy(allowCreate = false)
+                            val keyCopy = acquireMasterKeyCopy(
+                                allowCreate = false,
+                                expectedEpoch = epochAtStart,
+                            )
                             try {
                                 decodeSemaphore.withPermit {
                                     if (usePersistedThumb && thumbFile != null && thumbFile.exists()) {
                                         val decryptedThumb = runCatching {
-                                            decryptPayload(thumbFile.readBytes(), keyCopy)
+                                            decryptPayload(
+                                                encrypted = thumbFile.readBytes(),
+                                                masterKey = keyCopy,
+                                                associatedData = itemThumbnailAad(item.id),
+                                            )
                                         }.getOrNull()
                                         if (decryptedThumb != null && decryptedThumb.isNotEmpty()) {
                                             if (maxDimension == maxPersistedDimension) {
@@ -2624,20 +2759,24 @@ class EvidenceVaultStore(
                                     if (!mediaFile.exists()) {
                                         throw FileNotFoundException("Không tìm thấy tệp bằng chứng trên thiết bị.")
                                     }
+                                    val activeContext = currentCoroutineContext()
                                     if (item.isVideo) {
                                         extractVideoPosterFromEncryptedFile(
                                             encryptedVideoFile = mediaFile,
+                                            itemId = item.id,
                                             masterKey = keyCopy,
                                             fileExtension = videoExt,
                                             maxDimension = maxDimension,
+                                            checkCancellation = { activeContext.ensureActive() },
                                         )
                                     } else {
-                                        val decryptedMedia = decryptPayload(mediaFile.readBytes(), keyCopy)
-                                        try {
-                                            imageProcessor.downscaleToJpeg(decryptedMedia, maxDimension)
-                                        } finally {
-                                            Arrays.fill(decryptedMedia, 0.toByte())
-                                        }
+                                        downscaleImageFromEncryptedFile(
+                                            encryptedImageFile = mediaFile,
+                                            itemId = item.id,
+                                            masterKey = keyCopy,
+                                            maxDimension = maxDimension,
+                                            checkCancellation = { activeContext.ensureActive() },
+                                        )
                                     }
                                 }
                             } finally {
@@ -2712,10 +2851,17 @@ class EvidenceVaultStore(
                         val blurDeferred = backgroundScope.async(ioDispatcher, start = CoroutineStart.LAZY) {
                             val blurFile = runCatching { resolvedFile(blurredThumbnailRelativePath(item.id)) }.getOrNull()
                             if (blurFile != null && blurFile.exists()) {
-                                val keyCopy = acquireMasterKeyCopy(allowCreate = false)
+                                val keyCopy = acquireMasterKeyCopy(
+                                    allowCreate = false,
+                                    expectedEpoch = epochAtStart,
+                                )
                                 val persistedBytes = try {
                                     runCatching {
-                                        decryptPayload(blurFile.readBytes(), keyCopy)
+                                        decryptPayload(
+                                            encrypted = blurFile.readBytes(),
+                                            masterKey = keyCopy,
+                                            associatedData = itemBlurredAad(item.id),
+                                        )
                                     }.getOrNull()?.takeIf { bytes -> bytes.isNotEmpty() }
                                 } finally {
                                     Arrays.fill(keyCopy, 0.toByte())
@@ -2743,12 +2889,21 @@ class EvidenceVaultStore(
                             } ?: return@async null
 
                             if (blurFile != null && blurred.isNotEmpty() && _isUnlocked.value && unlockEpoch.get() == epochAtStart) {
-                                val keyCopy = runCatching { acquireMasterKeyCopy(allowCreate = false) }.getOrNull()
+                                val keyCopy = runCatching {
+                                    acquireMasterKeyCopy(
+                                        allowCreate = false,
+                                        expectedEpoch = epochAtStart,
+                                    )
+                                }.getOrNull()
                                 if (keyCopy != null) {
                                     try {
                                         writeFileAtomically(
                                             targetFile = blurFile,
-                                            bytes = AesGcmCrypto.seal(blurred, keyCopy),
+                                            bytes = AesGcmCrypto.seal(
+                                                plaintext = blurred,
+                                                key = keyCopy,
+                                                associatedData = itemBlurredAad(item.id),
+                                            ),
                                             syncToDisk = false,
                                         )
                                     } catch (_: Exception) {
@@ -2846,160 +3001,286 @@ class EvidenceVaultStore(
         }
     }
 
-    suspend fun exportPackagePdfData(items: List<VaultItem>): ExportedPdfData {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
+    suspend fun exportPackagePdfFile(
+        items: List<VaultItem>,
+        maxBytes: Long? = null,
+        exportInstant: Instant = Instant.ofEpochMilli(wallClockMillis()),
+    ): ExportedPdfFile {
+        val epochAtStart = requireUnlockedEpoch()
         require(items.isNotEmpty()) { "Chưa có bằng chứng nào để xuất PDF." }
 
-        val epochAtStart = unlockEpoch.get()
-        val exportInstant = Instant.ofEpochMilli(wallClockMillis())
         val uniqueSuffix = UUID.randomUUID().toString().take(8).lowercase(Locale.ROOT)
         val filename = "KeBen-BangChung-${VaultPdfExporter.formatFilenameSlug(exportInstant)}-$uniqueSuffix.pdf"
+        val outputFile = File(tempDir, filename)
 
-        val exported = pdfExportSemaphore.withPermit {
-            withContext(ioDispatcher) {
-                val keyCopy = acquireMasterKeyCopy(allowCreate = false)
-                try {
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    val byteOutput = ByteArrayOutputStream(PDF_STREAM_BUFFER_BYTES)
-                    DigestOutputStream(byteOutput, digest).use { digestStream ->
-                        pdfExporter.exportPdfToStream(
-                            items = items,
-                            exportInstant = exportInstant,
-                            imageProvider = { item ->
+        return withTrackedUnlockedJob(epochAtStart) {
+            try {
+                val exported = pdfExportSemaphore.withPermit {
+                    withContext(ioDispatcher) {
+                        val activeContext = currentCoroutineContext()
+                        val keyCopy = acquireMasterKeyCopy(
+                            allowCreate = false,
+                            expectedEpoch = epochAtStart,
+                        )
+                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            Arrays.fill(keyCopy, 0.toByte())
+                            throw VaultError.Locked
+                        }
+                        if (!tempDir.exists() && !tempDir.mkdirs() && !tempDir.isDirectory) {
+                            Arrays.fill(keyCopy, 0.toByte())
+                            throw IOException("Failed to create temp directory for exported PDF")
+                        }
+                        val stagingFile = File(tempDir, "$filename.${UUID.randomUUID()}.tmp")
+                        var moved = false
+                        try {
+                            val digest = MessageDigest.getInstance("SHA-256")
+                            val boundedSink = SizeCappedFileOutputStream(
+                                targetFile = stagingFile,
+                                maxBytes = maxBytes,
+                                bufferBytes = PDF_STREAM_BUFFER_BYTES,
+                            )
+                            DigestOutputStream(boundedSink, digest).use { digestStream ->
+                                pdfExporter.exportPdfToStream(
+                                    items = items,
+                                    exportInstant = exportInstant,
+                                    imageProvider = { item ->
+                                        if (!activeContext.isActive) {
+                                            throw CancellationException()
+                                        }
+                                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                            throw VaultError.Locked
+                                        }
+                                        prepareSinglePdfImage(
+                                            item = item,
+                                            masterKey = keyCopy,
+                                            checkCancellation = { activeContext.ensureActive() },
+                                        )
+                                    },
+                                    outputStream = digestStream,
+                                )
+                                digestStream.flush()
+                            }
+                            if (!activeContext.isActive) {
+                                throw CancellationException()
+                            }
+                            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                throw VaultError.Locked
+                            }
+                            val sha256Hex = toHexString(digest.digest())
+                            if (boundedSink.exceededLimit) {
+                                deleteFilesBestEffort(stagingFile)
+                                ExportedPdfFile(
+                                    file = null,
+                                    byteCount = boundedSink.totalBytesWritten,
+                                    sha256 = sha256Hex,
+                                    filename = filename,
+                                    exceedsMaxBytes = true,
+                                )
+                            } else {
+                                activeTempFilePaths.add(outputFile.absolutePath)
+                                moveAtomically(stagingFile, outputFile)
+                                moved = true
+                                if (!activeContext.isActive) {
+                                    activeTempFilePaths.remove(outputFile.absolutePath)
+                                    deleteFilesBestEffort(outputFile)
+                                    throw CancellationException()
+                                }
                                 if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                    activeTempFilePaths.remove(outputFile.absolutePath)
+                                    deleteFilesBestEffort(outputFile)
                                     throw VaultError.Locked
                                 }
-                                prepareSinglePdfImage(item, keyCopy)
-                            },
-                            outputStream = digestStream,
-                        )
+                                ExportedPdfFile(
+                                    file = outputFile,
+                                    byteCount = boundedSink.totalBytesWritten,
+                                    sha256 = sha256Hex,
+                                    filename = filename,
+                                    exceedsMaxBytes = false,
+                                )
+                            }
+                        } catch (error: Throwable) {
+                            if (moved) {
+                                activeTempFilePaths.remove(outputFile.absolutePath)
+                                deleteFilesBestEffort(outputFile)
+                            }
+                            throw error
+                        } finally {
+                            Arrays.fill(keyCopy, 0.toByte())
+                            if (!moved && stagingFile.exists()) {
+                                stagingFile.delete()
+                            }
+                        }
                     }
-                    if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                        throw VaultError.Locked
-                    }
-                    ExportedPdfData(
-                        data = byteOutput.toByteArray(),
-                        sha256 = toHexString(digest.digest()),
-                        filename = filename,
-                    )
-                } finally {
-                    Arrays.fill(keyCopy, 0.toByte())
                 }
+                if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                    exported.file?.let { file ->
+                        activeTempFilePaths.remove(file.absolutePath)
+                        withContext(NonCancellable + ioDispatcher) {
+                            deleteFilesBestEffort(file)
+                        }
+                    }
+                    throw VaultError.Locked
+                }
+                exported
+            } catch (cancellation: CancellationException) {
+                activeTempFilePaths.remove(outputFile.absolutePath)
+                withContext(NonCancellable + ioDispatcher) {
+                    deleteFilesBestEffort(outputFile)
+                }
+                throw cancellation
             }
         }
-        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-            throw VaultError.Locked
+    }
+
+    suspend fun exportPackagePdfData(items: List<VaultItem>): ExportedPdfData {
+        val exportedFile = exportPackagePdfFile(items = items, maxBytes = null)
+        val file = exportedFile.file ?: throw IOException("Missing exported PDF file")
+        return try {
+            val bytes = withContext(ioDispatcher) {
+                file.readBytes()
+            }
+            if (!_isUnlocked.value) {
+                Arrays.fill(bytes, 0.toByte())
+                throw VaultError.Locked
+            }
+            ExportedPdfData(
+                data = bytes,
+                sha256 = exportedFile.sha256,
+                filename = exportedFile.filename,
+            )
+        } finally {
+            activeTempFilePaths.remove(file.absolutePath)
+            withContext(NonCancellable + ioDispatcher) {
+                deleteFilesBestEffort(file)
+            }
         }
-        return exported
     }
 
     suspend fun writeShareablePdfFile(items: List<VaultItem>): File {
-        if (!_isUnlocked.value) {
-            throw VaultError.Locked
-        }
+        val epochAtStart = requireUnlockedEpoch()
         require(items.isNotEmpty()) { "Chưa có bằng chứng nào để xuất PDF." }
 
-        val epochAtStart = unlockEpoch.get()
         val exportInstant = Instant.ofEpochMilli(wallClockMillis())
         val uniqueSuffix = UUID.randomUUID().toString().take(8).lowercase(Locale.ROOT)
         val filename = "KeBen-BangChung-${VaultPdfExporter.formatFilenameSlug(exportInstant)}-$uniqueSuffix.pdf"
         val outputFile = File(tempDir, filename)
 
-        try {
-            pdfExportSemaphore.withPermit {
-                withContext(ioDispatcher) {
-                    val activeContext = currentCoroutineContext()
-                    performTemporaryCleanup(
-                        directory = tempDir,
-                        olderThanMillis = STALE_PDF_CLEANUP_AGE_MS,
-                        includeMediaTemps = false,
-                        nowMillis = wallClockMillis(),
-                    )
-                    if (!activeContext.isActive) {
-                        throw CancellationException()
-                    }
-                    if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                        throw VaultError.Locked
-                    }
-                    if (!tempDir.exists() && !tempDir.mkdirs() && !tempDir.isDirectory) {
-                        throw IOException("Failed to create temp directory for shareable PDF")
-                    }
-                    val stagingFile = File(tempDir, "$filename.${UUID.randomUUID()}.tmp")
-                    val keyCopy = acquireMasterKeyCopy(allowCreate = false)
-                    var moved = false
-                    try {
-                        BufferedOutputStream(FileOutputStream(stagingFile), PDF_STREAM_BUFFER_BYTES).use { bufferedOutput ->
-                            pdfExporter.exportPdfToStream(
-                                items = items,
-                                exportInstant = exportInstant,
-                                imageProvider = { item ->
-                                    if (!activeContext.isActive) {
-                                        throw CancellationException()
-                                    }
-                                    if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                                        throw VaultError.Locked
-                                    }
-                                    prepareSinglePdfImage(item, keyCopy)
-                                },
-                                outputStream = bufferedOutput,
-                            )
-                            bufferedOutput.flush()
-                        }
+        return withTrackedUnlockedJob(epochAtStart) {
+            try {
+                pdfExportSemaphore.withPermit {
+                    withContext(ioDispatcher) {
+                        val activeContext = currentCoroutineContext()
+                        performTemporaryCleanup(
+                            directory = tempDir,
+                            olderThanMillis = STALE_PDF_CLEANUP_AGE_MS,
+                            includeMediaTemps = false,
+                            nowMillis = wallClockMillis(),
+                            protectedPaths = activeTempFilePaths.toSet(),
+                        )
                         if (!activeContext.isActive) {
                             throw CancellationException()
                         }
+                        val keyCopy = acquireMasterKeyCopy(
+                            allowCreate = false,
+                            expectedEpoch = epochAtStart,
+                        )
                         if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            Arrays.fill(keyCopy, 0.toByte())
                             throw VaultError.Locked
                         }
-                        moveAtomically(stagingFile, outputFile)
-                        moved = true
-                        if (!activeContext.isActive) {
-                            deleteFilesBestEffort(outputFile)
-                            throw CancellationException()
+                        if (!tempDir.exists() && !tempDir.mkdirs() && !tempDir.isDirectory) {
+                            Arrays.fill(keyCopy, 0.toByte())
+                            throw IOException("Failed to create temp directory for shareable PDF")
                         }
-                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                            deleteFilesBestEffort(outputFile)
-                            throw VaultError.Locked
-                        }
-                    } catch (error: Throwable) {
-                        if (moved) {
-                            deleteFilesBestEffort(outputFile)
-                        }
-                        throw error
-                    } finally {
-                        Arrays.fill(keyCopy, 0.toByte())
-                        if (!moved && stagingFile.exists()) {
-                            stagingFile.delete()
+                        val stagingFile = File(tempDir, "$filename.${UUID.randomUUID()}.tmp")
+                        var moved = false
+                        try {
+                            BufferedOutputStream(FileOutputStream(stagingFile), PDF_STREAM_BUFFER_BYTES).use { bufferedOutput ->
+                                pdfExporter.exportPdfToStream(
+                                    items = items,
+                                    exportInstant = exportInstant,
+                                    imageProvider = { item ->
+                                        if (!activeContext.isActive) {
+                                            throw CancellationException()
+                                        }
+                                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                            throw VaultError.Locked
+                                        }
+                                        prepareSinglePdfImage(
+                                            item = item,
+                                            masterKey = keyCopy,
+                                            checkCancellation = { activeContext.ensureActive() },
+                                        )
+                                    },
+                                    outputStream = bufferedOutput,
+                                )
+                                bufferedOutput.flush()
+                            }
+                            if (!activeContext.isActive) {
+                                throw CancellationException()
+                            }
+                            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                throw VaultError.Locked
+                            }
+                            activeTempFilePaths.add(outputFile.absolutePath)
+                            moveAtomically(stagingFile, outputFile)
+                            moved = true
+                            if (!activeContext.isActive) {
+                                activeTempFilePaths.remove(outputFile.absolutePath)
+                                deleteFilesBestEffort(outputFile)
+                                throw CancellationException()
+                            }
+                            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                activeTempFilePaths.remove(outputFile.absolutePath)
+                                deleteFilesBestEffort(outputFile)
+                                throw VaultError.Locked
+                            }
+                        } catch (error: Throwable) {
+                            if (moved) {
+                                activeTempFilePaths.remove(outputFile.absolutePath)
+                                deleteFilesBestEffort(outputFile)
+                            }
+                            throw error
+                        } finally {
+                            Arrays.fill(keyCopy, 0.toByte())
+                            if (!moved && stagingFile.exists()) {
+                                stagingFile.delete()
+                            }
                         }
                     }
                 }
-            }
-            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                    activeTempFilePaths.remove(outputFile.absolutePath)
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteFilesBestEffort(outputFile)
+                    }
+                    throw VaultError.Locked
+                }
+                outputFile
+            } catch (cancellation: CancellationException) {
+                activeTempFilePaths.remove(outputFile.absolutePath)
                 withContext(NonCancellable + ioDispatcher) {
                     deleteFilesBestEffort(outputFile)
                 }
-                throw VaultError.Locked
+                throw cancellation
             }
-            return outputFile
-        } catch (cancellation: CancellationException) {
-            withContext(NonCancellable + ioDispatcher) {
-                deleteFilesBestEffort(outputFile)
-            }
-            throw cancellation
         }
     }
 
     internal fun prepareSinglePdfImage(
         item: VaultItem,
         masterKey: ByteArray,
+        checkCancellation: () -> Unit = {},
     ): ByteArray? {
         if (item.isVideo) {
             val thumbFile = runCatching { resolvedFile(thumbnailRelativePath(item.id)) }.getOrNull()
             if (thumbFile != null && thumbFile.exists()) {
                 val decryptedThumb = runCatching {
-                    decryptPayload(thumbFile.readBytes(), masterKey)
+                    decryptPayload(
+                        encrypted = thumbFile.readBytes(),
+                        masterKey = masterKey,
+                        associatedData = itemThumbnailAad(item.id),
+                    )
                 }.getOrNull()
                 if (decryptedThumb != null) {
                     var preparedFromThumb: ByteArray? = null
@@ -3027,9 +3308,11 @@ class EvidenceVaultStore(
             }
             return extractVideoPosterFromEncryptedFile(
                 encryptedVideoFile = videoFile,
+                itemId = item.id,
                 masterKey = masterKey,
                 fileExtension = item.filename.substringAfterLast('.', ""),
                 maxDimension = PERSISTED_VIDEO_POSTER_DIMENSION,
+                checkCancellation = checkCancellation,
             )
         }
 
@@ -3037,29 +3320,151 @@ class EvidenceVaultStore(
         if (!imageFile.exists()) {
             return null
         }
-        val decryptedImage = runCatching {
-            decryptPayload(imageFile.readBytes(), masterKey)
-        }.getOrNull() ?: return null
-        var prepared: ByteArray? = null
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val tempImageFile = File(tempDir, "keben-pdfimg-${UUID.randomUUID()}.tmp")
+        activeTempFilePaths.add(tempImageFile.absolutePath)
         return try {
-            prepared = imageProcessor.preparePdfJpeg(
-                imageData = decryptedImage,
+            val expectedHash = item.sha256Hash.trim().lowercase(Locale.ROOT)
+                .takeIf { hash -> isValidSha256Hex(hash) }
+            AesGcmCrypto.openToFile(
+                source = imageFile,
+                key = masterKey,
+                destination = tempImageFile,
+                syncToDisk = false,
+                associatedData = itemPayloadAad(item.id),
+                expectedSha256Hex = expectedHash,
+                onStagingFileCreated = { staging ->
+                    activeTempFilePaths.add(staging.absolutePath)
+                },
+                onStagingFileFinished = { staging ->
+                    activeTempFilePaths.remove(staging.absolutePath)
+                },
+                checkCancellation = checkCancellation,
+            )
+            imageProcessor.preparePdfJpegFromFile(
+                imageFile = tempImageFile,
                 mimeType = item.mimeType,
                 maxDimension = PDF_IMAGE_MAX_DIMENSION,
             )
-            prepared
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
         } finally {
-            if (prepared !== decryptedImage) {
-                Arrays.fill(decryptedImage, 0.toByte())
+            activeTempFilePaths.remove(tempImageFile.absolutePath)
+            deleteFilesBestEffort(tempImageFile)
+        }
+    }
+
+    private fun downscaleImageFromEncryptedFile(
+        encryptedImageFile: File,
+        itemId: String,
+        masterKey: ByteArray,
+        maxDimension: Int,
+        checkCancellation: () -> Unit = {},
+    ): ByteArray? {
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val tempImageFile = File(tempDir, "keben-ithumb-${UUID.randomUUID()}.tmp")
+        activeTempFilePaths.add(tempImageFile.absolutePath)
+        return try {
+            try {
+                AesGcmCrypto.openToFile(
+                    source = encryptedImageFile,
+                    key = masterKey,
+                    destination = tempImageFile,
+                    syncToDisk = false,
+                    associatedData = itemPayloadAad(itemId),
+                    onStagingFileCreated = { staging ->
+                        activeTempFilePaths.add(staging.absolutePath)
+                    },
+                    onStagingFileFinished = { staging ->
+                        activeTempFilePaths.remove(staging.absolutePath)
+                    },
+                    checkCancellation = checkCancellation,
+                )
+            } catch (_: KeystoreCorruptionException) {
+                throw VaultError.CorruptedData
             }
+            imageProcessor.downscaleFileToJpeg(tempImageFile, maxDimension)
+        } finally {
+            activeTempFilePaths.remove(tempImageFile.absolutePath)
+            deleteFilesBestEffort(tempImageFile)
+        }
+    }
+
+    private fun deriveImageThumbnailAndBlurFromEncryptedFile(
+        encryptedImageFile: File,
+        itemId: String,
+        masterKey: ByteArray,
+        checkCancellation: () -> Unit = {},
+    ): DefaultVaultImageProcessor.ThumbnailAndBlurResult {
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val tempImageFile = File(tempDir, "keben-ithumb-${UUID.randomUUID()}.tmp")
+        activeTempFilePaths.add(tempImageFile.absolutePath)
+        return try {
+            AesGcmCrypto.openToFile(
+                source = encryptedImageFile,
+                key = masterKey,
+                destination = tempImageFile,
+                syncToDisk = false,
+                associatedData = itemPayloadAad(itemId),
+                onStagingFileCreated = { staging ->
+                    activeTempFilePaths.add(staging.absolutePath)
+                },
+                onStagingFileFinished = { staging ->
+                    activeTempFilePaths.remove(staging.absolutePath)
+                },
+                checkCancellation = checkCancellation,
+            )
+            if (imageProcessor is DefaultVaultImageProcessor) {
+                imageProcessor.createThumbnailAndBlurFromFile(
+                    imageFile = tempImageFile,
+                    thumbnailMaxDimension = PERSISTED_THUMBNAIL_DIMENSION,
+                    blurMaxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                    blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                )
+            } else {
+                val thumbnailBytes = imageProcessor.downscaleFileToJpeg(
+                    imageFile = tempImageFile,
+                    maxDimension = PERSISTED_THUMBNAIL_DIMENSION,
+                )
+                val blurredBytes = thumbnailBytes?.let { thumb ->
+                    imageProcessor.blurToJpeg(
+                        imageData = thumb,
+                        maxDimension = BLURRED_THUMBNAIL_DIMENSION,
+                        blurRadius = BLURRED_THUMBNAIL_RADIUS,
+                    )
+                }
+                val blurredBitmap = blurredBytes?.let { bytes -> decodeBitmapOnAndroid(bytes) }
+                DefaultVaultImageProcessor.ThumbnailAndBlurResult(
+                    thumbnailBytes = thumbnailBytes,
+                    blurredBytes = blurredBytes,
+                    blurredBitmap = blurredBitmap,
+                )
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            DefaultVaultImageProcessor.ThumbnailAndBlurResult(null, null, null)
+        } finally {
+            activeTempFilePaths.remove(tempImageFile.absolutePath)
+            deleteFilesBestEffort(tempImageFile)
         }
     }
 
     private fun extractVideoPosterFromEncryptedFile(
         encryptedVideoFile: File,
+        itemId: String,
         masterKey: ByteArray,
         fileExtension: String,
         maxDimension: Int,
+        checkCancellation: () -> Unit = {},
     ): ByteArray? {
         if (Build.VERSION.SDK_INT == 0) {
             return imageProcessor.extractVideoPosterJpeg(
@@ -3072,17 +3477,29 @@ class EvidenceVaultStore(
             tempDir.mkdirs()
         }
         val tempVideoFile = File(tempDir, "keben-vthumb-${UUID.randomUUID()}.$safeExtension")
+        activeTempFilePaths.add(tempVideoFile.absolutePath)
         return try {
             AesGcmCrypto.openToFile(
                 source = encryptedVideoFile,
                 key = masterKey,
                 destination = tempVideoFile,
                 syncToDisk = false,
+                associatedData = itemPayloadAad(itemId),
+                onStagingFileCreated = { staging ->
+                    activeTempFilePaths.add(staging.absolutePath)
+                },
+                onStagingFileFinished = { staging ->
+                    activeTempFilePaths.remove(staging.absolutePath)
+                },
+                checkCancellation = checkCancellation,
             )
             imageProcessor.extractVideoPosterJpeg(tempVideoFile, maxDimension)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (_: Throwable) {
             null
         } finally {
+            activeTempFilePaths.remove(tempVideoFile.absolutePath)
             deleteFilesBestEffort(tempVideoFile)
         }
     }
@@ -3103,12 +3520,14 @@ class EvidenceVaultStore(
             tempDir.mkdirs()
         }
         val tempVideoFile = File(tempDir, "keben-vthumb-${UUID.randomUUID()}.$safeExtension")
+        activeTempFilePaths.add(tempVideoFile.absolutePath)
         return try {
             writeFileAtomically(tempVideoFile, videoData, syncToDisk = false)
             imageProcessor.extractVideoPosterJpeg(tempVideoFile, maxDimension)
         } catch (_: Throwable) {
             null
         } finally {
+            activeTempFilePaths.remove(tempVideoFile.absolutePath)
             deleteFilesBestEffort(tempVideoFile)
         }
     }
@@ -3170,7 +3589,11 @@ class EvidenceVaultStore(
             }
             val outcome = withContext(ioDispatcher) {
                 ensureVaultDirectories(vaultRootDir)
-                val keyCopy = acquireMasterKeyCopy(allowCreate = true)
+                val keyCopy = acquireMasterKeyCopy(
+                    allowCreate = true,
+                    expectedEpoch = expectedEpoch,
+                    requireUnlocked = false,
+                )
                 try {
                     val loadedItems = loadManifest(vaultRootDir, keyCopy)
                     val sorted = sortVaultItemsDescending(loadedItems)
@@ -3267,28 +3690,35 @@ class EvidenceVaultStore(
     ): DigestMatchResult? {
         val saltBytes = decodeBase64OrNull(record.salt) ?: return null
         val expectedDigest = decodeBase64OrNull(record.digest) ?: return null
-        if (saltBytes.isEmpty() || expectedDigest.isEmpty() || record.iterations <= 0) {
+        if (saltBytes.isEmpty() || expectedDigest.isEmpty()) {
             return null
         }
         return withContext(defaultDispatcher) {
             try {
                 when (record.algorithm) {
                     PinHashAlgorithm.PBKDF2_SHA256 -> {
+                        if (record.iterations !in Pbkdf2Crypto.MIN_ITERATIONS..Pbkdf2Crypto.MAX_ITERATIONS) {
+                            return@withContext null
+                        }
                         val candidate = Pbkdf2Crypto.derivePbkdf2Sha256(
                             pin = cleanPin,
                             salt = saltBytes,
                             iterations = record.iterations,
                         )
                         try {
+                            val matched = Pbkdf2Crypto.constantTimeEquals(candidate, expectedDigest)
                             DigestMatchResult(
-                                matched = Pbkdf2Crypto.constantTimeEquals(candidate, expectedDigest),
-                                needsUpgrade = false,
+                                matched = matched,
+                                needsUpgrade = matched && record.iterations < PIN_HASH_ITERATIONS,
                             )
                         } finally {
                             Arrays.fill(candidate, 0.toByte())
                         }
                     }
                     PinHashAlgorithm.LEGACY_SHA256_LOOP, null -> {
+                        if (record.iterations !in 1..Pbkdf2Crypto.MAX_ITERATIONS) {
+                            return@withContext null
+                        }
                         val candidate = Pbkdf2Crypto.deriveLegacySha256Loop(
                             pin = cleanPin,
                             salt = saltBytes,
@@ -3354,11 +3784,23 @@ class EvidenceVaultStore(
         }
     }
 
-    private fun loadPinRecordOrNull(account: String): StoredPinRecord? {
-        return try {
-            loadPinRecordStrict(account)
+    private fun probePinRecord(account: String): StoreReadResult<StoredPinRecord> {
+        val raw = try {
+            secureStore.loadItem(KEYSTORE_SERVICE, account)
+        } catch (_: KeystoreLockedException) {
+            return StoreReadResult.Locked
         } catch (_: Exception) {
-            null
+            return StoreReadResult.NotFound
+        } ?: return StoreReadResult.NotFound
+
+        return try {
+            val decoded = KeBenJson.decodeFromString(
+                StoredPinRecord.serializer(),
+                raw.toString(Charsets.UTF_8),
+            )
+            StoreReadResult.Found(decoded)
+        } catch (_: Exception) {
+            StoreReadResult.NotFound
         }
     }
 
@@ -3380,20 +3822,27 @@ class EvidenceVaultStore(
         }
     }
 
-    private fun loadThrottleRecordOrNull(account: String): StoredPinThrottleRecord? {
+    private fun probeThrottleRecord(account: String): StoreReadResult<StoredPinThrottleRecord> {
         val raw = try {
             secureStore.loadItem(KEYSTORE_SERVICE, account)
+        } catch (_: KeystoreLockedException) {
+            return StoreReadResult.Locked
         } catch (_: Exception) {
-            return null
-        } ?: return null
+            return StoreReadResult.NotFound
+        } ?: return StoreReadResult.NotFound
         return try {
-            KeBenJson.decodeFromString(
+            val decoded = KeBenJson.decodeFromString(
                 StoredPinThrottleRecord.serializer(),
                 raw.toString(Charsets.UTF_8),
             )
+            StoreReadResult.Found(decoded)
         } catch (_: Exception) {
-            null
+            StoreReadResult.NotFound
         }
+    }
+
+    private fun loadThrottleRecordOrNull(account: String): StoredPinThrottleRecord? {
+        return (probeThrottleRecord(account) as? StoreReadResult.Found)?.value
     }
 
     private fun ensureThrottleLoaded(account: String) {
@@ -3402,7 +3851,11 @@ class EvidenceVaultStore(
         if (alreadyLoaded) {
             return
         }
-        val loaded = toCachedThrottleRecord(loadThrottleRecordOrNull(account))
+        val probed = probeThrottleRecord(account)
+        if (probed is StoreReadResult.Locked) {
+            return
+        }
+        val loaded = toCachedThrottleRecord((probed as? StoreReadResult.Found)?.value)
         synchronized(stateLock) {
             if (isShared) {
                 if (!sharedPasscodeThrottleLoaded) {
@@ -3471,10 +3924,28 @@ class EvidenceVaultStore(
                 ?: max(0L, lockedUntilMonotonicMs - maxDurationMs)
             if (nowMonotonicMs >= recordedMonotonicMs) {
                 (lockedUntilMonotonicMs - nowMonotonicMs).coerceIn(0L, maxDurationMs)
-            } else if (lockedUntilWallMs != null) {
-                (lockedUntilWallMs - nowWallMs).coerceIn(0L, maxDurationMs)
             } else {
-                0L
+                val wallRemainingMs = if (lockedUntilWallMs != null) {
+                    (lockedUntilWallMs - nowWallMs).coerceIn(0L, maxDurationMs)
+                } else {
+                    0L
+                }
+                val recordedWallMs = throttle.bootTimeWallMs?.let { bootMs ->
+                    bootMs + recordedMonotonicMs
+                } ?: lockedUntilWallMs?.let { untilWallMs ->
+                    untilWallMs - maxDurationMs
+                }
+                val newBootWallMs = nowWallMs - nowMonotonicMs
+                val observedDowntimeMs = if (recordedWallMs != null) {
+                    (newBootWallMs - recordedWallMs).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val maxTrustedDowntimeMs = min(maxDurationMs / 2L, MAX_TRUSTED_REBOOT_DOWNTIME_MS)
+                val creditedDowntimeMs = min(observedDowntimeMs, maxTrustedDowntimeMs)
+                val postRebootMonotonicRemainingMs =
+                    (maxDurationMs - creditedDowntimeMs - nowMonotonicMs).coerceIn(0L, maxDurationMs)
+                max(wallRemainingMs, postRebootMonotonicRemainingMs)
             }
         } else if (lockedUntilWallMs != null) {
             (lockedUntilWallMs - nowWallMs).coerceIn(0L, maxDurationMs)
@@ -3510,6 +3981,7 @@ class EvidenceVaultStore(
             lockedUntil = durationMs?.let { delta -> Instant.ofEpochMilli(nowWallMs + delta).toString() },
             recordedMonotonicMs = if (durationMs != null) nowMonotonicMs else null,
             lockedUntilMonotonicMs = durationMs?.let { delta -> nowMonotonicMs + delta },
+            bootTimeWallMs = if (durationMs != null) nowWallMs - nowMonotonicMs else null,
         )
         updateCachedThrottle(account, record)
         try {
@@ -3528,8 +4000,72 @@ class EvidenceVaultStore(
         }
     }
 
-    private fun acquireMasterKeyCopy(allowCreate: Boolean): ByteArray {
+    private fun requireUnlockedEpoch(): Long {
+        return synchronized(stateLock) {
+            if (!_isUnlocked.value) {
+                throw VaultError.Locked
+            }
+            unlockEpoch.get()
+        }
+    }
+
+    internal fun evictCachedMasterKeyForTesting() {
         synchronized(stateLock) {
+            cachedMasterKey?.let { keyBytes ->
+                Arrays.fill(keyBytes, 0.toByte())
+            }
+            cachedMasterKey = null
+        }
+    }
+
+    private suspend fun <T> withTrackedUnlockedJob(
+        expectedEpoch: Long,
+        block: suspend () -> T,
+    ): T {
+        val parentJob = currentCoroutineContext()[Job]
+        val operationJob = Job(parentJob)
+        synchronized(inFlightLock) {
+            activeUnlockedJobs.add(operationJob)
+        }
+        val stillUnlocked = synchronized(stateLock) {
+            _isUnlocked.value && unlockEpoch.get() == expectedEpoch
+        }
+        if (!stillUnlocked) {
+            synchronized(inFlightLock) {
+                activeUnlockedJobs.remove(operationJob)
+            }
+            operationJob.cancel()
+            throw VaultError.Locked
+        }
+        return try {
+            withContext(operationJob) {
+                block()
+            }
+        } catch (cancellation: CancellationException) {
+            val lockedMidOperation = synchronized(stateLock) {
+                !_isUnlocked.value || unlockEpoch.get() != expectedEpoch
+            }
+            if (lockedMidOperation && (parentJob == null || parentJob.isActive)) {
+                throw VaultError.Locked
+            }
+            throw cancellation
+        } finally {
+            synchronized(inFlightLock) {
+                activeUnlockedJobs.remove(operationJob)
+            }
+            operationJob.complete()
+        }
+    }
+
+    private fun acquireMasterKeyCopy(
+        allowCreate: Boolean,
+        expectedEpoch: Long,
+        requireUnlocked: Boolean = true,
+    ): ByteArray {
+        synchronized(stateLock) {
+            if (unlockEpoch.get() != expectedEpoch || (requireUnlocked && !_isUnlocked.value)) {
+                throw VaultError.Locked
+            }
             cachedMasterKey?.let { existing ->
                 return existing.copyOf()
             }
@@ -3549,6 +4085,13 @@ class EvidenceVaultStore(
                 Arrays.fill(existingRaw, 0.toByte())
                 throw VaultError.CorruptedData
             }
+            val stillValid = synchronized(stateLock) {
+                unlockEpoch.get() == expectedEpoch && (!requireUnlocked || _isUnlocked.value)
+            }
+            if (!stillValid) {
+                Arrays.fill(existingRaw, 0.toByte())
+                throw VaultError.Locked
+            }
             return existingRaw
         }
 
@@ -3556,13 +4099,30 @@ class EvidenceVaultStore(
             throw VaultError.CorruptedData
         }
 
+        val stillValidBeforeCreate = synchronized(stateLock) {
+            unlockEpoch.get() == expectedEpoch && (!requireUnlocked || _isUnlocked.value)
+        }
+        if (!stillValidBeforeCreate) {
+            throw VaultError.Locked
+        }
+
         val freshKey = AesGcmCrypto.generateRandomKey()
         try {
             secureStore.saveItem(freshKey, KEYSTORE_SERVICE, masterKeyAccount)
+            val stillValidAfterCreate = synchronized(stateLock) {
+                unlockEpoch.get() == expectedEpoch && (!requireUnlocked || _isUnlocked.value)
+            }
+            if (!stillValidAfterCreate) {
+                Arrays.fill(freshKey, 0.toByte())
+                throw VaultError.Locked
+            }
             return freshKey
         } catch (_: KeystoreLockedException) {
             Arrays.fill(freshKey, 0.toByte())
             throw VaultError.Locked
+        } catch (locked: VaultError.Locked) {
+            Arrays.fill(freshKey, 0.toByte())
+            throw locked
         } catch (_: Exception) {
             Arrays.fill(freshKey, 0.toByte())
             throw VaultError.CorruptedData
@@ -3587,7 +4147,11 @@ class EvidenceVaultStore(
         } catch (_: IOException) {
             throw VaultError.CorruptedData
         }
-        val plaintext = decryptPayload(encrypted, masterKey)
+        val plaintext = decryptPayload(
+            encrypted = encrypted,
+            masterKey = masterKey,
+            associatedData = MANIFEST_AAD_BYTES,
+        )
         return try {
             KeBenJson.decodeFromString(
                 ListSerializer(VaultItem.serializer()),
@@ -3611,16 +4175,28 @@ class EvidenceVaultStore(
             manifestItems,
         ).toByteArray(Charsets.UTF_8)
         val encrypted = try {
-            AesGcmCrypto.seal(plaintext, masterKey)
+            AesGcmCrypto.seal(
+                plaintext = plaintext,
+                key = masterKey,
+                associatedData = MANIFEST_AAD_BYTES,
+            )
         } finally {
             Arrays.fill(plaintext, 0.toByte())
         }
         writeFileAtomically(File(directory, MANIFEST_FILENAME), encrypted)
     }
 
-    private fun decryptPayload(encrypted: ByteArray, masterKey: ByteArray): ByteArray {
+    private fun decryptPayload(
+        encrypted: ByteArray,
+        masterKey: ByteArray,
+        associatedData: ByteArray = ByteArray(0),
+    ): ByteArray {
         return try {
-            AesGcmCrypto.open(encrypted, masterKey)
+            AesGcmCrypto.open(
+                combined = encrypted,
+                key = masterKey,
+                associatedData = associatedData,
+            )
         } catch (_: KeystoreCorruptionException) {
             throw VaultError.CorruptedData
         } catch (_: Exception) {
@@ -3668,11 +4244,13 @@ class EvidenceVaultStore(
                 val previous = cleanupJob
                 cleanupJob = backgroundScope.launch(ioDispatcher) {
                     previous?.join()
+                    val protectedPaths = activeTempFilePaths.toSet()
                     performTemporaryCleanup(
                         directory = tempDir,
                         olderThanMillis = olderThanMillis,
                         includeMediaTemps = includeMediaTemps,
                         nowMillis = nowMillis,
+                        protectedPaths = protectedPaths,
                     )
                     if (secondaryShareDir != null) {
                         performTemporaryCleanup(
@@ -3680,16 +4258,19 @@ class EvidenceVaultStore(
                             olderThanMillis = olderThanMillis,
                             includeMediaTemps = includeMediaTemps,
                             nowMillis = nowMillis,
+                            protectedPaths = protectedPaths,
                         )
                     }
                 }
             }
         } else {
+            val protectedPaths = activeTempFilePaths.toSet()
             performTemporaryCleanup(
                 directory = tempDir,
                 olderThanMillis = olderThanMillis,
                 includeMediaTemps = includeMediaTemps,
                 nowMillis = nowMillis,
+                protectedPaths = protectedPaths,
             )
             if (secondaryShareDir != null) {
                 performTemporaryCleanup(
@@ -3697,6 +4278,7 @@ class EvidenceVaultStore(
                     olderThanMillis = olderThanMillis,
                     includeMediaTemps = includeMediaTemps,
                     nowMillis = nowMillis,
+                    protectedPaths = protectedPaths,
                 )
             }
         }
@@ -3730,14 +4312,79 @@ class EvidenceVaultStore(
         val lockedUntilWallMs: Long?,
     )
 
+    private sealed class StoreReadResult<out T> {
+        data class Found<T>(val value: T) : StoreReadResult<T>()
+        data object NotFound : StoreReadResult<Nothing>()
+        data object Locked : StoreReadResult<Nothing>()
+    }
+
     private data class InitialProbeResult(
-        val hasPin: Boolean,
-        val hasSharedPasscode: Boolean,
+        val pinProbe: StoreReadResult<StoredPinRecord>,
+        val sharedProbe: StoreReadResult<StoredPinRecord>,
         val hasExistingVaultData: Boolean,
         val biometricsAvailable: Boolean,
-        val pinThrottle: CachedThrottleRecord?,
-        val sharedPasscodeThrottle: CachedThrottleRecord?,
+        val pinThrottleProbe: StoreReadResult<StoredPinThrottleRecord>,
+        val sharedPasscodeThrottleProbe: StoreReadResult<StoredPinThrottleRecord>,
     )
+
+    private class SizeCappedFileOutputStream(
+        private val targetFile: File,
+        private val maxBytes: Long?,
+        bufferBytes: Int,
+    ) : OutputStream() {
+        private var fileOutput: BufferedOutputStream? = BufferedOutputStream(
+            FileOutputStream(targetFile),
+            bufferBytes,
+        )
+        var totalBytesWritten: Long = 0L
+            private set
+        var exceededLimit: Boolean = false
+            private set
+
+        override fun write(value: Int) {
+            totalBytesWritten += 1L
+            if (exceedLimitIfNeeded()) {
+                return
+            }
+            fileOutput?.write(value)
+        }
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int) {
+            if (length <= 0) {
+                return
+            }
+            totalBytesWritten += length.toLong()
+            if (exceedLimitIfNeeded()) {
+                return
+            }
+            fileOutput?.write(buffer, offset, length)
+        }
+
+        override fun flush() {
+            fileOutput?.flush()
+        }
+
+        override fun close() {
+            val active = fileOutput
+            fileOutput = null
+            active?.close()
+        }
+
+        private fun exceedLimitIfNeeded(): Boolean {
+            if (exceededLimit) {
+                return true
+            }
+            if (maxBytes != null && totalBytesWritten > maxBytes) {
+                exceededLimit = true
+                val active = fileOutput
+                fileOutput = null
+                runCatching { active?.close() }
+                runCatching { targetFile.delete() }
+                return true
+            }
+            return false
+        }
+    }
 
     private data class UnlockOutcome(
         val masterKeyCopy: ByteArray,
@@ -3753,6 +4400,7 @@ class EvidenceVaultStore(
         val blurredBytes: ByteArray?,
         val blurredBitmap: Bitmap?,
         val sha256Hex: String,
+        val byteSize: Long,
     )
 
     private class PrependedBoundedInputStream(
@@ -3836,6 +4484,17 @@ class EvidenceVaultStore(
         const val LEGACY_PIN_HASH_ITERATIONS = Pbkdf2Crypto.LEGACY_ITERATIONS
         const val MAX_PIN_FAILURES_BEFORE_LOCKOUT = 5
         const val MAX_LOCKOUT_SECONDS = 900
+        private const val MAX_TRUSTED_REBOOT_DOWNTIME_MS = 60_000L
+        private val MANIFEST_AAD_BYTES: ByteArray = "KBNV3:manifest".toByteArray(Charsets.UTF_8)
+
+        internal fun itemPayloadAad(itemId: String): ByteArray =
+            "KBNV3:item:$itemId".toByteArray(Charsets.UTF_8)
+
+        internal fun itemThumbnailAad(itemId: String): ByteArray =
+            "KBNV3:thumb:$itemId".toByteArray(Charsets.UTF_8)
+
+        internal fun itemBlurredAad(itemId: String): ByteArray =
+            "KBNV3:blur:$itemId".toByteArray(Charsets.UTF_8)
         const val PERSISTED_THUMBNAIL_DIMENSION = 420
         const val PERSISTED_VIDEO_POSTER_DIMENSION = 960
         const val BLURRED_THUMBNAIL_DIMENSION = 64
@@ -3851,7 +4510,7 @@ class EvidenceVaultStore(
         const val SHARED_PASSCODE_THROTTLE_ACCOUNT_PREFIX = "vault.sharedpasscode.throttle.v1"
 
         private const val MANIFEST_FILENAME = "manifest.enc"
-        private const val ITEMS_SUBDIR = "items"
+        private const val ITEMS_SUBDIRECTORY = "items"
         private const val PIN_SALT_BYTES = 16
         private const val MAX_CONCURRENT_DECODES = 3
         private const val MAX_CONCURRENT_PDF_IMAGES = 1
@@ -3877,10 +4536,8 @@ class EvidenceVaultStore(
             "mkv",
         )
 
-        private val hexDigits = charArrayOf(
-            '0', '1', '2', '3', '4', '5', '6', '7',
-            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-        )
+        private val fallbackCleanupScope: CoroutineScope =
+            CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private fun computeMediaCacheMaxBytes(): Long {
             return minOf(
@@ -4023,11 +4680,11 @@ class EvidenceVaultStore(
         }
 
         private fun thumbnailRelativePath(itemId: String): String {
-            return "$ITEMS_SUBDIR/$itemId.thumb.enc"
+            return "$ITEMS_SUBDIRECTORY/$itemId.thumb.enc"
         }
 
         private fun blurredThumbnailRelativePath(itemId: String): String {
-            return "$ITEMS_SUBDIR/$itemId.blur.enc"
+            return "$ITEMS_SUBDIRECTORY/$itemId.blur.enc"
         }
 
         private fun thumbnailCacheKey(itemId: String, maxDimension: Int): String {
@@ -4115,7 +4772,7 @@ class EvidenceVaultStore(
             if (File(directory, MANIFEST_FILENAME).exists()) {
                 return true
             }
-            val itemsDir = File(directory, ITEMS_SUBDIR)
+            val itemsDir = File(directory, ITEMS_SUBDIRECTORY)
             if (!itemsDir.exists()) {
                 return false
             }
@@ -4129,7 +4786,7 @@ class EvidenceVaultStore(
             if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) {
                 throw IOException("Failed to create vault directory")
             }
-            val itemsDir = File(directory, ITEMS_SUBDIR)
+            val itemsDir = File(directory, ITEMS_SUBDIRECTORY)
             if (!itemsDir.exists() && !itemsDir.mkdirs() && !itemsDir.isDirectory) {
                 throw IOException("Failed to create vault items directory")
             }
@@ -4192,11 +4849,72 @@ class EvidenceVaultStore(
             }
         }
 
-        private fun performTemporaryCleanup(
+        internal fun isProtectedTempFileOrStaging(
+            file: File,
+            protectedPaths: Set<String>,
+        ): Boolean {
+            if (protectedPaths.isEmpty()) {
+                return false
+            }
+            val candidatePath = file.absolutePath
+            if (candidatePath in protectedPaths) {
+                return true
+            }
+            val candidateName = file.name
+            if (!candidateName.endsWith(".tmp")) {
+                return false
+            }
+            val candidateParent = file.parentFile?.absolutePath ?: return false
+            for (protectedPath in protectedPaths) {
+                val protectedFile = File(protectedPath)
+                if (
+                    protectedFile.parentFile?.absolutePath == candidateParent &&
+                    candidateName.startsWith("${protectedFile.name}.")
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        internal fun sweepOrphanedVaultStagingFiles(
+            directory: File,
+            modifiedBeforeMillis: Long? = null,
+        ) {
+            sweepTmpFilesInDir(directory, modifiedBeforeMillis)
+            val itemsDir = File(directory, ITEMS_SUBDIRECTORY)
+            sweepTmpFilesInDir(itemsDir, modifiedBeforeMillis)
+        }
+
+        private fun sweepTmpFilesInDir(
+            directory: File,
+            modifiedBeforeMillis: Long?,
+        ) {
+            if (!directory.exists() || !directory.isDirectory) {
+                return
+            }
+            val entries = directory.listFiles() ?: return
+            for (entry in entries) {
+                if (!entry.isFile || !entry.name.endsWith(".tmp")) {
+                    continue
+                }
+                if (modifiedBeforeMillis != null && entry.lastModified() >= modifiedBeforeMillis) {
+                    continue
+                }
+                try {
+                    entry.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        internal fun performTemporaryCleanup(
             directory: File,
             olderThanMillis: Long,
             includeMediaTemps: Boolean,
             nowMillis: Long,
+            modifiedBeforeMillis: Long? = null,
+            protectedPaths: Set<String> = emptySet(),
         ) {
             if (!directory.exists() || !directory.isDirectory) {
                 return
@@ -4207,17 +4925,29 @@ class EvidenceVaultStore(
                 if (!file.isFile) {
                     continue
                 }
+                if (isProtectedTempFileOrStaging(file, protectedPaths)) {
+                    continue
+                }
                 val name = file.name
-                val isExportedPdf = name.startsWith("KeBen-BangChung-") && name.endsWith(".pdf")
+                val isExportedPdf = name.startsWith("KeBen-BangChung-") && (
+                    name.endsWith(".pdf") || name.endsWith(".tmp")
+                )
                 val isVideoPlaybackTemp = includeMediaTemps && name.startsWith("keben-vplay-")
                 val isMediaTemp = includeMediaTemps && (
-                    name.startsWith("keben-vthumb-") || name.startsWith("keben-picked-")
+                    name.startsWith("keben-vthumb-") ||
+                        name.startsWith("keben-ithumb-") ||
+                        name.startsWith("keben-pdfimg-") ||
+                        name.startsWith("keben-upload-") ||
+                        name.startsWith("keben-picked-")
                 )
                 if (!isExportedPdf && !isVideoPlaybackTemp && !isMediaTemp) {
                     continue
                 }
+                val modifiedMillis = file.lastModified()
+                if (modifiedBeforeMillis != null && modifiedMillis >= modifiedBeforeMillis) {
+                    continue
+                }
                 if (olderThanMillis > 0L && !isVideoPlaybackTemp) {
-                    val modifiedMillis = file.lastModified()
                     if (modifiedMillis > cutoffMillis) {
                         continue
                     }
@@ -4284,14 +5014,6 @@ class EvidenceVaultStore(
             }
         }
 
-        private fun toHexString(bytes: ByteArray): String {
-            val chars = CharArray(bytes.size * 2)
-            for (index in bytes.indices) {
-                val unsignedByte = bytes[index].toInt() and 0xFF
-                chars[index * 2] = hexDigits[unsignedByte ushr 4]
-                chars[index * 2 + 1] = hexDigits[unsignedByte and 0x0F]
-            }
-            return String(chars)
-        }
+        private fun toHexString(bytes: ByteArray): String = MediaBitmapSupport.bytesToHex(bytes)
     }
 }

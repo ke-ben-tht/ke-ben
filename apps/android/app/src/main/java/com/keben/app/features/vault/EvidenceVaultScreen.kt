@@ -120,11 +120,13 @@ import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.ProtectedEvidenceImage
 import com.keben.app.core.design.RateLimitCountdownBanner
 import com.keben.app.core.design.SecondaryCapsuleButton
+import com.keben.app.core.design.StableList
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
 import com.keben.app.core.design.horizontalShake
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -341,6 +343,8 @@ fun EvidenceVaultScreen(
                         activity = hostActivity,
                         title = "Mở khóa Két bằng chứng",
                         subtitle = "Xác thực sinh trắc học để mở Két bằng chứng.",
+                        requireUnchangedEnrollment = hasPin,
+                        domain = BiometricGateDomain.VAULT,
                     )
                     biometricOutcome = outcome
                     outcome
@@ -359,7 +363,7 @@ fun EvidenceVaultScreen(
                     }
                     biometricOutcome == BiometricOutcome.CANCELLED -> Unit
                     biometricOutcome == BiometricOutcome.UNAVAILABLE -> {
-                        vault.refreshBiometryStateAsync()
+                        vault.refreshBiometricsStateAsync()
                         unlockError = biometrics.lastErrorMessage()
                             ?.takeIf { message -> message.isNotBlank() }
                             ?: "${biometrics.label()} hiện không khả dụng trên thiết bị này."
@@ -452,7 +456,7 @@ fun EvidenceVaultScreen(
                     return@launch
                 }
                 val previousFile = lastExportedPdfFile
-                val sharedFile = shareVaultPdfFile(context, exportedFile)
+                val sharedFile = shareVaultPdfFile(context, exportedFile, vault)
                 lastExportedPdfFile = sharedFile
                 if (previousFile != null && previousFile != sharedFile) {
                     vault.deleteTemporaryFileAsync(previousFile)
@@ -504,7 +508,7 @@ fun EvidenceVaultScreen(
             return@LaunchedEffect
         }
         vault.hydrateInitialStateIfNeeded()
-        vault.refreshBiometryStateAsync()
+        vault.refreshBiometricsStateAsync()
         vault.refreshLockoutState()
     }
 
@@ -621,7 +625,7 @@ fun EvidenceVaultScreen(
                     if (currentIsStudentAccount) {
                         vault.refreshLockoutState()
                         coroutineScope.launch {
-                            vault.refreshBiometryStateAsync()
+                            vault.refreshBiometricsStateAsync()
                         }
                     }
                 }
@@ -951,7 +955,7 @@ fun EvidenceVaultScreen(
                                     contentType = "vault-action-strip",
                                 ) {
                                     VaultActionStrip(
-                                        items = actionTargets,
+                                        itemCount = actionTargets.size,
                                         isSelectionMode = isSelecting,
                                         isExportingPdf = isExportingPdf,
                                         isAccessibilityFontScale = isAccessibilityFontScale,
@@ -1144,10 +1148,11 @@ fun EvidenceVaultScreen(
             }
 
             is ActiveVaultSheet.SendPdfPack -> {
-                SendVaultEvidenceToCaseSheet(
+                val stableSheetItems = remember(sheet.items) { StableList(sheet.items) }
+                SendVaultPdfPackToCaseSheet(
                     appState = appState,
                     vault = vault,
-                    items = sheet.items,
+                    items = stableSheetItems,
                     onCreateNewReport = {
                         pendingTransition = if (sheet.items.size == 1) {
                             PendingVaultTransition.CreateNewCaseWithItem(sheet.items.first())
@@ -1549,7 +1554,7 @@ private fun PreservedSensitiveReportCard(
 
 @Composable
 private fun VaultActionStrip(
-    items: List<VaultItem>,
+    itemCount: Int,
     isSelectionMode: Boolean,
     isExportingPdf: Boolean,
     isAccessibilityFontScale: Boolean,
@@ -1558,12 +1563,12 @@ private fun VaultActionStrip(
     modifier: Modifier = Modifier,
 ) {
     val colors = KeBenTheme.colors
-    val sendTitle = if (isSelectionMode && items.isEmpty()) {
+    val sendTitle = if (isSelectionMode && itemCount == 0) {
         "Chọn mục để gửi PDF"
     } else {
-        "Gửi gói PDF (${items.size})"
+        "Gửi gói PDF ($itemCount)"
     }
-    val actionEnabled = items.isNotEmpty() && !isExportingPdf
+    val actionEnabled = itemCount > 0 && !isExportingPdf
 
     if (isAccessibilityFontScale) {
         Column(
@@ -1591,7 +1596,7 @@ private fun VaultActionStrip(
                 modifier = Modifier
                     .fillMaxWidth()
                     .semantics {
-                        contentDescription = "Xuất gói PDF gồm ${items.size} mục"
+                        contentDescription = "Xuất gói PDF gồm $itemCount mục"
                     },
                 leadingIcon = {
                     if (isExportingPdf) {
@@ -1649,7 +1654,7 @@ private fun VaultActionStrip(
                         contentDescription = if (isExportingPdf) {
                             "Đang xuất gói PDF"
                         } else {
-                            "Xuất gói PDF gồm ${items.size} mục"
+                            "Xuất gói PDF gồm $itemCount mục"
                         }
                     },
             ) {

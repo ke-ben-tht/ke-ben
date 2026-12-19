@@ -1,8 +1,6 @@
 package com.keben.app.features.vault
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -14,7 +12,9 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.core.content.res.ResourcesCompat
+import androidx.core.graphics.withTranslation
 import com.keben.app.R
+import com.keben.app.core.media.MediaBitmapSupport
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.OccurredAtFormatter
 import java.io.ByteArrayOutputStream
@@ -31,9 +31,15 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 
-class VaultPdfExporter(
+class VaultPdfExporter internal constructor(
     private val context: Context? = null,
+    private val isAndroidRuntime: () -> Boolean = { Build.VERSION.SDK_INT > 0 },
 ) {
+    constructor(context: Context? = null) : this(
+        context = context,
+        isAndroidRuntime = { Build.VERSION.SDK_INT > 0 },
+    )
+
     fun exportPdfBytes(
         items: List<VaultItem>,
         exportInstant: Instant,
@@ -56,17 +62,18 @@ class VaultPdfExporter(
         outputStream: OutputStream,
     ) {
         require(items.isNotEmpty()) { "Chưa có bằng chứng nào để xuất PDF." }
-        if (Build.VERSION.SDK_INT > 0) {
+        if (isAndroidRuntime()) {
             val rendered = renderWithAndroidPdfDocumentToStream(
                 items = items,
                 exportInstant = exportInstant,
                 imageProvider = imageProvider,
                 outputStream = outputStream,
             )
-            if (rendered) {
-                outputStream.flush()
-                return
+            if (!rendered) {
+                throw IOException("Không thể tạo tệp PDF bằng chứng đầy đủ ảnh và tiếng Việt.")
             }
+            outputStream.flush()
+            return
         }
         renderDeterministicPdf14ToStream(
             items = items,
@@ -75,13 +82,6 @@ class VaultPdfExporter(
             outputStream = outputStream,
         )
         outputStream.flush()
-    }
-
-    private fun isJpegBytes(bytes: ByteArray): Boolean {
-        return bytes.size >= 3 &&
-            bytes[0] == 0xFF.toByte() &&
-            bytes[1] == 0xD8.toByte() &&
-            bytes[2] == 0xFF.toByte()
     }
 
     private class HeaderValidatingOutputStream(
@@ -206,10 +206,9 @@ class VaultPdfExporter(
                 return false
             }
             val canvas = currentCanvas ?: return false
-            canvas.save()
-            canvas.translate(MARGIN_PT, cursorY)
-            layout.draw(canvas)
-            canvas.restore()
+            canvas.withTranslation(MARGIN_PT, cursorY) {
+                layout.draw(this)
+            }
             cursorY += heightPt + spacingAfterPt
             return true
         }
@@ -235,40 +234,14 @@ class VaultPdfExporter(
             maxWidthPt: Float,
             maxHeightPt: Float,
         ): Boolean {
-            val boundsOptions = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeByteArray(
-                imageBytes,
-                0,
-                imageBytes.size,
-                boundsOptions,
-            )
-            val sourceWidth = boundsOptions.outWidth
-            val sourceHeight = boundsOptions.outHeight
-            if (sourceWidth <= 0 || sourceHeight <= 0) {
-                return true
-            }
             val fittedMaxWidthPt = min(CONTENT_WIDTH_PT, maxWidthPt)
             val targetWidthPx = max(1, ceil(fittedMaxWidthPt * PDF_BITMAP_TARGET_DENSITY).toInt())
             val targetHeightPx = max(1, ceil(maxHeightPt * PDF_BITMAP_TARGET_DENSITY).toInt())
-            val sampleSize = computeBitmapSampleSize(
-                sourceWidth = sourceWidth,
-                sourceHeight = sourceHeight,
-                targetWidth = targetWidthPx,
-                targetHeight = targetHeightPx,
-            )
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                if (isJpegBytes(imageBytes)) {
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                }
-            }
-            val decodedBitmap = BitmapFactory.decodeByteArray(
-                imageBytes,
-                0,
-                imageBytes.size,
-                decodeOptions,
+            val decodedBitmap = MediaBitmapSupport.decodeBitmapForPdf(
+                imageBytes = imageBytes,
+                targetWidthPx = targetWidthPx,
+                targetHeightPx = targetHeightPx,
+                preferRgb565ForJpeg = true,
             ) ?: return true
             try {
                 val bitmapWidth = decodedBitmap.width
@@ -858,19 +831,12 @@ class VaultPdfExporter(
             targetWidth: Int,
             targetHeight: Int,
         ): Int {
-            if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
-                return 1
-            }
-            var sampleSize = 1
-            val halfWidth = sourceWidth / 2
-            val halfHeight = sourceHeight / 2
-            while (
-                sampleSize <= Int.MAX_VALUE / 2 &&
-                (halfWidth / sampleSize >= targetWidth || halfHeight / sampleSize >= targetHeight)
-            ) {
-                sampleSize *= 2
-            }
-            return sampleSize
+            return MediaBitmapSupport.computeBitmapSampleSize(
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+            )
         }
     }
 }
