@@ -121,104 +121,34 @@ struct ContentView: View {
     }
 
     var body: some View {
+        lifecycleObservedContent
+            .task(id: messageNotificationPollKey) {
+                await runMessageNotificationPolling()
+            }
+            .task(id: friendRealtimeConnectionKey) {
+                await runFriendRealtimeIfEligible()
+            }
+            .task(id: caseRealtimeConnectionKey) {
+                await runCaseRealtimeIfEligible()
+            }
+            .task {
+                await runInitialSessionBootstrap()
+            }
+    }
+
+    private var rootContent: some View {
         Group {
             if app.session != nil {
                 studentTabView
                     .sheet(item: $activeSheet, onDismiss: consumePendingSheet) { sheet in
-                        switch sheet {
-                        case .settings:
-                            SettingsSheet(
-                                app: app,
-                                vault: vault,
-                                appearance: $appearance,
-                                onOpenProfile: { biometricNotice in
-                                    presentProfileSheet(biometricNotice: biometricNotice)
-                                }
-                            )
-                            .preferredColorScheme(appearance.colorScheme)
-                        case .profile:
-                            ProfileSheet(
-                                app: app,
-                                onOpenFriendSearch: { initialQuery in
-                                    presentFriendSearchSheet(initialQuery: initialQuery, autoOpenScanner: false)
-                                }
-                            )
-                            .preferredColorScheme(appearance.colorScheme)
-                        case .passcodeForProfile(let biometricNotice):
-                            PasscodeSheet(
-                                app: app,
-                                vault: vault,
-                                mode: hasSharedPasscode ? .unlock : .setup,
-                                reason: "Nhập mã 4 số để mở hồ sơ của bạn.",
-                                biometricReason: "Mở khóa Hồ sơ của bạn.",
-                                initialErrorMessage: biometricNotice
-                            ) {
-                                app.unlockPasscodeSession()
-                                pendingSheet = .profile
-                            }
-                            .preferredColorScheme(appearance.colorScheme)
-                        case .friendSearch(let initialQuery, let autoOpenScanner, let preflight):
-                            FriendSearchSheet(
-                                app: app,
-                                initialQuery: initialQuery,
-                                autoOpenScanner: autoOpenScanner,
-                                preflightLookup: preflight,
-                                onFriendsChanged: { app.bumpFriendsRefresh() },
-                                onOpenFriendChat: { friendshipID in
-                                    pendingWHO5Handoff = nil
-                                    pendingFriendDestination = .friend(friendshipID)
-                                    pendingTabAfterSheetDismiss = .friends
-                                    activeSheet = nil
-                                }
-                            )
-                            .preferredColorScheme(appearance.colorScheme)
-                        case .report(let draft):
-                            ReportFlowView(
-                                app: app,
-                                vault: vault,
-                                initialCategory: draft.initialCategory,
-                                initialIsWitness: draft.initialIsWitness,
-                                initialImminentDanger: draft.initialImminentDanger,
-                                initialDescription: draft.initialDescription,
-                                initialVaultItem: draft.initialVaultItem,
-                                onCaseCreated: { created in
-                                    pendingCrossTabCase = created
-                                    selectedTab = .home
-                                },
-                                onOpenCase: { created in
-                                    pendingCrossTabCase = created
-                                    pendingOpenCaseIDAfterSheetDismiss = created.id
-                                    pendingTabAfterSheetDismiss = .home
-                                    activeSheet = nil
-                                }
-                            )
-                            .preferredColorScheme(appearance.colorScheme)
-                        }
+                        activeSheetContent(for: sheet)
                     }
                     .background(AppTheme.canvasBackground.ignoresSafeArea())
             } else {
                 AuthView(app: app)
             }
         }
-        .background(
-            PrivacyShieldWindowPresenter(
-                isEnabled: true,
-                shouldShieldOnInactive: app.session != nil,
-                isPresented: (scenePhase != .active && app.session != nil) || isScreenCaptured,
-                isScreenCaptureProtected: isScreenCaptured,
-                appearance: appearance,
-                onScreenCaptureChange: { captured in
-                    if isScreenCaptured != captured {
-                        isScreenCaptured = captured
-                    }
-                    if captured {
-                        vault.lock()
-                    }
-                }
-            ) {
-                privacyShield
-            }
-        )
+        .background(privacyShieldBackground)
         .onChange(of: isScreenCaptured) { _, captured in
             if captured {
                 vault.lock()
@@ -233,292 +163,424 @@ struct ContentView: View {
         .environment(\.locale, Locale(identifier: "vi_VN"))
         .preferredColorScheme(appearance.colorScheme)
         .tint(AppTheme.accent)
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                let enteredAtUptime = EvidenceVaultStore.defaultMonotonicUptime()
-                backgroundedAtUptime = enteredAtUptime
-                backgroundLockTask?.cancel()
-                endBackgroundLockTaskIfNeeded()
-                let taskBox = BackgroundTaskBox()
-                backgroundLockTaskBox = taskBox
-                let startedTaskID = UIApplication.shared.beginBackgroundTask(withName: "VaultAutoLock") {
-                    let expiredID = taskBox.claimForEnd(expired: true)
-                    let expireLock: @MainActor () -> Void = {
-                        vault.lock()
-                        app.lockPasscodeSession(manual: false)
-                        needsSessionRestoreOnActive = true
-                        backgroundLockTask?.cancel()
-                        backgroundLockTask = nil
-                        backgroundedAtUptime = nil
-                        if backgroundLockTaskBox === taskBox {
-                            backgroundLockTaskBox = nil
-                        }
-                        if expiredID != .invalid {
-                            UIApplication.shared.endBackgroundTask(expiredID)
-                        }
-                    }
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated {
-                            expireLock()
-                        }
-                    } else {
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                expireLock()
-                            }
-                        }
-                    }
-                }
-                if !taskBox.store(startedTaskID) {
-                    if startedTaskID != .invalid {
-                        UIApplication.shared.endBackgroundTask(startedTaskID)
-                    }
-                    if backgroundLockTaskBox === taskBox {
-                        backgroundLockTaskBox = nil
-                    }
-                }
-                backgroundLockTask = Task {
-                    defer {
-                        endBackgroundLockTask(in: taskBox)
-                    }
-                    try? await Task.sleep(for: .seconds(Self.backgroundAutoLockGraceSeconds))
-                    guard !Task.isCancelled, scenePhase == .background else { return }
-                    vault.lock()
-                    app.lockPasscodeSession(manual: false)
-                    needsSessionRestoreOnActive = true
-                    backgroundedAtUptime = nil
-                    backgroundLockTask = nil
-                }
-                app.notifications.setActiveThread(nil)
-                app.notifications.requestFriendsReconcile()
-                app.notifications.flushPendingSnapshot(synchronous: false)
-                app.notifications.scheduleBackgroundRefreshIfNeeded(for: app.session)
-            } else if newPhase == .inactive {
-                if let enteredAtUptime = backgroundedAtUptime,
-                   EvidenceVaultStore.defaultMonotonicUptime() - enteredAtUptime >= Self.backgroundAutoLockGraceSeconds {
-                    backgroundLockTask?.cancel()
-                    backgroundLockTask = nil
-                    backgroundedAtUptime = nil
-                    vault.lock()
-                    app.lockPasscodeSession(manual: false)
-                    needsSessionRestoreOnActive = true
-                    endBackgroundLockTaskIfNeeded()
-                }
-            } else if newPhase == .active {
-                backgroundLockTask?.cancel()
-                backgroundLockTask = nil
-                endBackgroundLockTaskIfNeeded()
-                if let enteredAtUptime = backgroundedAtUptime {
-                    backgroundedAtUptime = nil
-                    if EvidenceVaultStore.defaultMonotonicUptime() - enteredAtUptime >= Self.backgroundAutoLockGraceSeconds {
-                        vault.lock()
-                        app.lockPasscodeSession(manual: false)
-                        needsSessionRestoreOnActive = true
-                    }
-                }
-                isScreenCaptured = Self.isAnyConnectedSceneCaptured()
-                if isScreenCaptured {
-                    vault.lock()
-                }
-                let shouldRestoreSession = needsSessionRestoreOnActive
-                needsSessionRestoreOnActive = false
-                let restoredPendingSession = app.reloadPendingKeychainSessionIfNeeded()
-                app.notifications.preloadSoundIfActiveAndEnabled()
-                Task {
-                    await vault.hydrateInitialStateIfNeeded()
-                    await vault.refreshBiometryStateAsync()
-                    if restoredPendingSession || shouldRestoreSession {
-                        await app.restoreSession()
-                        if let serverDate = app.lastTrustedServerDate {
-                            vault.reconcileTrustedServerDate(serverDate)
-                        }
-                    }
-                    await app.notifications.refreshAuthorizationState(for: app.session?.userID)
-                }
-                if !restoredPendingSession {
-                    consumePendingNotificationRoute()
-                    consumePendingFriendSearchCodeIfReady(routeIfLocked: false)
-                }
+    }
+
+    private var lifecycleObservedContent: some View {
+        rootContent
+            .onChange(of: scenePhase) { _, newPhase in
+                handleScenePhaseChange(newPhase)
             }
-        }
-        .onOpenURL { url in
-            handleIncomingURL(url)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-            let isProtectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
-            SharedStore.clearKeychainOnFreshInstallIfNeeded(
-                isProtectedDataAvailable: isProtectedDataAvailable
-            )
-            EvidenceVaultStore.purgeOrphanedTemporaryArtifactsOnLaunchIfNeeded(
-                isProtectedDataAvailable: isProtectedDataAvailable
-            )
-            app.notifications.migrateLegacySnapshotsIfAvailable(
-                isProtectedDataAvailable: isProtectedDataAvailable
-            )
-            let restoredSession = app.reloadPendingKeychainSessionIfNeeded()
-            Task {
-                await vault.hydrateInitialStateIfNeeded()
-                if restoredSession {
-                    await app.restoreSession()
-                    if let serverDate = app.lastTrustedServerDate {
-                        vault.reconcileTrustedServerDate(serverDate)
-                    }
-                    await app.notifications.refreshAuthorizationState(for: app.session?.userID)
-                }
+            .onOpenURL { url in
+                handleIncomingURL(url)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                handleProtectedDataDidBecomeAvailable()
+            }
+            .onChange(of: legibilityWeight) { _, newWeight in
+                AppTheme.configureTypography(legibilityWeight: newWeight)
+            }
+            .onChange(of: app.session?.userID) { oldUserID, newUserID in
+                handleSessionUserChange(oldUserID: oldUserID, newUserID: newUserID)
+            }
+            .onChange(of: app.authoritativeProfileSyncNonce) { _, _ in
                 reconcileServerPasscodeState()
             }
-        }
-        .onChange(of: legibilityWeight) { _, newWeight in
-            AppTheme.configureTypography(legibilityWeight: newWeight)
-        }
-        .onChange(of: app.session?.userID) { oldUserID, newUserID in
-            if oldUserID != newUserID {
-                backgroundLockTask?.cancel()
-                backgroundLockTask = nil
-                backgroundedAtUptime = nil
-                needsSessionRestoreOnActive = false
-                endBackgroundLockTaskIfNeeded()
-                activeSheet?.cancelPreflightIfAny()
-                pendingSheet?.cancelPreflightIfAny()
-                if oldUserID != nil {
-                    AppState.clearDailyReminder()
-                    pendingFriendSearchCode = nil
-                }
-                vault.lock()
-                vault.purgeAllTemporaryArtifacts()
-                let nextVault = EvidenceVaultStore(userScope: newUserID, deferInitialProbe: true)
-                vault = nextVault
-                Task {
-                    await nextVault.hydrateInitialStateIfNeeded()
-                }
-                pendingCrossTabCase = nil
-                pendingOpenCaseID = nil
-                pendingOpenCaseIDAfterSheetDismiss = nil
-                pendingFriendDestination = nil
-                pendingWHO5Handoff = nil
-                pendingTabAfterSheetDismiss = nil
+            .onChange(of: app.isPasscodeUnlocked) { _, unlocked in
+                handlePasscodeUnlockChange(unlocked)
             }
-            if newUserID == nil {
-                activeSheet?.cancelPreflightIfAny()
-                pendingSheet?.cancelPreflightIfAny()
-                activeSheet = nil
-                pendingSheet = nil
-                pendingWHO5Handoff = nil
-                selectedTab = .home
-            } else {
-                reconcileServerPasscodeState()
+            .onChange(of: app.notifications.pendingRoute) { _, _ in
                 consumePendingNotificationRoute()
-                consumePendingFriendSearchCodeIfReady(routeIfLocked: true)
             }
-        }
-        .onChange(of: app.authoritativeProfileSyncNonce) { _, _ in
-            reconcileServerPasscodeState()
-        }
-        .onChange(of: app.isPasscodeUnlocked) { _, unlocked in
-            if unlocked {
-                consumePendingFriendSearchCodeIfReady(routeIfLocked: false)
-            } else if requiresPasscodeForFriends {
-                if app.lastLockWasManual {
+            .onChange(of: app.passcodeLockEpoch) { _, _ in
+                if !app.isPasscodeUnlocked && app.lastLockWasManual {
                     pendingWHO5Handoff = nil
                 }
-                if case .friendSearch = activeSheet {
-                    activeSheet?.cancelPreflightIfAny()
+            }
+            .onAppear {
+                app.notifications.preloadSoundIfActiveAndEnabled()
+                consumePendingNotificationRoute()
+            }
+    }
+
+    @ViewBuilder
+    private func activeSheetContent(for sheet: ActiveStudentSheet) -> some View {
+        switch sheet {
+        case .settings:
+            SettingsSheet(
+                app: app,
+                vault: vault,
+                appearance: $appearance,
+                onOpenProfile: { biometricNotice in
+                    presentProfileSheet(biometricNotice: biometricNotice)
+                }
+            )
+            .preferredColorScheme(appearance.colorScheme)
+        case .profile:
+            ProfileSheet(
+                app: app,
+                onOpenFriendSearch: { initialQuery in
+                    presentFriendSearchSheet(initialQuery: initialQuery, autoOpenScanner: false)
+                }
+            )
+            .preferredColorScheme(appearance.colorScheme)
+        case .passcodeForProfile(let biometricNotice):
+            PasscodeSheet(
+                app: app,
+                vault: vault,
+                mode: hasSharedPasscode ? .unlock : .setup,
+                reason: "Nhập mã 4 số để mở hồ sơ của bạn.",
+                biometricReason: "Mở khóa Hồ sơ của bạn.",
+                initialErrorMessage: biometricNotice
+            ) {
+                app.unlockPasscodeSession()
+                pendingSheet = .profile
+            }
+            .preferredColorScheme(appearance.colorScheme)
+        case .friendSearch(let initialQuery, let autoOpenScanner, let preflight):
+            FriendSearchSheet(
+                app: app,
+                initialQuery: initialQuery,
+                autoOpenScanner: autoOpenScanner,
+                preflightLookup: preflight,
+                onFriendsChanged: { app.bumpFriendsRefresh() },
+                onOpenFriendChat: { friendshipID in
+                    pendingWHO5Handoff = nil
+                    pendingFriendDestination = .friend(friendshipID)
+                    pendingTabAfterSheetDismiss = .friends
                     activeSheet = nil
                 }
-                if case .friendSearch = pendingSheet {
-                    pendingSheet?.cancelPreflightIfAny()
-                    pendingSheet = nil
-                }
-                if case .profile = activeSheet {
+            )
+            .preferredColorScheme(appearance.colorScheme)
+        case .report(let draft):
+            ReportFlowView(
+                app: app,
+                vault: vault,
+                initialCategory: draft.initialCategory,
+                initialIsWitness: draft.initialIsWitness,
+                initialImminentDanger: draft.initialImminentDanger,
+                initialDescription: draft.initialDescription,
+                initialVaultItem: draft.initialVaultItem,
+                onCaseCreated: { created in
+                    pendingCrossTabCase = created
+                    selectedTab = .home
+                },
+                onOpenCase: { created in
+                    pendingCrossTabCase = created
+                    pendingOpenCaseIDAfterSheetDismiss = created.id
+                    pendingTabAfterSheetDismiss = .home
                     activeSheet = nil
                 }
-                if case .profile = pendingSheet {
-                    pendingSheet = nil
+            )
+            .preferredColorScheme(appearance.colorScheme)
+        }
+    }
+
+    private var privacyShieldBackground: some View {
+        PrivacyShieldWindowPresenter(
+            isEnabled: true,
+            shouldShieldOnInactive: app.session != nil,
+            isPresented: (scenePhase != .active && app.session != nil) || isScreenCaptured,
+            isScreenCaptureProtected: isScreenCaptured,
+            appearance: appearance,
+            onScreenCaptureChange: { captured in
+                if isScreenCaptured != captured {
+                    isScreenCaptured = captured
+                }
+                if captured {
+                    vault.lock()
                 }
             }
+        ) {
+            privacyShield
         }
-        .onChange(of: app.notifications.pendingRoute) { _, _ in
-            consumePendingNotificationRoute()
-        }
-        .onChange(of: app.passcodeLockEpoch) { _, _ in
-            if !app.isPasscodeUnlocked && app.lastLockWasManual {
-                pendingWHO5Handoff = nil
-            }
-        }
-        .onAppear {
-            app.notifications.preloadSoundIfActiveAndEnabled()
-            consumePendingNotificationRoute()
-        }
-        .task(id: MessageNotificationPollKey(
+    }
+
+    private var messageNotificationPollKey: MessageNotificationPollKey {
+        MessageNotificationPollKey(
             userID: app.session?.userID,
             role: app.session?.role,
             isActive: scenePhase == .active,
             isEnabled: app.notifications.isEnabled
-        )) {
-            guard scenePhase == .active,
-                  app.notifications.isEnabled,
-                  app.session?.role == "student",
-                  app.session?.userID != nil else {
-                return
-            }
-            var consecutiveErrors = 0
-            let initialSuccess = await app.syncMessageNotifications(force: false)
-            consecutiveErrors = initialSuccess ? 0 : 1
-            while !Task.isCancelled {
-                let baseSeconds = consecutiveErrors == 0 ? 30.0 : min(180.0, 30.0 * Double(1 << min(consecutiveErrors, 3)))
-                let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
-                try? await Task.sleep(for: .seconds(jitteredSeconds))
-                guard !Task.isCancelled,
-                      scenePhase == .active,
-                      app.notifications.isEnabled,
-                      app.session?.role == "student",
-                      app.session?.userID != nil else {
-                    break
+        )
+    }
+
+    private var friendRealtimeConnectionKey: FriendRealtimeConnectionKey {
+        let shouldRun = scenePhase != .background
+            && app.session?.role == "student"
+            && app.isPasscodeUnlocked
+        return FriendRealtimeConnectionKey(
+            userID: app.session?.userID,
+            token: app.session?.token,
+            serverHost: app.session?.serverHost,
+            shouldRun: shouldRun
+        )
+    }
+
+    private var caseRealtimeConnectionKey: FriendRealtimeConnectionKey {
+        let canTrackCases = app.isPasscodeUnlocked || app.notifications.isInAppTrackingEnabled
+        let shouldRun = scenePhase != .background
+            && app.session?.role == "student"
+            && canTrackCases
+        return FriendRealtimeConnectionKey(
+            userID: app.session?.userID,
+            token: app.session?.token,
+            serverHost: app.session?.serverHost,
+            shouldRun: shouldRun
+        )
+    }
+
+    private func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase == .background {
+            let enteredAtUptime = EvidenceVaultStore.defaultMonotonicUptime()
+            backgroundedAtUptime = enteredAtUptime
+            backgroundLockTask?.cancel()
+            endBackgroundLockTaskIfNeeded()
+            let taskBox = BackgroundTaskBox()
+            backgroundLockTaskBox = taskBox
+            let startedTaskID = UIApplication.shared.beginBackgroundTask(withName: "VaultAutoLock") {
+                let expiredID = taskBox.claimForEnd(expired: true)
+                let expireLock: @MainActor () -> Void = {
+                    vault.lock()
+                    app.lockPasscodeSession(manual: false)
+                    needsSessionRestoreOnActive = true
+                    backgroundLockTask?.cancel()
+                    backgroundLockTask = nil
+                    backgroundedAtUptime = nil
+                    if backgroundLockTaskBox === taskBox {
+                        backgroundLockTaskBox = nil
+                    }
+                    if expiredID != .invalid {
+                        UIApplication.shared.endBackgroundTask(expiredID)
+                    }
                 }
-                let succeeded = await app.syncMessageNotifications(force: false)
-                consecutiveErrors = succeeded ? 0 : min(consecutiveErrors + 1, 4)
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        expireLock()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            expireLock()
+                        }
+                    }
+                }
+            }
+            if !taskBox.store(startedTaskID) {
+                if startedTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(startedTaskID)
+                }
+                if backgroundLockTaskBox === taskBox {
+                    backgroundLockTaskBox = nil
+                }
+            }
+            backgroundLockTask = Task {
+                defer {
+                    endBackgroundLockTask(in: taskBox)
+                }
+                try? await Task.sleep(for: .seconds(Self.backgroundAutoLockGraceSeconds))
+                guard !Task.isCancelled, scenePhase == .background else { return }
+                vault.lock()
+                app.lockPasscodeSession(manual: false)
+                needsSessionRestoreOnActive = true
+                backgroundedAtUptime = nil
+                backgroundLockTask = nil
+            }
+            app.notifications.setActiveThread(nil)
+            app.notifications.requestFriendsReconcile()
+            app.notifications.flushPendingSnapshot(synchronous: false)
+            app.notifications.scheduleBackgroundRefreshIfNeeded(for: app.session)
+        } else if newPhase == .inactive {
+            if let enteredAtUptime = backgroundedAtUptime,
+               EvidenceVaultStore.defaultMonotonicUptime() - enteredAtUptime >= Self.backgroundAutoLockGraceSeconds {
+                backgroundLockTask?.cancel()
+                backgroundLockTask = nil
+                backgroundedAtUptime = nil
+                vault.lock()
+                app.lockPasscodeSession(manual: false)
+                needsSessionRestoreOnActive = true
+                endBackgroundLockTaskIfNeeded()
+            }
+        } else if newPhase == .active {
+            backgroundLockTask?.cancel()
+            backgroundLockTask = nil
+            endBackgroundLockTaskIfNeeded()
+            if let enteredAtUptime = backgroundedAtUptime {
+                backgroundedAtUptime = nil
+                if EvidenceVaultStore.defaultMonotonicUptime() - enteredAtUptime >= Self.backgroundAutoLockGraceSeconds {
+                    vault.lock()
+                    app.lockPasscodeSession(manual: false)
+                    needsSessionRestoreOnActive = true
+                }
+            }
+            isScreenCaptured = Self.isAnyConnectedSceneCaptured()
+            if isScreenCaptured {
+                vault.lock()
+            }
+            let shouldRestoreSession = needsSessionRestoreOnActive
+            needsSessionRestoreOnActive = false
+            let restoredPendingSession = app.reloadPendingKeychainSessionIfNeeded()
+            app.notifications.preloadSoundIfActiveAndEnabled()
+            Task {
+                await vault.hydrateInitialStateIfNeeded()
+                await vault.refreshBiometryStateAsync()
+                if restoredPendingSession || shouldRestoreSession {
+                    await app.restoreSession()
+                    if let serverDate = app.lastTrustedServerDate {
+                        vault.reconcileTrustedServerDate(serverDate)
+                    }
+                }
+                await app.notifications.refreshAuthorizationState(for: app.session?.userID)
+            }
+            if !restoredPendingSession {
+                consumePendingNotificationRoute()
+                consumePendingFriendSearchCodeIfReady(routeIfLocked: false)
             }
         }
-        .task(id: FriendRealtimeConnectionKey(
-            userID: app.session?.userID,
-            token: app.session?.token,
-            serverHost: app.session?.serverHost,
-            shouldRun: scenePhase != .background
-                && app.session?.role == "student"
-                && app.isPasscodeUnlocked
-        )) {
-            guard scenePhase != .background,
-                  let auth = app.session,
-                  auth.role == "student",
-                  app.isPasscodeUnlocked else {
-                return
-            }
-            await app.runFriendRealtime(for: auth)
-        }
-        .task(id: FriendRealtimeConnectionKey(
-            userID: app.session?.userID,
-            token: app.session?.token,
-            serverHost: app.session?.serverHost,
-            shouldRun: scenePhase != .background
-                && app.session?.role == "student"
-                && (app.isPasscodeUnlocked || app.notifications.isInAppTrackingEnabled)
-        )) {
-            guard scenePhase != .background,
-                  let auth = app.session,
-                  auth.role == "student",
-                  app.isPasscodeUnlocked || app.notifications.isInAppTrackingEnabled else {
-                return
-            }
-            await app.runCaseRealtime(for: auth)
-        }
-        .task {
+    }
+
+    private func handleProtectedDataDidBecomeAvailable() {
+        let isProtectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
+        SharedStore.clearKeychainOnFreshInstallIfNeeded(
+            isProtectedDataAvailable: isProtectedDataAvailable
+        )
+        EvidenceVaultStore.purgeOrphanedTemporaryArtifactsOnLaunchIfNeeded(
+            isProtectedDataAvailable: isProtectedDataAvailable
+        )
+        app.notifications.migrateLegacySnapshotsIfAvailable(
+            isProtectedDataAvailable: isProtectedDataAvailable
+        )
+        let restoredSession = app.reloadPendingKeychainSessionIfNeeded()
+        Task {
             await vault.hydrateInitialStateIfNeeded()
-            await app.restoreSession()
-            if let serverDate = app.lastTrustedServerDate {
-                vault.reconcileTrustedServerDate(serverDate)
+            if restoredSession {
+                await app.restoreSession()
+                if let serverDate = app.lastTrustedServerDate {
+                    vault.reconcileTrustedServerDate(serverDate)
+                }
+                await app.notifications.refreshAuthorizationState(for: app.session?.userID)
             }
             reconcileServerPasscodeState()
         }
+    }
+
+    private func handleSessionUserChange(oldUserID: String?, newUserID: String?) {
+        if oldUserID != newUserID {
+            backgroundLockTask?.cancel()
+            backgroundLockTask = nil
+            backgroundedAtUptime = nil
+            needsSessionRestoreOnActive = false
+            endBackgroundLockTaskIfNeeded()
+            activeSheet?.cancelPreflightIfAny()
+            pendingSheet?.cancelPreflightIfAny()
+            if oldUserID != nil {
+                AppState.clearDailyReminder()
+                pendingFriendSearchCode = nil
+            }
+            vault.lock()
+            vault.purgeAllTemporaryArtifacts()
+            let nextVault = EvidenceVaultStore(userScope: newUserID, deferInitialProbe: true)
+            vault = nextVault
+            Task {
+                await nextVault.hydrateInitialStateIfNeeded()
+            }
+            pendingCrossTabCase = nil
+            pendingOpenCaseID = nil
+            pendingOpenCaseIDAfterSheetDismiss = nil
+            pendingFriendDestination = nil
+            pendingWHO5Handoff = nil
+            pendingTabAfterSheetDismiss = nil
+        }
+        if newUserID == nil {
+            activeSheet?.cancelPreflightIfAny()
+            pendingSheet?.cancelPreflightIfAny()
+            activeSheet = nil
+            pendingSheet = nil
+            pendingWHO5Handoff = nil
+            selectedTab = .home
+        } else {
+            reconcileServerPasscodeState()
+            consumePendingNotificationRoute()
+            consumePendingFriendSearchCodeIfReady(routeIfLocked: true)
+        }
+    }
+
+    private func handlePasscodeUnlockChange(_ unlocked: Bool) {
+        if unlocked {
+            consumePendingFriendSearchCodeIfReady(routeIfLocked: false)
+        } else if requiresPasscodeForFriends {
+            if app.lastLockWasManual {
+                pendingWHO5Handoff = nil
+            }
+            if case .friendSearch = activeSheet {
+                activeSheet?.cancelPreflightIfAny()
+                activeSheet = nil
+            }
+            if case .friendSearch = pendingSheet {
+                pendingSheet?.cancelPreflightIfAny()
+                pendingSheet = nil
+            }
+            if case .profile = activeSheet {
+                activeSheet = nil
+            }
+            if case .profile = pendingSheet {
+                pendingSheet = nil
+            }
+        }
+    }
+
+    private func runMessageNotificationPolling() async {
+        guard scenePhase == .active,
+              app.notifications.isEnabled,
+              app.session?.role == "student",
+              app.session?.userID != nil else {
+            return
+        }
+        var consecutiveErrors = 0
+        let initialSuccess = await app.syncMessageNotifications(force: false)
+        consecutiveErrors = initialSuccess ? 0 : 1
+        while !Task.isCancelled {
+            let baseSeconds = consecutiveErrors == 0 ? 30.0 : min(180.0, 30.0 * Double(1 << min(consecutiveErrors, 3)))
+            let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
+            try? await Task.sleep(for: .seconds(jitteredSeconds))
+            guard !Task.isCancelled,
+                  scenePhase == .active,
+                  app.notifications.isEnabled,
+                  app.session?.role == "student",
+                  app.session?.userID != nil else {
+                break
+            }
+            let succeeded = await app.syncMessageNotifications(force: false)
+            consecutiveErrors = succeeded ? 0 : min(consecutiveErrors + 1, 4)
+        }
+    }
+
+    private func runFriendRealtimeIfEligible() async {
+        guard scenePhase != .background,
+              let auth = app.session,
+              auth.role == "student",
+              app.isPasscodeUnlocked else {
+            return
+        }
+        await app.runFriendRealtime(for: auth)
+    }
+
+    private func runCaseRealtimeIfEligible() async {
+        guard scenePhase != .background,
+              let auth = app.session,
+              auth.role == "student",
+              app.isPasscodeUnlocked || app.notifications.isInAppTrackingEnabled else {
+            return
+        }
+        await app.runCaseRealtime(for: auth)
+    }
+
+    private func runInitialSessionBootstrap() async {
+        await vault.hydrateInitialStateIfNeeded()
+        await app.restoreSession()
+        if let serverDate = app.lastTrustedServerDate {
+            vault.reconcileTrustedServerDate(serverDate)
+        }
+        reconcileServerPasscodeState()
     }
 
     private var privacyShield: some View {
