@@ -49,92 +49,12 @@ type passkeyExpiryNode struct {
 	heapIndex int
 }
 
-type passkeyExpiryMinHeap []*passkeyExpiryNode
-
-func (h *passkeyExpiryMinHeap) push(item *passkeyExpiryNode) {
-	item.heapIndex = len(*h)
-	*h = append(*h, item)
-	h.siftUp(item.heapIndex)
+func (n *passkeyExpiryNode) heapBefore(other *passkeyExpiryNode) bool {
+	return n.expires.Before(other.expires)
 }
 
-func (h *passkeyExpiryMinHeap) pop() *passkeyExpiryNode {
-	return h.removeAt(0)
-}
-
-func (h *passkeyExpiryMinHeap) removeAt(idx int) *passkeyExpiryNode {
-	old := *h
-	last := len(old) - 1
-	item := old[idx]
-	if idx != last {
-		old[idx] = old[last]
-		old[idx].heapIndex = idx
-	}
-	old[last] = nil
-	item.heapIndex = -1
-	*h = old[:last]
-	if idx < len(*h) {
-		h.fix(idx)
-	}
-	return item
-}
-
-func (h *passkeyExpiryMinHeap) fix(idx int) {
-	if !h.siftDown(idx) {
-		h.siftUp(idx)
-	}
-}
-
-func (h passkeyExpiryMinHeap) siftDown(startIdx int) bool {
-	n := len(h)
-	idx := startIdx
-	root := h[idx]
-	rootExp := root.expires
-	for {
-		left := idx*2 + 1
-		if left >= n {
-			break
-		}
-		smallest := left
-		smallestNode := h[left]
-		if right := left + 1; right < n {
-			if rightNode := h[right]; rightNode.expires.Before(smallestNode.expires) {
-				smallest = right
-				smallestNode = rightNode
-			}
-		}
-		if !smallestNode.expires.Before(rootExp) {
-			break
-		}
-		h[idx] = smallestNode
-		smallestNode.heapIndex = idx
-		idx = smallest
-	}
-	if idx > startIdx {
-		h[idx] = root
-		root.heapIndex = idx
-		return true
-	}
-	return false
-}
-
-func (h passkeyExpiryMinHeap) siftUp(startIdx int) {
-	idx := startIdx
-	item := h[idx]
-	itemExp := item.expires
-	for idx > 0 {
-		parentIdx := (idx - 1) / 2
-		parentNode := h[parentIdx]
-		if !itemExp.Before(parentNode.expires) {
-			break
-		}
-		h[idx] = parentNode
-		parentNode.heapIndex = idx
-		idx = parentIdx
-	}
-	if idx != startIdx {
-		h[idx] = item
-		item.heapIndex = idx
-	}
+func (n *passkeyExpiryNode) setHeapIndex(idx int) {
+	n.heapIndex = idx
 }
 
 type passkeyService struct {
@@ -142,7 +62,7 @@ type passkeyService struct {
 	mu             sync.Mutex
 	pending        map[string]passkeyCeremony
 	expiryNodes    map[string]*passkeyExpiryNode
-	expiryHeap     passkeyExpiryMinHeap
+	expiryHeap     indexedMinHeap[*passkeyExpiryNode]
 	perUser        map[string]int
 	userChallenges map[string][]string
 }
@@ -204,7 +124,21 @@ func newPasskeyService(log *slog.Logger, webHost, extraOrigins string) *passkeyS
 	return svc
 }
 
+type passkeySaveOutcome uint8
+
+const (
+	passkeySaveOK passkeySaveOutcome = iota
+	passkeySaveDuplicate
+	passkeySaveUserLimit
+	passkeySaveGlobalLimit
+)
+
 func (s *passkeyService) save(ceremony passkeyCeremony) bool {
+	outcome, _ := s.saveWithStatus(ceremony)
+	return outcome == passkeySaveOK
+}
+
+func (s *passkeyService) saveWithStatus(ceremony passkeyCeremony) (passkeySaveOutcome, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pending == nil {
@@ -229,10 +163,25 @@ func (s *passkeyService) save(ceremony passkeyCeremony) bool {
 	}
 	id := ceremony.session.Challenge
 	if _, exists := s.pending[id]; exists {
-		return false
+		return passkeySaveDuplicate, 5
 	}
-	if len(s.pending) >= maxPasskeyCeremonies || s.perUser[ceremony.userID] >= maxPasskeyCeremoniesPerUser {
-		return false
+	if s.perUser[ceremony.userID] >= maxPasskeyCeremoniesPerUser {
+		retryAfter := int(passkeyLifetime / time.Second)
+		var soonest time.Time
+		for _, cid := range s.userChallenges[ceremony.userID] {
+			if node, ok := s.expiryNodes[cid]; ok {
+				if soonest.IsZero() || node.expires.Before(soonest) {
+					soonest = node.expires
+				}
+			}
+		}
+		if !soonest.IsZero() {
+			retryAfter = ceilSeconds(soonest.Sub(now).Nanoseconds())
+		}
+		return passkeySaveUserLimit, retryAfter
+	}
+	if len(s.pending) >= maxPasskeyCeremonies {
+		return passkeySaveGlobalLimit, 5
 	}
 	s.perUser[ceremony.userID]++
 	s.pending[id] = ceremony
@@ -243,7 +192,7 @@ func (s *passkeyService) save(ceremony passkeyCeremony) bool {
 	s.expiryNodes[id] = node
 	s.expiryHeap.push(node)
 	s.userChallenges[ceremony.userID] = append(s.userChallenges[ceremony.userID], id)
-	return true
+	return passkeySaveOK, 0
 }
 
 func (s *passkeyService) take(id string, userID, tokenHash, origin string, registration bool) (passkeyCeremony, bool) {
@@ -328,6 +277,7 @@ func (h *Handler) passkeyRequest(w http.ResponseWriter, req *http.Request) (stor
 	w.Header().Set("Cache-Control", "no-store")
 	user, ok := userFromRequest(w, req)
 	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return user, nil, "", false
 	}
 	if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopePasskeyUser, key: user.ID}, passkeyAttemptsPerMinute); !allowed {
@@ -420,8 +370,14 @@ func (h *Handler) passkeyOptions(registration bool) http.HandlerFunc {
 			return
 		}
 		ceremony.session = *session
-		if !h.passkeys.save(ceremony) {
-			writeError(w, http.StatusServiceUnavailable, "passkey verification busy")
+		outcome, retryAfter := h.passkeys.saveWithStatus(ceremony)
+		switch outcome {
+		case passkeySaveOK:
+		case passkeySaveUserLimit:
+			writeRateLimitedWithReason(w, retryAfter, "too many pending passkey verifications")
+			return
+		default:
+			writeServiceUnavailable(w, retryAfter, "passkey verification busy")
 			return
 		}
 		writeJSON(w, http.StatusOK, struct {

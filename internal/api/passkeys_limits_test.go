@@ -9,6 +9,7 @@ import (
 )
 
 func TestPasskeyCeremonyPerUserCap(t *testing.T) {
+	t.Parallel()
 	svc := &passkeyService{pending: map[string]passkeyCeremony{}, perUser: map[string]int{}}
 	expires := time.Now().Add(time.Minute)
 	ceremony := func(userID string, n int) passkeyCeremony {
@@ -34,6 +35,7 @@ func TestPasskeyCeremonyPerUserCap(t *testing.T) {
 }
 
 func TestPasskeyServiceExpiryHeapChurnAndClearUser(t *testing.T) {
+	t.Parallel()
 	assertInvariants := func(svc *passkeyService) {
 		t.Helper()
 		if len(svc.expiryHeap) != len(svc.pending) {

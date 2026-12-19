@@ -22,6 +22,7 @@ import (
 )
 
 func TestReportPasskeyRegistrationAndUnlock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newAuthRoutesTestEnv(t, nil)
 	_, invite, err := env.store.CreateSchool(ctx, "Passkey Test School", store.SchoolLevelTHPT, 240, 1440, "PASSKEY-TEST", 2, time.Time{})
@@ -198,6 +199,7 @@ func TestReportPasskeyRegistrationAndUnlock(t *testing.T) {
 }
 
 func TestPasskeyOriginNormalizationAndProdLocalhostDisabled(t *testing.T) {
+	t.Parallel()
 	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	devSvc := newPasskeyService(discardLog, "", "")
