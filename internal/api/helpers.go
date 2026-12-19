@@ -30,24 +30,24 @@ const (
 )
 
 var (
-	etagHashSeed                   = maphash.MakeSeed()
-	jsonNullLiteral                = []byte("null")
-	headerValNoSniff               = []string{"nosniff"}[:1:1]
-	headerValFrameDeny             = []string{"DENY"}[:1:1]
-	headerValReferrerNoReferrer    = []string{"no-referrer"}[:1:1]
-	headerValCSPDefaultNone        = []string{"default-src 'none'; frame-ancestors 'none'"}[:1:1]
-	headerValPermissionsRestricted = []string{"camera=(), microphone=(), geolocation=()"}[:1:1]
-	headerValCOOPSameOrigin        = []string{"same-origin"}[:1:1]
-	headerValCORPSameOrigin        = []string{"same-origin"}[:1:1]
-	headerValHSTS                  = []string{"max-age=31536000; includeSubDomains"}[:1:1]
-	headerValContentTypeJSON       = []string{"application/json"}[:1:1]
-	headerValCacheControlNoStore   = []string{"no-store"}[:1:1]
-	headerValCacheControlSSE       = []string{"no-cache, no-store, no-transform"}[:1:1]
-	headerValContentEncodingGzip   = []string{"gzip"}[:1:1]
-	headerValVaryAcceptEncoding    = []string{"Accept-Encoding"}[:1:1]
-	headerValRetryAfterBusy        = []string{"5"}[:1:1]
-	headerValInternalErrorLen      = []string{strconv.Itoa(len(internalErrorJSONBody))}[:1:1]
-	contentLengthHeaderCache       = buildContentLengthHeaderCache()
+	etagHashSeed                = maphash.MakeSeed()
+	jsonNullLiteral             = []byte("null")
+	headerNoSniff               = []string{"nosniff"}[:1:1]
+	headerFrameDeny             = []string{"DENY"}[:1:1]
+	headerReferrerNoReferrer    = []string{"no-referrer"}[:1:1]
+	headerCSPDefaultNone        = []string{"default-src 'none'; frame-ancestors 'none'"}[:1:1]
+	headerPermissionsRestricted = []string{"camera=(), microphone=(), geolocation=()"}[:1:1]
+	headerCOOPSameOrigin        = []string{"same-origin"}[:1:1]
+	headerCORPSameOrigin        = []string{"same-origin"}[:1:1]
+	headerHSTS                  = []string{"max-age=31536000; includeSubDomains"}[:1:1]
+	headerContentTypeJSON       = []string{"application/json"}[:1:1]
+	headerCacheControlNoStore   = []string{"no-store"}[:1:1]
+	headerCacheControlSSE       = []string{"no-cache, no-store, no-transform"}[:1:1]
+	headerContentEncodingGzip   = []string{"gzip"}[:1:1]
+	headerVaryAcceptEncoding    = []string{"Accept-Encoding"}[:1:1]
+	headerRetryAfterBusy        = []string{"5"}[:1:1]
+	headerInternalErrorLen      = []string{strconv.Itoa(len(internalErrorJSONBody))}[:1:1]
+	contentLengthHeaderCache    = buildContentLengthHeaderCache()
 )
 
 func buildContentLengthHeaderCache() [1024][]string {
@@ -74,7 +74,7 @@ func needsQueryUnescape(raw string) bool {
 	return false
 }
 
-func queryParamFast(rawQuery, key string) string {
+func queryParam(rawQuery, key string) string {
 	if rawQuery == "" || key == "" {
 		return ""
 	}
@@ -117,12 +117,26 @@ func queryParamFast(rawQuery, key string) string {
 	return ""
 }
 
+func hasSecurityHeadersSet(w http.ResponseWriter) bool {
+	switch typed := w.(type) {
+	case *recoveryResponseWriter:
+		return typed.securityHeadersSet
+	case *gzipResponseWriter:
+		if rw, ok := typed.w.(*recoveryResponseWriter); ok {
+			return rw.securityHeadersSet
+		}
+	}
+	return false
+}
+
 func writeInternalErrorJSON(w http.ResponseWriter) {
 	headers := w.Header()
-	headers["Content-Type"] = headerValContentTypeJSON
-	headers["Cache-Control"] = headerValCacheControlNoStore
-	headers["X-Content-Type-Options"] = headerValNoSniff
-	headers["Content-Length"] = headerValInternalErrorLen
+	headers["Content-Type"] = headerContentTypeJSON
+	headers["Cache-Control"] = headerCacheControlNoStore
+	if !hasSecurityHeadersSet(w) {
+		headers["X-Content-Type-Options"] = headerNoSniff
+	}
+	headers["Content-Length"] = headerInternalErrorLen
 	w.WriteHeader(http.StatusInternalServerError)
 	_, _ = io.WriteString(w, internalErrorJSONBody)
 }
@@ -150,21 +164,17 @@ var jsonBufferPool = sync.Pool{
 	},
 }
 
-func borrowJSONBuf() *bytes.Buffer {
+func borrowJSONBuffer() *bytes.Buffer {
 	buf := jsonBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	return buf
 }
 
-func releaseJSONBuf(buf *bytes.Buffer) {
+func releaseJSONBuffer(buf *bytes.Buffer) {
 	if buf != nil && buf.Cap() <= maxPooledJSONBufCap {
 		buf.Reset()
 		jsonBufferPool.Put(buf)
 	}
-}
-
-type errorResponse struct {
-	Error string `json:"error"`
 }
 
 type codeErrorResponse struct {
@@ -205,10 +215,12 @@ var defaultTrustedProxies = []netip.Prefix{
 
 func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
 	headers := w.Header()
-	headers["Content-Type"] = headerValContentTypeJSON
-	headers["Cache-Control"] = headerValCacheControlNoStore
-	headers["X-Content-Type-Options"] = headerValNoSniff
-	if grw, ok := w.(*gzipResponseWriter); ok && grw.writeBufferedResponse(status, body) {
+	headers["Content-Type"] = headerContentTypeJSON
+	headers["Cache-Control"] = headerCacheControlNoStore
+	if !hasSecurityHeadersSet(w) {
+		headers["X-Content-Type-Options"] = headerNoSniff
+	}
+	if gzipWriter, ok := w.(*gzipResponseWriter); ok && gzipWriter.writeBufferedResponse(status, body) {
 		return
 	}
 	headers["Content-Length"] = contentLengthHeader(len(body))
@@ -217,14 +229,14 @@ func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	buf := borrowJSONBuf()
+	buf := borrowJSONBuffer()
 	if err := marshalJSONWithNewline(buf, payload); err != nil {
-		releaseJSONBuf(buf)
+		releaseJSONBuffer(buf)
 		writeInternalErrorJSON(w)
 		return
 	}
 	writeJSONBytes(w, status, buf.Bytes())
-	releaseJSONBuf(buf)
+	releaseJSONBuffer(buf)
 }
 
 func computeWeakETag(body []byte) string {
@@ -278,9 +290,9 @@ func ifNoneMatchMatches(headerValues []string, etag string) bool {
 }
 
 func writeJSONWithETag(w http.ResponseWriter, req *http.Request, status int, payload any) {
-	buf := borrowJSONBuf()
+	buf := borrowJSONBuffer()
 	if err := marshalJSONWithNewline(buf, payload); err != nil {
-		releaseJSONBuf(buf)
+		releaseJSONBuffer(buf)
 		writeInternalErrorJSON(w)
 		return
 	}
@@ -288,19 +300,25 @@ func writeJSONWithETag(w http.ResponseWriter, req *http.Request, status int, pay
 	etag := computeWeakETag(body)
 	headers := w.Header()
 	headers["Etag"] = []string{etag}[:1:1]
-	headers["Cache-Control"] = headerValCacheControlNoStore
-	headers["X-Content-Type-Options"] = headerValNoSniff
+	headers["Cache-Control"] = headerCacheControlNoStore
+	if !hasSecurityHeadersSet(w) {
+		headers["X-Content-Type-Options"] = headerNoSniff
+	}
 	if status == http.StatusOK && req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], etag) {
 		if len(body) >= gzipMinBytes {
 			addVaryAcceptEncoding(headers)
 		}
 		w.WriteHeader(http.StatusNotModified)
-		releaseJSONBuf(buf)
+		releaseJSONBuffer(buf)
 		return
 	}
-	headers["Content-Type"] = headerValContentTypeJSON
-	if grw, ok := w.(*gzipResponseWriter); ok && grw.writeBufferedResponse(status, body) {
-		releaseJSONBuf(buf)
+	headers["Content-Type"] = headerContentTypeJSON
+	if gzipWriter, ok := w.(*gzipResponseWriter); ok && gzipWriter.writeBufferedResponse(status, body) {
+		releaseJSONBuffer(buf)
+		return
+	}
+	if len(body) >= gzipMinBytes && shouldServeGzipped(w, req) && writeDirectGzipResponse(w, status, body) {
+		releaseJSONBuffer(buf)
 		return
 	}
 	if len(body) >= gzipMinBytes {
@@ -309,19 +327,103 @@ func writeJSONWithETag(w http.ResponseWriter, req *http.Request, status int, pay
 	headers["Content-Length"] = contentLengthHeader(len(body))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
-	releaseJSONBuf(buf)
+	releaseJSONBuffer(buf)
+}
+
+func (h *Handler) writeFriendMessagesResultWithETag(w http.ResponseWriter, req *http.Request, result *store.FriendMessagesResult) {
+	if len(result.Messages) == 0 && h != nil {
+		cache := h.getOrInitEmptyFriendMsgCache()
+		slot := uint(maphash.String(emptyFriendMessagesCacheSeed, result.Friendship.FriendshipID)) & (meCacheSlotCount - 1)
+		messagesNil := result.Messages == nil
+		entry := cache.slots[slot].Load()
+		if entry == nil || entry.friendship != result.Friendship || entry.hasMore != result.HasMore || entry.messagesNil != messagesNil {
+			bufPtr := borrowJSONByteSlice()
+			*bufPtr = append(appendFriendMessagesResultJSON(*bufPtr, result), '\n')
+			rawCopy := make([]byte, len(*bufPtr))
+			copy(rawCopy, *bufPtr)
+			releaseJSONByteSlice(bufPtr)
+			etag := computeWeakETag(rawCopy)
+			entry = &cachedEmptyFriendMessagesEntry{
+				friendship:   result.Friendship,
+				hasMore:      result.HasMore,
+				messagesNil:  messagesNil,
+				rawJSON:      rawCopy,
+				rawLenHeader: contentLengthHeader(len(rawCopy)),
+				etag:         etag,
+				etagHeader:   []string{etag}[:1:1],
+			}
+			cache.slots[slot].Store(entry)
+		}
+		headers := w.Header()
+		headers["Etag"] = entry.etagHeader
+		headers["Cache-Control"] = headerCacheControlNoStore
+		if !hasSecurityHeadersSet(w) {
+			headers["X-Content-Type-Options"] = headerNoSniff
+		}
+		if req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], entry.etag) {
+			if len(entry.rawJSON) >= gzipMinBytes {
+				addVaryAcceptEncoding(headers)
+			}
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		headers["Content-Type"] = headerContentTypeJSON
+		if gzipWriter, ok := w.(*gzipResponseWriter); ok && gzipWriter.writeBufferedResponse(http.StatusOK, entry.rawJSON) {
+			return
+		}
+		if len(entry.rawJSON) >= gzipMinBytes && shouldServeGzipped(w, req) && writeDirectGzipResponse(w, http.StatusOK, entry.rawJSON) {
+			return
+		}
+		if len(entry.rawJSON) >= gzipMinBytes {
+			addVaryAcceptEncoding(headers)
+		}
+		headers["Content-Length"] = entry.rawLenHeader
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(entry.rawJSON)
+		return
+	}
+
+	pooledBuf := borrowJSONByteSlice()
+	*pooledBuf = append(appendFriendMessagesResultJSON(*pooledBuf, result), '\n')
+	body := *pooledBuf
+	etag := computeWeakETag(body)
+	headers := w.Header()
+	headers["Etag"] = []string{etag}[:1:1]
+	headers["Cache-Control"] = headerCacheControlNoStore
+	if !hasSecurityHeadersSet(w) {
+		headers["X-Content-Type-Options"] = headerNoSniff
+	}
+	if req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], etag) {
+		if len(body) >= gzipMinBytes {
+			addVaryAcceptEncoding(headers)
+		}
+		w.WriteHeader(http.StatusNotModified)
+		releaseJSONByteSlice(pooledBuf)
+		return
+	}
+	headers["Content-Type"] = headerContentTypeJSON
+	if gzipWriter, ok := w.(*gzipResponseWriter); ok && gzipWriter.writeBufferedResponse(http.StatusOK, body) {
+		releaseJSONByteSlice(pooledBuf)
+		return
+	}
+	if len(body) >= gzipMinBytes && shouldServeGzipped(w, req) && writeDirectGzipResponse(w, http.StatusOK, body) {
+		releaseJSONByteSlice(pooledBuf)
+		return
+	}
+	if len(body) >= gzipMinBytes {
+		addVaryAcceptEncoding(headers)
+	}
+	headers["Content-Length"] = contentLengthHeader(len(body))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+	releaseJSONByteSlice(pooledBuf)
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
-	if len(message) <= 192 {
-		var stack [256]byte
-		writeJSONBytes(w, status, appendErrorJSON(stack[:0], message))
-		return
-	}
-	bp := borrowJSONByteSlice()
-	*bp = appendErrorJSON(*bp, message)
-	writeJSONBytes(w, status, *bp)
-	releaseJSONByteSlice(bp)
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = appendErrorJSON(*bufPtr, message)
+	writeJSONBytes(w, status, *bufPtr)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func writeRateLimited(w http.ResponseWriter, retryAfterSeconds int) {
@@ -347,7 +449,7 @@ func writeServiceUnavailable(w http.ResponseWriter, retryAfterSeconds int, messa
 		message = "service unavailable"
 	}
 	if retryAfterSeconds == 5 {
-		w.Header()["Retry-After"] = headerValRetryAfterBusy
+		w.Header()["Retry-After"] = headerRetryAfterBusy
 	} else {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	}
@@ -379,8 +481,8 @@ func decodeJSONBody(w http.ResponseWriter, req *http.Request, dst any, maxBytes 
 	}
 
 	req.Body = http.MaxBytesReader(w, req.Body, maxBytes)
-	buf := borrowJSONBuf()
-	defer releaseJSONBuf(buf)
+	buf := borrowJSONBuffer()
+	defer releaseJSONBuffer(buf)
 	if _, err := buf.ReadFrom(req.Body); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -580,6 +682,16 @@ func resolveRequestPeerAddr(req *http.Request, trusted []netip.Prefix) (netip.Ad
 	return peerAddr, "", isTrustedProxy(peerAddr, trusted), true
 }
 
+func parseForwardedAddr(raw string) (netip.Addr, bool) {
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return addr.Unmap().WithZone(""), true
+	}
+	if ap, err := netip.ParseAddrPort(raw); err == nil {
+		return ap.Addr().Unmap().WithZone(""), true
+	}
+	return netip.Addr{}, false
+}
+
 func clientIPWithTrusted(req *http.Request, trusted []netip.Prefix) string {
 	peerAddr, peerStr, peerTrusted, valid := resolveRequestPeerAddr(req, trusted)
 	if !valid {
@@ -589,8 +701,8 @@ func clientIPWithTrusted(req *http.Request, trusted []netip.Prefix) string {
 	if peerTrusted {
 		if forwardedValues := req.Header.Values("X-Forwarded-For"); len(forwardedValues) > 0 {
 			sawAnyHop := false
-			for vIdx := len(forwardedValues) - 1; vIdx >= 0; vIdx-- {
-				remaining := forwardedValues[vIdx]
+			for headerIdx := len(forwardedValues) - 1; headerIdx >= 0; headerIdx-- {
+				remaining := forwardedValues[headerIdx]
 				for {
 					commaIdx := strings.LastIndexByte(remaining, ',')
 					var rawHop string
@@ -603,14 +715,13 @@ func clientIPWithTrusted(req *http.Request, trusted []netip.Prefix) string {
 					hop := strings.TrimSpace(rawHop)
 					if hop != "" || commaIdx >= 0 || sawAnyHop {
 						sawAnyHop = true
-						hopAddr, hopErr := netip.ParseAddr(hop)
-						if hopErr != nil {
+						hopAddr, ok := parseForwardedAddr(hop)
+						if !ok {
 							if peerStr != "" {
 								return peerStr
 							}
 							return peerAddr.String()
 						}
-						hopAddr = hopAddr.Unmap().WithZone("")
 						if !isTrustedProxy(hopAddr, trusted) {
 							return hopAddr.String()
 						}
@@ -620,17 +731,14 @@ func clientIPWithTrusted(req *http.Request, trusted []netip.Prefix) string {
 					}
 				}
 			}
-			if sawAnyHop {
-				if peerStr != "" {
-					return peerStr
-				}
-				return peerAddr.String()
+			if peerStr != "" {
+				return peerStr
 			}
+			return peerAddr.String()
 		}
-		if xReal := strings.TrimSpace(req.Header.Get("X-Real-IP")); xReal != "" {
-			if realAddr, realErr := netip.ParseAddr(xReal); realErr == nil {
-				realAddr = realAddr.Unmap().WithZone("")
-				if !isTrustedProxy(realAddr, trusted) {
+		if realValues := req.Header.Values("X-Real-IP"); len(realValues) > 0 {
+			if xReal := strings.TrimSpace(realValues[len(realValues)-1]); xReal != "" {
+				if realAddr, ok := parseForwardedAddr(xReal); ok && !isTrustedProxy(realAddr, trusted) {
 					return realAddr.String()
 				}
 			}
@@ -704,21 +812,21 @@ func isHTTPSRequest(req *http.Request, trusted []netip.Prefix) bool {
 	return strings.EqualFold(strings.TrimSpace(forwardedProto), "https")
 }
 
-func parsePositiveIntEnv(name string, defaultVal, minVal, maxVal int) int {
+func parsePositiveIntEnv(name string, defaultValue, minValue, maxValue int) int {
 	raw, ok := os.LookupEnv(name)
 	if !ok {
-		return defaultVal
+		return defaultValue
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return defaultVal
+		return defaultValue
 	}
 	parsed, err := strconv.Atoi(trimmed)
-	if err != nil || parsed < minVal {
-		return defaultVal
+	if err != nil || parsed < minValue {
+		return defaultValue
 	}
-	if maxVal > 0 && parsed > maxVal {
-		return maxVal
+	if maxValue > 0 && parsed > maxValue {
+		return maxValue
 	}
 	return parsed
 }

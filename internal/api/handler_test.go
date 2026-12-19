@@ -24,6 +24,7 @@ import (
 )
 
 func TestLoginPreservesLegacyState(t *testing.T) {
+	t.Parallel()
 	password := "ábcdf"
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
 	if err != nil {
@@ -124,6 +125,7 @@ func TestLoginPreservesLegacyState(t *testing.T) {
 }
 
 func TestAuthMiddlewareAndRBAC(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -212,6 +214,7 @@ func TestAuthMiddlewareAndRBAC(t *testing.T) {
 }
 
 func TestRateLimiterMinHeapEvictionAndExpiry(t *testing.T) {
+	t.Parallel()
 	h := New(nil, nil)
 
 	if !h.allowAttemptWindow("ephemeral", 1, 15*time.Millisecond) {
@@ -265,6 +268,7 @@ func BenchmarkRateLimiterParallel(b *testing.B) {
 }
 
 func TestRateLimiterSlidingWindowPreventsBoundaryBurst(t *testing.T) {
+	t.Parallel()
 	h := New(nil, nil)
 	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	window := time.Minute
@@ -311,6 +315,7 @@ func TestRateLimiterSlidingWindowPreventsBoundaryBurst(t *testing.T) {
 }
 
 func TestParseTrustedProxiesRejectsShortIPv4MappedPrefix(t *testing.T) {
+	t.Parallel()
 	if _, err := parseTrustedProxies([]string{"::ffff:10.0.0.0/64"}); err == nil {
 		t.Fatal("expected error for ipv4-mapped ipv6 prefix shorter than /96")
 	}
@@ -324,6 +329,7 @@ func TestParseTrustedProxiesRejectsShortIPv4MappedPrefix(t *testing.T) {
 }
 
 func TestHandlerCloseConcurrentDispatchRedAlertSafe(t *testing.T) {
+	t.Parallel()
 	h := NewWithConfig(nil, nil, Config{})
 	var wg sync.WaitGroup
 	for range 16 {
@@ -339,6 +345,7 @@ func TestHandlerCloseConcurrentDispatchRedAlertSafe(t *testing.T) {
 }
 
 func TestRateLimiterTwoHeapInvariantsAndHotProtection(t *testing.T) {
+	t.Parallel()
 	h := New(nil, nil)
 	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	window := time.Minute
@@ -351,7 +358,7 @@ func TestRateLimiterTwoHeapInvariantsAndHotProtection(t *testing.T) {
 				t.Fatalf("shard %d count mismatch: cold=%d hot=%d map=%d", shardIdx, len(shard.coldHeap), len(shard.hotHeap), len(shard.attempts))
 			}
 			for i, b := range shard.coldHeap {
-				if b.inHotHeap || b.heapIndex != i || b.prevCount+b.currCount >= int(b.hotMin) {
+				if b.inHotHeap || b.heapIndex != i || b.prevCount+b.currCount >= int(b.hotThreshold) {
 					t.Fatalf("shard %d invalid coldHeap[%d]: %+v", shardIdx, i, b)
 				}
 				if i > 0 && b.expiresNano < shard.coldHeap[(i-1)/2].expiresNano {
@@ -359,7 +366,7 @@ func TestRateLimiterTwoHeapInvariantsAndHotProtection(t *testing.T) {
 				}
 			}
 			for i, b := range shard.hotHeap {
-				if !b.inHotHeap || b.heapIndex != i || b.prevCount+b.currCount < int(b.hotMin) {
+				if !b.inHotHeap || b.heapIndex != i || b.prevCount+b.currCount < int(b.hotThreshold) {
 					t.Fatalf("shard %d invalid hotHeap[%d]: %+v", shardIdx, i, b)
 				}
 				if i > 0 && b.expiresNano < shard.hotHeap[(i-1)/2].expiresNano {
@@ -409,6 +416,7 @@ func TestRateLimiterTwoHeapInvariantsAndHotProtection(t *testing.T) {
 }
 
 func TestCaseHubRingBufferWraparoundAndBinarySearchReplay(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	hub := NewCaseHub()
 	hub.now = func() time.Time { return now }
@@ -463,7 +471,7 @@ func BenchmarkRateLimiterFullBucketCapWithHotRoot(b *testing.B) {
 	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	for i := range 64 {
 		key := fmt.Sprintf("hot-%d", i)
-		for range rateBucketHotThreshold {
+		for range int(hotPromotionThreshold(10)) {
 			h.allowAttemptWindowAt(base, key, 10, time.Minute)
 		}
 	}
@@ -477,6 +485,7 @@ func BenchmarkRateLimiterFullBucketCapWithHotRoot(b *testing.B) {
 }
 
 func TestRecentChatMessageHeapBoundsAndEviction(t *testing.T) {
+	t.Parallel()
 	h := New(nil, nil)
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	h.now = func() time.Time { return now }
@@ -538,7 +547,8 @@ func BenchmarkChatDuplicateGuardFullCap(b *testing.B) {
 	}
 }
 
-func TestAuthHardeningPanicRecoveryStoreBusyAndAdminETag(t *testing.T) {
+func TestAuthPanicRecoveryStoreBusyAndAdminETag(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -553,7 +563,7 @@ func TestAuthHardeningPanicRecoveryStoreBusyAndAdminETag(t *testing.T) {
 	if _, err := st.CreateStaffUser(ctx, "adm.guard", "Admin", "secret123", store.RoleAdmin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, adminToken, err := st.LoginContext(ctx, "adm.guard", "secret123")
+	_, adminToken, err := st.Login(ctx, "adm.guard", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,6 +693,7 @@ func TestAuthHardeningPanicRecoveryStoreBusyAndAdminETag(t *testing.T) {
 }
 
 func TestAuthenticatedCachedSessionBypassesNATInvalidAuthLimit(t *testing.T) {
+	t.Parallel()
 	st, err := store.New("")
 	if err != nil {
 		t.Fatal(err)
@@ -774,6 +785,7 @@ func TestAuthenticatedCachedSessionBypassesNATInvalidAuthLimit(t *testing.T) {
 }
 
 func TestTypingCoalesceFIFOEvictionAndInvariants(t *testing.T) {
+	t.Parallel()
 	h := New(nil, nil)
 	t.Cleanup(h.Close)
 	base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
@@ -895,6 +907,7 @@ func TestTypingCoalesceFIFOEvictionAndInvariants(t *testing.T) {
 }
 
 func TestRateLimiterLimitOneHotHeapPromotion(t *testing.T) {
+	t.Parallel()
 	h := New(nil, nil)
 	t.Cleanup(h.Close)
 	base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)

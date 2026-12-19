@@ -4,6 +4,7 @@ import (
 	"hash/maphash"
 	"io"
 	"log/slog"
+	"math/bits"
 	"net/http"
 	"net/netip"
 	"os"
@@ -20,53 +21,68 @@ import (
 )
 
 const (
-	loginIPAttemptsPerMinute            = 120
-	loginAccountAttemptsPerMinute       = 20
-	loginAccountGlobalAttemptsPerMinute = 60
-	registerAttemptsPerMinute           = 60
-	invalidAuthIPAttemptsPerMinute      = 120
-	preferencesUserAttemptsPerMinute    = 30
-	passcodeUserAttemptsPerMinute       = 10
-	aiTurnUserAttemptsPerMinute         = 18
-	aiTurnRedUserAttemptsPerMinute      = 30
-	aiTurnUserBurstLimit                = 4
-	aiTurnUserBurstWindow               = 6 * time.Second
-	aiTurnDuplicateWindow               = 5 * time.Second
-	aiTurnIPAttemptsPerMinute           = 240
-	caseCreateUserAttemptsPerMinute     = 15
-	caseReopenRedUserAttemptsPerMinute  = 20
-	caseMsgStudentAttemptsPerMinute     = 20
-	caseMsgStudentBurstLimit            = 4
-	caseMsgStaffAttemptsPerMinute       = 60
-	caseMsgStaffBurstLimit              = 12
-	caseMsgCrisisUserAttemptsPerMinute  = 40
-	caseMsgBurstWindow                  = 6 * time.Second
-	caseMsgStudentDuplicateWindow       = 5 * time.Second
-	caseMsgStaffDuplicateWindow         = 3 * time.Second
-	caseMsgIPAttemptsPerMinute          = 240
-	attachmentUserAttemptsPerMinute     = 10
-	checkinUserAttemptsPerMinute        = 20
-	who5UserAttemptsPerMinute           = 10
-	adminWriteUserAttemptsPerMinute     = 60
-	friendLookupUserAttemptsPerMinute   = 60
-	friendActionUserAttemptsPerMinute   = 20
-	friendAcceptUserAttemptsPerMinute   = 60
-	friendMsgUserAttemptsPerMinute      = 30
-	friendMsgUserBurstLimit             = 6
-	friendMsgUserBurstWindow            = 6 * time.Second
-	friendMsgDuplicateWindow            = 3 * time.Second
-	friendReactUserAttemptsPerMinute    = 60
-	friendRecallUserAttemptsPerMinute   = 30
-	friendTypingUserAttemptsPerMinute   = 60
-	sseConnectUserAttemptsPerMinute     = 30
-	pushUserAttemptsPerMinute           = 30
-	maxRateLimitBuckets                 = 10000
-	rateLimiterShardCount               = 64
-	maxRateLimitBucketsPerShard         = maxRateLimitBuckets / rateLimiterShardCount
-	rateBucketHotThreshold              = 5
-	typingCoalesceShardCount            = 16
-	maxTypingCoalescePerShard           = maxTypingCoalesceEntries / typingCoalesceShardCount
-	alertShutdownGraceTimeout           = 3 * time.Second
+	loginIPAttemptsPerMinute               = 120
+	loginAccountAttemptsPerMinute          = 20
+	loginAccountGlobalAttemptsPerMinute    = 60
+	registerAttemptsPerMinute              = 60
+	invalidAuthIPAttemptsPerMinute         = 120
+	preferencesUserAttemptsPerMinute       = 30
+	passcodeUserAttemptsPerMinute          = 10
+	aiTurnUserAttemptsPerMinute            = 18
+	aiTurnRedUserAttemptsPerMinute         = 30
+	aiTurnUserBurstLimit                   = 4
+	aiTurnUserBurstWindow                  = 6 * time.Second
+	aiTurnDuplicateWindow                  = 5 * time.Second
+	aiTurnIPAttemptsPerMinute              = 240
+	caseCreateUserAttemptsPerMinute        = 15
+	caseReopenRedUserAttemptsPerMinute     = 20
+	caseMessageStudentAttemptsPerMinute    = 20
+	caseMessageStudentBurstLimit           = 4
+	caseMessageStaffAttemptsPerMinute      = 60
+	caseMessageStaffBurstLimit             = 12
+	caseMessageCrisisUserAttemptsPerMinute = 40
+	caseMessageBurstWindow                 = 6 * time.Second
+	caseMessageStudentDuplicateWindow      = 5 * time.Second
+	caseMessageStaffDuplicateWindow        = 3 * time.Second
+	caseMessageIPAttemptsPerMinute         = 240
+	casePatchUserAttemptsPerMinute         = 60
+	attachmentUserAttemptsPerMinute        = 10
+	checkinUserAttemptsPerMinute           = 20
+	who5UserRequestAttemptsPerMinute       = 20
+	who5UserCooldownWindow                 = 10 * time.Second
+	who5UserAttemptsPerMinute              = 3
+	who5UserAttemptsPerHour                = 12
+	who5AnalyzeUserCooldownWindow          = 10 * time.Second
+	who5AnalyzeUserAttemptsPerMinute       = 3
+	who5AnalyzeUserAttemptsPerHour         = 10
+	who5AnalyzeIPAttemptsPerMinute         = 120
+	adminWriteUserAttemptsPerMinute        = 60
+	friendLookupUserAttemptsPerMinute      = 60
+	friendActionUserAttemptsPerMinute      = 20
+	friendAcceptUserAttemptsPerMinute      = 60
+	friendMessageUserAttemptsPerMinute     = 30
+	friendMessageUserBurstLimit            = 6
+	friendMessageUserBurstWindow           = 6 * time.Second
+	friendMessageDuplicateWindow           = 3 * time.Second
+	friendReactUserAttemptsPerMinute       = 60
+	friendRecallUserAttemptsPerMinute      = 30
+	friendTypingUserAttemptsPerMinute      = 60
+	sseConnectUserAttemptsPerMinute        = 30
+	pushUserAttemptsPerMinute              = 30
+	maxRateLimitBuckets                    = 10000
+	rateLimiterShardCount                  = 64
+	maxRateLimitBucketsPerShard            = maxRateLimitBuckets / rateLimiterShardCount
+	typingCoalesceShardCount               = 16
+	maxTypingCoalescePerShard              = maxTypingCoalesceEntries / typingCoalesceShardCount
+	alertShutdownGraceTimeout              = 3 * time.Second
+	alertShutdownHardTimeout               = 2 * time.Second
+	duplicateInFlightLeaseWindow           = 30 * time.Second
+	maxInFlightChatLeasesPerKey            = 32
+	knownValidTokenShardCount              = 32
+	knownValidTokenBucketsPerShard         = 64
+	maxKnownValidTokensPerShard            = 2048
+	knownValidTokenTTL                     = 24 * time.Hour
+	meCacheSlotCount                       = 128
 )
 
 type rateScope uint8
@@ -88,35 +104,43 @@ const (
 	rateScopeAITurnBurstUser
 	rateScopeAITurnLatentBurstUser
 	rateScopeCaseCreateUser
+	rateScopeCasePatchUser
 	rateScopeCaseCloseUser
 	rateScopeCaseReopenCeilingUser
 	rateScopeCaseReopenUser
 	rateScopeCaseReopenRedUser
 	rateScopeCaseDeleteUser
-	rateScopeCaseMsgIP
-	rateScopeCaseMsgCeilingUser
-	rateScopeCaseMsgUser
-	rateScopeCaseMsgCrisisUser
-	rateScopeCaseMsgBurstUser
-	rateScopeCaseMsgLatentBurstUser
+	rateScopeCaseMessageIP
+	rateScopeCaseMessageCeilingUser
+	rateScopeCaseMessageUser
+	rateScopeCaseMessageCrisisUser
+	rateScopeCaseMessageBurstUser
+	rateScopeCaseMessageLatentBurstUser
 	rateScopeCaseAttachUser
 	rateScopeCheckinUser
+	rateScopeWHO5RequestUser
+	rateScopeWHO5CooldownUser
 	rateScopeWHO5User
+	rateScopeWHO5HourlyUser
+	rateScopeWHO5AnalyzeIP
+	rateScopeWHO5AnalyzeCooldownUser
+	rateScopeWHO5AnalyzeUser
+	rateScopeWHO5AnalyzeHourlyUser
 	rateScopeAdminWriteUser
 	rateScopeFriendLookupUser
 	rateScopeFriendRequestUser
 	rateScopeFriendAcceptUser
 	rateScopeFriendDeleteUser
-	rateScopeFriendMsgUser
-	rateScopeFriendMsgBurstUser
+	rateScopeFriendMessageUser
+	rateScopeFriendMessageBurstUser
 	rateScopeFriendReactUser
 	rateScopeFriendRecallUser
 	rateScopeFriendTypingUser
 	rateScopeSSEConnectUser
 	rateScopePushUser
-	rateScopeAITurnDup
-	rateScopeCaseMsgDup
-	rateScopeFriendMsgDup
+	rateScopeAITurnDuplicate
+	rateScopeCaseMessageDuplicate
+	rateScopeFriendMessageDuplicate
 )
 
 type rateKey struct {
@@ -135,119 +159,144 @@ type Config struct {
 type chatSpamDigest [2]uint64
 
 var (
-	chatSpamHashSeed1 = maphash.MakeSeed()
-	chatSpamHashSeed2 = maphash.MakeSeed()
-	rateLimiterSeed   = maphash.MakeSeed()
+	chatSpamHashSeed1            = maphash.MakeSeed()
+	chatSpamHashSeed2            = maphash.MakeSeed()
+	rateLimiterSeed              = maphash.MakeSeed()
+	typingCoalesceSeed           = maphash.MakeSeed()
+	meCacheSeed                  = maphash.MakeSeed()
+	emptyFriendMessagesCacheSeed = maphash.MakeSeed()
 )
 
-type recentChatMessage struct {
-	key           rateKey
+type inFlightChatLease struct {
+	token         uint64
 	digest        chatSpamDigest
 	sessionID     string
 	turnID        string
 	expiresAtNano int64
-	heapIndex     int
 }
 
-type recentMessageMinHeap []*recentChatMessage
-
-func (h *recentMessageMinHeap) push(item *recentChatMessage) {
-	item.heapIndex = len(*h)
-	*h = append(*h, item)
-	h.siftUp(item.heapIndex)
+type recentChatMessage struct {
+	key                    rateKey
+	hasCommitted           bool
+	digest                 chatSpamDigest
+	sessionID              string
+	turnID                 string
+	committedExpiresAtNano int64
+	expiresAtNano          int64
+	heapIndex              int
+	inFlight               []inFlightChatLease
+	inFlightBuf            [4]inFlightChatLease
 }
 
-func (h *recentMessageMinHeap) pop() *recentChatMessage {
-	return h.removeAt(0)
+func (m *recentChatMessage) heapBefore(other *recentChatMessage) bool {
+	return m.expiresAtNano < other.expiresAtNano
 }
 
-func (h *recentMessageMinHeap) removeAt(idx int) *recentChatMessage {
-	old := *h
-	last := len(old) - 1
-	item := old[idx]
-	if idx != last {
-		old[idx] = old[last]
-		old[idx].heapIndex = idx
+func (m *recentChatMessage) setHeapIndex(idx int) {
+	m.heapIndex = idx
+}
+
+func (m *recentChatMessage) pruneAndRecomputeExpiry(nowNano int64) bool {
+	if m.hasCommitted && nowNano >= m.committedExpiresAtNano {
+		m.hasCommitted = false
+		m.digest = chatSpamDigest{}
+		m.sessionID = ""
+		m.turnID = ""
+		m.committedExpiresAtNano = 0
 	}
-	old[last] = nil
-	item.heapIndex = -1
-	*h = old[:last]
-	if idx < len(*h) {
-		h.fix(idx)
-	}
-	return item
-}
-
-func (h *recentMessageMinHeap) fix(idx int) {
-	if !h.siftDown(idx) {
-		h.siftUp(idx)
-	}
-}
-
-func (h recentMessageMinHeap) siftDown(startIdx int) bool {
-	n := len(h)
-	idx := startIdx
-	root := h[idx]
-	rootExp := root.expiresAtNano
-	for {
-		left := idx*2 + 1
-		if left >= n {
-			break
-		}
-		smallest := left
-		smallestNode := h[left]
-		if right := left + 1; right < n {
-			if rightNode := h[right]; rightNode.expiresAtNano < smallestNode.expiresAtNano {
-				smallest = right
-				smallestNode = rightNode
+	if len(m.inFlight) > 0 {
+		kept := m.inFlight[:0]
+		for i := range m.inFlight {
+			if nowNano < m.inFlight[i].expiresAtNano {
+				kept = append(kept, m.inFlight[i])
 			}
 		}
-		if smallestNode.expiresAtNano >= rootExp {
-			break
+		for i := len(kept); i < len(m.inFlight); i++ {
+			m.inFlight[i] = inFlightChatLease{}
 		}
-		h[idx] = smallestNode
-		smallestNode.heapIndex = idx
-		idx = smallest
+		m.inFlight = kept
 	}
-	if idx > startIdx {
-		h[idx] = root
-		root.heapIndex = idx
-		return true
+	var maxExp int64
+	if m.hasCommitted {
+		maxExp = m.committedExpiresAtNano
 	}
-	return false
+	for i := range m.inFlight {
+		if m.inFlight[i].expiresAtNano > maxExp {
+			maxExp = m.inFlight[i].expiresAtNano
+		}
+	}
+	m.expiresAtNano = maxExp
+	return m.hasCommitted || len(m.inFlight) > 0
 }
 
-func (h recentMessageMinHeap) siftUp(startIdx int) {
-	idx := startIdx
-	item := h[idx]
-	itemExp := item.expiresAtNano
-	for idx > 0 {
-		parentIdx := (idx - 1) / 2
-		parentNode := h[parentIdx]
-		if itemExp >= parentNode.expiresAtNano {
-			break
+func (m *recentChatMessage) removeInFlightToken(token uint64) {
+	if token == 0 || len(m.inFlight) == 0 {
+		return
+	}
+	for i := range m.inFlight {
+		if m.inFlight[i].token == token {
+			last := len(m.inFlight) - 1
+			if i != last {
+				m.inFlight[i] = m.inFlight[last]
+			}
+			m.inFlight[last] = inFlightChatLease{}
+			m.inFlight = m.inFlight[:last]
+			return
 		}
-		h[idx] = parentNode
-		parentNode.heapIndex = idx
-		idx = parentIdx
 	}
-	if idx != startIdx {
-		h[idx] = item
-		item.heapIndex = idx
+}
+
+func (m *recentChatMessage) addInFlightLease(entry inFlightChatLease) {
+	if m.inFlight == nil {
+		m.inFlight = m.inFlightBuf[:0]
 	}
+	if len(m.inFlight) >= maxInFlightChatLeasesPerKey {
+		oldestIdx := 0
+		for i := 1; i < len(m.inFlight); i++ {
+			if m.inFlight[i].expiresAtNano < m.inFlight[oldestIdx].expiresAtNano {
+				oldestIdx = i
+			}
+		}
+		m.inFlight[oldestIdx] = entry
+		return
+	}
+	m.inFlight = append(m.inFlight, entry)
+}
+
+func (m *recentChatMessage) resetForReuse(scopeKey rateKey) {
+	m.key = scopeKey
+	m.hasCommitted = false
+	m.digest = chatSpamDigest{}
+	m.sessionID = ""
+	m.turnID = ""
+	m.committedExpiresAtNano = 0
+	m.expiresAtNano = 0
+	clear(m.inFlight)
+	clear(m.inFlightBuf[:])
+	m.inFlight = m.inFlightBuf[:0]
+}
+
+type chatDuplicateLease struct {
+	scopeKey      rateKey
+	digest        chatSpamDigest
+	hasText       bool
+	inFlightToken uint64
 }
 
 type rateLimiterShard struct {
 	mu             sync.Mutex
 	attempts       map[rateKey]*rateBucket
-	coldHeap       rateBucketMinHeap
-	hotHeap        rateBucketMinHeap
+	coldHeap       indexedMinHeap[*rateBucket]
+	hotHeap        indexedMinHeap[*rateBucket]
 	recentMessages map[rateKey]*recentChatMessage
-	recentHeap     recentMessageMinHeap
-	_              [32]byte
+	recentHeap     indexedMinHeap[*recentChatMessage]
+	nextLeaseToken uint64
+	_              [24]byte
 }
 
 type shardedRateLimiter [rateLimiterShardCount]rateLimiterShard
+
+func (l *shardedRateLimiter) init() {}
 
 type typingCoalesceKey struct {
 	userID       string
@@ -304,25 +353,16 @@ func (s *typingCoalesceShard) moveToTailLocked(entry *typingCoalesceEntry) {
 }
 
 func typingCoalesceShardIndex(key typingCoalesceKey) uint32 {
-	var h uint32 = 2166136261
-	for i := 0; i < len(key.userID); i++ {
-		h ^= uint32(key.userID[i])
-		h *= 16777619
-	}
-	h ^= 0xff
-	h *= 16777619
-	for i := 0; i < len(key.friendshipID); i++ {
-		h ^= uint32(key.friendshipID[i])
-		h *= 16777619
-	}
-	return h & (typingCoalesceShardCount - 1)
+	h := maphash.String(typingCoalesceSeed, key.userID) ^ (maphash.String(typingCoalesceSeed, key.friendshipID) * 0x9e3779b97f4a7c15)
+	return uint32(h^(h>>32)) & (typingCoalesceShardCount - 1)
 }
 
 type recoveryResponseWriter struct {
-	w             http.ResponseWriter
-	wroteHeader   bool
-	hasAuthedUser bool
-	authedUser    store.User
+	w                  http.ResponseWriter
+	wroteHeader        bool
+	securityHeadersSet bool
+	hasAuthedUser      bool
+	authedUser         store.User
 }
 
 var recoveryResponseWriterPool = sync.Pool{
@@ -356,6 +396,216 @@ func (r *recoveryResponseWriter) Unwrap() http.ResponseWriter {
 	return r.w
 }
 
+type knownValidTokenBucketEntry struct {
+	digest        [32]byte
+	expiresAtNano int64
+}
+
+type knownValidTokenBucket struct {
+	entries []knownValidTokenBucketEntry
+}
+
+type knownValidTokenNode struct {
+	digest        [32]byte
+	userID        string
+	expiresAtNano int64
+	prev          *knownValidTokenNode
+	next          *knownValidTokenNode
+}
+
+type knownValidTokenShard struct {
+	mu      sync.Mutex
+	entries map[[32]byte]*knownValidTokenNode
+	byUser  map[string][][32]byte
+	head    *knownValidTokenNode
+	tail    *knownValidTokenNode
+	buckets [knownValidTokenBucketsPerShard]atomic.Pointer[knownValidTokenBucket]
+	_       [24]byte
+}
+
+type knownValidTokenStore struct {
+	shards [knownValidTokenShardCount]knownValidTokenShard
+}
+
+type cachedMeEntry struct {
+	user         store.User
+	rawJSON      []byte
+	rawLenHeader []string
+	etag         string
+	etagHeader   []string
+}
+
+type meResponseCache struct {
+	slots [meCacheSlotCount]atomic.Pointer[cachedMeEntry]
+}
+
+type cachedEmptyFriendMessagesEntry struct {
+	friendship   store.FriendEntry
+	hasMore      bool
+	messagesNil  bool
+	rawJSON      []byte
+	rawLenHeader []string
+	etag         string
+	etagHeader   []string
+}
+
+type emptyFriendMessagesCache struct {
+	slots [meCacheSlotCount]atomic.Pointer[cachedEmptyFriendMessagesEntry]
+}
+
+func knownValidTokenShardIndex(digest [32]byte) uint32 {
+	return uint32(digest[0]) & (knownValidTokenShardCount - 1)
+}
+
+func knownValidTokenBucketIndex(digest [32]byte) uint {
+	return uint(digest[1]) & (knownValidTokenBucketsPerShard - 1)
+}
+
+func (s *knownValidTokenShard) pushTailLocked(node *knownValidTokenNode) {
+	node.prev = s.tail
+	node.next = nil
+	if s.tail != nil {
+		s.tail.next = node
+	} else {
+		s.head = node
+	}
+	s.tail = node
+}
+
+func (s *knownValidTokenShard) unlinkLocked(node *knownValidTokenNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else if s.head == node {
+		s.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else if s.tail == node {
+		s.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+func (s *knownValidTokenShard) moveToTailLocked(node *knownValidTokenNode) {
+	if s.tail == node {
+		return
+	}
+	s.unlinkLocked(node)
+	s.pushTailLocked(node)
+}
+
+func (s *knownValidTokenShard) removeFromUserIndexLocked(userID string, digest [32]byte) {
+	if userID == "" || s.byUser == nil {
+		return
+	}
+	digests := s.byUser[userID]
+	for i := range digests {
+		if digests[i] == digest {
+			last := len(digests) - 1
+			if i != last {
+				digests[i] = digests[last]
+			}
+			digests[last] = [32]byte{}
+			digests = digests[:last]
+			if len(digests) == 0 {
+				delete(s.byUser, userID)
+			} else {
+				s.byUser[userID] = digests
+			}
+			return
+		}
+	}
+}
+
+func (s *knownValidTokenShard) addToUserIndexLocked(userID string, digest [32]byte) {
+	if userID == "" {
+		return
+	}
+	if s.byUser == nil {
+		s.byUser = make(map[string][][32]byte, 8)
+	}
+	digests := s.byUser[userID]
+	for i := range digests {
+		if digests[i] == digest {
+			return
+		}
+	}
+	s.byUser[userID] = append(digests, digest)
+}
+
+func (s *knownValidTokenShard) sweepExpiredLocked(nowNano int64) (uint64, *knownValidTokenNode) {
+	var dirtyMask uint64
+	var recycled *knownValidTokenNode
+	for s.head != nil && nowNano >= s.head.expiresAtNano {
+		expired := s.head
+		s.unlinkLocked(expired)
+		delete(s.entries, expired.digest)
+		if expired.userID != "" {
+			s.removeFromUserIndexLocked(expired.userID, expired.digest)
+		}
+		dirtyMask |= uint64(1) << knownValidTokenBucketIndex(expired.digest)
+		recycled = expired
+	}
+	return dirtyMask, recycled
+}
+
+func (s *knownValidTokenShard) upsertBucketLocked(bucketIdx uint, digest [32]byte, expiresAtNano int64) {
+	old := s.buckets[bucketIdx].Load()
+	if old == nil {
+		s.buckets[bucketIdx].Store(&knownValidTokenBucket{
+			entries: []knownValidTokenBucketEntry{{digest: digest, expiresAtNano: expiresAtNano}},
+		})
+		return
+	}
+	for index := range old.entries {
+		if old.entries[index].digest == digest {
+			if old.entries[index].expiresAtNano == expiresAtNano {
+				return
+			}
+			next := make([]knownValidTokenBucketEntry, len(old.entries))
+			copy(next, old.entries)
+			next[index].expiresAtNano = expiresAtNano
+			s.buckets[bucketIdx].Store(&knownValidTokenBucket{entries: next})
+			return
+		}
+	}
+	next := make([]knownValidTokenBucketEntry, len(old.entries)+1)
+	copy(next, old.entries)
+	next[len(old.entries)] = knownValidTokenBucketEntry{digest: digest, expiresAtNano: expiresAtNano}
+	s.buckets[bucketIdx].Store(&knownValidTokenBucket{entries: next})
+}
+
+func (s *knownValidTokenShard) rebuildBucketLocked(bucketIdx uint) {
+	old := s.buckets[bucketIdx].Load()
+	if old == nil {
+		return
+	}
+	var kept []knownValidTokenBucketEntry
+	for index := range old.entries {
+		digest := old.entries[index].digest
+		if node, alive := s.entries[digest]; alive {
+			kept = append(kept, knownValidTokenBucketEntry{
+				digest:        digest,
+				expiresAtNano: node.expiresAtNano,
+			})
+		}
+	}
+	if len(kept) == 0 {
+		s.buckets[bucketIdx].Store(nil)
+		return
+	}
+	s.buckets[bucketIdx].Store(&knownValidTokenBucket{entries: kept})
+}
+
+func (s *knownValidTokenShard) rebuildDirtyBucketsLocked(dirtyMask uint64) {
+	for dirtyMask != 0 {
+		bucketIdx := uint(bits.TrailingZeros64(dirtyMask))
+		dirtyMask &= dirtyMask - 1
+		s.rebuildBucketLocked(bucketIdx)
+	}
+}
+
 type Handler struct {
 	store                   *store.Store
 	log                     *slog.Logger
@@ -364,17 +614,21 @@ type Handler struct {
 	passkeys                *passkeyService
 	friendsHub              *FriendHub
 	webPush                 *WebPushDispatcher
-	respCache               *httpResponseCache
+	responseCache           *httpResponseCache
 	friendKeepaliveInterval time.Duration
-	typingShards            [typingCoalesceShardCount]typingCoalesceShard
+	typingShards            *[typingCoalesceShardCount]typingCoalesceShard
 	trustedProxies          []netip.Prefix
-	rateShards              shardedRateLimiter
-	publicRateShards        shardedRateLimiter
-	accountLoginRateShards  shardedRateLimiter
+	rateShards              *shardedRateLimiter
+	socialRateShards        *shardedRateLimiter
+	publicRateShards        *shardedRateLimiter
+	accountLoginRateShards  *shardedRateLimiter
+	knownValidTokens        atomic.Pointer[knownValidTokenStore]
+	meCache                 atomic.Pointer[meResponseCache]
+	emptyFriendMsgCache     atomic.Pointer[emptyFriendMessagesCache]
 	loginIPLimit            int
 	registerIPLimit         int
 	aiTurnIPLimit           int
-	caseMsgIPLimit          int
+	caseMessageIPLimit      int
 	invalidAuthIPLimit      int
 	invalidAuthActiveUntil  atomic.Int64
 	now                     func() time.Time
@@ -388,121 +642,41 @@ type rateBucket struct {
 	window          time.Duration
 	expiresNano     int64
 	heapIndex       int
-	hotMin          uint16
+	hotThreshold    uint16
 	inHotHeap       bool
 }
 
-type rateBucketMinHeap []*rateBucket
-
-func (h *rateBucketMinHeap) push(item *rateBucket) {
-	item.heapIndex = len(*h)
-	*h = append(*h, item)
-	h.siftUp(item.heapIndex)
+func (b *rateBucket) heapBefore(other *rateBucket) bool {
+	return b.expiresNano < other.expiresNano
 }
 
-func (h *rateBucketMinHeap) pop() *rateBucket {
-	return h.removeAt(0)
-}
-
-func (h *rateBucketMinHeap) removeAt(idx int) *rateBucket {
-	old := *h
-	last := len(old) - 1
-	item := old[idx]
-	if idx != last {
-		old[idx] = old[last]
-		old[idx].heapIndex = idx
-	}
-	old[last] = nil
-	item.heapIndex = -1
-	*h = old[:last]
-	if idx < len(*h) {
-		h.fix(idx)
-	}
-	return item
-}
-
-func (h *rateBucketMinHeap) fix(idx int) {
-	if !h.siftDown(idx) {
-		h.siftUp(idx)
-	}
-}
-
-func (h rateBucketMinHeap) siftDown(startIdx int) bool {
-	n := len(h)
-	idx := startIdx
-	root := h[idx]
-	rootExp := root.expiresNano
-	for {
-		left := idx*2 + 1
-		if left >= n {
-			break
-		}
-		smallest := left
-		smallestNode := h[left]
-		if right := left + 1; right < n {
-			if rightNode := h[right]; rightNode.expiresNano < smallestNode.expiresNano {
-				smallest = right
-				smallestNode = rightNode
-			}
-		}
-		if smallestNode.expiresNano >= rootExp {
-			break
-		}
-		h[idx] = smallestNode
-		smallestNode.heapIndex = idx
-		idx = smallest
-	}
-	if idx > startIdx {
-		h[idx] = root
-		root.heapIndex = idx
-		return true
-	}
-	return false
-}
-
-func (h rateBucketMinHeap) siftUp(startIdx int) {
-	idx := startIdx
-	item := h[idx]
-	itemExp := item.expiresNano
-	for idx > 0 {
-		parentIdx := (idx - 1) / 2
-		parentNode := h[parentIdx]
-		if itemExp >= parentNode.expiresNano {
-			break
-		}
-		h[idx] = parentNode
-		parentNode.heapIndex = idx
-		idx = parentIdx
-	}
-	if idx != startIdx {
-		h[idx] = item
-		item.heapIndex = idx
-	}
+func (b *rateBucket) setHeapIndex(idx int) {
+	b.heapIndex = idx
 }
 
 func hotPromotionThreshold(limit int) uint16 {
-	threshold := limit / 4
-	if threshold < 3 {
-		threshold = 3
+	if limit <= 2 {
+		return 2
 	}
-	if threshold > rateBucketHotThreshold {
-		threshold = rateBucketHotThreshold
-	}
-	if limit > 0 && limit < threshold {
-		threshold = limit
-	}
+	threshold := (limit*3 + 3) / 4
 	if threshold < 2 {
 		threshold = 2
+	}
+	if threshold > limit {
+		threshold = limit
+	}
+	if threshold > 65535 {
+		threshold = 65535
 	}
 	return uint16(threshold)
 }
 
 func (s *rateLimiterShard) syncBucketHeap(entry *rateBucket) {
-	hotMin := int(entry.hotMin)
-	if hotMin < 2 {
-		hotMin = 2
+	hotThreshold := int(entry.hotThreshold)
+	if hotThreshold < 2 {
+		hotThreshold = 2
 	}
-	wantHot := entry.prevCount+entry.currCount >= hotMin
+	wantHot := entry.prevCount+entry.currCount >= hotThreshold
 	if wantHot == entry.inHotHeap {
 		if entry.inHotHeap {
 			s.hotHeap.fix(entry.heapIndex)
@@ -573,23 +747,29 @@ func NewWithConfig(st *store.Store, log *slog.Logger, cfg Config) *Handler {
 		passkeys:                newPasskeyService(log, os.Getenv("KEBEN_WEB_HOST"), os.Getenv("PASSKEY_ORIGINS")),
 		friendsHub:              NewFriendHub(),
 		webPush:                 newWebPushDispatcher(st, log),
-		respCache:               newHTTPResponseCache(),
+		responseCache:           newHTTPResponseCache(),
 		friendKeepaliveInterval: defaultSSEKeepaliveInterval,
+		typingShards:            new([typingCoalesceShardCount]typingCoalesceShard),
 		trustedProxies:          trusted,
+		rateShards:              new(shardedRateLimiter),
+		socialRateShards:        new(shardedRateLimiter),
+		publicRateShards:        new(shardedRateLimiter),
+		accountLoginRateShards:  new(shardedRateLimiter),
 		loginIPLimit:            parsePositiveIntEnv("LOGIN_IP_RATE_LIMIT", loginIPAttemptsPerMinute, 1, 100000),
 		registerIPLimit:         parsePositiveIntEnv("REGISTER_IP_RATE_LIMIT", registerAttemptsPerMinute, 1, 100000),
 		aiTurnIPLimit:           parsePositiveIntEnv("AI_TURN_IP_RATE_LIMIT", aiTurnIPAttemptsPerMinute, 1, 100000),
-		caseMsgIPLimit:          parsePositiveIntEnv("CASE_MSG_IP_RATE_LIMIT", caseMsgIPAttemptsPerMinute, 1, 100000),
+		caseMessageIPLimit:      parsePositiveIntEnv("CASE_MSG_IP_RATE_LIMIT", caseMessageIPAttemptsPerMinute, 1, 100000),
 		invalidAuthIPLimit:      parsePositiveIntEnv("AUTH_INVALID_IP_RATE_LIMIT", invalidAuthIPAttemptsPerMinute, 1, 100000),
 	}
-	h.respCache.now = h.currentTime
-	for idx := range h.typingShards {
-		h.typingShards[idx].lastSent = make(map[typingCoalesceKey]*typingCoalesceEntry, 8)
-	}
-	h.rateShards.init()
-	h.publicRateShards.init()
-	h.accountLoginRateShards.init()
+	h.responseCache.now = h.currentTime
 	return h
+}
+
+func (h *Handler) TrustedProxyCount() int {
+	if h == nil {
+		return 0
+	}
+	return len(h.trustedProxies)
 }
 
 func (h *Handler) Shutdown() {
@@ -648,7 +828,96 @@ func (h *Handler) Routes() http.Handler {
 	if h.wellness != nil {
 		h.wellness.registerRoutes(mux, h)
 	}
-	return h.withSecurityHeaders(h.withPanicRecovery(h.withGzip(mux)))
+	return h.serveWithMiddleware(mux)
+}
+
+func (h *Handler) applySecurityHeaders(w http.ResponseWriter, req *http.Request) {
+	headers := w.Header()
+	headers["X-Content-Type-Options"] = headerNoSniff
+	headers["X-Frame-Options"] = headerFrameDeny
+	headers["Referrer-Policy"] = headerReferrerNoReferrer
+	headers["Content-Security-Policy"] = headerCSPDefaultNone
+	headers["Permissions-Policy"] = headerPermissionsRestricted
+	headers["Cross-Origin-Opener-Policy"] = headerCOOPSameOrigin
+	headers["Cross-Origin-Resource-Policy"] = headerCORPSameOrigin
+	if isHTTPSRequest(req, h.trustedProxies) {
+		headers["Strict-Transport-Security"] = headerHSTS
+	}
+}
+
+func (h *Handler) serveWithMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		h.applySecurityHeaders(w, req)
+		rw := recoveryResponseWriterPool.Get().(*recoveryResponseWriter)
+		rw.w = w
+		rw.wroteHeader = false
+		rw.securityHeadersSet = true
+		rw.hasAuthedUser = false
+		defer func() {
+			rec := recover()
+			wrote := rw.wroteHeader
+			rw.w = nil
+			rw.wroteHeader = false
+			rw.securityHeadersSet = false
+			rw.hasAuthedUser = false
+			rw.authedUser = store.User{}
+			recoveryResponseWriterPool.Put(rw)
+			if rec == nil {
+				return
+			}
+			if err, ok := rec.(error); ok && err == http.ErrAbortHandler {
+				panic(http.ErrAbortHandler)
+			}
+			if h.log != nil {
+				h.log.Error(
+					"http handler panic recovered",
+					"method", req.Method,
+					"path", req.URL.Path,
+					"panic", rec,
+					"stack", string(debug.Stack()),
+				)
+			}
+			if !wrote {
+				headers := w.Header()
+				delete(headers, "Content-Encoding")
+				delete(headers, "Content-Length")
+				writeError(w, http.StatusInternalServerError, "internal error")
+			}
+		}()
+
+		path := req.URL.Path
+		if (req.Method == http.MethodGet && isSelfGzipAPIPath(path)) ||
+			req.Method == http.MethodHead ||
+			shouldBypassGzipPath(path) ||
+			isSSERequest(req) ||
+			firstHeaderValue(req.Header, "Upgrade") != "" ||
+			!acceptsGzip(req) {
+			next.ServeHTTP(rw, req)
+			return
+		}
+
+		gzipWriter := gzipResponseWriterPool.Get().(*gzipResponseWriter)
+		gzipWriter.w = rw
+		gzipWriter.gz = nil
+		gzipWriter.mode = gzipModeUndecided
+		gzipWriter.statusCode = 0
+		gzipWriter.wroteHeader = false
+		gzipWriter.hijacked = false
+		gzipWriter.pendingLen = 0
+
+		completed := false
+		defer func() {
+			if completed {
+				gzipWriter.finish()
+			} else {
+				gzipWriter.w = nil
+				gzipWriter.gz = nil
+			}
+		}()
+
+		next.ServeHTTP(gzipWriter, req)
+		completed = true
+	})
 }
 
 func (h *Handler) withPanicRecovery(next http.Handler) http.Handler {
@@ -656,12 +925,14 @@ func (h *Handler) withPanicRecovery(next http.Handler) http.Handler {
 		rw := recoveryResponseWriterPool.Get().(*recoveryResponseWriter)
 		rw.w = w
 		rw.wroteHeader = false
+		rw.securityHeadersSet = false
 		rw.hasAuthedUser = false
 		defer func() {
 			rec := recover()
 			wrote := rw.wroteHeader
 			rw.w = nil
 			rw.wroteHeader = false
+			rw.securityHeadersSet = false
 			rw.hasAuthedUser = false
 			rw.authedUser = store.User{}
 			recoveryResponseWriterPool.Put(rw)
@@ -693,22 +964,13 @@ func (h *Handler) withPanicRecovery(next http.Handler) http.Handler {
 
 func (h *Handler) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		headers := w.Header()
-		headers["X-Content-Type-Options"] = headerValNoSniff
-		headers["X-Frame-Options"] = headerValFrameDeny
-		headers["Referrer-Policy"] = headerValReferrerNoReferrer
-		headers["Content-Security-Policy"] = headerValCSPDefaultNone
-		headers["Permissions-Policy"] = headerValPermissionsRestricted
-		headers["Cross-Origin-Opener-Policy"] = headerValCOOPSameOrigin
-		headers["Cross-Origin-Resource-Policy"] = headerValCORPSameOrigin
-		if isHTTPSRequest(req, h.trustedProxies) {
-			headers["Strict-Transport-Security"] = headerValHSTS
-		}
+		h.applySecurityHeaders(w, req)
 		next.ServeHTTP(w, req)
 	})
 }
 
 func (h *Handler) revokeUserActiveSessions(userID string) {
+	h.forgetValidTokensForUser(userID)
 	if h.cases != nil {
 		if h.cases.hub != nil {
 			h.cases.hub.DisconnectUser(userID)
@@ -726,10 +988,16 @@ func (h *Handler) revokeUserActiveSessions(userID string) {
 	if h.wellness != nil && h.wellness.proxy != nil {
 		h.wellness.proxy.ClearUserSessions(userID)
 	}
+	if h.passkeys != nil {
+		h.passkeys.clearUser(userID)
+	}
 }
 
 func (h *Handler) shouldPublishTyping(userID, friendshipID string, isTyping bool) (bool, time.Time) {
 	now := h.currentTime()
+	if h == nil || h.typingShards == nil {
+		return true, now
+	}
 	key := typingCoalesceKey{userID: userID, friendshipID: friendshipID}
 	shard := &h.typingShards[typingCoalesceShardIndex(key)]
 	shard.mu.Lock()
@@ -778,6 +1046,9 @@ func (h *Handler) shouldPublishTyping(userID, friendshipID string, isTyping bool
 }
 
 func (h *Handler) clearTypingCoalesce(userID, friendshipID string) {
+	if h == nil || h.typingShards == nil {
+		return
+	}
 	key := typingCoalesceKey{userID: userID, friendshipID: friendshipID}
 	shard := &h.typingShards[typingCoalesceShardIndex(key)]
 	shard.mu.Lock()
@@ -809,11 +1080,11 @@ func (h *Handler) effectiveAITurnIPLimit() int {
 	return aiTurnIPAttemptsPerMinute
 }
 
-func (h *Handler) effectiveCaseMsgIPLimit() int {
-	if h != nil && h.caseMsgIPLimit > 0 {
-		return h.caseMsgIPLimit
+func (h *Handler) effectiveCaseMessageIPLimit() int {
+	if h != nil && h.caseMessageIPLimit > 0 {
+		return h.caseMessageIPLimit
 	}
-	return caseMsgIPAttemptsPerMinute
+	return caseMessageIPAttemptsPerMinute
 }
 
 func (h *Handler) effectiveInvalidAuthIPLimit() int {
@@ -857,11 +1128,247 @@ func (h *Handler) recordInvalidAuthAttempt(req *http.Request) (bool, int) {
 	)
 }
 
+func (h *Handler) getOrInitKnownValidTokens() *knownValidTokenStore {
+	if ks := h.knownValidTokens.Load(); ks != nil {
+		return ks
+	}
+	created := new(knownValidTokenStore)
+	if h.knownValidTokens.CompareAndSwap(nil, created) {
+		return created
+	}
+	return h.knownValidTokens.Load()
+}
+
+func (h *Handler) getOrInitMeCache() *meResponseCache {
+	if mc := h.meCache.Load(); mc != nil {
+		return mc
+	}
+	created := new(meResponseCache)
+	if h.meCache.CompareAndSwap(nil, created) {
+		return created
+	}
+	return h.meCache.Load()
+}
+
+func (h *Handler) getOrInitEmptyFriendMsgCache() *emptyFriendMessagesCache {
+	if existing := h.emptyFriendMsgCache.Load(); existing != nil {
+		return existing
+	}
+	created := new(emptyFriendMessagesCache)
+	if h.emptyFriendMsgCache.CompareAndSwap(nil, created) {
+		return created
+	}
+	return h.emptyFriendMsgCache.Load()
+}
+
+func (h *Handler) rememberValidToken(rawToken string) {
+	h.rememberValidTokenForUser(rawToken, "")
+}
+
+func (h *Handler) rememberValidTokenForUser(rawToken, userID string) {
+	if h == nil {
+		return
+	}
+	digest, _, ok := digestAndHashBearerToken(rawToken)
+	if !ok {
+		return
+	}
+	h.rememberValidTokenDigestInternal(digest, strings.TrimSpace(userID), false, 0, 0)
+}
+
+func (h *Handler) rememberValidTokenIfFreshRaw(rawToken, userID string, preExt, preAuthSeq uint64) {
+	if h == nil {
+		return
+	}
+	digest, _, ok := digestAndHashBearerToken(rawToken)
+	if !ok {
+		return
+	}
+	h.rememberValidTokenIfFresh(digest, userID, preExt, preAuthSeq)
+}
+
+func (h *Handler) rememberValidTokenIfFresh(digest [32]byte, userID string, preExt, preAuthSeq uint64) {
+	if h == nil {
+		return
+	}
+	h.rememberValidTokenDigestInternal(digest, strings.TrimSpace(userID), true, preExt, preAuthSeq)
+}
+
+func (h *Handler) rememberValidTokenDigest(digest [32]byte) {
+	if h == nil {
+		return
+	}
+	h.rememberValidTokenDigestInternal(digest, "", false, 0, 0)
+}
+
+func (h *Handler) rememberValidTokenDigestInternal(digest [32]byte, userID string, checkFresh bool, preExt, preAuthSeq uint64) {
+	if h == nil {
+		return
+	}
+	ks := h.getOrInitKnownValidTokens()
+	shard := &ks.shards[knownValidTokenShardIndex(digest)]
+	nowNano := h.currentTime().UnixNano()
+	expiresAtNano := nowNano + int64(knownValidTokenTTL)
+
+	shard.mu.Lock()
+	if checkFresh && h.store != nil && !h.store.AuthTokensFresh(preExt, preAuthSeq) {
+		shard.mu.Unlock()
+		return
+	}
+	if shard.entries == nil {
+		shard.entries = make(map[[32]byte]*knownValidTokenNode, 16)
+	}
+	if existing, exists := shard.entries[digest]; exists {
+		if existing.userID == "" && userID != "" {
+			existing.userID = userID
+			shard.addToUserIndexLocked(userID, digest)
+		}
+		existing.expiresAtNano = expiresAtNano
+		shard.moveToTailLocked(existing)
+		dirtyMask, _ := shard.sweepExpiredLocked(nowNano)
+		bucketIdx := knownValidTokenBucketIndex(digest)
+		if dirtyMask&(uint64(1)<<bucketIdx) != 0 {
+			shard.rebuildDirtyBucketsLocked(dirtyMask)
+		} else {
+			if dirtyMask != 0 {
+				shard.rebuildDirtyBucketsLocked(dirtyMask)
+			}
+			shard.upsertBucketLocked(bucketIdx, digest, expiresAtNano)
+		}
+		shard.mu.Unlock()
+		return
+	}
+
+	dirtyMask, recycled := shard.sweepExpiredLocked(nowNano)
+	if len(shard.entries) >= maxKnownValidTokensPerShard && shard.head != nil {
+		victim := shard.head
+		shard.unlinkLocked(victim)
+		delete(shard.entries, victim.digest)
+		if victim.userID != "" {
+			shard.removeFromUserIndexLocked(victim.userID, victim.digest)
+		}
+		dirtyMask |= uint64(1) << knownValidTokenBucketIndex(victim.digest)
+		recycled = victim
+	}
+
+	node := recycled
+	if node == nil {
+		node = &knownValidTokenNode{}
+	}
+	node.digest = digest
+	node.userID = userID
+	node.expiresAtNano = expiresAtNano
+	shard.entries[digest] = node
+	if userID != "" {
+		shard.addToUserIndexLocked(userID, digest)
+	}
+	shard.pushTailLocked(node)
+	if dirtyMask != 0 {
+		shard.rebuildDirtyBucketsLocked(dirtyMask)
+	}
+	shard.upsertBucketLocked(knownValidTokenBucketIndex(digest), digest, expiresAtNano)
+	shard.mu.Unlock()
+}
+
+func (h *Handler) forgetValidToken(rawToken string) {
+	if h == nil {
+		return
+	}
+	digest, _, ok := digestAndHashBearerToken(rawToken)
+	if !ok {
+		return
+	}
+	h.forgetValidTokenDigest(digest)
+}
+
+func (h *Handler) forgetValidTokenDigest(digest [32]byte) {
+	if h == nil {
+		return
+	}
+	ks := h.knownValidTokens.Load()
+	if ks == nil {
+		return
+	}
+	shard := &ks.shards[knownValidTokenShardIndex(digest)]
+	shard.mu.Lock()
+	if node, exists := shard.entries[digest]; exists {
+		shard.unlinkLocked(node)
+		delete(shard.entries, digest)
+		if node.userID != "" {
+			shard.removeFromUserIndexLocked(node.userID, digest)
+		}
+		shard.rebuildBucketLocked(knownValidTokenBucketIndex(digest))
+	}
+	shard.mu.Unlock()
+}
+
+func (h *Handler) forgetValidTokensForUser(userID string) {
+	cleanUserID := strings.TrimSpace(userID)
+	if h == nil || cleanUserID == "" {
+		return
+	}
+	ks := h.knownValidTokens.Load()
+	if ks == nil {
+		return
+	}
+	for i := range ks.shards {
+		shard := &ks.shards[i]
+		shard.mu.Lock()
+		if digests := shard.byUser[cleanUserID]; len(digests) > 0 {
+			delete(shard.byUser, cleanUserID)
+			var dirtyMask uint64
+			for _, d := range digests {
+				if node, exists := shard.entries[d]; exists {
+					shard.unlinkLocked(node)
+					delete(shard.entries, d)
+					dirtyMask |= uint64(1) << knownValidTokenBucketIndex(d)
+				}
+			}
+			if dirtyMask != 0 {
+				shard.rebuildDirtyBucketsLocked(dirtyMask)
+			}
+		}
+		shard.mu.Unlock()
+	}
+}
+
+func (h *Handler) isKnownValidTokenDigest(digest [32]byte) bool {
+	if h == nil {
+		return false
+	}
+	ks := h.knownValidTokens.Load()
+	if ks == nil {
+		return false
+	}
+	shard := &ks.shards[knownValidTokenShardIndex(digest)]
+	bucket := shard.buckets[knownValidTokenBucketIndex(digest)].Load()
+	if bucket == nil {
+		return false
+	}
+	for index := range bucket.entries {
+		if bucket.entries[index].digest == digest {
+			return h.currentTime().UnixNano() < bucket.entries[index].expiresAtNano
+		}
+	}
+	return false
+}
+
+func (h *Handler) isKnownValidToken(rawToken string) bool {
+	if h == nil {
+		return false
+	}
+	digest, _, ok := digestAndHashBearerToken(rawToken)
+	if !ok {
+		return false
+	}
+	return h.isKnownValidTokenDigest(digest)
+}
+
 func (h *Handler) login(w http.ResponseWriter, req *http.Request) {
 	ip := h.rateLimitClientIP(req)
 	now := h.currentTime()
-	if allowed, _ := h.publicRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeLoginIP, key: ip}, h.effectiveLoginIPLimit(), time.Minute); !allowed {
-		writeRateLimited(w, 60)
+	if allowed, retryAfter := h.publicRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeLoginIP, key: ip}, h.effectiveLoginIPLimit(), time.Minute); !allowed {
+		writeRateLimited(w, retryAfter)
 		return
 	}
 
@@ -875,19 +1382,23 @@ func (h *Handler) login(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusUnauthorized, store.ErrInvalidCredentials.Error())
 		return
 	}
-	if allowed, _ := h.publicRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeLoginAccountIP, key: ip, subKey: normalizedUsername}, loginAccountAttemptsPerMinute, time.Minute); !allowed {
-		writeRateLimited(w, 60)
+	if allowed, retryAfter := h.publicRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeLoginAccountIP, key: ip, subKey: normalizedUsername}, loginAccountAttemptsPerMinute, time.Minute); !allowed {
+		writeRateLimited(w, retryAfter)
 		return
 	}
-	if allowed, _ := h.accountLoginRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeLoginAccountGlobal, key: normalizedUsername}, loginAccountGlobalAttemptsPerMinute, time.Minute); !allowed {
-		writeRateLimited(w, 60)
+	if allowed, retryAfter := h.accountLoginRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeLoginAccountGlobal, key: normalizedUsername}, loginAccountGlobalAttemptsPerMinute, time.Minute); !allowed {
+		writeRateLimited(w, retryAfter)
 		return
 	}
 
-	user, token, err := h.store.LoginContext(req.Context(), in.Username, in.Password)
+	preExt, preAuthSeq := h.store.AuthCacheGen()
+	user, token, err := h.store.Login(req.Context(), in.Username, in.Password)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
+	}
+	if user.Status == store.UserStatusActive {
+		h.rememberValidTokenIfFreshRaw(token, user.ID, preExt, preAuthSeq)
 	}
 	writeJSON(w, http.StatusOK, authResponse{User: user, Token: token})
 }
@@ -916,18 +1427,65 @@ func (h *Handler) me(w http.ResponseWriter, req *http.Request) {
 		user = &rw.authedUser
 		ok = true
 	} else {
-		user, ok = userPtrFromContext(req.Context())
+		user, ok = userRefFromContext(req.Context())
 	}
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	bp := borrowJSONByteSlice()
-	*bp = appendUserJSONLine(*bp, user)
-	etag := computeWeakETag(*bp)
-	writeUncachedJSONBytesWithETag(w, req, *bp, etag)
-	releaseJSONByteSlice(bp)
+	var entry *cachedMeEntry
+	var slot uint
+	var mc *meResponseCache
+	if h != nil {
+		mc = h.getOrInitMeCache()
+		slot = uint(maphash.String(meCacheSeed, user.ID)) & (meCacheSlotCount - 1)
+		if cached := mc.slots[slot].Load(); cached != nil && cached.user == *user {
+			entry = cached
+		}
+	}
+	if entry == nil {
+		var stackBuf [512]byte
+		encoded := appendUserJSONLine(stackBuf[:0], user)
+		rawCopy := make([]byte, len(encoded))
+		copy(rawCopy, encoded)
+		etag := computeWeakETag(rawCopy)
+		entry = &cachedMeEntry{
+			user:         *user,
+			rawJSON:      rawCopy,
+			rawLenHeader: contentLengthHeader(len(rawCopy)),
+			etag:         etag,
+			etagHeader:   []string{etag}[:1:1],
+		}
+		if mc != nil {
+			mc.slots[slot].Store(entry)
+		}
+	}
+
+	headers := w.Header()
+	headers["Etag"] = entry.etagHeader
+	headers["Cache-Control"] = headerCacheControlNoStore
+	if rw == nil || !rw.securityHeadersSet {
+		headers["X-Content-Type-Options"] = headerNoSniff
+	}
+	compressible := len(entry.rawJSON) >= gzipMinBytes
+	if req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], entry.etag) {
+		if compressible {
+			addVaryAcceptEncoding(headers)
+		}
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	headers["Content-Type"] = headerContentTypeJSON
+	if compressible {
+		if shouldServeGzipped(w, req) && writeDirectGzipResponse(w, http.StatusOK, entry.rawJSON) {
+			return
+		}
+		addVaryAcceptEncoding(headers)
+	}
+	headers["Content-Length"] = entry.rawLenHeader
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(entry.rawJSON)
 }
 
 func (h *Handler) clientIP(req *http.Request) string {
@@ -945,16 +1503,49 @@ func (h *Handler) currentTime() time.Time {
 	return time.Now()
 }
 
+func isNonCrisisRateScope(scope rateScope) bool {
+	switch scope {
+	case rateScopePreferencesUser,
+		rateScopePasscodeUser,
+		rateScopePasskeyUser,
+		rateScopeCasePatchUser,
+		rateScopeCaseCloseUser,
+		rateScopeCaseDeleteUser,
+		rateScopeCaseAttachUser,
+		rateScopeCheckinUser,
+		rateScopeWHO5User,
+		rateScopeAdminWriteUser,
+		rateScopeFriendLookupUser,
+		rateScopeFriendRequestUser,
+		rateScopeFriendAcceptUser,
+		rateScopeFriendDeleteUser,
+		rateScopeFriendMessageUser,
+		rateScopeFriendMessageBurstUser,
+		rateScopeFriendMessageDuplicate,
+		rateScopeFriendReactUser,
+		rateScopeFriendRecallUser,
+		rateScopeFriendTypingUser,
+		rateScopeSSEConnectUser,
+		rateScopePushUser:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) limiterForScope(scope rateScope) *shardedRateLimiter {
+	if isNonCrisisRateScope(scope) {
+		return h.socialRateShards
+	}
+	return h.rateShards
+}
+
 func (h *Handler) allowAttempt(key rateKey, limit int) (bool, int) {
-	return h.rateShards.allowWindowWithRetryAt(h.currentTime(), key, limit, time.Minute)
+	return h.limiterForScope(key.scope).allowWindowWithRetryAt(h.currentTime(), key, limit, time.Minute)
 }
 
 func (h *Handler) allowPublicAttempt(key rateKey, limit int) (bool, int) {
 	return h.publicRateShards.allowWindowWithRetryAt(h.currentTime(), key, limit, time.Minute)
-}
-
-func (h *Handler) allowAttemptWindowKey(key rateKey, limit int, window time.Duration) (bool, int) {
-	return h.rateShards.allowWindowWithRetryAt(h.currentTime(), key, limit, window)
 }
 
 func (h *Handler) allowAttemptKey(key string, limit int) bool {
@@ -970,10 +1561,6 @@ func (h *Handler) allowPublicAttemptKey(key string, limit int) bool {
 func (h *Handler) allowAttemptWindow(key string, limit int, window time.Duration) bool {
 	allowed, _ := h.allowAttemptWindowWithRetryAt(h.currentTime(), key, limit, window)
 	return allowed
-}
-
-func (h *Handler) allowAttemptWindowWithRetry(key string, limit int, window time.Duration) (bool, int) {
-	return h.allowAttemptWindowWithRetryAt(h.currentTime(), key, limit, window)
 }
 
 func hashChatSpamText(raw string) (chatSpamDigest, bool) {
@@ -1112,8 +1699,12 @@ func (h *Handler) checkChatDuplicateKeyAt(now time.Time, scopeKey rateKey, rawMe
 	cleanTurnID := strings.TrimSpace(turnID)
 	cleanSessionID := strings.TrimSpace(sessionID)
 
+	limiter := h.limiterForScope(scopeKey.scope)
+	if limiter == nil {
+		return digest, hasText, false, false, 0
+	}
 	nowNano := now.UnixNano()
-	shard := &h.rateShards[rateLimiterShardIndex(scopeKey)]
+	shard := &limiter[rateLimiterShardIndex(scopeKey)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
@@ -1121,20 +1712,38 @@ func (h *Handler) checkChatDuplicateKeyAt(now time.Time, scopeKey rateKey, rawMe
 	if !exists {
 		return digest, hasText, false, false, 0
 	}
-	if nowNano >= rec.expiresAtNano {
+	if !rec.pruneAndRecomputeExpiry(nowNano) {
 		delete(shard.recentMessages, scopeKey)
 		if rec.heapIndex >= 0 && rec.heapIndex < len(shard.recentHeap) {
 			shard.recentHeap.removeAt(rec.heapIndex)
 		}
 		return digest, hasText, false, false, 0
 	}
-	if cleanTurnID != "" && rec.turnID == cleanTurnID && rec.sessionID == cleanSessionID {
-		return digest, hasText, true, false, 0
+	if rec.heapIndex >= 0 && rec.heapIndex < len(shard.recentHeap) {
+		shard.recentHeap.fix(rec.heapIndex)
 	}
-	if !hasText || rec.digest != digest {
+	if cleanTurnID != "" {
+		if rec.hasCommitted && rec.turnID == cleanTurnID && rec.sessionID == cleanSessionID {
+			return digest, hasText, true, false, 0
+		}
+		for i := range rec.inFlight {
+			if rec.inFlight[i].turnID == cleanTurnID && rec.inFlight[i].sessionID == cleanSessionID {
+				return digest, hasText, true, false, 0
+			}
+		}
+	}
+	if !hasText {
 		return digest, hasText, false, false, 0
 	}
-	return digest, hasText, false, true, ceilSeconds(rec.expiresAtNano - nowNano)
+	if rec.hasCommitted && rec.digest == digest {
+		return digest, hasText, false, true, ceilSeconds(rec.committedExpiresAtNano - nowNano)
+	}
+	for i := range rec.inFlight {
+		if rec.inFlight[i].digest == digest {
+			return digest, hasText, false, true, ceilSeconds(rec.inFlight[i].expiresAtNano - nowNano)
+		}
+	}
+	return digest, hasText, false, false, 0
 }
 
 func (h *Handler) recordChatMessageDigest(scopeKey string, digest chatSpamDigest, hasText bool, sessionID, turnID string, window time.Duration) {
@@ -1145,12 +1754,142 @@ func (h *Handler) recordChatMessageDigestKey(scopeKey rateKey, digest chatSpamDi
 	h.recordChatMessageDigestKeyAt(h.currentTime(), scopeKey, digest, hasText, sessionID, turnID, window)
 }
 
-func (h *Handler) recordChatMessageDigestKeyAt(now time.Time, scopeKey rateKey, digest chatSpamDigest, hasText bool, sessionID, turnID string, window time.Duration) {
-	if !hasText || window <= 0 {
+func (h *Handler) reserveChatDuplicateKeyAt(
+	now time.Time,
+	scopeKey rateKey,
+	rawMessage, sessionID, turnID string,
+	duplicateWindow time.Duration,
+) (lease chatDuplicateLease, isSameTurn bool, isDuplicate bool, retryAfterSeconds int) {
+	digest, hasText := hashChatSpamText(rawMessage)
+	cleanTurnID := strings.TrimSpace(turnID)
+	cleanSessionID := strings.TrimSpace(sessionID)
+
+	limiter := h.limiterForScope(scopeKey.scope)
+	if limiter == nil {
+		return chatDuplicateLease{scopeKey: scopeKey, digest: digest, hasText: hasText}, false, false, 0
+	}
+	nowNano := now.UnixNano()
+	shard := &limiter[rateLimiterShardIndex(scopeKey)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if shard.recentMessages == nil {
+		shard.recentMessages = make(map[rateKey]*recentChatMessage)
+	}
+	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano {
+		expired := shard.recentHeap.pop()
+		delete(shard.recentMessages, expired.key)
+	}
+
+	rec, exists := shard.recentMessages[scopeKey]
+	if exists {
+		if !rec.pruneAndRecomputeExpiry(nowNano) {
+			delete(shard.recentMessages, scopeKey)
+			if rec.heapIndex >= 0 && rec.heapIndex < len(shard.recentHeap) {
+				shard.recentHeap.removeAt(rec.heapIndex)
+			}
+			exists = false
+			rec = nil
+		} else {
+			if cleanTurnID != "" {
+				if rec.hasCommitted && rec.turnID == cleanTurnID && rec.sessionID == cleanSessionID {
+					shard.recentHeap.fix(rec.heapIndex)
+					return chatDuplicateLease{scopeKey: scopeKey, digest: digest, hasText: hasText}, true, false, 0
+				}
+				for i := range rec.inFlight {
+					if rec.inFlight[i].turnID == cleanTurnID && rec.inFlight[i].sessionID == cleanSessionID {
+						shard.recentHeap.fix(rec.heapIndex)
+						return chatDuplicateLease{scopeKey: scopeKey, digest: digest, hasText: hasText}, true, false, 0
+					}
+				}
+			}
+			if hasText {
+				if rec.hasCommitted && rec.digest == digest {
+					shard.recentHeap.fix(rec.heapIndex)
+					return chatDuplicateLease{}, false, true, ceilSeconds(rec.committedExpiresAtNano - nowNano)
+				}
+				for i := range rec.inFlight {
+					if rec.inFlight[i].digest == digest {
+						retryNS := rec.inFlight[i].expiresAtNano - nowNano
+						if duplicateWindow > 0 && retryNS > int64(duplicateWindow) {
+							retryNS = int64(duplicateWindow)
+						}
+						shard.recentHeap.fix(rec.heapIndex)
+						return chatDuplicateLease{}, false, true, ceilSeconds(retryNS)
+					}
+				}
+			}
+		}
+	}
+
+	if !hasText {
+		if exists {
+			shard.recentHeap.fix(rec.heapIndex)
+		}
+		return chatDuplicateLease{scopeKey: scopeKey}, false, false, 0
+	}
+
+	leaseWindow := duplicateInFlightLeaseWindow
+	if duplicateWindow > leaseWindow {
+		leaseWindow = duplicateWindow
+	}
+	expiresAtNano := nowNano + int64(leaseWindow)
+	shard.nextLeaseToken++
+	leaseToken := shard.nextLeaseToken
+	lease = chatDuplicateLease{
+		scopeKey:      scopeKey,
+		digest:        digest,
+		hasText:       true,
+		inFlightToken: leaseToken,
+	}
+	inFlightEntry := inFlightChatLease{
+		token:         leaseToken,
+		digest:        digest,
+		sessionID:     cleanSessionID,
+		turnID:        cleanTurnID,
+		expiresAtNano: expiresAtNano,
+	}
+
+	if exists {
+		rec.addInFlightLease(inFlightEntry)
+		if expiresAtNano > rec.expiresAtNano {
+			rec.expiresAtNano = expiresAtNano
+		}
+		shard.recentHeap.fix(rec.heapIndex)
+		return lease, false, false, 0
+	}
+
+	if len(shard.recentMessages) >= maxRateLimitBucketsPerShard && len(shard.recentHeap) > 0 {
+		victim := shard.recentHeap[0]
+		delete(shard.recentMessages, victim.key)
+		victim.resetForReuse(scopeKey)
+		victim.addInFlightLease(inFlightEntry)
+		victim.expiresAtNano = expiresAtNano
+		shard.recentMessages[scopeKey] = victim
+		shard.recentHeap.fix(0)
+		return lease, false, false, 0
+	}
+
+	created := &recentChatMessage{
+		key:           scopeKey,
+		expiresAtNano: expiresAtNano,
+	}
+	created.addInFlightLease(inFlightEntry)
+	shard.recentMessages[scopeKey] = created
+	shard.recentHeap.push(created)
+	return lease, false, false, 0
+}
+
+func (h *Handler) commitChatDuplicateKeyAt(now time.Time, lease chatDuplicateLease, sessionID, turnID string, window time.Duration) {
+	if !lease.hasText || window <= 0 {
+		return
+	}
+	limiter := h.limiterForScope(lease.scopeKey.scope)
+	if limiter == nil {
 		return
 	}
 	nowNano := now.UnixNano()
-	shard := &h.rateShards[rateLimiterShardIndex(scopeKey)]
+	shard := &limiter[rateLimiterShardIndex(lease.scopeKey)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
@@ -1164,13 +1903,16 @@ func (h *Handler) recordChatMessageDigestKeyAt(now time.Time, scopeKey rateKey, 
 
 	cleanSessionID := strings.TrimSpace(sessionID)
 	cleanTurnID := strings.TrimSpace(turnID)
-	expiresAtNano := nowNano + int64(window)
+	committedExpiresAtNano := nowNano + int64(window)
 
-	if existing, exists := shard.recentMessages[scopeKey]; exists {
-		existing.digest = digest
+	if existing, exists := shard.recentMessages[lease.scopeKey]; exists {
+		existing.removeInFlightToken(lease.inFlightToken)
+		existing.hasCommitted = true
+		existing.digest = lease.digest
 		existing.sessionID = cleanSessionID
 		existing.turnID = cleanTurnID
-		existing.expiresAtNano = expiresAtNano
+		existing.committedExpiresAtNano = committedExpiresAtNano
+		existing.pruneAndRecomputeExpiry(nowNano)
 		shard.recentHeap.fix(existing.heapIndex)
 		return
 	}
@@ -1178,44 +1920,137 @@ func (h *Handler) recordChatMessageDigestKeyAt(now time.Time, scopeKey rateKey, 
 	if len(shard.recentMessages) >= maxRateLimitBucketsPerShard && len(shard.recentHeap) > 0 {
 		victim := shard.recentHeap[0]
 		delete(shard.recentMessages, victim.key)
-		victim.key = scopeKey
+		victim.resetForReuse(lease.scopeKey)
+		victim.hasCommitted = true
+		victim.digest = lease.digest
+		victim.sessionID = cleanSessionID
+		victim.turnID = cleanTurnID
+		victim.committedExpiresAtNano = committedExpiresAtNano
+		victim.expiresAtNano = committedExpiresAtNano
+		shard.recentMessages[lease.scopeKey] = victim
+		shard.recentHeap.fix(0)
+		return
+	}
+
+	rec := &recentChatMessage{
+		key:                    lease.scopeKey,
+		hasCommitted:           true,
+		digest:                 lease.digest,
+		sessionID:              cleanSessionID,
+		turnID:                 cleanTurnID,
+		committedExpiresAtNano: committedExpiresAtNano,
+		expiresAtNano:          committedExpiresAtNano,
+	}
+	shard.recentMessages[lease.scopeKey] = rec
+	shard.recentHeap.push(rec)
+}
+
+func (h *Handler) releaseChatDuplicateKeyAt(now time.Time, lease chatDuplicateLease) {
+	if lease.inFlightToken == 0 {
+		return
+	}
+	limiter := h.limiterForScope(lease.scopeKey.scope)
+	if limiter == nil {
+		return
+	}
+	nowNano := now.UnixNano()
+	shard := &limiter[rateLimiterShardIndex(lease.scopeKey)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	existing, exists := shard.recentMessages[lease.scopeKey]
+	if !exists {
+		return
+	}
+	existing.removeInFlightToken(lease.inFlightToken)
+	if !existing.pruneAndRecomputeExpiry(nowNano) {
+		delete(shard.recentMessages, lease.scopeKey)
+		if existing.heapIndex >= 0 && existing.heapIndex < len(shard.recentHeap) {
+			shard.recentHeap.removeAt(existing.heapIndex)
+		}
+		return
+	}
+	if existing.heapIndex >= 0 && existing.heapIndex < len(shard.recentHeap) {
+		shard.recentHeap.fix(existing.heapIndex)
+	}
+}
+
+func (h *Handler) recordChatMessageDigestKeyAt(now time.Time, scopeKey rateKey, digest chatSpamDigest, hasText bool, sessionID, turnID string, window time.Duration) {
+	if !hasText || window <= 0 {
+		return
+	}
+	limiter := h.limiterForScope(scopeKey.scope)
+	if limiter == nil {
+		return
+	}
+	nowNano := now.UnixNano()
+	shard := &limiter[rateLimiterShardIndex(scopeKey)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if shard.recentMessages == nil {
+		shard.recentMessages = make(map[rateKey]*recentChatMessage)
+	}
+	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano {
+		expired := shard.recentHeap.pop()
+		delete(shard.recentMessages, expired.key)
+	}
+
+	cleanSessionID := strings.TrimSpace(sessionID)
+	cleanTurnID := strings.TrimSpace(turnID)
+	committedExpiresAtNano := nowNano + int64(window)
+
+	if existing, exists := shard.recentMessages[scopeKey]; exists {
+		existing.hasCommitted = true
+		existing.digest = digest
+		existing.sessionID = cleanSessionID
+		existing.turnID = cleanTurnID
+		existing.committedExpiresAtNano = committedExpiresAtNano
+		existing.pruneAndRecomputeExpiry(nowNano)
+		shard.recentHeap.fix(existing.heapIndex)
+		return
+	}
+
+	if len(shard.recentMessages) >= maxRateLimitBucketsPerShard && len(shard.recentHeap) > 0 {
+		victim := shard.recentHeap[0]
+		delete(shard.recentMessages, victim.key)
+		victim.resetForReuse(scopeKey)
+		victim.hasCommitted = true
 		victim.digest = digest
 		victim.sessionID = cleanSessionID
 		victim.turnID = cleanTurnID
-		victim.expiresAtNano = expiresAtNano
+		victim.committedExpiresAtNano = committedExpiresAtNano
+		victim.expiresAtNano = committedExpiresAtNano
 		shard.recentMessages[scopeKey] = victim
 		shard.recentHeap.fix(0)
 		return
 	}
 
 	rec := &recentChatMessage{
-		key:           scopeKey,
-		digest:        digest,
-		sessionID:     cleanSessionID,
-		turnID:        cleanTurnID,
-		expiresAtNano: expiresAtNano,
+		key:                    scopeKey,
+		hasCommitted:           true,
+		digest:                 digest,
+		sessionID:              cleanSessionID,
+		turnID:                 cleanTurnID,
+		committedExpiresAtNano: committedExpiresAtNano,
+		expiresAtNano:          committedExpiresAtNano,
 	}
 	shard.recentMessages[scopeKey] = rec
 	shard.recentHeap.push(rec)
 }
 
 func rateLimiterShardIndex(key rateKey) uint32 {
-	var hasher maphash.Hash
-	hasher.SetSeed(rateLimiterSeed)
-	_ = hasher.WriteByte(byte(key.scope))
-	_, _ = hasher.WriteString(key.key)
-	_ = hasher.WriteByte(0)
-	_, _ = hasher.WriteString(key.subKey)
-	return uint32(hasher.Sum64()) & (rateLimiterShardCount - 1)
-}
-
-func (l *shardedRateLimiter) init() {
-	for idx := range l {
-		l[idx].attempts = make(map[rateKey]*rateBucket)
+	h := maphash.String(rateLimiterSeed, key.key) ^ (uint64(key.scope) * 0x9e3779b97f4a7c15)
+	if key.subKey != "" {
+		h ^= maphash.String(rateLimiterSeed, key.subKey) * 0xbf58476d1ce4e5b9
 	}
+	return uint32(h^(h>>32)) & (rateLimiterShardCount - 1)
 }
 
 func (l *shardedRateLimiter) stats() (int, int) {
+	if l == nil {
+		return 0, 0
+	}
 	totalMap := 0
 	totalHeap := 0
 	for idx := range l {
@@ -1246,6 +2081,9 @@ func (h *Handler) allowAttemptWindowWithRetryAt(now time.Time, key string, limit
 }
 
 func (l *shardedRateLimiter) peekWindowAt(now time.Time, key rateKey, limit int, window time.Duration) (bool, int) {
+	if l == nil {
+		return false, 0
+	}
 	if limit <= 0 || window <= 0 {
 		return true, 1
 	}
@@ -1297,10 +2135,13 @@ func (l *shardedRateLimiter) peekWindowAt(now time.Time, key rateKey, limit int,
 }
 
 func (l *shardedRateLimiter) allowWindowWithRetryAt(now time.Time, key rateKey, limit int, window time.Duration) (bool, int) {
+	if l == nil {
+		return true, 0
+	}
 	if limit <= 0 || window <= 0 {
 		return false, 1
 	}
-	hotMin := hotPromotionThreshold(limit)
+	hotThreshold := hotPromotionThreshold(limit)
 	nowNano := now.UnixNano()
 	windowNS := int64(window)
 	expNano := nowNano + 2*windowNS
@@ -1336,7 +2177,7 @@ func (l *shardedRateLimiter) allowWindowWithRetryAt(now time.Time, key rateKey, 
 				victim.windowStartNano = nowNano
 				victim.window = window
 				victim.expiresNano = expNano
-				victim.hotMin = hotMin
+				victim.hotThreshold = hotThreshold
 				shard.attempts[key] = victim
 				shard.coldHeap.fix(0)
 				return true, 0
@@ -1354,7 +2195,7 @@ func (l *shardedRateLimiter) allowWindowWithRetryAt(now time.Time, key rateKey, 
 			entry.windowStartNano = nowNano
 			entry.window = window
 			entry.expiresNano = expNano
-			entry.hotMin = hotMin
+			entry.hotThreshold = hotThreshold
 			entry.inHotHeap = false
 		} else {
 			entry = &rateBucket{
@@ -1363,7 +2204,7 @@ func (l *shardedRateLimiter) allowWindowWithRetryAt(now time.Time, key rateKey, 
 				windowStartNano: nowNano,
 				window:          window,
 				expiresNano:     expNano,
-				hotMin:          hotMin,
+				hotThreshold:    hotThreshold,
 			}
 		}
 		shard.attempts[key] = entry
@@ -1371,7 +2212,7 @@ func (l *shardedRateLimiter) allowWindowWithRetryAt(now time.Time, key rateKey, 
 		return true, 0
 	}
 
-	entry.hotMin = hotMin
+	entry.hotThreshold = hotThreshold
 	elapsedNS := nowNano - entry.windowStartNano
 	if entry.window != window || elapsedNS >= 2*windowNS {
 		entry.prevCount = 0
