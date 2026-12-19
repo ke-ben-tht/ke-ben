@@ -154,4 +154,4 @@ internal fun isValidUsername(username: String): Boolean = usernamePattern.matche
 
 internal fun utf8ByteLength(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
-internal fun trimWhitespace(raw: String): String = raw.trim { character -> character.isWhitespace() }
+internal fun trimWhitespace(raw: String): String = raw.trim()

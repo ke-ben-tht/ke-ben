@@ -70,7 +70,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -93,8 +92,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
@@ -114,6 +115,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.R
 import com.keben.app.app.AppState
+import com.keben.app.app.ApplyWindowSecureFlag
 import com.keben.app.core.design.AppAppearance
 import com.keben.app.core.design.AppHaptics
 import com.keben.app.core.design.AppLayout
@@ -125,8 +127,9 @@ import com.keben.app.core.design.ProminentCapsuleButton
 import com.keben.app.core.design.ThemeModeQuickToggle
 import com.keben.app.core.design.horizontalShake
 import com.keben.app.features.onboarding.IntroScreen
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 
 enum class AuthMode {
     LOGIN,
@@ -175,8 +178,14 @@ fun AuthScreen(
     }
     var initialMode by rememberSaveable { mutableStateOf(AuthMode.LOGIN) }
     var credentialsEntryKey by rememberSaveable { mutableIntStateOf(0) }
-    var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
-    var predictiveBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+    val predictiveBackProgress = remember { mutableFloatStateOf(0f) }
+    val predictiveBackEdge = remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+    val predictiveBackShape = remember { RoundedCornerShape(predictiveBackCornerRadius) }
+
+    ApplyWindowSecureFlag(
+        enabled = showsCredentials,
+        clearOnDispose = false,
+    )
 
     LaunchedEffect(errorMessage) {
         if (errorMessage != null && !showsCredentials) {
@@ -191,7 +200,7 @@ fun AuthScreen(
             if (appState.errorMessage.value != null) {
                 appState.clearError()
             }
-            predictiveBackProgress = 0f
+            predictiveBackProgress.floatValue = 0f
             showsCredentials = false
         }
     }
@@ -201,12 +210,12 @@ fun AuthScreen(
     PredictiveBackHandler(enabled = showsCredentials && !signingIn) { progressFlow ->
         try {
             progressFlow.collect { backEvent ->
-                predictiveBackProgress = backEvent.progress
-                predictiveBackEdge = backEvent.swipeEdge
+                predictiveBackProgress.floatValue = backEvent.progress
+                predictiveBackEdge.intValue = backEvent.swipeEdge
             }
             navigateBackToIntro()
         } catch (cancellation: CancellationException) {
-            predictiveBackProgress = 0f
+            predictiveBackProgress.floatValue = 0f
             throw cancellation
         }
     }
@@ -263,8 +272,6 @@ fun AuthScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
-                val activeProgress = if (reduceMotion) 0f else predictiveBackProgress.coerceIn(0f, 1f)
-                val direction = if (predictiveBackEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
                 AuthCredentialsView(
                     appState = appState,
                     initialMode = initialMode,
@@ -278,13 +285,23 @@ fun AuthScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
+                            val activeProgress = if (reduceMotion) {
+                                0f
+                            } else {
+                                predictiveBackProgress.floatValue.coerceIn(0f, 1f)
+                            }
                             if (activeProgress > 0f) {
+                                val direction = if (predictiveBackEdge.intValue == BackEventCompat.EDGE_RIGHT) {
+                                    -1f
+                                } else {
+                                    1f
+                                }
                                 val scale = 1f - 0.08f * activeProgress
                                 scaleX = scale
                                 scaleY = scale
                                 translationX = direction * horizontalShiftPx * activeProgress
                                 alpha = 1f - 0.14f * activeProgress
-                                shape = RoundedCornerShape(predictiveBackCornerRadius * activeProgress)
+                                shape = predictiveBackShape
                                 clip = true
                             }
                         },
@@ -442,8 +459,8 @@ private fun LoginForm(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val view = LocalView.current
-    val coroutineScope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+    val isFormDisposed = remember { AtomicBoolean(false) }
     val isLargeFont = LocalDensity.current.fontScale >= accessibilityFontScaleThreshold
 
     var username by rememberSaveable { mutableStateOf("") }
@@ -476,6 +493,12 @@ private fun LoginForm(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            isFormDisposed.set(true)
+        }
+    }
+
     val submit: () -> Unit = submitAction@{
         if (signingIn) {
             return@submitAction
@@ -501,12 +524,12 @@ private fun LoginForm(
         focusManager.clearFocus()
         keyboardController?.hide()
 
-        coroutineScope.launch {
+        appState.launchSessionTask(Dispatchers.Main.immediate) {
             appState.login(
                 username = normalizedUsername,
                 password = submittedPassword,
             )
-            if (appState.errorMessage.value != null) {
+            if (!isFormDisposed.get() && appState.errorMessage.value != null) {
                 errorPulse += 1
             }
         }
@@ -759,8 +782,8 @@ private fun RegisterForm(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val view = LocalView.current
-    val coroutineScope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+    val isFormDisposed = remember { AtomicBoolean(false) }
     val isLargeFont = LocalDensity.current.fontScale >= accessibilityFontScaleThreshold
 
     var inviteCode by rememberSaveable { mutableStateOf("") }
@@ -797,6 +820,12 @@ private fun RegisterForm(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isFormDisposed.set(true)
         }
     }
 
@@ -853,14 +882,14 @@ private fun RegisterForm(
         focusManager.clearFocus()
         keyboardController?.hide()
 
-        coroutineScope.launch {
+        appState.launchSessionTask(Dispatchers.Main.immediate) {
             appState.registerStudent(
                 inviteCode = cleanedInviteCode,
                 username = normalizedUsername,
                 password = submittedPassword,
                 name = cleanedDisplayName,
             )
-            if (appState.errorMessage.value != null) {
+            if (!isFormDisposed.get() && appState.errorMessage.value != null) {
                 errorPulse += 1
             }
         }
@@ -1367,6 +1396,7 @@ private fun AuthTextInput(
             .onFocusChanged { focusState -> onFocusChanged(focusState.isFocused) }
             .heightIn(min = AppLayout.minTouchTarget)
             .semantics {
+                contentDescription = placeholder
                 if (autofillContentType != null) {
                     contentType = autofillContentType
                 }
@@ -1398,6 +1428,7 @@ private fun AuthTextInput(
                         color = colors.textTertiary,
                         maxLines = if (isLargeFont) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { hideFromAccessibility() },
                     )
                 }
                 innerTextField()
