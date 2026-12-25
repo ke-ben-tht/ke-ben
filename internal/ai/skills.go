@@ -746,8 +746,12 @@ func listLineBodyOffset(line string) int {
 	if strings.HasPrefix(line, "• ") {
 		return len("• ")
 	}
-	if len(line) >= 3 && line[0] >= '1' && line[0] <= '9' && (line[1] == '.' || line[1] == ')') && line[2] == ' ' {
-		return 3
+	idx := 0
+	for idx < len(line) && line[idx] >= '0' && line[idx] <= '9' {
+		idx++
+	}
+	if idx > 0 && idx+1 < len(line) && line[0] != '0' && (line[idx] == '.' || line[idx] == ')') && line[idx+1] == ' ' {
+		return idx + 2
 	}
 	return 0
 }

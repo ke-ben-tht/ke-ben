@@ -181,6 +181,7 @@ type Session struct {
 	historyBytes       int32
 	receiptBytes       int32
 	LatentFlags        safety.LatentCrisisFlags
+	JailbreakCount     uint8
 	inlineReceiptCount uint8
 	lruLinkedMask      uint8
 	inlineHistoryUsed  bool
@@ -321,6 +322,7 @@ type sessionSnapshot struct {
 	LatentFlags    safety.LatentCrisisFlags
 	LatentTTL      int
 	SkillIdleTurns int
+	JailbreakCount uint8
 	promptCache    *userPromptCache
 }
 
@@ -460,6 +462,7 @@ type sessionTurnState struct {
 	latentFlags    safety.LatentCrisisFlags
 	latentTTL      int
 	skillIdleTurns int
+	jailbreakCount uint8
 	promptCache    *userPromptCache
 }
 
@@ -1491,6 +1494,24 @@ func (ss *SessionStore) matchesPendingCrossTurnCrisis(key sessionKey, latentFlag
 	return safety.HasCrossTurnCrisis(priorLatent, latentFlags)
 }
 
+func (ss *SessionStore) hasWHO5Context(key sessionKey) bool {
+	if ss == nil || key.userID == "" || key.sessionID == "" {
+		return false
+	}
+	shard := ss.shardFor(key.userID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	user := shard.users[key.userID]
+	if user == nil {
+		return false
+	}
+	sess := user.getSession(key.sessionID)
+	if sess == nil || sess.WHO5Context == "" {
+		return false
+	}
+	return user.getActive(key.sessionID) != nil || ss.now().UTC().Before(sess.LastActiveAt.Add(ss.ttl))
+}
+
 func (ss *SessionStore) preemptIfCrossTurnCrisis(
 	key sessionKey,
 	request turnRequestKey,
@@ -1751,6 +1772,7 @@ func (ss *SessionStore) reserveTurn(
 		start.prior.LatentFlags = sess.LatentFlags
 		start.prior.LatentTTL = sess.LatentTTL
 		start.prior.SkillIdleTurns = sess.SkillIdleTurns
+		start.prior.JailbreakCount = sess.JailbreakCount
 	}
 	return start, nil
 }
@@ -1866,6 +1888,7 @@ func (ss *SessionStore) recordTurnStateInternal(
 	sess.LatentFlags = state.latentFlags
 	sess.LatentTTL = state.latentTTL
 	sess.SkillIdleTurns = state.skillIdleTurns
+	sess.JailbreakCount = state.jailbreakCount
 	if state.activeSkill != "" {
 		sess.Flow = state.activeSkill
 	} else if response.Flow != "" && response.Flow != FlowAuto {

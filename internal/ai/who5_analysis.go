@@ -21,9 +21,11 @@ const (
 	WHO5ToneBalanced   = "balanced"
 	WHO5ToneSupportive = "supportive"
 
-	who5CacheAITTL       = 10 * time.Minute
-	who5CacheFallbackTTL = 15 * time.Second
-	who5CacheMaxEntries  = 2048
+	who5CacheAITTL              = 10 * time.Minute
+	who5CacheFallbackTTL        = 15 * time.Second
+	who5CacheMaxEntries         = 2048
+	who5AnalysisTemperature     = 0.35
+	who5AnalysisMaxOutputTokens = 240
 )
 
 type WHO5AnalysisAssessment struct {
@@ -83,11 +85,10 @@ var who5DomainShortLabels = [5]string{
 var who5AnalysisSchemaJSON = json.RawMessage(`{"type":"OBJECT","properties":{"tone":{"type":"STRING","enum":["positive","balanced","supportive"]},"headline":{"type":"STRING"},"summary":{"type":"STRING"},"chat_opener":{"type":"STRING"}},"required":["tone","headline","summary","chat_opener"]}`)
 
 var who5AnalysisGenerationConfigJSON = mustMarshalJSON(geminiGenerationConfig{
-	Temperature:      0.35,
-	MaxOutputTokens:  320,
+	Temperature:      who5AnalysisTemperature,
+	MaxOutputTokens:  who5AnalysisMaxOutputTokens,
 	ResponseMimeType: "application/json",
 	ResponseSchema:   who5AnalysisSchemaJSON,
-	ThinkingConfig:   &geminiThinkingConfig{ThinkingBudget: 0},
 })
 
 var who5ForbiddenHotlinePhrases = []string{
@@ -158,9 +159,10 @@ type who5CacheEntry struct {
 }
 
 type who5AnalysisCache struct {
-	mu      sync.Mutex
-	entries map[who5CacheKey]who5CacheEntry
-	now     func() time.Time
+	mu       sync.Mutex
+	entries  map[who5CacheKey]who5CacheEntry
+	now      func() time.Time
+	clearGen uint64
 }
 
 func newWHO5AnalysisCache(nowFn func() time.Time) *who5AnalysisCache {
@@ -192,13 +194,26 @@ func (c *who5AnalysisCache) get(userID, assessmentID string) (WHO5AnalysisResult
 	return cloneWHO5AnalysisResult(entry.result), true
 }
 
-func (c *who5AnalysisCache) put(userID, assessmentID string, result WHO5AnalysisResult, ttl time.Duration) {
+func (c *who5AnalysisCache) generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	gen := c.clearGen
+	c.mu.Unlock()
+	return gen
+}
+
+func (c *who5AnalysisCache) putIfGen(userID, assessmentID string, result WHO5AnalysisResult, ttl time.Duration, expectedGen uint64) {
 	if c == nil || userID == "" || assessmentID == "" || ttl <= 0 {
 		return
 	}
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.clearGen != expectedGen {
+		return
+	}
 	if len(c.entries) >= who5CacheMaxEntries {
 		for key, entry := range c.entries {
 			if !now.Before(entry.expiresAt) {
@@ -235,6 +250,7 @@ func (c *who5AnalysisCache) clearUser(userID string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.clearGen++
 	for key := range c.entries {
 		if key.userID == cleanUserID {
 			delete(c.entries, key)
@@ -274,16 +290,20 @@ func (p *Proxy) AnalyzeWHO5(ctx context.Context, userID string, input WHO5Analys
 
 	result := buildDeterministicWHO5Analysis(input)
 	cacheTTL := who5CacheFallbackTTL
+	cacheGen := p.who5Cache.generation()
 
 	if p.client != nil {
-		if err := p.acquireUpstreamSlot(ctx); err == nil {
+		startTime := time.Now()
+		traceCtx, trace := withUpstreamTrace(ctx)
+		reason := ""
+		if err := p.acquireUpstreamSlot(traceCtx); err == nil {
 			userPrompt := buildWHO5AnalysisPrompt(input)
 			var rawReply string
 			var genErr error
 			if structuredClient, ok := p.client.(structuredGeminiClient); ok {
-				rawReply, genErr = structuredClient.GenerateStructured(ctx, who5AnalysisSkill, userPrompt, who5AnalysisGenerationConfigJSON)
+				rawReply, genErr = structuredClient.GenerateStructured(traceCtx, who5AnalysisSkill, userPrompt, who5AnalysisGenerationConfigJSON)
 			} else {
-				rawReply, genErr = p.client.Generate(ctx, who5AnalysisSkill, nil, userPrompt)
+				rawReply, genErr = p.client.Generate(traceCtx, who5AnalysisSkill, nil, userPrompt)
 			}
 			p.releaseUpstreamSlot()
 			if genErr == nil {
@@ -294,42 +314,53 @@ func (p *Proxy) AnalyzeWHO5(ctx context.Context, userID string, input WHO5Analys
 					result.Summary = validated.Summary
 					result.ChatOpener = validated.ChatOpener
 					cacheTTL = who5CacheAITTL
+				} else {
+					reason = "invalid_output"
 				}
+			} else {
+				reason = classifyUpstreamError(genErr)
 			}
+		} else {
+			reason = classifyUpstreamError(err)
 		}
+		provider, fallback, fallbackReason := trace.snapshot()
+		p.monitor.recordWHO5(result.Source, provider, fallback, fallbackReason, reason, time.Since(startTime))
+	} else {
+		p.monitor.recordWHO5(result.Source, "", false, "", "unconfigured", 0)
 	}
 
-	if p.who5Cache != nil {
-		p.who5Cache.put(cleanUserID, cleanAssessmentID, result, cacheTTL)
+	if p.who5Cache != nil && ctx.Err() == nil {
+		p.who5Cache.putIfGen(cleanUserID, cleanAssessmentID, result, cacheTTL, cacheGen)
 	}
 	return result, nil
 }
 
 func buildWHO5AnalysisPrompt(input WHO5AnalysisInput) string {
 	assessment := input.Assessment
-	percent := assessment.TotalScore * 4
 	var builder strings.Builder
-	builder.Grow(512)
-	fmt.Fprintf(&builder, "Kết quả tự đánh giá WHO-5 (2 tuần qua):\n")
-	fmt.Fprintf(&builder, "- Tổng điểm: %d/25 (%d%%)\n", assessment.TotalScore, percent)
-	fmt.Fprintf(&builder, "- Q1 (%s): %d/5\n", who5DomainShortLabels[0], assessment.Q1)
-	fmt.Fprintf(&builder, "- Q2 (%s): %d/5\n", who5DomainShortLabels[1], assessment.Q2)
-	fmt.Fprintf(&builder, "- Q3 (%s): %d/5\n", who5DomainShortLabels[2], assessment.Q3)
-	fmt.Fprintf(&builder, "- Q4 (%s): %d/5\n", who5DomainShortLabels[3], assessment.Q4)
-	fmt.Fprintf(&builder, "- Q5 (%s): %d/5\n", who5DomainShortLabels[4], assessment.Q5)
-	fmt.Fprintf(&builder, "- suggest_counselor: %t\n", input.SuggestCounselor)
-	fmt.Fprintf(&builder, "- deteriorated: %t\n", input.Deteriorated)
+	builder.Grow(220)
+	fmt.Fprintf(
+		&builder,
+		"WHO-5: %d/25 (%d%%) | Q1 %s:%d, Q2 %s:%d, Q3 %s:%d, Q4 %s:%d, Q5 %s:%d | suggest_counselor=%t deteriorated=%t",
+		assessment.TotalScore,
+		assessment.TotalScore*4,
+		who5DomainShortLabels[0], assessment.Q1,
+		who5DomainShortLabels[1], assessment.Q2,
+		who5DomainShortLabels[2], assessment.Q3,
+		who5DomainShortLabels[3], assessment.Q4,
+		who5DomainShortLabels[4], assessment.Q5,
+		input.SuggestCounselor,
+		input.Deteriorated,
+	)
 	if input.Previous != nil {
 		delta := assessment.TotalScore - input.Previous.TotalScore
-		fmt.Fprintf(&builder, "- Lần đánh giá trước: %d/25 (%d%%), chênh lệch score_delta: %+d\n", input.Previous.TotalScore, input.Previous.TotalScore*4, delta)
-		repeatedZero := findRepeatedZeroWHO5Index(assessment, *input.Previous)
-		if repeatedZero >= 0 {
-			fmt.Fprintf(&builder, "- Tiêu chí lặp lại mức 0/5: %s\n", who5DomainShortLabels[repeatedZero])
+		fmt.Fprintf(&builder, " | prev=%d/25 (delta %+d)", input.Previous.TotalScore, delta)
+		if repeatedZero := findRepeatedZeroWHO5Index(assessment, *input.Previous); repeatedZero >= 0 {
+			fmt.Fprintf(&builder, " | repeated_zero=%s", who5DomainShortLabels[repeatedZero])
 		}
 	} else {
-		builder.WriteString("- Lần đánh giá trước: chưa có\n")
+		builder.WriteString(" | prev=none")
 	}
-	builder.WriteString("Hãy trả về duy nhất một đối tượng JSON đúng chuẩn định dạng đã hướng dẫn.")
 	return builder.String()
 }
 
@@ -373,17 +404,20 @@ func parseAndValidateWHO5Draft(raw string, input WHO5AnalysisInput) (who5DraftPa
 		safety.AnalyzeModelReply(draft.ChatOpener) {
 		return who5DraftPayload{}, false
 	}
-	if containsAnyFoldedPhrase(draft.Headline, who5ForbiddenHotlinePhrases) ||
-		containsAnyFoldedPhrase(draft.Summary, who5ForbiddenHotlinePhrases) ||
-		containsAnyFoldedPhrase(draft.ChatOpener, who5ForbiddenHotlinePhrases) {
+	lowerHeadline := strings.ToLower(draft.Headline)
+	lowerSummary := strings.ToLower(draft.Summary)
+	lowerOpener := strings.ToLower(draft.ChatOpener)
+	if containsLoweredHotlinePhrase(lowerHeadline) ||
+		containsLoweredHotlinePhrase(lowerSummary) ||
+		containsLoweredHotlinePhrase(lowerOpener) {
 		return who5DraftPayload{}, false
 	}
-	if containsAnyFoldedPhrase(draft.Headline, who5ForbiddenClinicalPhrases) ||
-		containsAnyFoldedPhrase(draft.Summary, who5ForbiddenClinicalPhrases) ||
-		containsAnyFoldedPhrase(draft.ChatOpener, who5ForbiddenClinicalPhrases) {
+	if containsLoweredPhrase(lowerHeadline, who5ForbiddenClinicalPhrases) ||
+		containsLoweredPhrase(lowerSummary, who5ForbiddenClinicalPhrases) ||
+		containsLoweredPhrase(lowerOpener, who5ForbiddenClinicalPhrases) {
 		return who5DraftPayload{}, false
 	}
-	if containsInformalToken(draft.Headline) || containsInformalToken(draft.Summary) {
+	if containsLoweredInformalToken(lowerHeadline) || containsLoweredInformalToken(lowerSummary) {
 		return who5DraftPayload{}, false
 	}
 
@@ -457,15 +491,27 @@ func isValidWHO5ChatOpener(opener string) bool {
 func countVietnameseSentences(text string) int {
 	count := 0
 	inWord := false
-	for _, r := range text {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+	prevDigit := false
+	for idx, r := range text {
+		if unicode.IsLetter(r) {
 			inWord = true
+			prevDigit = false
+			continue
+		}
+		if unicode.IsDigit(r) {
+			inWord = true
+			prevDigit = r >= '0' && r <= '9'
 			continue
 		}
 		if inWord && (r == '.' || r == '?' || r == '!' || r == '…') {
+			if r == '.' && prevDigit && idx+1 < len(text) && text[idx+1] >= '0' && text[idx+1] <= '9' {
+				prevDigit = false
+				continue
+			}
 			count++
 			inWord = false
 		}
+		prevDigit = false
 	}
 	if inWord {
 		count++
@@ -473,8 +519,7 @@ func countVietnameseSentences(text string) int {
 	return count
 }
 
-func containsAnyFoldedPhrase(text string, phrases []string) bool {
-	lower := strings.ToLower(text)
+func containsLoweredPhrase(lower string, phrases []string) bool {
 	for _, phrase := range phrases {
 		if strings.Contains(lower, phrase) {
 			return true
@@ -483,8 +528,35 @@ func containsAnyFoldedPhrase(text string, phrases []string) bool {
 	return false
 }
 
-func containsInformalToken(text string) bool {
-	lower := strings.ToLower(text)
+func containsLoweredHotlinePhrase(lower string) bool {
+	for _, phrase := range who5ForbiddenHotlinePhrases {
+		allDigits := len(phrase) > 0 && phrase[0] >= '0' && phrase[0] <= '9'
+		if !allDigits {
+			if strings.Contains(lower, phrase) {
+				return true
+			}
+			continue
+		}
+		searchFrom := 0
+		for {
+			rel := strings.Index(lower[searchFrom:], phrase)
+			if rel < 0 {
+				break
+			}
+			start := searchFrom + rel
+			end := start + len(phrase)
+			leftDigit := start > 0 && lower[start-1] >= '0' && lower[start-1] <= '9'
+			rightDigit := end < len(lower) && lower[end] >= '0' && lower[end] <= '9'
+			if !leftDigit && !rightDigit {
+				return true
+			}
+			searchFrom = end
+		}
+	}
+	return false
+}
+
+func containsLoweredInformalToken(lower string) bool {
 	start := -1
 	for idx, r := range lower {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
@@ -666,7 +738,7 @@ func buildDeterministicWHO5Analysis(input WHO5AnalysisInput) WHO5AnalysisResult 
 	}
 }
 
-func BuildWHO5ChatContext(input WHO5AnalysisInput, analysis *WHO5AnalysisResult) string {
+func BuildWHO5ChatContext(input WHO5AnalysisInput, _ *WHO5AnalysisResult) string {
 	assessment := input.Assessment
 	minIdx, maxIdx := findWHO5Extremes(WHO5AssessmentScores{
 		Q1: assessment.Q1,
@@ -676,16 +748,21 @@ func BuildWHO5ChatContext(input WHO5AnalysisInput, analysis *WHO5AnalysisResult)
 		Q5: assessment.Q5,
 	})
 	var builder strings.Builder
-	builder.Grow(420)
-	fmt.Fprintf(&builder, "Thông tin nền WHO-5 (chỉ tham khảo nội bộ, không đọc số thô cho học sinh):\n")
-	fmt.Fprintf(&builder, "- Mức tổng thể: %d/25 (%d%%), suggest_counselor=%t, deteriorated=%t\n", assessment.TotalScore, assessment.TotalScore*4, input.SuggestCounselor, input.Deteriorated)
-	fmt.Fprintf(&builder, "- Điểm thấp nhất: %s (%d/5); điểm cao nhất: %s (%d/5)\n", who5DomainNames[minIdx], itemScoreByIndex(assessment, minIdx), who5DomainNames[maxIdx], itemScoreByIndex(assessment, maxIdx))
+	builder.Grow(180)
+	fmt.Fprintf(
+		&builder,
+		"WHO-5 nội bộ (không đọc số): %d/25 (%d%%), counselor=%t, det=%t; thấp: %s (%d/5); cao: %s (%d/5)",
+		assessment.TotalScore,
+		assessment.TotalScore*4,
+		input.SuggestCounselor,
+		input.Deteriorated,
+		who5DomainShortLabels[minIdx],
+		itemScoreByIndex(assessment, minIdx),
+		who5DomainShortLabels[maxIdx],
+		itemScoreByIndex(assessment, maxIdx),
+	)
 	if input.Previous != nil {
-		delta := assessment.TotalScore - input.Previous.TotalScore
-		fmt.Fprintf(&builder, "- So với lần trước: chênh lệch %+d điểm\n", delta)
-	}
-	if analysis != nil && strings.TrimSpace(analysis.Summary) != "" {
-		fmt.Fprintf(&builder, "- Nhận xét sơ bộ vừa hiển thị: %s", strings.TrimSpace(analysis.Summary))
+		fmt.Fprintf(&builder, "; delta %+d", assessment.TotalScore-input.Previous.TotalScore)
 	}
 	return builder.String()
 }

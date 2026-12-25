@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	randv2 "math/rand/v2"
 	"net"
 	"net/http"
@@ -77,6 +78,8 @@ var (
 
 const (
 	defaultGeminiBaseURL          = "https://generativelanguage.googleapis.com/v1beta"
+	defaultChatTemperature        = 0.7
+	defaultChatMaxOutputTokens    = 200
 	geminiHTTPTimeout             = 15 * time.Second
 	geminiDefaultTurnTimeout      = 18 * time.Second
 	maxGeminiResponseBytes        = 1 << 20
@@ -87,6 +90,7 @@ const (
 	geminiRetryMinRemainingBudget = 2 * time.Second
 	geminiBreakerFailureThreshold = 5
 	geminiBreakerOpenDuration     = 10 * time.Second
+	maxGeminiHistoryMessages      = 8
 )
 
 var geminiBufferPool = sync.Pool{
@@ -236,13 +240,16 @@ func newGeminiHTTPClient() *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   32,
-		MaxConnsPerHost:       64,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext:         dialer.DialContext,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		MaxConnsPerHost:     64,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: tls.NewLRUClientSessionCache(64),
+		},
 		ExpectContinueTimeout: time.Second,
 		ResponseHeaderTimeout: 12 * time.Second,
 		WriteBufferSize:       16 << 10,
@@ -583,6 +590,7 @@ func (c *HTTPGeminiClient) GenerateStructured(ctx context.Context, systemPrompt,
 }
 
 func (c *HTTPGeminiClient) generateRequest(ctx context.Context, systemPrompt string, tmpl *promptTemplate, nicknameJSONBody string, history []Message, userMessage string) (string, error) {
+	history = trimGeminiHistory(history)
 	promptLen := 0
 	if tmpl != nil {
 		if nicknameJSONBody == "" {
@@ -604,6 +612,7 @@ func (c *HTTPGeminiClient) generateRequest(ctx context.Context, systemPrompt str
 }
 
 func (c *HTTPGeminiClient) doGenerateWire(ctx context.Context, reqBuf *geminiRequestBuffer) (string, error) {
+	recordUpstreamProvider(ctx, "gemini")
 	if c == nil || strings.TrimSpace(c.apiKey) == "" {
 		return "", fmt.Errorf("%w: GEMINI_API_KEY is not configured", ErrGeminiUnavailable)
 	}
@@ -647,11 +656,11 @@ func (c *HTTPGeminiClient) doGenerateWire(ctx context.Context, reqBuf *geminiReq
 	}
 
 	reqCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		turnTimeout := c.turnTimeout
-		if turnTimeout <= 0 {
-			turnTimeout = geminiDefaultTurnTimeout
-		}
+	turnTimeout := c.turnTimeout
+	if turnTimeout <= 0 {
+		turnTimeout = geminiDefaultTurnTimeout
+	}
+	if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > turnTimeout {
 		var turnCancel context.CancelFunc
 		reqCtx, turnCancel = context.WithTimeout(ctx, turnTimeout)
 		defer turnCancel()
@@ -696,12 +705,18 @@ func (c *HTTPGeminiClient) doGenerateWire(ctx context.Context, reqBuf *geminiReq
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return "", context.Canceled
 			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return "", fmt.Errorf("%w: request context expired", ErrGeminiUnavailable)
+			}
 			if attempt < maxRetries && isRetryableTransportError(doErr) {
 				delay, shouldRetry := c.retryBackoffDelay(nil, c.now())
 				if shouldRetry && hasRetryDeadlineBudget(reqCtx, delay) {
 					if !sleepWithContext(reqCtx, delay) {
 						if errors.Is(ctx.Err(), context.Canceled) {
 							return "", context.Canceled
+						}
+						if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+							return "", fmt.Errorf("%w: request context expired", ErrGeminiUnavailable)
 						}
 						c.recordBreakerFailure(isProbe)
 						probeFinalized = true
@@ -751,6 +766,9 @@ func (c *HTTPGeminiClient) doGenerateWire(ctx context.Context, reqBuf *geminiReq
 	if _, err := io.Copy(respBuf, io.LimitReader(resp.Body, maxGeminiResponseBytes+1)); err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return "", context.Canceled
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("%w: request context expired", ErrGeminiUnavailable)
 		}
 		c.recordBreakerFailure(isProbe)
 		probeFinalized = true
@@ -1092,9 +1110,8 @@ var cachedGeminiSafetySettings = []geminiSafetySetting{
 
 var (
 	cachedGeminiGenerationConfigJSON = mustMarshalJSON(geminiGenerationConfig{
-		Temperature:     0.7,
-		MaxOutputTokens: 512,
-		ThinkingConfig:  &geminiThinkingConfig{ThinkingBudget: 0},
+		Temperature:     defaultChatTemperature,
+		MaxOutputTokens: defaultChatMaxOutputTokens,
 	})
 	cachedGeminiSafetySettingsJSON = mustMarshalJSON(cachedGeminiSafetySettings)
 	cachedGeminiWireSuffix         = `],"generationConfig":` + string(cachedGeminiGenerationConfigJSON) + `,"safetySettings":` + string(cachedGeminiSafetySettingsJSON) + `}`
@@ -1226,7 +1243,19 @@ func appendJSONString(dst []byte, src string) []byte {
 	return dst
 }
 
+func trimGeminiHistory(history []Message) []Message {
+	if len(history) <= maxGeminiHistoryMessages {
+		return history
+	}
+	trimmed := history[len(history)-maxGeminiHistoryMessages:]
+	if trimmed[0].Role == RoleModel {
+		return trimmed[1:]
+	}
+	return trimmed
+}
+
 func appendGeminiWireRequestWithTemplate(dst []byte, systemPrompt string, tmpl *promptTemplate, nicknameJSONBody string, history []Message, userMessage string) []byte {
+	history = trimGeminiHistory(history)
 	dst = append(dst, geminiWirePrefix...)
 	if tmpl != nil {
 		if nicknameJSONBody == "" {
@@ -1291,16 +1320,11 @@ type geminiPart struct {
 	Thought bool   `json:"thought,omitempty"`
 }
 
-type geminiThinkingConfig struct {
-	ThinkingBudget int `json:"thinkingBudget"`
-}
-
 type geminiGenerationConfig struct {
-	Temperature      float64               `json:"temperature,omitempty"`
-	MaxOutputTokens  int                   `json:"maxOutputTokens,omitempty"`
-	ResponseMimeType string                `json:"responseMimeType,omitempty"`
-	ResponseSchema   json.RawMessage       `json:"responseSchema,omitempty"`
-	ThinkingConfig   *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
+	Temperature      float64         `json:"temperature,omitempty"`
+	MaxOutputTokens  int             `json:"maxOutputTokens,omitempty"`
+	ResponseMimeType string          `json:"responseMimeType,omitempty"`
+	ResponseSchema   json.RawMessage `json:"responseSchema,omitempty"`
 }
 
 type geminiResponse struct {
@@ -1413,10 +1437,18 @@ func WithUpstreamBulkhead(limit int, wait time.Duration) Option {
 	}
 }
 
+func WithLogger(logger *slog.Logger) Option {
+	return func(p *Proxy) {
+		p.logger = logger
+	}
+}
+
 type Proxy struct {
 	client             GeminiClient
 	sessions           *SessionStore
 	who5Cache          *who5AnalysisCache
+	monitor            *Monitor
+	logger             *slog.Logger
 	ttl                time.Duration
 	maxTurns           int
 	maxSessions        int
@@ -1446,7 +1478,15 @@ func NewProxy(client GeminiClient, opts ...Option) *Proxy {
 	}
 	proxy.sessions = NewSessionStoreWithLimits(proxy.ttl, proxy.now, proxy.maxSessions, proxy.maxSessionsPerUser)
 	proxy.who5Cache = newWHO5AnalysisCache(proxy.now)
+	proxy.monitor = newMonitor(proxy.logger)
 	return proxy
+}
+
+func (p *Proxy) MonitorSnapshot() MonitorSnapshot {
+	if p == nil {
+		return MonitorSnapshot{}
+	}
+	return p.monitor.snapshot()
 }
 
 func (p *Proxy) MatchesPendingCrossTurnCrisis(userID, sessionID string, latentFlags safety.LatentCrisisFlags) bool {
@@ -1459,6 +1499,18 @@ func (p *Proxy) MatchesPendingCrossTurnCrisis(userID, sessionID string, latentFl
 		return false
 	}
 	return p.sessions.matchesPendingCrossTurnCrisis(sessionKey{userID: cleanUserID, sessionID: cleanSessionID}, latentFlags)
+}
+
+func (p *Proxy) HasSessionWHO5Context(userID, sessionID string) bool {
+	if p == nil || p.sessions == nil {
+		return false
+	}
+	cleanUserID := strings.TrimSpace(userID)
+	cleanSessionID := strings.TrimSpace(sessionID)
+	if cleanUserID == "" || cleanSessionID == "" {
+		return false
+	}
+	return p.sessions.hasWHO5Context(sessionKey{userID: cleanUserID, sessionID: cleanSessionID})
 }
 
 func (p *Proxy) acquireUpstreamSlot(ctx context.Context) error {
@@ -1508,6 +1560,7 @@ func (p *Proxy) generateUpstream(
 		return "", err
 	}
 	defer p.releaseUpstreamSlot()
+	history = trimGeminiHistory(history)
 	if isPreencoded {
 		return preencoded.generateWithPromptTemplate(ctx, tmpl, nicknameJSONBody, history, message)
 	}
@@ -1628,6 +1681,12 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 	}
 	if analysis.IsRed {
 		p.sessions.clearForCrisis(key)
+		p.monitor.recordTurn(turnTelemetry{
+			outcome: OutcomePrecheckRed,
+			level:   LevelRed,
+			flow:    flow,
+			userID:  cleanUserID,
+		})
 		return redCrisisTurnResponse(sessionID, flow, p.maxTurns), nil
 	}
 
@@ -1660,6 +1719,12 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 			return preemptResult.replay, nil
 		}
 		if preemptResult.preempted {
+			p.monitor.recordTurn(turnTelemetry{
+				outcome: OutcomeCrossTurnRed,
+				level:   LevelRed,
+				flow:    flow,
+				userID:  cleanUserID,
+			})
 			return crisisResponse, nil
 		}
 	}
@@ -1693,6 +1758,12 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		response := redCrisisTurnResponse(sessionID, flow, p.maxTurns)
 		p.sessions.completeCrisisTurn(key, start.pending, response)
 		released = true
+		p.monitor.recordTurn(turnTelemetry{
+			outcome: OutcomeCrossTurnRed,
+			level:   LevelRed,
+			flow:    flow,
+			userID:  cleanUserID,
+		})
 		return response, nil
 	}
 
@@ -1739,10 +1810,20 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		if !p.sessions.updateLatentStateAndRelease(key, start.pending, response, nextLatentFlags, nextLatentTTL) {
 			return TurnResponse{}, ErrTurnInterrupted
 		}
+		p.monitor.recordTurn(turnTelemetry{
+			outcome: OutcomeTurnLimit,
+			level:   level,
+			flow:    flow,
+			turn:    sess.Turns,
+		})
 		return response, nil
 	}
 
 	if analysis.IsJailbreak {
+		nextJailbreakCount := sess.JailbreakCount
+		if nextJailbreakCount < 255 {
+			nextJailbreakCount++
+		}
 		response := TurnResponse{
 			SessionID:        sessionID,
 			Reply:            jailbreakScript,
@@ -1766,9 +1847,19 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 			latentFlags:    nextLatentFlags,
 			latentTTL:      nextLatentTTL,
 			skillIdleTurns: sess.SkillIdleTurns,
+			jailbreakCount: nextJailbreakCount,
 		}) {
 			return TurnResponse{}, ErrTurnInterrupted
 		}
+		p.monitor.recordTurn(turnTelemetry{
+			outcome:        OutcomeJailbreak,
+			reason:         "input_precheck",
+			level:          level,
+			flow:           flow,
+			turn:           response.Turn,
+			userID:         cleanUserID,
+			jailbreakCount: nextJailbreakCount,
+		})
 		return response, nil
 	}
 
@@ -1918,7 +2009,13 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		return TurnResponse{}, ErrTurnInterrupted
 	}
 
-	modelReply, err := p.generateUpstream(genCtx, preencoded, usePreencoded, tmpl, nicknameJSONBody, systemPrompt, sess.History, message)
+	turnStart := time.Now()
+	traceCtx, trace := withUpstreamTrace(genCtx)
+	modelReply, err := p.generateUpstream(traceCtx, preencoded, usePreencoded, tmpl, nicknameJSONBody, systemPrompt, sess.History, message)
+	latency := time.Since(turnStart)
+	provider, fallbackUsed, fallbackReason := trace.snapshot()
+	outcome := OutcomeOK
+	reason := ""
 	blockedBy := ""
 	reply := ""
 	historyMessage := message
@@ -1930,12 +2027,32 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 			reply = postcheckFallbackScript
 			blockedBy = BlockedByPostcheck
 			historyMessage = ""
+			outcome = OutcomeUpstreamSafetyBlocked
+			reason = "upstream_safety_filter"
 		} else {
 			if shouldPreserveLatentOnFailure {
 				start.pending.detachTurnCancel()
 				genCtx = nil
 				released = true
 				p.sessions.preserveLatentStateAndRelease(key, start.pending, nextLatentFlags, nextLatentTTL)
+			}
+			if !errors.Is(err, context.Canceled) {
+				errOutcome := OutcomeUpstreamError
+				if errors.Is(err, ErrUpstreamBusy) {
+					errOutcome = OutcomeUpstreamBusy
+				}
+				p.monitor.recordTurn(turnTelemetry{
+					outcome:        errOutcome,
+					reason:         classifyUpstreamError(err),
+					provider:       provider,
+					fallback:       fallbackUsed,
+					fallbackReason: fallbackReason,
+					level:          level,
+					flow:           flow,
+					turn:           sess.Turns + 1,
+					userID:         cleanUserID,
+					latency:        latency,
+				})
 			}
 			return TurnResponse{}, err
 		}
@@ -1944,15 +2061,23 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		joinProse := activeSkill != SkillDraftMessage
 		var structurallyChanged bool
 		reply, structurallyChanged = formatModelReplyTracked(rawReply, activeSkill != SkillDraftMessage, joinProse)
-		if rawReply == "" ||
-			reply == "" ||
-			safety.IsVisuallyBlankText(rawReply) ||
-			safety.IsVisuallyBlankText(reply) ||
-			safety.AnalyzeModelReply(rawReply) ||
-			(structurallyChanged && reply != rawReply && safety.AnalyzeModelReply(reply)) {
+		rawBlank := rawReply == "" || safety.IsVisuallyBlankText(rawReply)
+		formattedBlank := reply == "" || safety.IsVisuallyBlankText(reply)
+		rawUnsafe := !rawBlank && safety.AnalyzeModelReply(rawReply)
+		formattedUnsafe := !rawUnsafe && !formattedBlank && structurallyChanged && reply != rawReply && safety.AnalyzeModelReply(reply)
+		if rawBlank || formattedBlank || rawUnsafe || formattedUnsafe {
+			switch {
+			case rawBlank || formattedBlank:
+				reason = "blank"
+			case rawUnsafe:
+				reason = safety.ClassifyModelReply(rawReply)
+			default:
+				reason = safety.ClassifyModelReply(reply)
+			}
 			reply = postcheckFallbackScript
 			blockedBy = BlockedByPostcheck
 			historyMessage = ""
+			outcome = OutcomePostcheckBlocked
 		}
 	}
 
@@ -1975,6 +2100,7 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		latentFlags:    nextLatentFlags,
 		latentTTL:      nextLatentTTL,
 		skillIdleTurns: nextSkillIdle,
+		jailbreakCount: sess.JailbreakCount,
 		promptCache:    nextPromptCache,
 	}
 	start.pending.detachTurnCancel()
@@ -1983,6 +2109,18 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 	if !p.sessions.recordTurnStateAndRelease(key, start.pending, response, historyMessage, turnState) {
 		return TurnResponse{}, ErrTurnInterrupted
 	}
+	p.monitor.recordTurn(turnTelemetry{
+		outcome:        outcome,
+		reason:         reason,
+		provider:       provider,
+		fallback:       fallbackUsed,
+		fallbackReason: fallbackReason,
+		level:          level,
+		flow:           flow,
+		turn:           response.Turn,
+		userID:         cleanUserID,
+		latency:        latency,
+	})
 	return response, nil
 }
 
