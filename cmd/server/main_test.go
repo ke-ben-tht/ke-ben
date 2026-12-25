@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -431,5 +433,105 @@ func TestCountActiveTrustedProxies(t *testing.T) {
 				t.Fatalf("TrustedProxyCount(%v, %v) = %d, want %d", tc.values, tc.set, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestNewHTTPServerH2CAndLimitListenerNetConn(t *testing.T) {
+	t.Parallel()
+
+	h := api.New(nil, nil)
+	defer h.Close()
+
+	srv := newHTTPServer("127.0.0.1:0", h, nil)
+	if srv.IdleTimeout != 90*time.Second {
+		t.Fatalf("IdleTimeout = %v, want 90s", srv.IdleTimeout)
+	}
+	if srv.Protocols == nil || !srv.Protocols.HTTP1() || !srv.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("expected HTTP1 and UnencryptedHTTP2 enabled, got %+v", srv.Protocols)
+	}
+	if srv.HTTP2 == nil || srv.HTTP2.MaxConcurrentStreams != 1024 || srv.HTTP2.WriteByteTimeout != 10*time.Second {
+		t.Fatalf("unexpected HTTP2 config: %+v", srv.HTTP2)
+	}
+
+	rawListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	limited := newLimitListener(rawListener, 8)
+	defer limited.Close()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(limited)
+	}()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-serveDone
+	}()
+
+	addr := "http://" + limited.Addr().String() + "/healthz"
+
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{
+		Transport: &http.Transport{Protocols: h2cProtocols},
+		Timeout:   3 * time.Second,
+	}
+	defer h2cClient.CloseIdleConnections()
+
+	h2Resp, err := h2cClient.Get(addr)
+	if err != nil {
+		t.Fatalf("h2c GET /healthz error = %v", err)
+	}
+	h2Body, _ := io.ReadAll(h2Resp.Body)
+	_ = h2Resp.Body.Close()
+	if h2Resp.StatusCode != http.StatusOK || h2Resp.ProtoMajor != 2 {
+		t.Fatalf("h2c response status=%d proto=%s, want 200 HTTP/2", h2Resp.StatusCode, h2Resp.Proto)
+	}
+	if string(h2Body) != "{\"status\":\"ok\"}\n" {
+		t.Fatalf("h2c body = %q", string(h2Body))
+	}
+
+	h1Protocols := new(http.Protocols)
+	h1Protocols.SetHTTP1(true)
+	h1Client := &http.Client{
+		Transport: &http.Transport{Protocols: h1Protocols},
+		Timeout:   3 * time.Second,
+	}
+	defer h1Client.CloseIdleConnections()
+
+	h1Resp, err := h1Client.Get(addr)
+	if err != nil {
+		t.Fatalf("http1 GET /healthz error = %v", err)
+	}
+	_ = h1Resp.Body.Close()
+	if h1Resp.StatusCode != http.StatusOK || h1Resp.ProtoMajor != 1 {
+		t.Fatalf("http1 response status=%d proto=%s, want 200 HTTP/1.1", h1Resp.StatusCode, h1Resp.Proto)
+	}
+
+	probeRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error = %v", err)
+	}
+	probeLim := newLimitListener(probeRaw, 2)
+	defer probeLim.Close()
+	dialCh := make(chan net.Conn, 1)
+	go func() {
+		c, _ := net.DialTimeout("tcp", probeLim.Addr().String(), 2*time.Second)
+		dialCh <- c
+	}()
+	accConn, err := probeLim.Accept()
+	if err != nil {
+		t.Fatalf("probe Accept error = %v", err)
+	}
+	defer accConn.Close()
+	if clientConn := <-dialCh; clientConn != nil {
+		defer clientConn.Close()
+	}
+	unwrapper, ok := accConn.(interface{ NetConn() net.Conn })
+	if !ok || unwrapper.NetConn() == nil {
+		t.Fatal("expected limitListenerConn to implement NetConn() returning underlying net.Conn")
 	}
 }

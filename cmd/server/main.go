@@ -27,7 +27,7 @@ const (
 	defaultListenPort       = "8080"
 	defaultMemoryLimitBytes = 384 << 20
 	defaultMaxConns         = 6000
-	defaultIdleTimeout      = 60 * time.Second
+	defaultIdleTimeout      = 90 * time.Second
 	shutdownGraceTimeout    = 15 * time.Second
 )
 
@@ -99,6 +99,17 @@ func (c *limitListenerConn) Close() error {
 	return err
 }
 
+func (c *limitListenerConn) NetConn() net.Conn {
+	return c.Conn
+}
+
+func (c *limitListenerConn) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(c.Conn, r)
+}
+
 func resolveMaxConns(log *slog.Logger) int {
 	rawValue, set := os.LookupEnv("MAX_CONNS")
 	if !set {
@@ -149,6 +160,36 @@ func runAdminCommand(args []string, stdout, stderr io.Writer) error {
 		return dataDirErr
 	}
 	return err
+}
+
+func newHTTPServer(listenAddr string, apiHandler *api.Handler, log *slog.Logger) *http.Server {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Addr:        listenAddr,
+		Handler:     apiHandler.Routes(),
+		ConnContext: apiHandler.ConnContext,
+		Protocols:   protocols,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          1024,
+			WriteByteTimeout:              10 * time.Second,
+			SendPingTimeout:               30 * time.Second,
+			PingTimeout:                   15 * time.Second,
+			MaxReceiveBufferPerConnection: 256 << 10,
+			MaxReceiveBufferPerStream:     64 << 10,
+		},
+		MaxHeaderBytes:    64 << 10,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       defaultIdleTimeout,
+	}
+	if log != nil {
+		srv.ErrorLog = slog.NewLogLogger(log.Handler(), slog.LevelWarn)
+	}
+	srv.RegisterOnShutdown(apiHandler.Shutdown)
+	return srv
 }
 
 func main() {
@@ -222,18 +263,7 @@ func main() {
 	}
 	listener := newLimitListener(rawListener, maxConns)
 
-	srv := &http.Server{
-		Addr:              listenAddr,
-		Handler:           apiHandler.Routes(),
-		ConnContext:       apiHandler.ConnContext,
-		MaxHeaderBytes:    64 << 10,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       defaultIdleTimeout,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-	}
-	srv.RegisterOnShutdown(apiHandler.Shutdown)
+	srv := newHTTPServer(listenAddr, apiHandler, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
