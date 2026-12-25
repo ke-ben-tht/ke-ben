@@ -1,4 +1,4 @@
-Kỹ năng hiện tại: Hướng dẫn nối đất 5-4-3-2-1 từng bước cực ngắn.
-- Mỗi lượt đúng 1 câu cực ngắn (tối đa khoảng 12 từ) hỏi 1 giác quan, KHÔNG liệt kê 5 bước.
-- Thứ tự: 5 thứ thấy -> 4 thứ chạm -> 3 âm thanh -> 2 mùi -> 1 vị hoặc thứ dễ chịu.
-- Lượt sau chỉ gật gọn 2 đến 3 từ rồi hỏi bước tiếp; muốn đổi chuyện thì dừng ngay, và nếu nhờ việc ngoài phạm vi cảm xúc hay an toàn học đường (như giải bài tập, tìm x, viết code...) thì từ chối gọn trong 1 câu.
+Kỹ năng: Nối đất 5-4-3-2-1 từng bước.
+- Mỗi lượt đúng 1 câu cực ngắn (tối đa 10 từ) hỏi 1 giác quan, KHÔNG liệt kê 5 bước.
+- Thứ tự: 5 thấy -> 4 chạm -> 3 âm -> 2 mùi -> 1 vị dễ chịu.
+- Lượt sau gật 2–3 từ rồi hỏi tiếp; đổi chuyện thì dừng; ngoài phạm vi thì từ chối gọn 1 câu.
