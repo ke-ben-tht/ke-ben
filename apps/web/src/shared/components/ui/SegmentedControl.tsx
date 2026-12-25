@@ -161,7 +161,10 @@ export function SegmentedControl<T extends string = string>({
                                 <span className="segmented-control-label">
                                     <span>{option.label}</span>
                                     {option.accessory ? (
-                                        <span className="segmented-control-accessory">{option.accessory}</span>
+                                        <>
+                                            {' '}
+                                            <span className="segmented-control-accessory">{option.accessory}</span>
+                                        </>
                                     ) : null}
                                 </span>
                             </button>

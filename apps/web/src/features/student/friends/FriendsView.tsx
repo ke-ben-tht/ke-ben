@@ -4397,16 +4397,19 @@ const FriendThreadRow = memo(function FriendThreadRow({
                 <span className="st-friends-thread-body">
                     <span className="st-friends-thread-top">
                         <span className="st-friends-thread-name">{entry.display_name}</span>
+                        {' '}
                         <span className="st-friends-thread-meta">
                             <FriendThreadRelativeTime timestamp={timestamp} />
                             {isUnread ? (
                                 <>
+                                    {' '}
                                     <span className="st-friends-unread-dot" aria-hidden="true" />
                                     <span className="sr-only">Có tin nhắn chưa đọc</span>
                                 </>
                             ) : null}
                         </span>
                     </span>
+                    {' '}
                     <span
                         className={`st-friends-thread-preview${
                             isTyping
@@ -4479,8 +4482,10 @@ const FriendThreadList = memo(function FriendThreadList({
                                     <span className="st-friends-thread-name">
                                         {companionDisplayName}
                                     </span>
+                                    {' '}
                                     <span className="st-friends-ai-tag">AI</span>
                                 </span>
+                                {' '}
                                 <span className="st-friends-thread-preview">
                                     Đồng hành · Tự xóa khi hết phiên
                                 </span>
