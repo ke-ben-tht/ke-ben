@@ -1558,12 +1558,41 @@ describe('Kề Bên Landing Page', () => {
         matchMediaState.reducedMotion = false;
         matchMediaState.finePointer = true;
 
+        let nextFrameId = 1;
+        const pendingFrames = new Map<number, FrameRequestCallback>();
+        vi.stubGlobal(
+            'requestAnimationFrame',
+            vi.fn((callback: FrameRequestCallback) => {
+                const frameId = nextFrameId++;
+                pendingFrames.set(frameId, callback);
+                return frameId;
+            }),
+        );
+        vi.stubGlobal(
+            'cancelAnimationFrame',
+            vi.fn((frameId: number) => {
+                pendingFrames.delete(frameId);
+            }),
+        );
+        const flushFrames = (timestamp: number) => {
+            const batch = Array.from(pendingFrames.entries());
+            pendingFrames.clear();
+            for (const [, callback] of batch) {
+                callback(timestamp);
+            }
+        };
+
         const { container } = render(<App />);
         expect(await screen.findByRole('heading', { name: 'Ai thấy gì' })).toBeInTheDocument();
         expect(container.querySelectorAll('video')).toHaveLength(4);
 
         const devlogsLink = screen.getByRole('link', { name: 'Devlogs' });
         fireEvent.click(devlogsLink);
+        act(() => {
+            flushFrames(100);
+            flushFrames(100 + ROUTE_TRANSITION_CHARGE_MS);
+            flushFrames(100 + ROUTE_TRANSITION_TOTAL_MS + 16);
+        });
 
         expect(
             await screen.findByRole('heading', { level: 1, name: 'Devlogs' }, { timeout: 4500 }),
@@ -1603,6 +1632,11 @@ describe('Kề Bên Landing Page', () => {
         expect(screen.getByRole('heading', { name: 'Designing the app icon' })).toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('link', { name: 'Back to home' }));
+        act(() => {
+            flushFrames(5000);
+            flushFrames(5000 + ROUTE_TRANSITION_CHARGE_MS);
+            flushFrames(5000 + ROUTE_TRANSITION_TOTAL_MS + 16);
+        });
         expect(
             await screen.findByRole('heading', { name: 'Who sees what' }, { timeout: 4500 }),
         ).toBeInTheDocument();
