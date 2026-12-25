@@ -658,42 +658,49 @@ func (s *Store) GetWHO5AssessmentWithPrevious(ctx context.Context, studentID, as
 		return WHO5Assessment{}, nil, fmt.Errorf("%w: assessment id is required", ErrValidation)
 	}
 
-	var current WHO5Assessment
-	err := s.stmts.who5ByIDForUser.QueryRowContext(ctx, cleanAssessmentID, cleanStudentID).Scan(
-		&current.ID,
-		&current.UserID,
-		&current.Q1,
-		&current.Q2,
-		&current.Q3,
-		&current.Q4,
-		&current.Q5,
-		&current.TotalScore,
-		&current.CreatedAt,
-	)
+	rows, err := s.stmts.who5WithPreviousForUser.QueryContext(ctx, cleanAssessmentID, cleanStudentID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return WHO5Assessment{}, nil, ErrNotFound
-		}
 		return WHO5Assessment{}, nil, err
 	}
+	defer rows.Close()
 
+	var current WHO5Assessment
 	var previous WHO5Assessment
-	prevErr := s.stmts.previousWHO5Before.QueryRowContext(ctx, cleanStudentID, current.CreatedAt, current.ID).Scan(
-		&previous.ID,
-		&previous.UserID,
-		&previous.Q1,
-		&previous.Q2,
-		&previous.Q3,
-		&previous.Q4,
-		&previous.Q5,
-		&previous.TotalScore,
-		&previous.CreatedAt,
-	)
-	if prevErr != nil {
-		if errors.Is(prevErr, sql.ErrNoRows) {
-			return current, nil, nil
+	hasCurrent := false
+	hasPrevious := false
+	for rows.Next() {
+		var rowKind int
+		var item WHO5Assessment
+		if err := rows.Scan(
+			&rowKind,
+			&item.ID,
+			&item.UserID,
+			&item.Q1,
+			&item.Q2,
+			&item.Q3,
+			&item.Q4,
+			&item.Q5,
+			&item.TotalScore,
+			&item.CreatedAt,
+		); err != nil {
+			return WHO5Assessment{}, nil, err
 		}
-		return WHO5Assessment{}, nil, prevErr
+		if rowKind == 0 {
+			current = item
+			hasCurrent = true
+		} else {
+			previous = item
+			hasPrevious = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return WHO5Assessment{}, nil, err
+	}
+	if !hasCurrent {
+		return WHO5Assessment{}, nil, ErrNotFound
+	}
+	if !hasPrevious {
+		return current, nil, nil
 	}
 	return current, recentPreviousWHO5(current, &previous), nil
 }

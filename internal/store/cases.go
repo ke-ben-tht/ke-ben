@@ -1378,39 +1378,35 @@ func (s *Store) analyzeRecentStudentMessagesRead(
 	baseLatent safety.LatentCrisisFlags,
 	currentLatent safety.LatentCrisisFlags,
 ) (int, int64, safety.LatentCrisisFlags, error) {
-	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	defer func() {
-		_ = readTx.Rollback()
-	}()
-
-	snapStmt := readTx.StmtContext(ctx, s.stmts.studentCaseMsgSnapshotRead)
-	defer snapStmt.Close()
-	var msgCount int
-	var maxRowID int64
-	if err := snapStmt.QueryRowContext(ctx, caseID).Scan(&msgCount, &maxRowID); err != nil {
-		return 0, 0, 0, err
-	}
-
-	msgsStmt := readTx.StmtContext(ctx, s.stmts.recentStudentCaseMessagesRead)
-	defer msgsStmt.Close()
-	rows, err := msgsStmt.QueryContext(ctx, caseID, limit)
+	rows, err := s.stmts.studentCaseMsgSnapshotAndRecentRead.QueryContext(ctx, caseID, caseID, limit)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	defer rows.Close()
 
+	var msgCount int
+	var maxRowID int64
 	priorLatent := baseLatent
+	triggered := safety.HasCrossTurnCrisis(priorLatent, currentLatent)
 	for rows.Next() {
+		var rowKind int
+		var rowCount int
+		var rowMaxRowID int64
 		var body string
-		if err := rows.Scan(&body); err != nil {
+		if err := rows.Scan(&rowKind, &rowCount, &rowMaxRowID, &body); err != nil {
 			return 0, 0, 0, err
+		}
+		if rowKind == 0 {
+			msgCount = rowCount
+			maxRowID = rowMaxRowID
+			continue
+		}
+		if triggered {
+			continue
 		}
 		priorLatent |= safety.AnalyzeCaseMessageText(body).LatentFlags
 		if safety.HasCrossTurnCrisis(priorLatent, currentLatent) {
-			break
+			triggered = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -4332,13 +4328,11 @@ func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, school
 	extGen, cacheAllowed := s.syncExternalStamp(cacheDomainCounselorAssign)
 	var snapAssignEpoch uint64
 	var snapAssignScoped uint64
-	var snapAssignVer uint64
 	cacheKey := counselorSchoolKey{counselorID: counselorID, schoolID: schoolID}
 	if cacheAllowed {
 		snapAssignEpoch = s.globalAssignEpoch.Load()
 		snapAssignScoped = s.readCache.counselorAssign.get(counselorID)
-		snapAssignVer = snapAssignEpoch + snapAssignScoped
-		if assigned, ok := s.readCache.getCounselorAssigned(cacheKey, extGen, snapAssignVer); ok {
+		if assigned, ok := s.readCache.getCounselorAssigned(cacheKey, extGen, snapAssignEpoch, snapAssignScoped); ok {
 			return assigned, nil
 		}
 	}
@@ -4351,10 +4345,11 @@ func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, school
 	).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		if cacheAllowed {
-			s.readCache.putCounselorAssigned(cacheKey, cachedBoolEntry{
-				extGen: extGen,
-				domGen: snapAssignVer,
-				value:  false,
+			s.readCache.putCounselorAssigned(cacheKey, cachedCounselorAssignedEntry{
+				extGen:       extGen,
+				assignEpoch:  snapAssignEpoch,
+				assignScoped: snapAssignScoped,
+				value:        false,
 			}, func() bool {
 				return s.canCommitScopedWrite(cacheDomainCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
 			})
@@ -4365,10 +4360,11 @@ func (s *Store) isCounselorAssignedRead(ctx context.Context, counselorID, school
 		return false, err
 	}
 	if cacheAllowed {
-		s.readCache.putCounselorAssigned(cacheKey, cachedBoolEntry{
-			extGen: extGen,
-			domGen: snapAssignVer,
-			value:  true,
+		s.readCache.putCounselorAssigned(cacheKey, cachedCounselorAssignedEntry{
+			extGen:       extGen,
+			assignEpoch:  snapAssignEpoch,
+			assignScoped: snapAssignScoped,
+			value:        true,
 		}, func() bool {
 			return s.canCommitScopedWrite(cacheDomainCounselorAssign, extGen, snapAssignEpoch, &s.globalAssignEpoch, counselorID, &s.readCache.counselorAssign, snapAssignScoped)
 		})
@@ -4396,13 +4392,14 @@ func (s *Store) isCounselorAssignedReadTx(ctx context.Context, tx *sql.Tx, couns
 
 func (s *Store) isCounselorAssignedConn(ctx context.Context, counselorID, schoolID string) (bool, error) {
 	canCache := s.dbPath != "" && s.writeSawNoExternalChange.Load() && (s.localWritingMask.Load()&uint32(cacheDomainCounselorAssign)) == 0
-	var extGen, assignVer uint64
+	var extGen, assignEpoch, assignScoped uint64
 	var key counselorSchoolKey
 	if canCache && s.readCache != nil {
 		extGen = s.externalGen.Load()
-		assignVer = s.counselorAssignScopedVer(counselorID)
+		assignEpoch = s.globalAssignEpoch.Load()
+		assignScoped = s.readCache.counselorAssign.get(counselorID)
 		key = counselorSchoolKey{counselorID: counselorID, schoolID: schoolID}
-		if assigned, ok := s.readCache.getCounselorAssigned(key, extGen, assignVer); ok {
+		if assigned, ok := s.readCache.getCounselorAssigned(key, extGen, assignEpoch, assignScoped); ok {
 			return assigned, nil
 		}
 	}
@@ -4414,7 +4411,12 @@ func (s *Store) isCounselorAssignedConn(ctx context.Context, counselorID, school
 	).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		if canCache && s.readCache != nil {
-			s.readCache.putCounselorAssigned(key, cachedBoolEntry{extGen: extGen, domGen: assignVer, value: false}, nil)
+			s.readCache.putCounselorAssigned(key, cachedCounselorAssignedEntry{
+				extGen:       extGen,
+				assignEpoch:  assignEpoch,
+				assignScoped: assignScoped,
+				value:        false,
+			}, nil)
 		}
 		return false, nil
 	}
@@ -4422,7 +4424,12 @@ func (s *Store) isCounselorAssignedConn(ctx context.Context, counselorID, school
 		return false, err
 	}
 	if canCache && s.readCache != nil {
-		s.readCache.putCounselorAssigned(key, cachedBoolEntry{extGen: extGen, domGen: assignVer, value: true}, nil)
+		s.readCache.putCounselorAssigned(key, cachedCounselorAssignedEntry{
+			extGen:       extGen,
+			assignEpoch:  assignEpoch,
+			assignScoped: assignScoped,
+			value:        true,
+		}, nil)
 	}
 	return true, nil
 }
@@ -5980,7 +5987,8 @@ func (s *Store) ReconcileOrphanedEvidence(ctx context.Context, minAge time.Durat
 	verifyErr := s.withWriteConn(ctx, 0, func(writeCtx context.Context, conn *sql.Conn) error {
 		confirmedOrphanFiles = confirmedOrphanFiles[:0]
 		confirmedOrphanDirs = confirmedOrphanDirs[:0]
-		for _, cand := range unreferencedFiles {
+		if len(unreferencedFiles) == 1 {
+			cand := unreferencedFiles[0]
 			var found int
 			var queryErr error
 			if s.stmts != nil && s.stmts.storedAttachmentExistsTx != nil {
@@ -5995,13 +6003,46 @@ func (s *Store) ReconcileOrphanedEvidence(ctx context.Context, minAge time.Durat
 			}
 			if errors.Is(queryErr, sql.ErrNoRows) {
 				confirmedOrphanFiles = append(confirmedOrphanFiles, cand)
-				continue
+			} else if queryErr != nil {
+				return queryErr
 			}
+		} else if len(unreferencedFiles) > 1 {
+			attIDs := make([]string, len(unreferencedFiles))
+			for i, cand := range unreferencedFiles {
+				attIDs[i] = cand.attachmentID
+			}
+			idsBuf := make([]byte, 0, len(attIDs)*24+2)
+			idsBuf = appendJSONStringArray(idsBuf, attIDs)
+			rows, queryErr := conn.QueryContext(
+				writeCtx,
+				reconcileFilesSQL,
+				string(idsBuf),
+			)
 			if queryErr != nil {
 				return queryErr
 			}
+			present := make(map[evidenceRefKey]struct{}, len(unreferencedFiles))
+			for rows.Next() {
+				var key evidenceRefKey
+				if scanErr := rows.Scan(&key.caseID, &key.attachmentID); scanErr != nil {
+					_ = rows.Close()
+					return scanErr
+				}
+				present[key] = struct{}{}
+			}
+			rowsErr := rows.Err()
+			_ = rows.Close()
+			if rowsErr != nil {
+				return rowsErr
+			}
+			for _, cand := range unreferencedFiles {
+				if _, exists := present[cand]; !exists {
+					confirmedOrphanFiles = append(confirmedOrphanFiles, cand)
+				}
+			}
 		}
-		for _, caseID := range unreferencedDirs {
+		if len(unreferencedDirs) == 1 {
+			caseID := unreferencedDirs[0]
 			var found int
 			var queryErr error
 			if s.stmts != nil && s.stmts.caseHasStoredAttachmentsTx != nil {
@@ -6015,10 +6056,38 @@ func (s *Store) ReconcileOrphanedEvidence(ctx context.Context, minAge time.Durat
 			}
 			if errors.Is(queryErr, sql.ErrNoRows) {
 				confirmedOrphanDirs = append(confirmedOrphanDirs, caseID)
-				continue
+			} else if queryErr != nil {
+				return queryErr
 			}
+		} else if len(unreferencedDirs) > 1 {
+			caseIDsBuf := make([]byte, 0, len(unreferencedDirs)*24+2)
+			caseIDsBuf = appendJSONStringArray(caseIDsBuf, unreferencedDirs)
+			rows, queryErr := conn.QueryContext(
+				writeCtx,
+				reconcileDirsSQL,
+				string(caseIDsBuf),
+			)
 			if queryErr != nil {
 				return queryErr
+			}
+			presentCases := make(map[string]struct{}, len(unreferencedDirs))
+			for rows.Next() {
+				var caseID string
+				if scanErr := rows.Scan(&caseID); scanErr != nil {
+					_ = rows.Close()
+					return scanErr
+				}
+				presentCases[caseID] = struct{}{}
+			}
+			rowsErr := rows.Err()
+			_ = rows.Close()
+			if rowsErr != nil {
+				return rowsErr
+			}
+			for _, caseID := range unreferencedDirs {
+				if _, exists := presentCases[caseID]; !exists {
+					confirmedOrphanDirs = append(confirmedOrphanDirs, caseID)
+				}
 			}
 		}
 		return errNoOpTx
@@ -6097,7 +6166,7 @@ func ensureRootDirNoSymlink(parent *os.Root, name string) (*os.Root, error) {
 	}
 	child, err := parent.OpenRoot(name)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		return nil, err
 	}
 	return child, nil
 }

@@ -544,7 +544,7 @@ func (s *Store) ListWebPushSubscriptionsForUserIDs(ctx context.Context, userIDs 
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
-		rows, err = s.stmts.listWebPushSubsMulti.QueryContext(ctx, UserStatusActive, string(idsJSON), nowStr)
+		rows, err = s.stmts.listWebPushSubsMulti.QueryContext(ctx, string(idsJSON), UserStatusActive, nowStr)
 	}
 	if err != nil {
 		return nil, err

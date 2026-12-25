@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -298,32 +299,55 @@ func ValidateFriendMessageText(rawBody string) (string, error) {
 }
 
 const (
-	recentFriendProfanityWindow   = 2 * time.Hour
-	recentFriendProfanityScanRows = 64
-	recentFriendProfanityMaxKeep  = 23
+	recentFriendProfanityWindow  = 2 * time.Hour
+	recentFriendProfanityMaxKeep = 23
 )
 
-func (s *Store) loadRecentSenderFriendMessageBodiesConn(ctx context.Context, friendshipID, senderID, cutoff string) ([]string, error) {
-	rows, err := s.stmts.recentFriendMessagesForWriteTx.QueryContext(ctx, friendshipID, cutoff, recentFriendProfanityScanRows)
+var dvRecentFriendProfanityLimit driver.Value = int64(recentFriendProfanityMaxKeep)
+
+func (s *Store) loadRecentSenderFriendMessageBodiesConn(ctx context.Context, friendshipID, senderID, cutoff string, dst []string) ([]string, error) {
+	descBodies := dst[:0]
+	if raw := s.stmts.rawRecentFriendMessagesForWrite; raw != nil {
+		raw.args[0].Value = friendshipID
+		raw.args[1].Value = senderID
+		raw.args[2].Value = cutoff
+		raw.args[3].Value = dvRecentFriendProfanityLimit
+		rows, err := raw.queryContext(ctx, 4)
+		if err != nil {
+			return nil, err
+		}
+		var nextErr error
+		for len(descBodies) < recentFriendProfanityMaxKeep {
+			nextErr = rows.Next(raw.dest[:1])
+			if nextErr != nil {
+				break
+			}
+			descBodies = append(descBodies, driverValueString(raw.dest[0]))
+			raw.dest[0] = nil
+		}
+		raw.dest[0] = nil
+		closeErr := rows.Close()
+		if nextErr != nil && nextErr != io.EOF {
+			return nil, nextErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		return descBodies, nil
+	}
+
+	rows, err := s.stmts.recentFriendMessagesForWriteTx.QueryContext(ctx, friendshipID, senderID, cutoff, recentFriendProfanityMaxKeep)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	descBodies := make([]string, 0, recentFriendProfanityMaxKeep)
 	for rows.Next() {
-		var rowSenderID string
 		var rowBody string
-		var recalledAt string
-		if scanErr := rows.Scan(&rowSenderID, &rowBody, &recalledAt); scanErr != nil {
+		if scanErr := rows.Scan(&rowBody); scanErr != nil {
 			return nil, scanErr
 		}
-		if rowSenderID == senderID && recalledAt == "" {
-			descBodies = append(descBodies, rowBody)
-			if len(descBodies) >= recentFriendProfanityMaxKeep {
-				break
-			}
-		}
+		descBodies = append(descBodies, rowBody)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1705,6 +1729,154 @@ func (s *Store) SendFriendMessage(ctx context.Context, actor User, friendshipID,
 	return mutation.Message, nil
 }
 
+type sendFriendMessageOp struct {
+	actor                   User
+	friendshipID            string
+	body                    string
+	replyToMessageID        string
+	msgID                   string
+	senderName              string
+	needCrossProfanityCheck bool
+	mutation                FriendMessageMutation
+}
+
+func (s *Store) execSendFriendMessageConn(ctx context.Context, _ *sql.Conn, op *sendFriendMessageOp) error {
+	op.mutation = FriendMessageMutation{}
+	var recID string
+	var userLowID string
+	var userHighID string
+	var status string
+	var updatedAt string
+	var lastMessageAt string
+	var peerStatus string
+	var peerRole string
+	var loadErr error
+	if s.stmts.rawLoadFriendshipForMessageWrite != nil {
+		raw := s.stmts.rawLoadFriendshipForMessageWrite
+		raw.args[0].Value = op.actor.ID
+		raw.args[1].Value = op.friendshipID
+		loadErr = raw.queryOne(ctx, 2, raw.dest[:8])
+		if loadErr == nil {
+			recID = driverValueString(raw.dest[0])
+			userLowID = driverValueString(raw.dest[1])
+			userHighID = driverValueString(raw.dest[2])
+			status = driverValueString(raw.dest[3])
+			updatedAt = driverValueString(raw.dest[4])
+			lastMessageAt = driverValueString(raw.dest[5])
+			peerStatus = driverValueString(raw.dest[6])
+			peerRole = driverValueString(raw.dest[7])
+		}
+		raw.clearDest(8)
+	} else {
+		recID, userLowID, userHighID, status, updatedAt, lastMessageAt, peerStatus, peerRole, loadErr =
+			s.loadFriendshipForMessageWriteFallback(ctx, op.actor.ID, op.friendshipID)
+	}
+	if errors.Is(loadErr, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if loadErr != nil {
+		return loadErr
+	}
+	if peerStatus != UserStatusActive || peerRole != RoleStudent {
+		return ErrNotFound
+	}
+	if status != FriendshipStatusAccepted {
+		return fmt.Errorf("%w: friendship is not accepted", ErrForbidden)
+	}
+
+	var reply *FriendMessageReply
+	if op.replyToMessageID != "" {
+		var name, username string
+		reply = &FriendMessageReply{MessageID: op.replyToMessageID}
+		err := s.stmts.loadFriendMessageReplyTargetTx.QueryRowContext(ctx, recID, op.replyToMessageID).Scan(&name, &username, &reply.Body)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: reply target unavailable", ErrValidation)
+		}
+		if err != nil {
+			return err
+		}
+		reply.SenderName = friendDisplayName(name, username)
+	}
+
+	now := clampMonotonicTime(time.Now().UTC(), lastMessageAt)
+	now = clampMonotonicTime(now, updatedAt)
+	nowStr := FormatTime(now)
+
+	if op.needCrossProfanityCheck {
+		var recentBodiesBuf [recentFriendProfanityMaxKeep]string
+		recentBodies, recentErr := s.loadRecentSenderFriendMessageBodiesConn(
+			ctx,
+			recID,
+			op.actor.ID,
+			FormatTime(now.Add(-recentFriendProfanityWindow)),
+			recentBodiesBuf[:0],
+		)
+		if recentErr != nil {
+			return recentErr
+		}
+		if safety.ContainsCrossMessageProfanityDescending(op.body, recentBodies) {
+			return ErrMessageProfanity
+		}
+	}
+
+	if s.stmts.rawInsertFriendMessage != nil {
+		rawMsg := s.stmts.rawInsertFriendMessage
+		rawMsg.args[0].Value = op.msgID
+		rawMsg.args[1].Value = recID
+		rawMsg.args[2].Value = op.actor.ID
+		rawMsg.args[3].Value = op.body
+		rawMsg.args[4].Value = nowStr
+		rawMsg.args[5].Value = op.replyToMessageID
+		if execErr := rawMsg.execArgs(ctx, 6); execErr != nil {
+			return execErr
+		}
+	} else if _, execErr := s.stmts.insertFriendMessage.ExecContext(ctx, op.msgID, recID, op.actor.ID, op.body, nowStr, op.replyToMessageID); execErr != nil {
+		return execErr
+	}
+
+	if s.stmts.rawTouchFriendshipUpdatedAt != nil {
+		rawTouch := s.stmts.rawTouchFriendshipUpdatedAt
+		rawTouch.args[0].Value = nowStr
+		rawTouch.args[1].Value = op.body
+		rawTouch.args[2].Value = nowStr
+		rawTouch.args[3].Value = recID
+		if execErr := rawTouch.execArgs(ctx, 4); execErr != nil {
+			return execErr
+		}
+	} else if _, execErr := s.stmts.touchFriendshipUpdatedAt.ExecContext(ctx, nowStr, op.body, nowStr, recID); execErr != nil {
+		return execErr
+	}
+
+	peerID := userLowID
+	if userLowID == op.actor.ID {
+		peerID = userHighID
+	}
+	created := FriendMessage{
+		ID:           op.msgID,
+		FriendshipID: recID,
+		SenderID:     op.actor.ID,
+		IsMine:       true,
+		SenderName:   op.senderName,
+		Body:         op.body,
+		CreatedAt:    nowStr,
+		ReplyTo:      reply,
+	}
+	peerMsg := created
+	peerMsg.IsMine = false
+
+	op.mutation = FriendMessageMutation{
+		Message:     created,
+		PeerMessage: peerMsg,
+		PeerUserID:  peerID,
+	}
+	return nil
+}
+
+func (s *Store) postCommitSendFriendMessage(op *sendFriendMessageOp) {
+	s.readCache.bumpFriendshipMsgVersion(op.mutation.Message.FriendshipID)
+	s.readCache.bumpUserFriendVersions(op.actor.ID, op.mutation.PeerUserID)
+}
+
 func (s *Store) SendFriendMessageWithMeta(ctx context.Context, actor User, friendshipID, rawBody, replyToMessageID string) (FriendMessageMutation, error) {
 	if actor.Role != RoleStudent {
 		return FriendMessageMutation{}, ErrForbidden
@@ -1726,138 +1898,40 @@ func (s *Store) SendFriendMessageWithMeta(ctx context.Context, actor User, frien
 		return FriendMessageMutation{}, err
 	}
 
-	var mutation FriendMessageMutation
-	err = s.withWriteConnDomains(ctx, cacheDomainFriend, 0, func(ctx context.Context, _ *sql.Conn) error {
-		var recID string
-		var userLowID string
-		var userHighID string
-		var status string
-		var updatedAt string
-		var lastMessageAt string
-		var peerStatus string
-		var peerRole string
-		var loadErr error
-		if s.stmts.rawLoadFriendshipForMessageWrite != nil {
-			raw := s.stmts.rawLoadFriendshipForMessageWrite
-			raw.args[0].Value = actor.ID
-			raw.args[1].Value = trimmedID
-			loadErr = raw.queryOne(ctx, 2, raw.dest[:8])
-			if loadErr == nil {
-				recID = driverValueString(raw.dest[0])
-				userLowID = driverValueString(raw.dest[1])
-				userHighID = driverValueString(raw.dest[2])
-				status = driverValueString(raw.dest[3])
-				updatedAt = driverValueString(raw.dest[4])
-				lastMessageAt = driverValueString(raw.dest[5])
-				peerStatus = driverValueString(raw.dest[6])
-				peerRole = driverValueString(raw.dest[7])
-			}
-			raw.clearDest(8)
-		} else {
-			recID, userLowID, userHighID, status, updatedAt, lastMessageAt, peerStatus, peerRole, loadErr =
-				s.loadFriendshipForMessageWriteFallback(ctx, actor.ID, trimmedID)
-		}
-		if errors.Is(loadErr, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if loadErr != nil {
-			return loadErr
-		}
-		if peerStatus != UserStatusActive || peerRole != RoleStudent {
-			return ErrNotFound
-		}
-		if status != FriendshipStatusAccepted {
-			return fmt.Errorf("%w: friendship is not accepted", ErrForbidden)
-		}
+	op := sendFriendMessageOp{
+		actor:                   actor,
+		friendshipID:            trimmedID,
+		body:                    body,
+		replyToMessageID:        replyToMessageID,
+		msgID:                   msgID,
+		senderName:              friendDisplayName(actor.Name, actor.Username),
+		needCrossProfanityCheck: needCrossProfanityCheck,
+	}
 
-		var reply *FriendMessageReply
-		if replyToMessageID != "" {
-			var name, username string
-			reply = &FriendMessageReply{MessageID: replyToMessageID}
-			err := s.stmts.loadFriendMessageReplyTargetTx.QueryRowContext(ctx, recID, replyToMessageID).Scan(&name, &username, &reply.Body)
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: reply target unavailable", ErrValidation)
-			}
-			if err != nil {
-				return err
-			}
-			reply.SenderName = friendDisplayName(name, username)
+	const inFlightDomains = cacheDomainFriend
+	var lb leaderWriteBatch
+	started, beginErr := s.tryBeginLeaderWrite(ctx, &lb, inFlightDomains)
+	if beginErr != nil {
+		return FriendMessageMutation{}, beginErr
+	}
+	if started {
+		defer s.finishLeaderWrite(&lb)
+		opErr := s.execSendFriendMessageConn(ctx, s.writeConn, &op)
+		committed, commitErr := s.commitLeaderWrite(ctx, &lb, 0, opErr)
+		if commitErr != nil {
+			return FriendMessageMutation{}, commitErr
 		}
+		if committed {
+			s.postCommitSendFriendMessage(&op)
+		}
+		s.finishLeaderWrite(&lb)
+		return op.mutation, nil
+	}
 
-		now := clampMonotonicTime(time.Now().UTC(), lastMessageAt)
-		now = clampMonotonicTime(now, updatedAt)
-		nowStr := FormatTime(now)
-
-		if needCrossProfanityCheck {
-			recentBodies, recentErr := s.loadRecentSenderFriendMessageBodiesConn(ctx, recID, actor.ID, FormatTime(now.Add(-recentFriendProfanityWindow)))
-			if recentErr != nil {
-				return recentErr
-			}
-			if safety.ContainsCrossMessageProfanityDescending(body, recentBodies) {
-				return ErrMessageProfanity
-			}
-		}
-
-		if s.stmts.rawInsertFriendMessage != nil {
-			rawMsg := s.stmts.rawInsertFriendMessage
-			rawMsg.args[0].Value = msgID
-			rawMsg.args[1].Value = recID
-			rawMsg.args[2].Value = actor.ID
-			rawMsg.args[3].Value = body
-			rawMsg.args[4].Value = nowStr
-			rawMsg.args[5].Value = replyToMessageID
-			if execErr := rawMsg.execArgs(ctx, 6); execErr != nil {
-				return execErr
-			}
-		} else if _, execErr := s.stmts.insertFriendMessage.ExecContext(ctx, msgID, recID, actor.ID, body, nowStr, replyToMessageID); execErr != nil {
-			return execErr
-		}
-
-		if s.stmts.rawTouchFriendshipUpdatedAt != nil {
-			rawTouch := s.stmts.rawTouchFriendshipUpdatedAt
-			rawTouch.args[0].Value = nowStr
-			rawTouch.args[1].Value = body
-			rawTouch.args[2].Value = nowStr
-			rawTouch.args[3].Value = recID
-			if execErr := rawTouch.execArgs(ctx, 4); execErr != nil {
-				return execErr
-			}
-		} else if _, execErr := s.stmts.touchFriendshipUpdatedAt.ExecContext(ctx, nowStr, body, nowStr, recID); execErr != nil {
-			return execErr
-		}
-
-		peerID := userLowID
-		if userLowID == actor.ID {
-			peerID = userHighID
-		}
-		senderName := friendDisplayName(actor.Name, actor.Username)
-		created := FriendMessage{
-			ID:           msgID,
-			FriendshipID: recID,
-			SenderID:     actor.ID,
-			IsMine:       true,
-			SenderName:   senderName,
-			Body:         body,
-			CreatedAt:    nowStr,
-			ReplyTo:      reply,
-		}
-		peerMsg := created
-		peerMsg.IsMine = false
-
-		mutation = FriendMessageMutation{
-			Message:     created,
-			PeerMessage: peerMsg,
-			PeerUserID:  peerID,
-		}
-		return nil
-	}, func() {
-		s.readCache.bumpFriendshipMsgVersion(mutation.Message.FriendshipID)
-		s.readCache.bumpUserFriendVersions(actor.ID, mutation.PeerUserID)
-	})
-	if err != nil {
+	if err := enqueueWriteConnOp(s, ctx, inFlightDomains, 0, &op, (*Store).execSendFriendMessageConn, (*Store).postCommitSendFriendMessage); err != nil {
 		return FriendMessageMutation{}, err
 	}
-	return mutation, nil
+	return op.mutation, nil
 }
 
 func (s *Store) ToggleFriendMessageReaction(

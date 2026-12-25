@@ -20,6 +20,173 @@ const friendMessagePageSQL = `SELECT m.id, m.friendship_id, m.sender_id, m.body,
 const insertFriendMessageSQL = `INSERT INTO friend_messages (id, friendship_id, sender_id, body, created_at, reply_to_message_id)
 	 VALUES (?, ?, ?, ?, ?, NULLIF(?, ''))`
 
+const listFriendsSQL = `WITH my_friendships AS (
+			SELECT f.id, f.requester_id, f.status, f.created_at, f.updated_at,
+			       COALESCE(u.friend_code, '') AS peer_friend_code,
+			       u.name AS peer_name,
+			       u.username AS peer_username,
+			       CASE WHEN f.status = ? THEN f.last_message_body ELSE '' END AS last_message_body,
+			       CASE WHEN f.status = ? THEN f.last_message_at ELSE '' END AS last_message_at,
+			       CASE WHEN f.status = ? THEN f.last_message_recalled ELSE 0 END AS last_message_recalled
+			FROM friendships f
+			CROSS JOIN users u ON u.id = f.user_high_id
+			WHERE f.user_low_id = ? AND u.status = ? AND u.role = ?
+			UNION ALL
+			SELECT f.id, f.requester_id, f.status, f.created_at, f.updated_at,
+			       COALESCE(u.friend_code, '') AS peer_friend_code,
+			       u.name AS peer_name,
+			       u.username AS peer_username,
+			       CASE WHEN f.status = ? THEN f.last_message_body ELSE '' END AS last_message_body,
+			       CASE WHEN f.status = ? THEN f.last_message_at ELSE '' END AS last_message_at,
+			       CASE WHEN f.status = ? THEN f.last_message_recalled ELSE 0 END AS last_message_recalled
+			FROM friendships f
+			CROSS JOIN users u ON u.id = f.user_low_id
+			WHERE f.user_high_id = ? AND u.status = ? AND u.role = ?
+		)
+		SELECT id, requester_id, status, created_at, updated_at,
+		       peer_friend_code, peer_name, peer_username,
+		       last_message_body, last_message_at, last_message_recalled
+		FROM my_friendships
+		ORDER BY CASE WHEN last_message_at != '' THEN last_message_at ELSE updated_at END DESC,
+		         id ASC`
+
+const listWebPushSubsMultiSQL = `SELECT sub.id, sub.user_id, sub.endpoint, sub.p256dh, sub.auth, sub.updated_at, COALESCE(u.prefs_json, '{}')
+		 FROM json_each(?) j
+		 CROSS JOIN users u ON u.id = j.value
+		 CROSS JOIN web_push_subscriptions sub ON sub.user_id = u.id
+		 WHERE u.status = ?
+		   AND (sub.session_token_hash = '' OR EXISTS (
+		       SELECT 1 FROM sessions s
+		       WHERE s.token_hash = sub.session_token_hash
+		         AND s.user_id = sub.user_id
+		         AND s.revoked_at IS NULL
+		         AND s.expires_at > ?
+		   ))
+		 ORDER BY sub.updated_at DESC, sub.id DESC`
+
+const sqlCountActiveAcceptedPair = `SELECT
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
+		),
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
+		)`
+
+const sqlCountFriendPairLimits = `SELECT
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id = ? AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id = ? AND u.status = 'active' AND u.role = 'student')
+		),
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student')
+		)`
+
+const rawLookupActiveStudentAndPairSQL = `SELECT u.id, u.username, u.name,
+		        f.id, f.requester_id, f.status, f.created_at, f.updated_at,
+		        CASE WHEN f.id IS NULL AND u.id != ?1 THEN (
+		            (SELECT COUNT(*)
+		             FROM friendships fl
+		             CROSS JOIN users ul ON ul.id = fl.user_high_id
+		             WHERE fl.user_low_id = ?1 AND fl.status = 'accepted' AND ul.status = 'active' AND ul.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships fl
+		             CROSS JOIN users ul ON ul.id = fl.user_high_id
+		             WHERE fl.user_low_id = ?1 AND fl.status = 'pending' AND fl.requester_id = ?1 AND ul.status = 'active' AND ul.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships fh
+		             CROSS JOIN users uh ON uh.id = fh.user_low_id
+		             WHERE fh.user_high_id = ?1 AND fh.status = 'accepted' AND uh.status = 'active' AND uh.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships fh
+		             CROSS JOIN users uh ON uh.id = fh.user_low_id
+		             WHERE fh.user_high_id = ?1 AND fh.status = 'pending' AND fh.requester_id = ?1 AND uh.status = 'active' AND uh.role = 'student')
+		        ) ELSE 0 END AS a,
+		        CASE WHEN f.id IS NULL AND u.id != ?1 THEN (
+		            (SELECT COUNT(*)
+		             FROM friendships tl
+		             CROSS JOIN users ul ON ul.id = tl.user_high_id
+		             WHERE tl.user_low_id = u.id AND tl.status = 'pending' AND tl.requester_id != u.id AND ul.status = 'active' AND ul.role = 'student') +
+		            (SELECT COUNT(*)
+		             FROM friendships th
+		             CROSS JOIN users uh ON uh.id = th.user_low_id
+		             WHERE th.user_high_id = u.id AND th.status = 'pending' AND th.requester_id != u.id AND uh.status = 'active' AND uh.role = 'student')
+		        ) ELSE 0 END AS b
+		 FROM users u
+		 LEFT JOIN friendships f
+		   ON f.user_low_id = CASE WHEN ?1 < u.id THEN ?1 ELSE u.id END
+		  AND f.user_high_id = CASE WHEN ?1 < u.id THEN u.id ELSE ?1 END
+		 WHERE u.friend_code IS NOT NULL AND u.friend_code = ?2 AND u.status = 'active' AND u.role = 'student'`
+
+const rawCountActiveAcceptedPairSQL = `SELECT
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ?1 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ?1 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
+		),
+		(
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_high_id
+			 WHERE f.user_low_id = ?2 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
+			(SELECT COUNT(*)
+			 FROM friendships f
+			 CROSS JOIN users u ON u.id = f.user_low_id
+			 WHERE f.user_high_id = ?2 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
+		)`
+
+const reconcileFilesSQL = `SELECT ca.case_id, ca.id
+				 FROM json_each(?) j
+				 CROSS JOIN case_attachments ca ON ca.id = j.value
+				 WHERE ca.file_path IS NOT NULL AND ca.file_path != ''`
+
+const reconcileDirsSQL = `SELECT j.value
+				 FROM json_each(?) j
+				 WHERE EXISTS (
+				     SELECT 1 FROM case_attachments ca
+				     WHERE ca.case_id = j.value
+				       AND ca.file_path IS NOT NULL AND ca.file_path != ''
+				 )`
+
 type rawWriteStatement struct {
 	stmt  driver.Stmt
 	exec  driver.StmtExecContext
@@ -196,11 +363,16 @@ func (r *rawWriteStatement) execArgs(ctx context.Context, count int) error {
 	return err
 }
 
-func (r *rawWriteStatement) queryOne(ctx context.Context, count int, dest []driver.Value) error {
+func (r *rawWriteStatement) queryContext(ctx context.Context, count int) (driver.Rows, error) {
 	rows, err := r.query.QueryContext(ctx, r.args[:count])
 	for i := 0; i < count; i++ {
 		r.args[i].Value = nil
 	}
+	return rows, err
+}
+
+func (r *rawWriteStatement) queryOne(ctx context.Context, count int, dest []driver.Value) error {
+	rows, err := r.queryContext(ctx, count)
 	if err != nil {
 		return err
 	}
@@ -252,8 +424,7 @@ type preparedStatements struct {
 	schoolMoodRows                          *sql.Stmt
 	listMoodCheckins                        *sql.Stmt
 	listWHO5                                *sql.Stmt
-	who5ByIDForUser                         *sql.Stmt
-	previousWHO5Before                      *sql.Stmt
+	who5WithPreviousForUser                 *sql.Stmt
 	counselorCasesSingle                    *sql.Stmt
 	counselorCasesSingleStatus              *sql.Stmt
 	counselorCasesSingleLane                *sql.Stmt
@@ -279,7 +450,7 @@ type preparedStatements struct {
 	schoolEscalatedCases                    *sql.Stmt
 	schoolEscalatedCasesAll                 *sql.Stmt
 	recentStudentCaseMessagesRead           *sql.Stmt
-	studentCaseMsgSnapshotRead              *sql.Stmt
+	studentCaseMsgSnapshotAndRecentRead     *sql.Stmt
 	lookupFriendByCodeWithPair              *sql.Stmt
 	lookupFriendshipByPair                  *sql.Stmt
 	lookupFriendshipPairMeta                *sql.Stmt
@@ -426,6 +597,7 @@ type preparedStatements struct {
 	rawLookupActiveStudentAndPairTx  *rawWriteStatement
 	rawCountActiveAcceptedPairTx     *rawWriteStatement
 	rawLoadFriendshipForMessageWrite *rawWriteStatement
+	rawRecentFriendMessagesForWrite  *rawWriteStatement
 	rawLatestMoodCheckinCreatedAtTx  *rawWriteStatement
 }
 
@@ -550,16 +722,24 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 ORDER BY created_at DESC, rowid DESC
 		 LIMIT ?`)
 
-	prepare(readDB, &stmts.who5ByIDForUser, `SELECT id, user_id, q1, q2, q3, q4, q5, total_score, created_at
-		 FROM who5_assessments
-		 WHERE id = ? AND user_id = ?
-		 LIMIT 1`)
-
-	prepare(readDB, &stmts.previousWHO5Before, `SELECT id, user_id, q1, q2, q3, q4, q5, total_score, created_at
-		 FROM who5_assessments
-		 WHERE user_id = ? AND created_at < ? AND id != ?
-		 ORDER BY created_at DESC, rowid DESC
-		 LIMIT 1`)
+	prepare(readDB, &stmts.who5WithPreviousForUser, `WITH current_row AS (
+			SELECT id, user_id, q1, q2, q3, q4, q5, total_score, created_at
+			FROM who5_assessments
+			WHERE id = ? AND user_id = ?
+			LIMIT 1
+		)
+		SELECT 0, id, user_id, q1, q2, q3, q4, q5, total_score, created_at
+		FROM current_row
+		UNION ALL
+		SELECT 1, w.id, w.user_id, w.q1, w.q2, w.q3, w.q4, w.q5, w.total_score, w.created_at
+		FROM current_row c
+		JOIN who5_assessments w ON w.rowid = (
+			SELECT p.rowid
+			FROM who5_assessments p
+			WHERE p.user_id = c.user_id AND p.created_at < c.created_at AND p.id != c.id
+			ORDER BY p.created_at DESC, p.rowid DESC
+			LIMIT 1
+		)`)
 
 	prepare(readDB, &stmts.counselorCasesSingle, counselorCaseSelectColumns+`
 		 FROM cases c
@@ -632,9 +812,18 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 ORDER BY created_at DESC, id DESC
 		 LIMIT ?`)
 
-	prepare(readDB, &stmts.studentCaseMsgSnapshotRead, `SELECT COUNT(*), COALESCE(MAX(rowid), 0)
+	prepare(readDB, &stmts.studentCaseMsgSnapshotAndRecentRead, `SELECT 0, COUNT(*), COALESCE(MAX(rowid), 0), ''
 		 FROM case_messages
-		 WHERE case_id = ? AND sender_role = 'student'`)
+		 WHERE case_id = ? AND sender_role = 'student'
+		 UNION ALL
+		 SELECT 1, 0, 0, body
+		 FROM (
+			SELECT body
+			FROM case_messages
+			WHERE case_id = ? AND sender_role = 'student'
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		 )`)
 
 	prepare(readDB, &stmts.lookupFriendByCodeWithPair, `SELECT u.id, u.username, u.name, u.friend_code,
 		        f.id, f.requester_id, f.status
@@ -661,35 +850,7 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
 		 WHERE f.id = ? AND (f.user_low_id = ? OR f.user_high_id = ?)`)
 
-	prepare(readDB, &stmts.listFriends, `WITH my_friendships AS (
-			SELECT f.id, f.requester_id, f.status, f.created_at, f.updated_at,
-			       COALESCE(u.friend_code, '') AS peer_friend_code,
-			       u.name AS peer_name,
-			       u.username AS peer_username,
-			       CASE WHEN f.status = ? THEN f.last_message_body ELSE '' END AS last_message_body,
-			       CASE WHEN f.status = ? THEN f.last_message_at ELSE '' END AS last_message_at,
-			       CASE WHEN f.status = ? THEN f.last_message_recalled ELSE 0 END AS last_message_recalled
-			FROM friendships f
-			JOIN users u ON u.id = f.user_high_id
-			WHERE f.user_low_id = ? AND u.status = ? AND u.role = ?
-			UNION ALL
-			SELECT f.id, f.requester_id, f.status, f.created_at, f.updated_at,
-			       COALESCE(u.friend_code, '') AS peer_friend_code,
-			       u.name AS peer_name,
-			       u.username AS peer_username,
-			       CASE WHEN f.status = ? THEN f.last_message_body ELSE '' END AS last_message_body,
-			       CASE WHEN f.status = ? THEN f.last_message_at ELSE '' END AS last_message_at,
-			       CASE WHEN f.status = ? THEN f.last_message_recalled ELSE 0 END AS last_message_recalled
-			FROM friendships f
-			JOIN users u ON u.id = f.user_low_id
-			WHERE f.user_high_id = ? AND u.status = ? AND u.role = ?
-		)
-		SELECT id, requester_id, status, created_at, updated_at,
-		       peer_friend_code, peer_name, peer_username,
-		       last_message_body, last_message_at, last_message_recalled
-		FROM my_friendships
-		ORDER BY CASE WHEN last_message_at != '' THEN last_message_at ELSE updated_at END DESC,
-		         id ASC`)
+	prepare(readDB, &stmts.listFriends, listFriendsSQL)
 
 	prepare(readDB, &stmts.listFriendMessages, friendMessagePageSQL+`
 		 ORDER BY m.created_at DESC, m.id DESC
@@ -890,19 +1051,7 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		   ))
 		 ORDER BY sub.updated_at DESC, sub.id DESC`)
 
-	prepare(readDB, &stmts.listWebPushSubsMulti, `SELECT sub.id, sub.user_id, sub.endpoint, sub.p256dh, sub.auth, sub.updated_at, COALESCE(u.prefs_json, '{}')
-		 FROM web_push_subscriptions sub
-		 JOIN users u ON u.id = sub.user_id
-		 WHERE u.status = ?
-		   AND sub.user_id IN (SELECT value FROM json_each(?))
-		   AND (sub.session_token_hash = '' OR EXISTS (
-		       SELECT 1 FROM sessions s
-		       WHERE s.token_hash = sub.session_token_hash
-		         AND s.user_id = sub.user_id
-		         AND s.revoked_at IS NULL
-		         AND s.expires_at > ?
-		   ))
-		 ORDER BY sub.updated_at DESC, sub.id DESC`)
+	prepare(readDB, &stmts.listWebPushSubsMulti, listWebPushSubsMultiSQL)
 
 	prepare(readDB, &stmts.listCaseStaffWebPushSubs, `WITH assigned_ok AS MATERIALIZED (
 			SELECT u.id, COALESCE(u.prefs_json, '{}') AS prefs_json
@@ -1159,58 +1308,8 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 LEFT JOIN friend_messages fm ON fm.id = ? AND fm.friendship_id = f.id
 		 WHERE f.id = ? AND (f.user_low_id = ? OR f.user_high_id = ?)`)
 
-	const sqlCountActiveAcceptedPair = `SELECT
-		(
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
-		),
-		(
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
-		)`
 	prepareConn(&stmts.countActiveAcceptedPairTx, sqlCountActiveAcceptedPair)
 
-	const sqlCountFriendPairLimits = `SELECT
-		(
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id = ? AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ? AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id = ? AND u.status = 'active' AND u.role = 'student')
-		),
-		(
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ? AND f.status = 'pending' AND f.requester_id != ? AND u.status = 'active' AND u.role = 'student')
-		)`
 	prepareConn(&stmts.countFriendPairLimitsTx, sqlCountFriendPairLimits)
 
 	prepareConn(&stmts.insertFriendshipTx, `INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at, accepted_at)
@@ -1229,11 +1328,12 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 FROM friend_messages parent JOIN users u ON u.id = parent.sender_id
 		 WHERE parent.friendship_id = ? AND parent.id = ? AND parent.recalled_at = ''`)
 
-	prepareConn(&stmts.recentFriendMessagesForWriteTx, `SELECT sender_id, body, recalled_at
+	const sqlRecentFriendMessagesForWrite = `SELECT body
 		 FROM friend_messages
-		 WHERE friendship_id = ? AND created_at >= ?
+		 WHERE friendship_id = ? AND sender_id = ? AND recalled_at = '' AND created_at >= ?
 		 ORDER BY created_at DESC, id DESC
-		 LIMIT ?`)
+		 LIMIT ?`
+	prepareConn(&stmts.recentFriendMessagesForWriteTx, sqlRecentFriendMessagesForWrite)
 
 	prepareConn(&stmts.touchFriendshipUpdatedAt, `UPDATE friendships
 		 SET updated_at = ?, last_message_body = ?, last_message_at = ?, last_message_recalled = 0
@@ -1409,67 +1509,14 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 				{&stmts.rawAcceptFriendshipTx, `UPDATE friendships SET status = ?, updated_at = ?, accepted_at = ? WHERE id = ?`},
 				{&stmts.rawInsertFriendMessage, insertFriendMessageSQL},
 				{&stmts.rawTouchFriendshipUpdatedAt, `UPDATE friendships SET updated_at = ?, last_message_body = ?, last_message_at = ?, last_message_recalled = 0 WHERE id = ?`},
-				{&stmts.rawLookupActiveStudentAndPairTx, `SELECT u.id, u.username, u.name,
-		        f.id, f.requester_id, f.status, f.created_at, f.updated_at,
-		        CASE WHEN f.id IS NULL AND u.id != ?1 THEN (
-		            (SELECT COUNT(*)
-		             FROM friendships fl
-		             JOIN users ul ON ul.id = fl.user_high_id
-		             WHERE fl.user_low_id = ?1 AND fl.status = 'accepted' AND ul.status = 'active' AND ul.role = 'student') +
-		            (SELECT COUNT(*)
-		             FROM friendships fl
-		             JOIN users ul ON ul.id = fl.user_high_id
-		             WHERE fl.user_low_id = ?1 AND fl.status = 'pending' AND fl.requester_id = ?1 AND ul.status = 'active' AND ul.role = 'student') +
-		            (SELECT COUNT(*)
-		             FROM friendships fh
-		             JOIN users uh ON uh.id = fh.user_low_id
-		             WHERE fh.user_high_id = ?1 AND fh.status = 'accepted' AND uh.status = 'active' AND uh.role = 'student') +
-		            (SELECT COUNT(*)
-		             FROM friendships fh
-		             JOIN users uh ON uh.id = fh.user_low_id
-		             WHERE fh.user_high_id = ?1 AND fh.status = 'pending' AND fh.requester_id = ?1 AND uh.status = 'active' AND uh.role = 'student')
-		        ) ELSE 0 END AS a,
-		        CASE WHEN f.id IS NULL AND u.id != ?1 THEN (
-		            (SELECT COUNT(*)
-		             FROM friendships tl
-		             JOIN users ul ON ul.id = tl.user_high_id
-		             WHERE tl.user_low_id = u.id AND tl.status = 'pending' AND tl.requester_id != u.id AND ul.status = 'active' AND ul.role = 'student') +
-		            (SELECT COUNT(*)
-		             FROM friendships th
-		             JOIN users uh ON uh.id = th.user_low_id
-		             WHERE th.user_high_id = u.id AND th.status = 'pending' AND th.requester_id != u.id AND uh.status = 'active' AND uh.role = 'student')
-		        ) ELSE 0 END AS b
-		 FROM users u
-		 LEFT JOIN friendships f
-		   ON f.user_low_id = CASE WHEN ?1 < u.id THEN ?1 ELSE u.id END
-		  AND f.user_high_id = CASE WHEN ?1 < u.id THEN u.id ELSE ?1 END
-		 WHERE u.friend_code IS NOT NULL AND u.friend_code = ?2 AND u.status = 'active' AND u.role = 'student'`},
-				{&stmts.rawCountActiveAcceptedPairTx, `SELECT
-		(
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ?1 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ?1 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
-		),
-		(
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_high_id
-			 WHERE f.user_low_id = ?2 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student') +
-			(SELECT COUNT(*)
-			 FROM friendships f
-			 JOIN users u ON u.id = f.user_low_id
-			 WHERE f.user_high_id = ?2 AND f.status = 'accepted' AND u.status = 'active' AND u.role = 'student')
-		)`},
+				{&stmts.rawLookupActiveStudentAndPairTx, rawLookupActiveStudentAndPairSQL},
+				{&stmts.rawCountActiveAcceptedPairTx, rawCountActiveAcceptedPairSQL},
 				{&stmts.rawLoadFriendshipForMessageWrite, `SELECT f.id, f.user_low_id, f.user_high_id, f.status, f.updated_at, f.last_message_at,
 		        u.status, u.role
 		 FROM friendships f
 		 JOIN users u ON u.id = CASE WHEN f.user_low_id = ?1 THEN f.user_high_id ELSE f.user_low_id END
 		 WHERE f.id = ?2 AND (f.user_low_id = ?1 OR f.user_high_id = ?1)`},
+				{&stmts.rawRecentFriendMessagesForWrite, sqlRecentFriendMessagesForWrite},
 				{&stmts.rawLatestMoodCheckinCreatedAtTx, sqlLatestMoodCheckinCreatedAt},
 			} {
 				if rawErr := prepRaw(spec.target, spec.query); rawErr != nil {
@@ -1515,8 +1562,7 @@ func (ps *preparedStatements) Close() error {
 		ps.schoolMoodRows,
 		ps.listMoodCheckins,
 		ps.listWHO5,
-		ps.who5ByIDForUser,
-		ps.previousWHO5Before,
+		ps.who5WithPreviousForUser,
 		ps.counselorCasesSingle,
 		ps.counselorCasesSingleStatus,
 		ps.counselorCasesSingleLane,
@@ -1542,7 +1588,7 @@ func (ps *preparedStatements) Close() error {
 		ps.schoolEscalatedCases,
 		ps.schoolEscalatedCasesAll,
 		ps.recentStudentCaseMessagesRead,
-		ps.studentCaseMsgSnapshotRead,
+		ps.studentCaseMsgSnapshotAndRecentRead,
 		ps.lookupFriendByCodeWithPair,
 		ps.lookupFriendshipByPair,
 		ps.lookupFriendshipPairMeta,
@@ -1697,6 +1743,7 @@ func (ps *preparedStatements) Close() error {
 		ps.rawLookupActiveStudentAndPairTx,
 		ps.rawCountActiveAcceptedPairTx,
 		ps.rawLoadFriendshipForMessageWrite,
+		ps.rawRecentFriendMessagesForWrite,
 		ps.rawLatestMoodCheckinCreatedAtTx,
 	}
 	for _, rw := range rawAll {

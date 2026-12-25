@@ -263,14 +263,19 @@ var runtimePerformanceIndexes = []struct {
 			ON web_push_subscriptions(session_token_hash, user_id) WHERE session_token_hash != ''`,
 	},
 	{
-		name: "idx_case_messages_student_case",
-		ddl: `CREATE INDEX IF NOT EXISTS idx_case_messages_student_case
-			ON case_messages(case_id) WHERE sender_role = 'student'`,
+		name: "idx_case_messages_student_case_created_id",
+		ddl: `CREATE INDEX IF NOT EXISTS idx_case_messages_student_case_created_id
+			ON case_messages(case_id, created_at DESC, id DESC) WHERE sender_role = 'student'`,
 	},
 	{
 		name: "idx_case_attachments_stored_case_id",
 		ddl: `CREATE INDEX IF NOT EXISTS idx_case_attachments_stored_case_id
 			ON case_attachments(case_id, id, file_path) WHERE file_path IS NOT NULL AND file_path != ''`,
+	},
+	{
+		name: "idx_friend_messages_sender_active_created",
+		ddl: `CREATE INDEX IF NOT EXISTS idx_friend_messages_sender_active_created
+			ON friend_messages(friendship_id, sender_id, created_at DESC, id DESC) WHERE recalled_at = ''`,
 	},
 }
 
@@ -287,6 +292,7 @@ var obsoletePerformanceIndexes = []string{
 	"idx_web_push_subscriptions_user_desc",
 	"idx_audit_logs_target",
 	"idx_case_messages_student_recent",
+	"idx_case_messages_student_case",
 	"idx_web_push_subs_session_token_hash",
 }
 

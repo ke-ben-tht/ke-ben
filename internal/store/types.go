@@ -57,6 +57,7 @@ func (e PasscodeLockedError) Unwrap() error {
 }
 
 type UserPreferences struct {
+	AvatarID              string `json:"avatar_id,omitempty"`
 	QuickReportLabel      string `json:"quick_report_label,omitempty"`
 	AINickname            string `json:"ai_nickname,omitempty"`
 	SilentVibrate         bool   `json:"silent_vibrate,omitempty"`

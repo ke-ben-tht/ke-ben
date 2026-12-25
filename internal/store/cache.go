@@ -653,6 +653,13 @@ type cachedBoolEntry struct {
 	value  bool
 }
 
+type cachedCounselorAssignedEntry struct {
+	extGen       uint64
+	assignEpoch  uint64
+	assignScoped uint64
+	value        bool
+}
+
 type cachedSchoolSLAEntry struct {
 	extGen     uint64
 	schoolGen  uint64
@@ -3856,19 +3863,19 @@ func (c *storeReadCache) putSchoolsList(actorSchool string, extGen, schoolGen ui
 	c.schoolsListEvictMu.Unlock()
 }
 
-func (c *storeReadCache) getCounselorAssigned(key counselorSchoolKey, extGen, assignVer uint64) (bool, bool) {
+func (c *storeReadCache) getCounselorAssigned(key counselorSchoolKey, extGen, assignEpoch, assignScoped uint64) (bool, bool) {
 	raw, ok := c.counselorAssignedMap.Load(key)
 	if !ok {
 		return false, false
 	}
-	entry := raw.(*cachedBoolEntry)
-	if entry.extGen != extGen || entry.domGen != assignVer {
+	entry := raw.(*cachedCounselorAssignedEntry)
+	if entry.extGen != extGen || entry.assignEpoch != assignEpoch || entry.assignScoped != assignScoped {
 		return false, false
 	}
 	return entry.value, true
 }
 
-func (c *storeReadCache) putCounselorAssigned(key counselorSchoolKey, entry cachedBoolEntry, canCommit func() bool) {
+func (c *storeReadCache) putCounselorAssigned(key counselorSchoolKey, entry cachedCounselorAssignedEntry, canCommit func() bool) {
 	c.counselorAssignedEvictMu.Lock()
 	if canCommit != nil && !canCommit() {
 		c.counselorAssignedEvictMu.Unlock()
@@ -3881,11 +3888,11 @@ func (c *storeReadCache) putCounselorAssigned(key counselorSchoolKey, entry cach
 	} else if c.counselorAssignedCount.Load() >= maxCounselorAssignEntries {
 		if _, exists := c.counselorAssignedMap.Load(key); !exists {
 			c.counselorAssignedMap.Range(func(k, v any) bool {
-				existing := v.(*cachedBoolEntry)
+				existing := v.(*cachedCounselorAssignedEntry)
 				ck := k.(counselorSchoolKey)
 				if existing.extGen != entry.extGen ||
-					(ck.counselorID == key.counselorID && existing.domGen != entry.domGen) ||
-					existing.domGen < c.counselorAssign.get(ck.counselorID) {
+					existing.assignEpoch != entry.assignEpoch ||
+					existing.assignScoped != c.counselorAssign.get(ck.counselorID) {
 					if _, loaded := c.counselorAssignedMap.LoadAndDelete(k); loaded {
 						c.counselorAssignedCount.Add(-1)
 					}

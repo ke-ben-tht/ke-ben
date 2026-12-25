@@ -113,14 +113,7 @@ func (s *Store) Logout(ctx context.Context, rawToken string) error {
 		return nil
 	}
 
-	var tokenDigest [sha256.Size]byte
-	if len(trimmed) <= 128 {
-		var stackToken [128]byte
-		n := copy(stackToken[:], trimmed)
-		tokenDigest = sha256.Sum256(stackToken[:n])
-	} else {
-		tokenDigest = sha256.Sum256([]byte(trimmed))
-	}
+	tokenDigest := hashTokenDigest(trimmed)
 	var encoded [sha256.Size * 2]byte
 	hex.Encode(encoded[:], tokenDigest[:])
 	tokenHash := string(encoded[:])
@@ -311,6 +304,7 @@ func (s *Store) RegisterStudent(ctx context.Context, in RegisterStudentInput) (U
 }
 
 type UserPreferencesPatch struct {
+	AvatarID              *string `json:"avatar_id"`
 	QuickReportLabel      *string `json:"quick_report_label"`
 	AINickname            *string `json:"ai_nickname"`
 	SilentVibrate         *bool   `json:"silent_vibrate"`
@@ -334,7 +328,7 @@ func (s *Store) PatchPreferences(ctx context.Context, userID string, patch UserP
 		return User{}, ErrNotFound
 	}
 
-	if patch.QuickReportLabel == nil && patch.AINickname == nil && patch.SilentVibrate == nil &&
+	if patch.AvatarID == nil && patch.QuickReportLabel == nil && patch.AINickname == nil && patch.SilentVibrate == nil &&
 		patch.NotificationSoundOff == nil && patch.DiscreetNotifications == nil {
 		user, err := s.scanUserRow(s.stmts.userByID.QueryRowContext(ctx, trimmedUserID))
 		if err != nil {
@@ -364,6 +358,13 @@ func (s *Store) PatchPreferences(ctx context.Context, userID string, patch UserP
 			return User{}, fmt.Errorf("%w: ai_nickname contains invalid characters", ErrValidation)
 		}
 	}
+	if patch.AvatarID != nil {
+		switch *patch.AvatarID {
+		case "", "cat", "fox", "panda", "sprout", "moon", "rainbow":
+		default:
+			return User{}, fmt.Errorf("%w: avatar_id must be a preset", ErrValidation)
+		}
+	}
 
 	var updated User
 	err := s.withWriteConnDomains(ctx, cacheDomainAuth, 0, func(ctx context.Context, _ *sql.Conn) error {
@@ -376,6 +377,9 @@ func (s *Store) PatchPreferences(ctx context.Context, userID string, patch UserP
 		}
 
 		merged := user.Prefs
+		if patch.AvatarID != nil {
+			merged.AvatarID = *patch.AvatarID
+		}
 		if patch.QuickReportLabel != nil {
 			merged.QuickReportLabel = strings.TrimSpace(*patch.QuickReportLabel)
 		}
