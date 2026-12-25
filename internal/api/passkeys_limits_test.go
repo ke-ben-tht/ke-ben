@@ -10,7 +10,7 @@ import (
 
 func TestPasskeyCeremonyPerUserCap(t *testing.T) {
 	t.Parallel()
-	svc := &passkeyService{pending: map[string]passkeyCeremony{}, perUser: map[string]int{}}
+	svc := &passkeyService{pending: map[string]*passkeyExpiryNode{}}
 	expires := time.Now().Add(time.Minute)
 	ceremony := func(userID string, n int) passkeyCeremony {
 		return passkeyCeremony{userID: userID, session: webauthn.SessionData{Challenge: userID + strconv.Itoa(n), Expires: expires}}
@@ -41,36 +41,30 @@ func TestPasskeyServiceExpiryHeapChurnAndClearUser(t *testing.T) {
 		if len(svc.expiryHeap) != len(svc.pending) {
 			t.Fatalf("expiryHeap len=%d != pending len=%d", len(svc.expiryHeap), len(svc.pending))
 		}
-		if len(svc.expiryNodes) != len(svc.pending) {
-			t.Fatalf("expiryNodes len=%d != pending len=%d", len(svc.expiryNodes), len(svc.pending))
-		}
 		for i, node := range svc.expiryHeap {
 			if node.heapIndex != i {
 				t.Fatalf("expiryHeap[%d].heapIndex = %d", i, node.heapIndex)
 			}
-			if svc.expiryNodes[node.id] != node {
-				t.Fatalf("expiryNodes[%q] mismatch", node.id)
-			}
-			if _, ok := svc.pending[node.id]; !ok {
-				t.Fatalf("expiryHeap contains missing pending id %q", node.id)
+			if svc.pending[node.id] != node {
+				t.Fatalf("pending[%q] mismatch", node.id)
 			}
 			if i > 0 && node.expires.Before(svc.expiryHeap[(i-1)/2].expires) {
 				t.Fatalf("expiryHeap min-heap violation at %d", i)
 			}
 		}
 		totalPerUser := 0
-		for userID, count := range svc.perUser {
-			totalPerUser += count
-			if len(svc.userChallenges[userID]) != count {
-				t.Fatalf("user %q challenges len=%d != perUser=%d", userID, len(svc.userChallenges[userID]), count)
+		for userID, challenges := range svc.userChallenges {
+			if len(challenges) == 0 {
+				t.Fatalf("user %q has empty challenge slice", userID)
 			}
+			totalPerUser += len(challenges)
 		}
 		if totalPerUser != len(svc.pending) {
-			t.Fatalf("perUser sum=%d != pending len=%d", totalPerUser, len(svc.pending))
+			t.Fatalf("userChallenges sum=%d != pending len=%d", totalPerUser, len(svc.pending))
 		}
 	}
 
-	svc := &passkeyService{pending: map[string]passkeyCeremony{}, perUser: map[string]int{}}
+	svc := &passkeyService{pending: map[string]*passkeyExpiryNode{}}
 	now := time.Now()
 
 	if !svc.save(passkeyCeremony{
@@ -152,16 +146,16 @@ func TestPasskeyServiceExpiryHeapChurnAndClearUser(t *testing.T) {
 		}
 	}
 	svc.clearUser("victim")
-	if svc.perUser["victim"] != 0 || len(svc.userChallenges["victim"]) != 0 {
-		t.Fatalf("victim not cleared: perUser=%d challenges=%d", svc.perUser["victim"], len(svc.userChallenges["victim"]))
+	if len(svc.userChallenges["victim"]) != 0 {
+		t.Fatalf("victim not cleared: challenges=%d", len(svc.userChallenges["victim"]))
 	}
 	for i := range maxPasskeyCeremoniesPerUser {
 		if _, exists := svc.pending["victim-"+strconv.Itoa(i)]; exists {
 			t.Fatalf("victim-%d still in pending after clearUser", i)
 		}
 	}
-	if svc.perUser["keeper"] != 4 {
-		t.Fatalf("keeper count = %d, want 4", svc.perUser["keeper"])
+	if len(svc.userChallenges["keeper"]) != 4 {
+		t.Fatalf("keeper count = %d, want 4", len(svc.userChallenges["keeper"]))
 	}
 	assertInvariants(svc)
 	for i := range 4 {

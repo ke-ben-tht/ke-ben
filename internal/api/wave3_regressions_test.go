@@ -325,13 +325,13 @@ func TestWave3AnalyticsCacheKeyNormalizationAndRetryAfter(t *testing.T) {
 		total := 0
 		for i := range h.responseCache.shards {
 			shard := &h.responseCache.shards[i]
-			shard.mu.RLock()
+			shard.mu.Lock()
 			for key := range shard.entries {
 				if key.route == route {
 					total++
 				}
 			}
-			shard.mu.RUnlock()
+			shard.mu.Unlock()
 		}
 		return total
 	}
@@ -789,8 +789,8 @@ func TestWave3ResponseCacheGzipBudgetAndUncacheableLargePayload(t *testing.T) {
 	}
 	encoded := make([]byte, 0, 220<<10)
 	encoded = append(encoded, `{"blob":"`...)
-	b64 := base64.RawStdEncoding.EncodeToString(rawPayload[:160<<10])
-	encoded = append(encoded, b64...)
+	hexPart := hex.EncodeToString(rawPayload[:105<<10])
+	encoded = append(encoded, hexPart...)
 	encoded = append(encoded, "\"}\n"...)
 	if len(encoded) > responseCacheMaxEntryBytes {
 		t.Fatalf("test raw payload %d exceeds responseCacheMaxEntryBytes", len(encoded))
@@ -823,6 +823,25 @@ func TestWave3ResponseCacheGzipBudgetAndUncacheableLargePayload(t *testing.T) {
 	gz2 := cache.ensureGzipped(shardIdx, key, entry)
 	if gz2 != gz1 {
 		t.Fatal("second ensureGzipped re-compressed instead of returning cached gzipped pointer")
+	}
+
+	incompEncoded := make([]byte, 0, 220<<10)
+	incompEncoded = append(incompEncoded, `{"blob":"`...)
+	incompEncoded = append(incompEncoded, base64.RawStdEncoding.EncodeToString(rawPayload[:160<<10])...)
+	incompEncoded = append(incompEncoded, "\"}\n"...)
+	incompKey := responseCacheKey{route: cachedRouteCounselorCases, role: store.RoleCounselor, actorID: "cou_gzip_incomp"}
+	incompShard, _, _ := responseCacheLocate(incompKey)
+	incompEntry := &cachedHTTPResponse{
+		version:      ver,
+		rawJSON:      incompEncoded,
+		rawLenHeader: contentLengthHeader(len(incompEncoded)),
+		etag:         computeWeakETag(incompEncoded),
+		etagHeader:   []string{computeWeakETag(incompEncoded)}[:1:1],
+		totalBytes:   int64(len(incompEncoded)) + responseCacheEntryOverhead,
+	}
+	cache.put(incompShard, incompKey, incompEntry)
+	if gzIncomp := cache.ensureGzipped(incompShard, incompKey, incompEntry); gzIncomp != nil || !incompEntry.gzipUncacheable.Load() {
+		t.Fatalf("expected incompressible payload to trigger expansion guard and mark gzipUncacheable, got gz=%v uncacheable=%v", gzIncomp != nil, incompEntry.gzipUncacheable.Load())
 	}
 
 	st, _ := newWave3TestStore(t)
@@ -1253,9 +1272,7 @@ func TestWave3WebPushPermanentStatusBackoffHTTPDateAndHalfVAPID(t *testing.T) {
 func TestWave3PasskeyCapStatusCodesAdminClearAndUnauth401(t *testing.T) {
 	t.Parallel()
 	svc := &passkeyService{
-		pending:        map[string]passkeyCeremony{},
-		expiryNodes:    map[string]*passkeyExpiryNode{},
-		perUser:        map[string]int{},
+		pending:        map[string]*passkeyExpiryNode{},
 		userChallenges: map[string][]string{},
 	}
 	expires := time.Now().Add(time.Minute)
@@ -1275,9 +1292,7 @@ func TestWave3PasskeyCapStatusCodesAdminClearAndUnauth401(t *testing.T) {
 	}
 
 	svcGlobal := &passkeyService{
-		pending:        map[string]passkeyCeremony{},
-		expiryNodes:    map[string]*passkeyExpiryNode{},
-		perUser:        map[string]int{},
+		pending:        map[string]*passkeyExpiryNode{},
 		userChallenges: map[string][]string{},
 	}
 	for i := range maxPasskeyCeremonies {
@@ -1327,7 +1342,7 @@ func TestWave3PasskeyCapStatusCodesAdminClearAndUnauth401(t *testing.T) {
 		t.Fatalf("admin disable status = %d, want 200 body=%s", disableRec.Code, disableRec.Body.String())
 	}
 	h.passkeys.mu.Lock()
-	remaining := h.passkeys.perUser["stu_w3_pk"]
+	remaining := len(h.passkeys.userChallenges["stu_w3_pk"])
 	h.passkeys.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("pending passkey ceremonies after admin disable = %d, want 0", remaining)

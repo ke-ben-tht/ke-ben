@@ -81,7 +81,7 @@ func TestResponseCacheBoundsEvictionAndQueryParam(t *testing.T) {
 		})
 	}
 
-	cache.shards[0].mu.RLock()
+	cache.shards[0].mu.Lock()
 	shardBytes := cache.shards[0].totalBytes
 	shardEntries := len(cache.shards[0].entries)
 	staleRemaining := 0
@@ -90,7 +90,7 @@ func TestResponseCacheBoundsEvictionAndQueryParam(t *testing.T) {
 			staleRemaining++
 		}
 	}
-	cache.shards[0].mu.RUnlock()
+	cache.shards[0].mu.Unlock()
 
 	if shardBytes > responseCacheMaxBytesPerShard {
 		t.Fatalf("shard 0 bytes=%d exceeds cap %d", shardBytes, responseCacheMaxBytesPerShard)
@@ -800,9 +800,9 @@ func TestHTTPResponseCacheScopedEntityIsolationAndClockEviction(t *testing.T) {
 		coldCount++
 	}
 	shard := &cache.shards[hotShard]
-	shard.mu.RLock()
+	shard.mu.Lock()
 	entryCount := len(shard.entries)
-	shard.mu.RUnlock()
+	shard.mu.Unlock()
 	if entryCount >= 64 {
 		t.Fatalf("expected clock eviction to bound entries below 64, got %d", entryCount)
 	}
@@ -1046,20 +1046,20 @@ func TestResponseCacheLazyClockExpiryEvictionPriority(t *testing.T) {
 	if nowCalls.Load() != 1 {
 		t.Fatalf("expected lazy clock to be fetched once during eviction, got %d", nowCalls.Load())
 	}
-	ttlCache.shards[0].mu.RLock()
+	ttlCache.shards[0].mu.Lock()
 	for _, k := range ttlKeys {
 		if _, exists := ttlCache.shards[0].entries[k]; exists {
-			ttlCache.shards[0].mu.RUnlock()
+			ttlCache.shards[0].mu.Unlock()
 			t.Fatalf("expected expired TTL key %+v to be evicted on first pass", k)
 		}
 	}
 	for _, k := range liveKeys {
 		if _, exists := ttlCache.shards[0].entries[k]; !exists {
-			ttlCache.shards[0].mu.RUnlock()
+			ttlCache.shards[0].mu.Unlock()
 			t.Fatalf("expected live hot key %+v to survive ahead of expired TTL entries", k)
 		}
 	}
-	ttlCache.shards[0].mu.RUnlock()
+	ttlCache.shards[0].mu.Unlock()
 
 	h := New(nil, nil)
 	t.Cleanup(h.Close)

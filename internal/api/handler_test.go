@@ -993,3 +993,66 @@ func TestRateLimiterLimitOneHotHeapPromotion(t *testing.T) {
 	}
 	assertShardHeapsValid(boundaryShardIdx)
 }
+
+func TestAllowWindowsAtomicAtAtomicity(t *testing.T) {
+	t.Parallel()
+	h := New(nil, nil)
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	specs := []rateWindowSpec{
+		{scope: rateScopeWHO5CooldownUser, limit: 1, window: 10 * time.Second},
+		{scope: rateScopeWHO5User, limit: 2, window: time.Minute},
+		{scope: rateScopeWHO5HourlyUser, limit: 2, window: time.Hour},
+	}
+
+	if allowed, _, _ := h.rateShards.allowWindowsAtomicAt(base, "usr_atomic", specs); !allowed {
+		t.Fatal("first atomic attempt should pass")
+	}
+	if allowed, retryAfter, rejectedIdx := h.rateShards.allowWindowsAtomicAt(base.Add(2*time.Second), "usr_atomic", specs); allowed || rejectedIdx != 0 || retryAfter <= 0 {
+		t.Fatalf("second attempt during cooldown: allowed=%v rejectedIdx=%d retryAfter=%d", allowed, rejectedIdx, retryAfter)
+	}
+	if allowed, _, _ := h.rateShards.allowWindowsAtomicAt(base.Add(11*time.Second), "usr_atomic", specs); !allowed {
+		t.Fatal("attempt after cooldown should pass")
+	}
+
+	if allowed, _, rejectedIdx := h.rateShards.allowWindowsAtomicAt(base.Add(25*time.Second), "usr_atomic", specs); allowed || rejectedIdx != 1 {
+		t.Fatalf("third attempt within minute should reject on minute window: allowed=%v rejectedIdx=%d", allowed, rejectedIdx)
+	}
+
+	shard := &h.rateShards[rateLimiterShardIndex(rateKey{key: "usr_atomic"})]
+	shard.mu.Lock()
+	cooldownEntry := shard.attempts[rateKey{scope: rateScopeWHO5CooldownUser, key: "usr_atomic"}]
+	cooldownStart := cooldownEntry.windowStartNano
+	cooldownCount := cooldownEntry.currCount
+	shard.mu.Unlock()
+	if cooldownStart != base.Add(10*time.Second).UnixNano() || cooldownCount != 1 {
+		t.Fatalf("rejected minute window mutated cooldown bucket: start=%d count=%d want start=%d count=1", cooldownStart, cooldownCount, base.Add(10*time.Second).UnixNano())
+	}
+}
+
+func TestSSEHeartbeatWheelBroadcastAndClose(t *testing.T) {
+	t.Parallel()
+	wheel := newSSEHeartbeatWheel(64 * time.Millisecond)
+	defer wheel.Close()
+
+	slot, ok := wheel.assignBucket()
+	if !ok {
+		t.Fatal("expected wheel bucket assignment to succeed")
+	}
+	ch1 := wheel.bucketChan(slot)
+	select {
+	case <-ch1:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for heartbeat wheel tick")
+	}
+	ch2 := wheel.bucketChan(slot)
+	select {
+	case <-ch2:
+		t.Fatal("next heartbeat channel should not already be closed immediately after tick")
+	default:
+	}
+	wheel.Close()
+	if _, ok := wheel.assignBucket(); ok {
+		t.Fatal("assignBucket should fail after Close")
+	}
+}

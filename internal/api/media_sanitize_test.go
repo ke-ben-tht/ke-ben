@@ -522,3 +522,145 @@ func TestStripImageMetadataMalformedNewFormats(t *testing.T) {
 		t.Fatalf("size==0 udta box was not scrubbed cleanly: stripped=%v len=%d/%d", strippedSizeZero, len(outSizeZero), len(mp4SizeZero))
 	}
 }
+
+func TestStripImageMetadataInPlaceParity(t *testing.T) {
+	t.Parallel()
+
+	makeJPEGSeg := func(marker byte, payload []byte) []byte {
+		out := make([]byte, 4+len(payload))
+		out[0] = 0xFF
+		out[1] = marker
+		binary.BigEndian.PutUint16(out[2:4], uint16(len(payload)+2))
+		copy(out[4:], payload)
+		return out
+	}
+	jpegInput := bytes.Join([][]byte{
+		{0xFF, 0xD8},
+		makeJPEGSeg(0xE1, []byte("Exif\x00\x00GPS_SECRET_INPLACE")),
+		makeJPEGSeg(0xE2, append([]byte("ICC_PROFILE\x00"), []byte{1, 2, 3, 4}...)),
+		makeJPEGSeg(0xFE, []byte("COMMENT_SECRET")),
+		makeJPEGSeg(0xDA, []byte{0x01, 0x01, 0x00, 0x00, 0x3F, 0x00}),
+		{0x11, 0x22, 0xFF, 0x00, 0x33},
+		{0xFF, 0xD9},
+		[]byte("TRAILING_SECRET"),
+	}, nil)
+
+	makePNGChunk := func(chunkType string, payload []byte) []byte {
+		out := make([]byte, 12+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(payload)))
+		copy(out[4:8], chunkType)
+		copy(out[8:8+len(payload)], payload)
+		return out
+	}
+	pngInput := bytes.Join([][]byte{
+		pngFileSignature,
+		makePNGChunk("IHDR", make([]byte, 13)),
+		makePNGChunk("tEXt", []byte("Author\x00SECRET_NAME")),
+		makePNGChunk("IDAT", []byte{1, 2, 3, 4}),
+		makePNGChunk("eXIf", []byte("EXIF_SECRET")),
+		makePNGChunk("IEND", nil),
+		[]byte("PNG_TRAILING"),
+	}, nil)
+
+	makeWebPChunk := func(fourCC string, payload []byte) []byte {
+		padded := len(payload) + (len(payload) & 1)
+		out := make([]byte, 8+padded)
+		copy(out[0:4], fourCC)
+		binary.LittleEndian.PutUint32(out[4:8], uint32(len(payload)))
+		copy(out[8:], payload)
+		return out
+	}
+	vp8xPayload := make([]byte, 10)
+	vp8xPayload[0] = webpVP8XFlagEXIF | webpVP8XFlagXMP
+	webpBody := bytes.Join([][]byte{
+		makeWebPChunk("VP8X", vp8xPayload),
+		makeWebPChunk("EXIF", []byte("WEBP_EXIF_SECRET")),
+		makeWebPChunk("VP8 ", []byte{0x01, 0x02, 0x03}),
+		makeWebPChunk("XMP ", []byte("<xmp>SECRET</xmp>")),
+	}, nil)
+	webpInput := make([]byte, 12+len(webpBody))
+	copy(webpInput[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(webpInput[4:8], uint32(4+len(webpBody)))
+	copy(webpInput[8:12], "WEBP")
+	copy(webpInput[12:], webpBody)
+
+	webpVP8XOnlyBody := bytes.Join([][]byte{
+		makeWebPChunk("VP8X", vp8xPayload),
+		makeWebPChunk("VP8 ", []byte{0x01, 0x02, 0x03, 0x04}),
+	}, nil)
+	webpVP8XOnly := make([]byte, 12+len(webpVP8XOnlyBody))
+	copy(webpVP8XOnly[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(webpVP8XOnly[4:8], uint32(4+len(webpVP8XOnlyBody)))
+	copy(webpVP8XOnly[8:12], "WEBP")
+	copy(webpVP8XOnly[12:], webpVP8XOnlyBody)
+
+	baseGIF := buildTestAnimatedGIF(t)
+	gifInput := append(
+		append(append([]byte(nil), baseGIF[:len(baseGIF)-1]...), []byte{0x21, 0xFE, 0x06, 'S', 'E', 'C', 'R', 'E', 'T', 0x00}...),
+		0x3B, 'E', 'X', 'T', 'R', 'A',
+	)
+
+	mp4Input := bytes.Join([][]byte{
+		makeISOBMFFFtyp("isom", "mp42"),
+		makeISOBMFFBox("moov", makeISOBMFFBox("udta", []byte("MP4_UDTA_SECRET"))),
+		makeISOBMFFBox("mdat", []byte{0xDE, 0xAD, 0xBE, 0xEF}),
+	}, nil)
+
+	primaryImageData := []byte("HEVC_PRIMARY_PAYLOAD_1234567890")
+	exifPayload := []byte("HEIC_EXIF_SECRET_DATA")
+	ftyp := makeISOBMFFFtyp("mif1", "heic")
+	pitm := makeISOBMFFFullBox("pitm", 0, [3]byte{}, []byte{0, 1})
+	iinf := makeHEIFIinfV0(
+		makeHEIFInfeV2(1, "hvc1", []byte("\x00")),
+		makeHEIFInfeV2(2, "Exif", []byte("\x00")),
+	)
+	placeholderIloc := makeHEIFIloc(0, 4, 4, 0, []testHEIFILOCItem{{itemID: 1}, {itemID: 2}})
+	placeholderMeta := makeISOBMFFFullBox("meta", 0, [3]byte{}, bytes.Join([][]byte{pitm, iinf, placeholderIloc}, nil))
+	mdatStart := uint64(len(ftyp) + len(placeholderMeta) + 8)
+	realIloc := makeHEIFIloc(0, 4, 4, 0, []testHEIFILOCItem{
+		{itemID: 1, extentOffset: mdatStart, extentLength: uint64(len(primaryImageData))},
+		{itemID: 2, extentOffset: mdatStart + uint64(len(primaryImageData)), extentLength: uint64(len(exifPayload))},
+	})
+	meta := makeISOBMFFFullBox("meta", 0, [3]byte{}, bytes.Join([][]byte{pitm, iinf, realIloc}, nil))
+	mdat := makeISOBMFFBox("mdat", append(append([]byte(nil), primaryImageData...), exifPayload...))
+	heicInput := bytes.Join([][]byte{ftyp, meta, mdat}, nil)
+
+	cases := []struct {
+		name  string
+		input []byte
+	}{
+		{name: "jpeg", input: jpegInput},
+		{name: "png", input: pngInput},
+		{name: "webp", input: webpInput},
+		{name: "webp_vp8x_only", input: webpVP8XOnly},
+		{name: "gif", input: gifInput},
+		{name: "mp4", input: mp4Input},
+		{name: "heic", input: heicInput},
+		{name: "clean_gif", input: baseGIF},
+		{name: "malformed_gif", input: []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00\x21\xFE\xFFshort")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			copySrc := append([]byte(nil), tc.input...)
+			inPlaceBuf := append([]byte(nil), tc.input...)
+			wantOut, wantStripped := stripImageMetadata(copySrc)
+			gotOut, gotStripped := stripImageMetadataInPlace(inPlaceBuf)
+
+			if gotStripped != wantStripped {
+				t.Fatalf("%s: stripped=%v, want %v", tc.name, gotStripped, wantStripped)
+			}
+			if !bytes.Equal(gotOut, wantOut) {
+				t.Fatalf("%s: byte mismatch len got=%d want=%d", tc.name, len(gotOut), len(wantOut))
+			}
+			if len(gotOut) > 0 && &gotOut[0] != &inPlaceBuf[0] {
+				t.Fatalf("%s: expected in-place result to reuse input backing array", tc.name)
+			}
+			for i := len(gotOut); i < len(inPlaceBuf); i++ {
+				if inPlaceBuf[i] != 0 {
+					t.Fatalf("%s: trailing byte at %d was not cleared (0x%02x)", tc.name, i, inPlaceBuf[i])
+				}
+			}
+		})
+	}
+}

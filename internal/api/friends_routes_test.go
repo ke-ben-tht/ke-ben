@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"keben/internal/ai"
 	"keben/internal/store"
 )
 
@@ -1567,6 +1568,8 @@ func BenchmarkHTTPListFriendMessagesAfterIDHit(b *testing.B) {
 
 func TestHTTPJSONEncodersMatchStdlibMarshal(t *testing.T) {
 	t.Parallel()
+	prevScore := 18
+	scoreDelta := -6
 	payloads := []any{
 		&store.FriendMessagesResult{
 			Friendship: store.FriendEntry{
@@ -1611,6 +1614,68 @@ func TestHTTPJSONEncodersMatchStdlibMarshal(t *testing.T) {
 		statusResponse{Status: "ok"},
 		passcodeValidResponse{Valid: true},
 		deletedCaseResponse{Status: "deleted", CaseID: "cas_1", CaseCode: "KB-1"},
+		&ai.TurnResponse{
+			SessionID:        "sess_1",
+			Reply:            "reply <script>&\"test\"",
+			Level:            ai.LevelRed,
+			Flow:             "crisis",
+			Turn:             2,
+			MaxTurns:         10,
+			TurnLimitReached: true,
+			SuggestCounselor: true,
+			CreateRedCase:    true,
+			Hotline:          "111",
+			BlockedBy:        "rule",
+		},
+		&ai.TurnResponse{
+			SessionID: "sess_2",
+			Level:     ai.LevelGreen,
+			Reply:     "ok",
+		},
+		&ai.WHO5AnalysisResult{
+			AssessmentID:       "who_1",
+			Source:             "ai",
+			Tone:               "gentle",
+			Headline:           "head <1>&2",
+			Summary:            "summary <1>&2",
+			ChatOpener:         "open",
+			SuggestCounselor:   true,
+			PreviousTotalScore: &prevScore,
+			PreviousCreatedAt:  "2026-12-09T00:00:00Z",
+			ScoreDelta:         &scoreDelta,
+		},
+		&ai.WHO5AnalysisResult{
+			AssessmentID: "who_2",
+			Source:       "rule",
+			Summary:      "ok",
+		},
+		&codeErrorResponse{Error: "rate limit exceeded", Code: "sending_too_fast"},
+		&codeErrorResponse{Error: "bad request"},
+		&WebPushPayload{
+			Type:      "friend_message",
+			Title:     "An",
+			Body:      "hi <b>&\"",
+			Tag:       "keben-friend-1",
+			URL:       "/?tab=friends&thread=fr_1",
+			ThreadID:  "fr_1",
+			CaseID:    "cas_1",
+			Urgent:    true,
+			CreatedAt: "2026-12-10T00:00:00Z",
+		},
+		&WebPushPayload{Type: "ping", Title: "T", Body: "B"},
+		&RedAlertPayload{
+			CaseCode:  "KB-1",
+			SchoolID:  "sch_1",
+			Category:  "self_harm",
+			Lane:      "red",
+			SLADueAt:  "2026-12-10T01:00:00Z",
+			CreatedAt: "2026-12-10T00:00:00Z",
+		},
+		&pushSubscriptionResponse{
+			Status:   "subscribed",
+			ID:       "sub_1",
+			Endpoint: "https://fcm.googleapis.com/fcm/send/abc?a=1&b=2",
+		},
 	}
 
 	for i, payload := range payloads {
