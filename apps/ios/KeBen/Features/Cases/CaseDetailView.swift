@@ -63,7 +63,7 @@ struct CaseDetailView: View {
     @State private var scrollRequest = 0
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var copyFeedbackPulse = 0
-    @State private var incomingImpactGenerator = UIImpactFeedbackGenerator(style: .soft)
+    @State private var incomingReplyHapticTrigger = 0
     @State private var showsDialFallbackAlert = false
     @State private var statusToast: StatusToast?
     @State private var mutationEpoch = 0
@@ -86,6 +86,7 @@ struct CaseDetailView: View {
         let caseID: String
         let isActive: Bool
         let isClosed: Bool
+        let isRealtimeConnected: Bool
     }
 
     private enum DetailTab: Hashable {
@@ -119,6 +120,10 @@ struct CaseDetailView: View {
     }
 
     var body: some View {
+        applyFeedbackAndPresentation(to: detailObservedContent)
+    }
+
+    private var detailStageContent: some View {
         Group {
             if let detail {
                 loadedContent(detail)
@@ -138,6 +143,10 @@ struct CaseDetailView: View {
                     .background(AppTheme.canvasBackground.ignoresSafeArea())
             }
         }
+    }
+
+    private var detailObservedContent: some View {
+        detailStageContent
         .navigationTitle(detail?.caseItem.case_code ?? "Chi tiết hồ sơ")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -204,15 +213,27 @@ struct CaseDetailView: View {
         .task(id: DetailPollKey(
             caseID: caseID,
             isActive: isViewVisible && scenePhase == .active && isTabVisible && app.session != nil,
-            isClosed: isClosed
+            isClosed: isClosed,
+            isRealtimeConnected: app.isCaseRealtimeConnected
         )) {
-            guard isViewVisible, scenePhase == .active, isTabVisible, app.session != nil, !isClosed else { return }
+            guard isViewVisible,
+                  scenePhase == .active,
+                  isTabVisible,
+                  app.session != nil,
+                  !isClosed,
+                  !app.isCaseRealtimeConnected else { return }
             var consecutiveErrors = 0
             while !Task.isCancelled {
                 let baseSeconds = consecutiveErrors == 0 ? 10.0 : min(60.0, 10.0 * Double(1 << min(consecutiveErrors, 3)))
                 let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
                 try? await Task.sleep(for: .seconds(jitteredSeconds))
-                guard !Task.isCancelled, isViewVisible, scenePhase == .active, isTabVisible, app.session != nil, !isClosed else { break }
+                guard !Task.isCancelled,
+                      isViewVisible,
+                      scenePhase == .active,
+                      isTabVisible,
+                      app.session != nil,
+                      !isClosed,
+                      !app.isCaseRealtimeConnected else { break }
                 if isLoading || isUploadingAttachment || isSendingMessage {
                     continue
                 }
@@ -328,12 +349,17 @@ struct CaseDetailView: View {
             AppTheme.dismissKeyboard()
             clearRateLimitCooldown()
         }
-        .sensoryFeedback(.error, trigger: rateLimitShakeCount)
-        .sensoryFeedback(.error, trigger: sendErrorPulse)
-        .sensoryFeedback(.success, trigger: copyFeedbackPulse)
-        .statusToast($statusToast)
-        .hotlineFallbackAlert(isPresented: $showsDialFallbackAlert)
-        .sheet(item: $activeSheet) { sheet in
+    }
+
+    private func applyFeedbackAndPresentation<Content: View>(to content: Content) -> some View {
+        content
+            .sensoryFeedback(.error, trigger: rateLimitShakeCount)
+            .sensoryFeedback(.error, trigger: sendErrorPulse)
+            .sensoryFeedback(.success, trigger: copyFeedbackPulse)
+            .sensoryFeedback(.impact(flexibility: .soft), trigger: incomingReplyHapticTrigger)
+            .statusToast($statusToast)
+            .hotlineFallbackAlert(isPresented: $showsDialFallbackAlert)
+            .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .vaultPicker:
                 VaultEvidencePickerSheet(vault: vault) { item in
@@ -588,29 +614,38 @@ struct CaseDetailView: View {
                         Color.clear.frame(height: 1)
                             .id(ChatScrollAnchor.latest)
                             .accessibilityHidden(true)
-                            .onGeometryChange(for: CGPoint.self) { geometry in
+                            .onGeometryChange(for: ScrollBottomMetrics.self) { geometry in
                                 guard let bounds = geometry.bounds(of: .scrollView), bounds.height > 0 else {
-                                    return CGPoint(x: 0, y: 0)
+                                    return ScrollBottomMetrics(isNearLatest: true, boundsHeight: 0)
                                 }
-                                return CGPoint(
-                                    x: geometry.frame(in: .scrollView).maxY - bounds.height,
-                                    y: bounds.height
+                                let distance = geometry.frame(in: .scrollView).maxY - bounds.height
+                                return ScrollBottomMetrics(
+                                    isNearLatest: distance <= 64,
+                                    boundsHeight: bounds.height
                                 )
                             } action: { metrics in
-                                let boundsHeight = metrics.y
+                                let boundsHeight = metrics.boundsHeight
                                 guard boundsHeight > 0 else {
-                                    isNearLatest = true
-                                    lastStableNearLatest = true
+                                    if !isNearLatest {
+                                        isNearLatest = true
+                                    }
+                                    if !lastStableNearLatest {
+                                        lastStableNearLatest = true
+                                    }
                                     return
                                 }
-                                let nearLatest = metrics.x <= 64
+                                let nearLatest = metrics.isNearLatest
                                 let didShrink = lastAnchorBoundsHeight > 0 && boundsHeight < lastAnchorBoundsHeight - 1
-                                lastAnchorBoundsHeight = boundsHeight
-                                isNearLatest = nearLatest
-                                if !didShrink {
+                                if lastAnchorBoundsHeight != boundsHeight {
+                                    lastAnchorBoundsHeight = boundsHeight
+                                }
+                                if isNearLatest != nearLatest {
+                                    isNearLatest = nearLatest
+                                }
+                                if !didShrink && lastStableNearLatest != nearLatest {
                                     lastStableNearLatest = nearLatest
                                 }
-                                if nearLatest {
+                                if nearLatest && hasUnseenReply {
                                     hasUnseenReply = false
                                 }
                             }
@@ -633,7 +668,6 @@ struct CaseDetailView: View {
                 await loadDetail(showSpinner: false)
             }
             .onAppear {
-                incomingImpactGenerator.prepare()
                 if !detail.messages.isEmpty {
                     proxy.scrollTo(ChatScrollAnchor.latest, anchor: .bottom)
                 }
@@ -1337,8 +1371,7 @@ struct CaseDetailView: View {
                         .suffix(from: loaded.messages.index(after: previousIndex))
                         .filter { $0.sender_role != "student" }
                     if let latestIncoming = incomingMessages.last {
-                        incomingImpactGenerator.impactOccurred()
-                        incomingImpactGenerator.prepare()
+                        incomingReplyHapticTrigger += 1
                         NotificationSoundPlayer.shared.play(
                             .incomingPop,
                             respectPreference: app.notifications.isSoundEnabled
@@ -1527,7 +1560,6 @@ struct CaseDetailView: View {
 
         do {
             let preparedEvidence: PickedCaseEvidence
-            let imageDataForPreview: Data?
             if item.isVideo {
                 let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
                 guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
@@ -1554,26 +1586,31 @@ struct CaseDetailView: View {
                     isFromVault: true,
                     vaultSourceItem: item
                 )
-                imageDataForPreview = nil
             } else {
-                let data = try await vault.decryptedImageDataAsync(for: item)
+                let preparedOutcome: (evidence: PickedCaseEvidence?, originalByteCount: Int) = try await {
+                    let data = try await vault.decryptedImageDataAsync(for: item)
+                    guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else {
+                        throw CancellationError()
+                    }
+                    let originalCount = data.count
+                    let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
+                        CaseEvidenceSupport.prepareVaultImageForUpload(
+                            data: data,
+                            mimeType: item.mimeType,
+                            filename: item.filename,
+                            sha256Hash: item.sha256Hash
+                        )
+                    }
+                    return (preparedImage, originalCount)
+                }()
                 guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-                let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-                    CaseEvidenceSupport.prepareVaultImageForUpload(
-                        data: data,
-                        mimeType: item.mimeType,
-                        filename: item.filename,
-                        sha256Hash: item.sha256Hash
-                    )
-                }
-                guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-                guard let preparedImage else {
+                guard let preparedImage = preparedOutcome.evidence else {
                     stagedEvidence = PickedCaseEvidence(
                         uploadData: nil,
                         mimeType: item.mimeType,
                         filename: item.filename,
                         sha256Hash: item.sha256Hash,
-                        byteCount: data.count,
+                        byteCount: preparedOutcome.originalByteCount,
                         isFromVault: true
                     )
                     stagedPreviewImage = nil
@@ -1582,7 +1619,6 @@ struct CaseDetailView: View {
                     return
                 }
                 preparedEvidence = preparedImage
-                imageDataForPreview = data
             }
 
             let cachedBlurred = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
@@ -1606,7 +1642,7 @@ struct CaseDetailView: View {
                 } else {
                     blurred = nil
                 }
-            } else if let previewSource = preparedEvidence.uploadData ?? imageDataForPreview {
+            } else if let previewSource = preparedEvidence.uploadData {
                 let generated: (UIImage?, UIImage?) = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                     let downscaled = CaseEvidenceSupport.downscaledPreview(from: previewSource)
                     let computedBlur = cachedBlurred ?? downscaled.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }

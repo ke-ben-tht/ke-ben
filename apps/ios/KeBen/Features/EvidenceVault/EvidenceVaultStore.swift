@@ -366,17 +366,17 @@ private final class VaultFormattingAndCodec: @unchecked Sendable {
     }()
 
     private let isoDateFormatter = ISO8601DateFormatter()
+    private let isoCodec = SharedJSONCodec(
+        configureEncoder: { $0.dateEncodingStrategy = .iso8601 },
+        configureDecoder: { $0.dateDecodingStrategy = .iso8601 }
+    )
 
     func encodeISO<Value: Encodable & Sendable>(_ value: Value) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return try encoder.encode(value)
+        try isoCodec.encode(value)
     }
 
     func decodeISO<Value: Decodable & Sendable>(_ type: Value.Type, from data: Data) throws -> Value {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(type, from: data)
+        try isoCodec.decode(type, from: data)
     }
 
     func formatSlug(_ date: Date) -> String {
@@ -490,7 +490,9 @@ final class EvidenceVaultStore {
     nonisolated static let persistedVideoPosterDimension = 960
     nonisolated private static let blurredThumbnailDimension = 64
     nonisolated private static let blurredThumbnailRadius: CGFloat = 6
-    nonisolated static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    nonisolated static let sharedCIContext = CIContext(
+        options: [.useSoftwareRenderer: false, .cacheIntermediates: false]
+    )
     nonisolated static let minPBKDF2SaltLength = 16
     nonisolated static let minPBKDF2Iterations = 10_000
     nonisolated static let maxPBKDF2Iterations = 2_000_000
@@ -568,6 +570,11 @@ final class EvidenceVaultStore {
     private var cachedBiometryType: LABiometryType = .none
     private var cachedSystemCanUseBiometrics = false
     @ObservationIgnored private let usesCustomBiometricsProvider: Bool
+    @ObservationIgnored private let usesSystemKeychain: Bool
+    @ObservationIgnored private let throttleWriteQueue = DispatchQueue(label: "keben.vault.throttle.keychain", qos: .userInitiated)
+    @ObservationIgnored private var cachedThrottleRecords: [String: StoredPINThrottleRecord?] = [:]
+    @ObservationIgnored private var mutatedThrottleAccounts: Set<String> = []
+    @ObservationIgnored private var hasHydratedThrottleRecords = false
     @ObservationIgnored private var hasCompletedInitialProbe = false
     @ObservationIgnored private var pinEpoch = 0
     @ObservationIgnored private var sharedPasscodeEpoch = 0
@@ -589,6 +596,7 @@ final class EvidenceVaultStore {
     ) {
         self.fileManager = fileManager
         self.keychain = keychain
+        self.usesSystemKeychain = keychain is SystemVaultKeychainBacking
         self.usesCustomBiometricsProvider = biometricsAvailable != nil
         let resolvedBiometricsAvailable = biometricsAvailable ?? EvidenceVaultStore.defaultCanUseBiometrics
         self.biometricsAvailableProvider = resolvedBiometricsAvailable
@@ -840,9 +848,12 @@ final class EvidenceVaultStore {
         let targetKeychain = keychain
         let targetPinAccount = pinAccount
         let targetSharedAccount = sharedPasscodeAccount
+        let targetPinThrottleAccount = pinThrottleAccount
+        let targetSharedThrottleAccount = sharedPasscodeThrottleAccount
         let targetRootURL = rootURL
         let customBio = usesCustomBiometricsProvider
         let bioProvider = biometricsAvailableProvider
+        let shouldHydrateThrottle = usesSystemKeychain
         let pinEpochAtStart = pinEpoch
         let sharedEpochAtStart = sharedPasscodeEpoch
 
@@ -871,6 +882,39 @@ final class EvidenceVaultStore {
                 } catch {
                 }
 
+                var hydratedPinThrottle: StoredPINThrottleRecord?
+                var hydratedSharedThrottle: StoredPINThrottleRecord?
+                if shouldHydrateThrottle {
+                    do {
+                        if let rawPinThrottle = try targetKeychain.loadItem(
+                            service: Self.keychainService,
+                            account: targetPinThrottleAccount
+                        ) {
+                            hydratedPinThrottle = try? VaultFormattingAndCodec.shared.decodeISO(
+                                StoredPINThrottleRecord.self,
+                                from: rawPinThrottle
+                            )
+                        }
+                    } catch VaultError.keychainFailure(let status) where status == errSecInteractionNotAllowed {
+                        interactionNotAllowed = true
+                    } catch {
+                    }
+                    do {
+                        if let rawSharedThrottle = try targetKeychain.loadItem(
+                            service: Self.keychainService,
+                            account: targetSharedThrottleAccount
+                        ) {
+                            hydratedSharedThrottle = try? VaultFormattingAndCodec.shared.decodeISO(
+                                StoredPINThrottleRecord.self,
+                                from: rawSharedThrottle
+                            )
+                        }
+                    } catch VaultError.keychainFailure(let status) where status == errSecInteractionNotAllowed {
+                        interactionNotAllowed = true
+                    } catch {
+                    }
+                }
+
                 let vaultDataPresent = Self.hasExistingProtectedVaultData(at: targetRootURL)
                 let canUseBio: Bool
                 let bioType: LABiometryType
@@ -882,7 +926,16 @@ final class EvidenceVaultStore {
                     canUseBio = Self.canEvaluateBiometrics(in: context)
                     bioType = context.biometryType
                 }
-                return (pinPresent, sharedPresent, interactionNotAllowed, vaultDataPresent, canUseBio, bioType)
+                return (
+                    pinPresent,
+                    sharedPresent,
+                    interactionNotAllowed,
+                    vaultDataPresent,
+                    canUseBio,
+                    bioType,
+                    hydratedPinThrottle,
+                    hydratedSharedThrottle
+                )
             }.value
 
             guard let self else { return }
@@ -892,6 +945,15 @@ final class EvidenceVaultStore {
                 }
                 if self.sharedPasscodeEpoch == sharedEpochAtStart {
                     self.hasSharedPasscode = self.hasSharedPasscode || probed.1
+                }
+                if shouldHydrateThrottle && !probed.2 {
+                    if !self.mutatedThrottleAccounts.contains(targetPinThrottleAccount) {
+                        self.cachedThrottleRecords[targetPinThrottleAccount] = probed.6
+                    }
+                    if !self.mutatedThrottleAccounts.contains(targetSharedThrottleAccount) {
+                        self.cachedThrottleRecords[targetSharedThrottleAccount] = probed.7
+                    }
+                    self.hasHydratedThrottleRecords = true
                 }
                 self.hasExistingVaultData = self.hasExistingVaultData || probed.3
                 self.cachedSystemCanUseBiometrics = probed.4
@@ -1213,9 +1275,8 @@ final class EvidenceVaultStore {
         }
 
         if remaining > 0 {
-            if let updatedCheckpoint,
-               let encoded = try? VaultFormattingAndCodec.shared.encodeISO(updatedCheckpoint) {
-                try? keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
+            if let updatedCheckpoint {
+                savePINThrottleRecord(updatedCheckpoint, account: account)
             }
             return Int(ceil(remaining))
         }
@@ -1234,9 +1295,7 @@ final class EvidenceVaultStore {
             accumulatedElapsedSeconds: nil,
             trustedLockedUntil: nil
         )
-        if let encoded = try? VaultFormattingAndCodec.shared.encodeISO(clearedRecord) {
-            try? keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
-        }
+        savePINThrottleRecord(clearedRecord, account: account)
     }
 
     func authenticateBiometrics(
@@ -1252,12 +1311,15 @@ final class EvidenceVaultStore {
         }
         switch evaluation.result {
         case .unlocked:
-            guard verifyBiometryDomainState(
+            guard await verifyBiometryDomainStateAsync(
                 forAccount: sharedPasscodeBiometryDomainAccount,
                 evaluatedState: evaluation.domainState,
                 requiresExistingEnrollment: true
             ) else {
                 return .failed("Sinh trắc học trên thiết bị đã thay đổi. Vui lòng nhập mã khóa để xác nhận lại.")
+            }
+            guard hasSharedPasscode, sharedPasscodeEpoch == epochAtStart else {
+                return .failed("Vui lòng nhập mã khóa để xác nhận trên thiết bị này.")
             }
             resetPINThrottle(account: sharedPasscodeThrottleAccount)
             return .unlocked
@@ -1280,7 +1342,7 @@ final class EvidenceVaultStore {
             account: sharedPasscodeAccount,
             throttleAccount: sharedPasscodeThrottleAccount
         )
-        recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
+        await recordCurrentBiometryDomainStateAsync(forAccount: sharedPasscodeBiometryDomainAccount)
         syncedSharedPasscodeSessionMAC = sessionPasscodeMAC(for: clean)
         sharedPasscodeEpoch &+= 1
         hasSharedPasscode = true
@@ -1295,7 +1357,7 @@ final class EvidenceVaultStore {
         if hasSharedPasscode,
            let syncedMAC = syncedSharedPasscodeSessionMAC,
            Self.constantTimeEqual(syncedMAC, candidateMAC) {
-            recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
+            await recordCurrentBiometryDomainStateAsync(forAccount: sharedPasscodeBiometryDomainAccount)
             return
         }
         if let existingRecord = try? loadPINRecord(account: sharedPasscodeAccount) {
@@ -1310,7 +1372,7 @@ final class EvidenceVaultStore {
                     return
                 }
                 resetPINThrottle(account: sharedPasscodeThrottleAccount)
-                recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
+                await recordCurrentBiometryDomainStateAsync(forAccount: sharedPasscodeBiometryDomainAccount)
                 syncedSharedPasscodeSessionMAC = candidateMAC
                 sharedPasscodeEpoch &+= 1
                 hasSharedPasscode = true
@@ -1359,10 +1421,7 @@ final class EvidenceVaultStore {
                         service: Self.keychainService,
                         account: sharedPasscodeAccount
                     )
-                    try? keychain.deleteItem(
-                        service: Self.keychainService,
-                        account: sharedPasscodeThrottleAccount
-                    )
+                    resetPINThrottle(account: sharedPasscodeThrottleAccount)
                 }
             }
             guard !Task.isCancelled, sharedPasscodeEpoch == epochAtStart else {
@@ -1370,7 +1429,7 @@ final class EvidenceVaultStore {
             }
         }
         syncedSharedPasscodeSessionMAC = sessionPasscodeMAC(for: clean)
-        recordCurrentBiometryDomainState(forAccount: sharedPasscodeBiometryDomainAccount)
+        await recordCurrentBiometryDomainStateAsync(forAccount: sharedPasscodeBiometryDomainAccount)
         return true
     }
 
@@ -1436,6 +1495,49 @@ final class EvidenceVaultStore {
         try? keychain.saveItem(data: state, service: Self.keychainService, account: account)
     }
 
+    private func recordCurrentBiometryDomainStateAsync(forAccount account: String) async {
+        let domainProvider = biometryDomainStateProvider
+        let targetKeychain = keychain
+        await Self.runDetachedCancellable(priority: .userInitiated) {
+            guard let state = domainProvider(), !state.isEmpty else { return }
+            try? targetKeychain.saveItem(data: state, service: Self.keychainService, account: account)
+        }
+    }
+
+    private func hasExistingProtectedVaultDataAsync() async -> Bool {
+        let targetRootURL = rootURL
+        let exists = await Self.runDetachedCancellable(priority: .userInitiated) {
+            Self.hasExistingProtectedVaultData(at: targetRootURL)
+        }
+        hasExistingVaultData = exists
+        return exists
+    }
+
+    private func verifyBiometryDomainStateAsync(
+        forAccount account: String,
+        evaluatedState: Data?,
+        requiresExistingEnrollment: Bool
+    ) async -> Bool {
+        guard let currentState = evaluatedState, !currentState.isEmpty else {
+            return false
+        }
+        let targetKeychain = keychain
+        return await Self.runDetachedCancellable(priority: .userInitiated) {
+            do {
+                if let storedState = try targetKeychain.loadItem(service: Self.keychainService, account: account) {
+                    return Self.constantTimeEqual(storedState, currentState)
+                }
+                guard !requiresExistingEnrollment else {
+                    return false
+                }
+                try targetKeychain.saveItem(data: currentState, service: Self.keychainService, account: account)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
     private func verifyBiometryDomainState(
         forAccount account: String,
         evaluatedState: Data?,
@@ -1466,13 +1568,20 @@ final class EvidenceVaultStore {
         }
         switch evaluation.result {
         case .unlocked:
-            let requiresEnrollment = hasPIN || hasExistingProtectedVaultData()
-            guard verifyBiometryDomainState(
+            let hasProtectedData = hasPIN ? true : await hasExistingProtectedVaultDataAsync()
+            guard unlockEpoch == epochAtStart else {
+                return .cancelled
+            }
+            let requiresEnrollment = hasPIN || hasProtectedData
+            guard await verifyBiometryDomainStateAsync(
                 forAccount: pinBiometryDomainAccount,
                 evaluatedState: evaluation.domainState,
                 requiresExistingEnrollment: requiresEnrollment
             ) else {
                 return .failed("Sinh trắc học trên thiết bị đã thay đổi. Vui lòng mở khóa bằng mã PIN để xác nhận lại.")
+            }
+            guard unlockEpoch == epochAtStart else {
+                return .cancelled
             }
             do {
                 try await completeUnlockAsync(expectedEpoch: epochAtStart)
@@ -1510,7 +1619,7 @@ final class EvidenceVaultStore {
         case .matched:
             do {
                 try await completeUnlockAsync(expectedEpoch: epochAtStart)
-                recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
+                await recordCurrentBiometryDomainStateAsync(forAccount: pinBiometryDomainAccount)
                 return .unlocked
             } catch VaultError.locked {
                 return .cancelled
@@ -1553,8 +1662,15 @@ final class EvidenceVaultStore {
         guard !hasPIN, !canUseBiometrics else {
             throw canUseBiometrics ? VaultError.biometricAuthenticationRequired : VaultError.locked
         }
-        guard isUnlocked || !hasExistingProtectedVaultData() else {
-            throw VaultError.biometricAuthenticationRequired
+        if !isUnlocked {
+            let hasProtectedData = await hasExistingProtectedVaultDataAsync()
+            try Task.checkCancellation()
+            guard unlockEpoch == epochAtStart else {
+                throw VaultError.locked
+            }
+            guard !hasProtectedData else {
+                throw VaultError.biometricAuthenticationRequired
+            }
         }
         try await persistPINAsync(pin)
         guard unlockEpoch == epochAtStart else {
@@ -1615,8 +1731,13 @@ final class EvidenceVaultStore {
             case .failure(let error):
                 throw error
             }
-        } else if !isUnlocked && (canUseBiometrics || hasExistingProtectedVaultData()) {
-            throw VaultError.biometricAuthenticationRequired
+        } else if !isUnlocked {
+            if canUseBiometrics {
+                throw VaultError.biometricAuthenticationRequired
+            }
+            if await hasExistingProtectedVaultDataAsync() {
+                throw VaultError.biometricAuthenticationRequired
+            }
         }
         try await persistPINAsync(newPIN)
     }
@@ -1647,7 +1768,7 @@ final class EvidenceVaultStore {
 
     private func persistPINAsync(_ pin: String) async throws {
         try await persistRecordAsync(pin: pin, account: pinAccount, throttleAccount: pinThrottleAccount)
-        recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
+        await recordCurrentBiometryDomainStateAsync(forAccount: pinBiometryDomainAccount)
         pendingPINRemovalTokenID = nil
         pinEpoch &+= 1
         hasPIN = true
@@ -1678,7 +1799,7 @@ final class EvidenceVaultStore {
         let encoded = try await Self.deriveEncodedPINRecordAsync(pin: clean)
         try Task.checkCancellation()
         try keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
-        try? keychain.deleteItem(service: Self.keychainService, account: throttleAccount)
+        resetPINThrottle(account: throttleAccount)
     }
 
     func verifyPIN(_ pin: String) -> Bool {
@@ -1768,10 +1889,7 @@ final class EvidenceVaultStore {
                             service: Self.keychainService,
                             account: pinAccount
                         )
-                        try? keychain.deleteItem(
-                            service: Self.keychainService,
-                            account: pinThrottleAccount
-                        )
+                        resetPINThrottle(account: pinThrottleAccount)
                     }
                 }
             }
@@ -1877,10 +1995,42 @@ final class EvidenceVaultStore {
 
     private func loadPINThrottleRecord(account: String? = nil) throws -> StoredPINThrottleRecord? {
         let targetAccount = account ?? pinThrottleAccount
+        if usesSystemKeychain {
+            if let cached = cachedThrottleRecords[targetAccount] {
+                return cached
+            }
+            if hasHydratedThrottleRecords {
+                return nil
+            }
+            guard let data = try keychain.loadItem(service: Self.keychainService, account: targetAccount) else {
+                cachedThrottleRecords[targetAccount] = .some(nil)
+                return nil
+            }
+            let decoded = try? VaultFormattingAndCodec.shared.decodeISO(StoredPINThrottleRecord.self, from: data)
+            cachedThrottleRecords[targetAccount] = decoded
+            return decoded
+        }
         guard let data = try keychain.loadItem(service: Self.keychainService, account: targetAccount) else {
             return nil
         }
         return try? VaultFormattingAndCodec.shared.decodeISO(StoredPINThrottleRecord.self, from: data)
+    }
+
+    private func savePINThrottleRecord(_ record: StoredPINThrottleRecord, account: String) {
+        if usesSystemKeychain {
+            mutatedThrottleAccounts.insert(account)
+            cachedThrottleRecords[account] = record
+            let targetKeychain = keychain
+            throttleWriteQueue.async {
+                if let encoded = try? VaultFormattingAndCodec.shared.encodeISO(record) {
+                    try? targetKeychain.saveItem(data: encoded, service: Self.keychainService, account: account)
+                }
+            }
+            return
+        }
+        if let encoded = try? VaultFormattingAndCodec.shared.encodeISO(record) {
+            try? keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
+        }
     }
 
     private func recordFailedPINAttempt(account: String? = nil) {
@@ -1911,13 +2061,20 @@ final class EvidenceVaultStore {
             accumulatedElapsedSeconds: accumulatedElapsedSeconds,
             trustedLockedUntil: trustedLockedUntil
         )
-        if let encoded = try? VaultFormattingAndCodec.shared.encodeISO(record) {
-            try? keychain.saveItem(data: encoded, service: Self.keychainService, account: targetAccount)
-        }
+        savePINThrottleRecord(record, account: targetAccount)
     }
 
     private func resetPINThrottle(account: String? = nil) {
         let targetAccount = account ?? pinThrottleAccount
+        if usesSystemKeychain {
+            mutatedThrottleAccounts.insert(targetAccount)
+            cachedThrottleRecords[targetAccount] = .some(nil)
+            let targetKeychain = keychain
+            throttleWriteQueue.async {
+                try? targetKeychain.deleteItem(service: Self.keychainService, account: targetAccount)
+            }
+            return
+        }
         try? keychain.deleteItem(service: Self.keychainService, account: targetAccount)
     }
 
@@ -2793,11 +2950,17 @@ final class EvidenceVaultStore {
                 try Task.checkCancellation()
                 if usePersistedThumb,
                    let thumbURL,
-                   FileManager.default.fileExists(atPath: thumbURL.path),
-                   let encryptedThumb = try? Data(contentsOf: thumbURL),
-                   let decryptedThumb = try? Self.decrypt(data: encryptedThumb, using: key, domain: .thumbnail(itemID)),
-                   let decodedThumb = Self.downscaledThumbnail(from: decryptedThumb, maxDimension: maxDimension) {
-                    return decodedThumb
+                   FileManager.default.fileExists(atPath: thumbURL.path) {
+                    let decodedThumb: UIImage? = autoreleasepool {
+                        guard let encryptedThumb = try? Data(contentsOf: thumbURL),
+                              let decryptedThumb = try? Self.decrypt(data: encryptedThumb, using: key, domain: .thumbnail(itemID)) else {
+                            return nil
+                        }
+                        return Self.downscaledThumbnail(from: decryptedThumb, maxDimension: maxDimension)
+                    }
+                    if let decodedThumb {
+                        return decodedThumb
+                    }
                 }
 
                 try Task.checkCancellation()
@@ -2823,11 +2986,33 @@ final class EvidenceVaultStore {
                     try Task.checkCancellation()
                     return await Self.videoThumbnail(fromFileAt: tempURL, maxDimension: maxDimension)
                 }
-                let encrypted = try Data(contentsOf: fileURL)
-                try Task.checkCancellation()
-                let decrypted = try Self.decrypt(data: encrypted, using: key, itemID: itemID)
-                try Task.checkCancellation()
-                return Self.downscaledThumbnail(from: decrypted, maxDimension: maxDimension)
+                let encryptedSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if encryptedSize > 2 * 1_048_576 {
+                    let tempURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("keben-vthumb-\(UUID().uuidString).img")
+                    Self.registerActiveTemporaryArtifact(tempURL)
+                    defer {
+                        Self.unregisterActiveTemporaryArtifact(tempURL)
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                    try Self.decryptFileToFile(
+                        from: fileURL,
+                        to: tempURL,
+                        using: key,
+                        itemID: itemID
+                    )
+                    try Task.checkCancellation()
+                    return autoreleasepool {
+                        Self.downscaledThumbnail(fromFileAt: tempURL, maxDimension: maxDimension)
+                    }
+                }
+                return try autoreleasepool {
+                    let encrypted = try Data(contentsOf: fileURL)
+                    try Task.checkCancellation()
+                    let decrypted = try Self.decrypt(data: encrypted, using: key, itemID: itemID)
+                    try Task.checkCancellation()
+                    return Self.downscaledThumbnail(from: decrypted, maxDimension: maxDimension)
+                }
             }
         }
         let sharedLoad = SharedImageLoad(task: loadTask, waiters: 1, shouldCacheClear: cacheClearImage)
@@ -3876,18 +4061,20 @@ final class EvidenceVaultStore {
             throw VaultError.locked
         }
         let vaultRoot = rootURL
-        let sorted: [VaultItem] = try await Self.runDetachedCancellable(priority: .userInitiated) {
+        let unlockResult: (items: [VaultItem], hasExistingData: Bool) = try await Self.runDetachedCancellable(priority: .userInitiated) {
             try Self.ensureVaultDirectoriesOffMain(at: vaultRoot)
             let loaded = try Self.loadManifestOffMain(rootURL: vaultRoot, key: key)
             Self.pruneOrphanedItemFilesOffMain(at: vaultRoot, referencedItems: loaded)
-            return loaded.sorted { $0.createdAt > $1.createdAt }
+            let sorted = loaded.sorted { $0.createdAt > $1.createdAt }
+            let existingData = Self.hasExistingProtectedVaultData(at: vaultRoot)
+            return (sorted, existingData)
         }
         guard unlockEpoch == epochAtStart else {
             throw VaultError.locked
         }
         cachedMasterKey = key
-        replaceItems(sorted)
-        hasExistingVaultData = hasExistingProtectedVaultData()
+        replaceItems(unlockResult.items)
+        hasExistingVaultData = unlockResult.hasExistingData
         verifiedMissingMasterKeyRecoveryEpoch = nil
         isMasterKeyMissingRecoveryAvailable = false
         isUnlocked = true
@@ -5109,7 +5296,7 @@ final class EvidenceVaultStore {
             : .unavailable("Thiết bị chưa bật sinh trắc học.")
     }
 
-    nonisolated static func defaultBootSessionUUID() -> String? {
+    nonisolated private static let cachedBootSessionUUID: String? = {
         var size = 0
         guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else {
             return nil
@@ -5121,6 +5308,10 @@ final class EvidenceVaultStore {
         let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         let value = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
+    }()
+
+    nonisolated static func defaultBootSessionUUID() -> String? {
+        cachedBootSessionUUID
     }
 
     nonisolated static func currentBiometryDomainState() -> Data? {

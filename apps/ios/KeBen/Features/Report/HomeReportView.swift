@@ -119,6 +119,7 @@ struct HomeReportView: View {
     private struct HomePollKey: Equatable {
         let userID: String?
         let isActive: Bool
+        var isRealtimeConnected: Bool = false
     }
 
     var body: some View {
@@ -266,9 +267,15 @@ struct HomeReportView: View {
             }
             .task(id: HomePollKey(
                 userID: app.session?.userID,
-                isActive: scenePhase == .active && isTabVisible && canViewCases && navigationPath.isEmpty && reportDraft == nil
+                isActive: scenePhase == .active && isTabVisible && canViewCases && navigationPath.isEmpty && reportDraft == nil,
+                isRealtimeConnected: app.isCaseRealtimeConnected
             )) {
-                guard scenePhase == .active, isTabVisible, canViewCases, navigationPath.isEmpty, reportDraft == nil else {
+                guard scenePhase == .active,
+                      isTabVisible,
+                      canViewCases,
+                      navigationPath.isEmpty,
+                      reportDraft == nil,
+                      !app.isCaseRealtimeConnected else {
                     return
                 }
                 var consecutiveErrors = 0
@@ -276,7 +283,13 @@ struct HomeReportView: View {
                     let baseSeconds = consecutiveErrors == 0 ? 24.0 : min(120.0, 24.0 * Double(1 << min(consecutiveErrors, 3)))
                     let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
                     try? await Task.sleep(for: .seconds(jitteredSeconds))
-                    guard !Task.isCancelled, scenePhase == .active, isTabVisible, canViewCases, navigationPath.isEmpty, reportDraft == nil else {
+                    guard !Task.isCancelled,
+                          scenePhase == .active,
+                          isTabVisible,
+                          canViewCases,
+                          navigationPath.isEmpty,
+                          reportDraft == nil,
+                          !app.isCaseRealtimeConnected else {
                         break
                     }
                     if isLoadingCases { continue }
@@ -1737,10 +1750,10 @@ private final class CaseTimestampCache: @unchecked Sendable {
     private var invalidOrder: [String] = []
     private var shortStrings: [String: String] = [:]
     private var shortStringOrder: [String] = []
-    private var cachedTimeZoneID = TimeZone.autoupdatingCurrent.identifier
+    private var timeZoneGeneration: UInt64 = 0
     private var timeZoneObserver: NSObjectProtocol?
-    private let maxEntries = 256
-    private let evictionBatchSize = 32
+    private let maxEntries = 1024
+    private let evictionBatchSize = 128
 
     private init() {
         timeZoneObserver = NotificationCenter.default.addObserver(
@@ -1762,7 +1775,7 @@ private final class CaseTimestampCache: @unchecked Sendable {
         lock.lock()
         shortStrings.removeAll(keepingCapacity: true)
         shortStringOrder.removeAll(keepingCapacity: true)
-        cachedTimeZoneID = TimeZone.autoupdatingCurrent.identifier
+        timeZoneGeneration &+= 1
         lock.unlock()
     }
 
@@ -1811,13 +1824,8 @@ private final class CaseTimestampCache: @unchecked Sendable {
     }
 
     func shortString(for key: String, formatter: () -> String) -> String {
-        let currentTimeZoneID = TimeZone.autoupdatingCurrent.identifier
         lock.lock()
-        if cachedTimeZoneID != currentTimeZoneID {
-            shortStrings.removeAll(keepingCapacity: true)
-            shortStringOrder.removeAll(keepingCapacity: true)
-            cachedTimeZoneID = currentTimeZoneID
-        }
+        let generationAtStart = timeZoneGeneration
         if let hit = shortStrings[key] {
             lock.unlock()
             return hit
@@ -1827,7 +1835,7 @@ private final class CaseTimestampCache: @unchecked Sendable {
         let formatted = formatter()
 
         lock.lock()
-        if cachedTimeZoneID == currentTimeZoneID {
+        if timeZoneGeneration == generationAtStart {
             if shortStrings[key] == nil {
                 if shortStrings.count >= maxEntries {
                     let countToEvict = min(evictionBatchSize, shortStringOrder.count)

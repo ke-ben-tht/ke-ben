@@ -197,6 +197,52 @@ struct PickedMovieTransfer: Transferable, Sendable {
     }
 }
 
+struct PickedImageFileTransfer: Transferable, Sendable {
+    private static let allowedImageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "tiff", "tif", "bmp"
+    ]
+
+    private let tempFileBox: PickedMovieTempFileBox
+    let sha256Hex: String
+    let byteCount: Int
+
+    var fileURL: URL {
+        tempFileBox.url
+    }
+
+    init(fileURL: URL, sha256Hex: String, byteCount: Int) {
+        self.tempFileBox = PickedMovieTempFileBox(url: fileURL)
+        self.sha256Hex = sha256Hex
+        self.byteCount = byteCount
+    }
+
+    func takeFileOwnership() -> URL {
+        tempFileBox.detachOwnership()
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let rawExt = received.file.pathExtension.lowercased()
+            let ext = Self.allowedImageExtensions.contains(rawExt) ? rawExt : "img"
+            let copyURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("keben-picked-\(UUID().uuidString)")
+                .appendingPathExtension(ext)
+            EvidenceVaultStore.registerActiveTemporaryArtifact(copyURL)
+            do {
+                let copied = try PickedMovieTransfer.copyWithCompleteFileProtection(from: received.file, to: copyURL)
+                return PickedImageFileTransfer(
+                    fileURL: copied.fileURL,
+                    sha256Hex: copied.sha256Hex,
+                    byteCount: copied.byteCount
+                )
+            } catch {
+                EvidenceVaultStore.unregisterActiveTemporaryArtifact(copyURL)
+                throw error
+            }
+        }
+    }
+}
+
 struct PickedMovieDigestTransfer: Transferable, Sendable {
     let sha256Hex: String
     let byteCount: Int
@@ -394,14 +440,21 @@ enum CaseEvidenceSupport {
             return (evidence, preview, blurredPreview)
         }
 
-        guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
+        guard let transferred = try await item.loadTransferable(type: PickedImageFileTransfer.self),
+              transferred.byteCount > 0 else {
             throw CaseEvidenceError.unreadable
         }
 
         try Task.checkCancellation()
         let suggestedMime = item.supportedContentTypes.first?.preferredMIMEType
         return try await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-            try Self.inspectImageData(data, suggestedMimeType: suggestedMime, retainRawData: retainRawData)
+            try Self.inspectImageFile(
+                at: transferred.fileURL,
+                sha256Hex: transferred.sha256Hex,
+                byteCount: transferred.byteCount,
+                suggestedMimeType: suggestedMime,
+                retainRawData: retainRawData
+            )
         }
     }
 
@@ -836,6 +889,77 @@ enum CaseEvidenceSupport {
         "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"
     ]
 
+    nonisolated private static func inspectImageFile(
+        at fileURL: URL,
+        sha256Hex: String,
+        byteCount: Int,
+        suggestedMimeType: String?,
+        retainRawData: Bool
+    ) throws -> (evidence: PickedCaseEvidence, preview: UIImage?, blurredPreview: UIImage?) {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            throw CaseEvidenceError.unreadable
+        }
+
+        let rawDetectedMime: String
+        if let uti = CGImageSourceGetType(source) as String?,
+           let utType = UTType(uti),
+           let preferred = utType.preferredMIMEType,
+           !preferred.isEmpty {
+            rawDetectedMime = preferred.lowercased()
+        } else if let suggestedMimeType, !suggestedMimeType.isEmpty {
+            rawDetectedMime = suggestedMimeType.lowercased()
+        } else {
+            rawDetectedMime = "image/jpeg"
+        }
+
+        let isAllowedMime = allowedImageMimeTypes.contains(rawDetectedMime)
+        if !retainRawData {
+            let finalMime = isAllowedMime ? rawDetectedMime : "application/octet-stream"
+            let evidence = PickedCaseEvidence(
+                uploadData: nil,
+                mimeType: finalMime,
+                filename: defaultFilename(for: finalMime),
+                sha256Hash: sha256Hex,
+                byteCount: byteCount
+            )
+            return (evidence, nil, nil)
+        }
+
+        let previews: (UIImage?, UIImage?) = autoreleasepool {
+            let preview = previewImage(from: source)
+            let blurred = preview.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }
+            return (preview, blurred)
+        }
+
+        if let sanitized = sanitizedUploadImageData(
+            from: source,
+            detectedMime: rawDetectedMime,
+            preferredMaxBytes: preferredMaxUploadBytes,
+            hardMaxBytes: maxUploadBytes
+        ) {
+            let sanitizedSHA256 = EvidenceVaultStore.sha256Hex(for: sanitized.data)
+            let evidence = PickedCaseEvidence(
+                uploadData: sanitized.data,
+                mimeType: sanitized.mimeType,
+                filename: defaultFilename(for: sanitized.mimeType),
+                sha256Hash: sanitizedSHA256,
+                byteCount: sanitized.data.count
+            )
+            return (evidence, previews.0, previews.1)
+        }
+
+        let fallbackMime = isAllowedMime ? rawDetectedMime : "application/octet-stream"
+        let evidence = PickedCaseEvidence(
+            uploadData: nil,
+            mimeType: fallbackMime,
+            filename: defaultFilename(for: fallbackMime),
+            sha256Hash: sha256Hex,
+            byteCount: byteCount
+        )
+        return (evidence, previews.0, previews.1)
+    }
+
     nonisolated private static func inspectImageData(
         _ data: Data,
         suggestedMimeType: String?,
@@ -1096,100 +1220,140 @@ enum CaseEvidenceSupport {
         return fallback
     }
 
+    nonisolated private static let jpegICCPrefix: [UInt8] = [
+        0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00
+    ]
+    nonisolated private static let pngSignature: [UInt8] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    ]
+    nonisolated private static let pngChunkEXIF: UInt32 = 0x65584966
+    nonisolated private static let pngChunkTEXT: UInt32 = 0x74455874
+    nonisolated private static let pngChunkITXT: UInt32 = 0x69545874
+    nonisolated private static let pngChunkZTXT: UInt32 = 0x7A545874
+    nonisolated private static let pngChunkTIME: UInt32 = 0x74494D45
+    nonisolated private static let pngChunkIEND: UInt32 = 0x49454E44
+
     nonisolated static func stripJPEGMetadataSegments(from data: Data) -> Data {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else {
-            return data
+        guard data.count >= 4 else { return data }
+        return data.withUnsafeBytes { rawBuffer -> Data in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return data
+            }
+            let count = rawBuffer.count
+            guard base[0] == 0xFF, base[1] == 0xD8 else {
+                return data
+            }
+            let iccPrefix = jpegICCPrefix
+            var output = Data(capacity: count)
+            output.append(base, count: 2)
+            var offset = 2
+            while offset < count {
+                guard base[offset] == 0xFF else {
+                    output.append(base.advanced(by: offset), count: count - offset)
+                    break
+                }
+                var markerIndex = offset + 1
+                while markerIndex < count, base[markerIndex] == 0xFF {
+                    markerIndex += 1
+                }
+                guard markerIndex < count else { break }
+                let marker = base[markerIndex]
+                if marker == 0xDA || marker == 0xD9 {
+                    output.append(base.advanced(by: offset), count: count - offset)
+                    break
+                }
+                if marker == 0x01 || (0xD0...0xD8).contains(marker) {
+                    output.append(0xFF)
+                    output.append(marker)
+                    offset = markerIndex + 1
+                    continue
+                }
+                guard markerIndex + 2 < count else {
+                    output.append(base.advanced(by: offset), count: count - offset)
+                    break
+                }
+                let length = (Int(base[markerIndex + 1]) << 8) | Int(base[markerIndex + 2])
+                let segmentEnd = markerIndex + 1 + length
+                guard length >= 2, segmentEnd <= count else {
+                    output.append(base.advanced(by: offset), count: count - offset)
+                    break
+                }
+                let shouldDrop: Bool
+                if marker == 0xE1 || marker == 0xFE || (0xE3...0xEF).contains(marker) {
+                    shouldDrop = true
+                } else if marker == 0xE2 {
+                    let payloadStart = markerIndex + 3
+                    let payloadLength = segmentEnd - payloadStart
+                    var isICCProfile = payloadLength >= iccPrefix.count
+                    if isICCProfile {
+                        for index in 0..<iccPrefix.count {
+                            if base[payloadStart + index] != iccPrefix[index] {
+                                isICCProfile = false
+                                break
+                            }
+                        }
+                    }
+                    shouldDrop = !isICCProfile
+                } else {
+                    shouldDrop = false
+                }
+                if !shouldDrop {
+                    output.append(0xFF)
+                    output.append(marker)
+                    output.append(base.advanced(by: markerIndex + 1), count: segmentEnd - (markerIndex + 1))
+                }
+                offset = segmentEnd
+            }
+            return output
         }
-        let iccPrefix: [UInt8] = Array("ICC_PROFILE\0".utf8)
-        var output: [UInt8] = [0xFF, 0xD8]
-        output.reserveCapacity(bytes.count)
-        var offset = 2
-        while offset < bytes.count {
-            guard bytes[offset] == 0xFF else {
-                output.append(contentsOf: bytes[offset...])
-                break
-            }
-            var markerIndex = offset + 1
-            while markerIndex < bytes.count, bytes[markerIndex] == 0xFF {
-                markerIndex += 1
-            }
-            guard markerIndex < bytes.count else { break }
-            let marker = bytes[markerIndex]
-            if marker == 0xDA || marker == 0xD9 {
-                output.append(contentsOf: bytes[offset...])
-                break
-            }
-            if marker == 0x01 || (0xD0...0xD8).contains(marker) {
-                output.append(0xFF)
-                output.append(marker)
-                offset = markerIndex + 1
-                continue
-            }
-            guard markerIndex + 2 < bytes.count else {
-                output.append(contentsOf: bytes[offset...])
-                break
-            }
-            let length = (Int(bytes[markerIndex + 1]) << 8) | Int(bytes[markerIndex + 2])
-            let segmentEnd = markerIndex + 1 + length
-            guard length >= 2, segmentEnd <= bytes.count else {
-                output.append(contentsOf: bytes[offset...])
-                break
-            }
-            let shouldDrop: Bool
-            if marker == 0xE1 || marker == 0xFE || (0xE3...0xEF).contains(marker) {
-                shouldDrop = true
-            } else if marker == 0xE2 {
-                let payloadStart = markerIndex + 3
-                let payloadLength = segmentEnd - payloadStart
-                let isICCProfile = payloadLength >= iccPrefix.count
-                    && bytes[payloadStart..<(payloadStart + iccPrefix.count)].elementsEqual(iccPrefix)
-                shouldDrop = !isICCProfile
-            } else {
-                shouldDrop = false
-            }
-            if !shouldDrop {
-                output.append(0xFF)
-                output.append(marker)
-                output.append(contentsOf: bytes[(markerIndex + 1)..<segmentEnd])
-            }
-            offset = segmentEnd
-        }
-        return Data(output)
     }
 
     nonisolated static func stripPNGMetadataChunks(from data: Data) -> Data {
-        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-        let bytes = [UInt8](data)
-        guard bytes.count >= signature.count,
-              bytes[0..<signature.count].elementsEqual(signature) else {
-            return data
+        let signature = pngSignature
+        guard data.count >= signature.count else { return data }
+        return data.withUnsafeBytes { rawBuffer -> Data in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return data
+            }
+            let count = rawBuffer.count
+            for index in 0..<signature.count {
+                if base[index] != signature[index] {
+                    return data
+                }
+            }
+            var output = Data(capacity: count)
+            output.append(base, count: signature.count)
+            var offset = signature.count
+            while offset + 12 <= count {
+                let length = (UInt64(base[offset]) << 24)
+                    | (UInt64(base[offset + 1]) << 16)
+                    | (UInt64(base[offset + 2]) << 8)
+                    | UInt64(base[offset + 3])
+                let chunkEnd64 = UInt64(offset) + 12 + length
+                guard chunkEnd64 <= UInt64(count) else {
+                    output.append(base.advanced(by: offset), count: count - offset)
+                    break
+                }
+                let chunkEnd = Int(chunkEnd64)
+                let chunkType = (UInt32(base[offset + 4]) << 24)
+                    | (UInt32(base[offset + 5]) << 16)
+                    | (UInt32(base[offset + 6]) << 8)
+                    | UInt32(base[offset + 7])
+                let shouldDrop = chunkType == pngChunkEXIF
+                    || chunkType == pngChunkTEXT
+                    || chunkType == pngChunkITXT
+                    || chunkType == pngChunkZTXT
+                    || chunkType == pngChunkTIME
+                if !shouldDrop {
+                    output.append(base.advanced(by: offset), count: chunkEnd - offset)
+                }
+                offset = chunkEnd
+                if chunkType == pngChunkIEND {
+                    break
+                }
+            }
+            return output
         }
-        let droppedTypes: Set<String> = ["eXIf", "tEXt", "iTXt", "zTXt", "tIME"]
-        var output: [UInt8] = signature
-        output.reserveCapacity(bytes.count)
-        var offset = signature.count
-        while offset + 12 <= bytes.count {
-            let length = (UInt64(bytes[offset]) << 24)
-                | (UInt64(bytes[offset + 1]) << 16)
-                | (UInt64(bytes[offset + 2]) << 8)
-                | UInt64(bytes[offset + 3])
-            let chunkEnd64 = UInt64(offset) + 12 + length
-            guard chunkEnd64 <= UInt64(bytes.count) else {
-                output.append(contentsOf: bytes[offset...])
-                break
-            }
-            let chunkEnd = Int(chunkEnd64)
-            let chunkType = String(decoding: bytes[(offset + 4)..<(offset + 8)], as: UTF8.self)
-            if !droppedTypes.contains(chunkType) {
-                output.append(contentsOf: bytes[offset..<chunkEnd])
-            }
-            offset = chunkEnd
-            if chunkType == "IEND" {
-                break
-            }
-        }
-        return Data(output)
     }
 
     nonisolated private static func longestPixelDimension(of source: CGImageSource) -> Int {
@@ -2874,7 +3038,6 @@ struct ReportFlowView: View {
 
         do {
             let preparedEvidence: PickedCaseEvidence
-            let imageDataForPreview: Data?
             if item.isVideo {
                 let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
                 guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
@@ -2902,27 +3065,32 @@ struct ReportFlowView: View {
                     isFromVault: true,
                     vaultSourceItem: item
                 )
-                imageDataForPreview = nil
             } else {
-                let data = try await vault.decryptedImageDataAsync(for: item)
+                let preparedOutcome: (evidence: PickedCaseEvidence?, originalByteCount: Int) = try await {
+                    let data = try await vault.decryptedImageDataAsync(for: item)
+                    guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else {
+                        throw CancellationError()
+                    }
+                    let originalCount = data.count
+                    let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
+                        CaseEvidenceSupport.prepareVaultImageForUpload(
+                            data: data,
+                            mimeType: item.mimeType,
+                            filename: item.filename,
+                            sha256Hash: item.sha256Hash
+                        )
+                    }
+                    return (preparedImage, originalCount)
+                }()
                 guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-                let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-                    CaseEvidenceSupport.prepareVaultImageForUpload(
-                        data: data,
-                        mimeType: item.mimeType,
-                        filename: item.filename,
-                        sha256Hash: item.sha256Hash
-                    )
-                }
-                guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-                guard let preparedImage else {
+                guard let preparedImage = preparedOutcome.evidence else {
                     applyVaultItemMetadataIfEmpty(from: item)
                     pickedEvidence = PickedCaseEvidence(
                         uploadData: nil,
                         mimeType: item.mimeType,
                         filename: item.filename,
                         sha256Hash: item.sha256Hash,
-                        byteCount: data.count,
+                        byteCount: preparedOutcome.originalByteCount,
                         isFromVault: true
                     )
                     previewImage = nil
@@ -2931,7 +3099,6 @@ struct ReportFlowView: View {
                     return
                 }
                 preparedEvidence = preparedImage
-                imageDataForPreview = data
             }
 
             let cachedBlurred = vault.cachedBlurredThumbnail(for: item.id, maxDimension: 420)
@@ -2955,7 +3122,7 @@ struct ReportFlowView: View {
                 } else {
                     blurred = nil
                 }
-            } else if let previewSource = preparedEvidence.uploadData ?? imageDataForPreview {
+            } else if let previewSource = preparedEvidence.uploadData {
                 let generated: (UIImage?, UIImage?) = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                     let downscaled = CaseEvidenceSupport.downscaledPreview(from: previewSource)
                     let computedBlur = cachedBlurred ?? downscaled.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }

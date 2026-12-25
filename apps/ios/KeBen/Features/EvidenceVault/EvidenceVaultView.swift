@@ -2120,7 +2120,8 @@ private struct AddEvidenceSheet: View {
                 return
             }
 
-            guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
+            guard let transferred = try await item.loadTransferable(type: PickedImageFileTransfer.self),
+                  transferred.byteCount > 0 else {
                 guard !Task.isCancelled, scenePhase != .background else { return }
                 if selectedPhotoItem == item {
                     selectedPhotoItem = nil
@@ -2134,7 +2135,9 @@ private struct AddEvidenceSheet: View {
             let sensitiveNow = isSensitiveUnder18
             let prepared = try await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                 try VaultImageSupport.preparePickedPhoto(
-                    data: data,
+                    fromFileAt: transferred.fileURL,
+                    sha256Hex: transferred.sha256Hex,
+                    byteCount: transferred.byteCount,
                     suggestedMimeType: suggestedMime,
                     generatePreview: !sensitiveNow,
                     enforceLocalLimit: !sensitiveNow
@@ -2156,6 +2159,11 @@ private struct AddEvidenceSheet: View {
                 pickedImageData = nil
                 pickedPreviewImage = nil
                 pickedBlurredPreviewImage = nil
+            } else if prepared.usesOriginalFile {
+                pickedImageData = nil
+                pickedTempVideoURL = transferred.takeFileOwnership()
+                pickedPreviewImage = prepared.previewImage
+                pickedBlurredPreviewImage = prepared.blurredPreviewImage
             } else {
                 pickedImageData = prepared.data
                 pickedPreviewImage = prepared.previewImage
@@ -3468,16 +3476,20 @@ private struct SendVaultItemToCaseSheet: View {
                 return
             }
 
-            let decryptedData = try await vault.decryptedImageDataAsync(for: item)
-            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
-            let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
-                CaseEvidenceSupport.prepareVaultImageForUpload(
-                    data: decryptedData,
-                    mimeType: item.mimeType,
-                    filename: item.filename,
-                    sha256Hash: item.sha256Hash
-                )
-            }
+            let preparedImage: PickedCaseEvidence? = try await {
+                let decryptedData = try await vault.decryptedImageDataAsync(for: item)
+                guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else {
+                    throw CancellationError()
+                }
+                return await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
+                    CaseEvidenceSupport.prepareVaultImageForUpload(
+                        data: decryptedData,
+                        mimeType: item.mimeType,
+                        filename: item.filename,
+                        sha256Hash: item.sha256Hash
+                    )
+                }
+            }()
             guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
             guard let preparedImage,
                   let uploadData = preparedImage.uploadData,
@@ -3584,6 +3596,7 @@ private enum VaultImageSupport {
 
     struct PreparedPhoto: Sendable {
         let data: Data?
+        let usesOriginalFile: Bool
         let sha256Hex: String
         let byteCount: Int
         let mimeType: String
@@ -3611,6 +3624,90 @@ private enum VaultImageSupport {
         let base = raw.split(separator: ";", maxSplits: 1).first.map(String.init) ?? raw
         let normalized = base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return allowedBackendAttachmentMimeTypes.contains(normalized) ? normalized : "application/octet-stream"
+    }
+
+    nonisolated static func preparePickedPhoto(
+        fromFileAt fileURL: URL,
+        sha256Hex: String,
+        byteCount: Int,
+        suggestedMimeType: String?,
+        generatePreview: Bool,
+        enforceLocalLimit: Bool = true
+    ) throws -> PreparedPhoto {
+        if enforceLocalLimit, byteCount > maxLocalVaultBytes {
+            throw ValidationError.fileTooLarge
+        }
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            throw ValidationError.invalidImage
+        }
+
+        let detectedMime: String
+        if let uti = CGImageSourceGetType(source) as String?,
+           let utType = UTType(uti),
+           let preferred = utType.preferredMIMEType,
+           !preferred.isEmpty {
+            detectedMime = preferred.lowercased()
+        } else if let suggestedMimeType, !suggestedMimeType.isEmpty {
+            detectedMime = suggestedMimeType.lowercased()
+        } else {
+            detectedMime = "image/jpeg"
+        }
+
+        let isAllowedImage = allowedImageMimeTypes.contains(detectedMime)
+        if !generatePreview {
+            let finalMime = isAllowedImage ? detectedMime : "application/octet-stream"
+            return PreparedPhoto(
+                data: nil,
+                usesOriginalFile: false,
+                sha256Hex: sha256Hex,
+                byteCount: byteCount,
+                mimeType: finalMime,
+                filename: defaultFilename(for: finalMime),
+                previewImage: nil,
+                blurredPreviewImage: nil,
+                exceedsServerLimit: false
+            )
+        }
+
+        let previews: (UIImage?, UIImage?) = autoreleasepool {
+            let previewImage = CaseEvidenceSupport.previewImage(from: source)
+            let blurredPreviewImage = previewImage.flatMap { EvidenceVaultStore.makeBlurredImage(from: $0) }
+            return (previewImage, blurredPreviewImage)
+        }
+
+        if isAllowedImage {
+            return PreparedPhoto(
+                data: nil,
+                usesOriginalFile: true,
+                sha256Hex: sha256Hex,
+                byteCount: byteCount,
+                mimeType: detectedMime,
+                filename: defaultFilename(for: detectedMime),
+                previewImage: previews.0,
+                blurredPreviewImage: previews.1,
+                exceedsServerLimit: byteCount > maxServerUploadBytes
+            )
+        }
+
+        guard let transcoded = transcodeToJPEGData(from: source, maxBytes: maxLocalVaultBytes) else {
+            throw ValidationError.invalidImage
+        }
+        if enforceLocalLimit, transcoded.count > maxLocalVaultBytes {
+            throw ValidationError.fileTooLarge
+        }
+        let digest = EvidenceVaultStore.sha256Hex(for: transcoded)
+        return PreparedPhoto(
+            data: transcoded,
+            usesOriginalFile: false,
+            sha256Hex: digest,
+            byteCount: transcoded.count,
+            mimeType: "image/jpeg",
+            filename: defaultFilename(for: "image/jpeg"),
+            previewImage: previews.0,
+            blurredPreviewImage: previews.1,
+            exceedsServerLimit: transcoded.count > maxServerUploadBytes
+        )
     }
 
     nonisolated static func preparePickedPhoto(
@@ -3645,6 +3742,7 @@ private enum VaultImageSupport {
             let digest = EvidenceVaultStore.sha256Hex(for: data)
             return PreparedPhoto(
                 data: nil,
+                usesOriginalFile: false,
                 sha256Hex: digest,
                 byteCount: data.count,
                 mimeType: finalMime,
@@ -3676,6 +3774,7 @@ private enum VaultImageSupport {
         let digest = EvidenceVaultStore.sha256Hex(for: finalData)
         return PreparedPhoto(
             data: finalData,
+            usesOriginalFile: false,
             sha256Hex: digest,
             byteCount: finalData.count,
             mimeType: finalMime,
@@ -4327,7 +4426,10 @@ private struct SendVaultEvidenceToCaseSheet: View {
                             Section {
                                 ForEach(openCases) { caseItem in
                                     Button {
-                                        Task { await sendPack(to: caseItem) }
+                                        packUploadTask?.cancel()
+                                        packUploadTask = Task {
+                                            await sendPack(to: caseItem)
+                                        }
                                     } label: {
                                         VaultCaseTargetRow(
                                             caseItem: caseItem,
