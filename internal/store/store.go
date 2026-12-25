@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -27,6 +28,13 @@ var (
 	bcryptPasswordCost     atomic.Int32
 	dummyLoginPasswordHash = sync.OnceValue(mustDummyLoginPasswordHash)
 )
+
+func EnableFastBcryptForTesting() {
+	if !testing.Testing() {
+		panic("store: EnableFastBcryptForTesting called outside tests")
+	}
+	bcryptPasswordCost.Store(int32(bcrypt.MinCost))
+}
 
 func effectiveBcryptCost(override int) int {
 	if override > 0 {
