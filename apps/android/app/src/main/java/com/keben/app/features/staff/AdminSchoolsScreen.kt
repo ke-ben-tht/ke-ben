@@ -174,6 +174,7 @@ private data class IndexedSchoolInvite(
     val expiresMillis: Long?,
     val formattedExpiry: String,
     val usageFraction: Float,
+    val normalizedCode: String,
 )
 
 @Immutable
@@ -315,10 +316,26 @@ internal fun AdminSchoolsScreen(
                 expiresMillis = expiresMillis,
                 formattedExpiry = formattedExpiry,
                 usageFraction = usageFraction,
+                normalizedCode = StaffPortalHelpers.normalizeSearchText(invite.code),
             )
             grouped.getOrPut(invite.schoolId) { ArrayList() }.add(entry)
         }
         grouped.mapValues { (_, items) -> StableList(items) }
+    }
+
+    val normalizedSchoolMetadataById = remember(schools) {
+        val index = HashMap<String, String>(schools.size * 2)
+        for (school in schools) {
+            val metadata = buildString {
+                append(school.name)
+                append(' ')
+                append(school.id)
+                append(' ')
+                append(school.level)
+            }
+            index[school.id] = StaffPortalHelpers.normalizeSearchText(metadata)
+        }
+        index
     }
 
     val normalizedQuery = remember(searchQuery) {
@@ -327,6 +344,7 @@ internal fun AdminSchoolsScreen(
 
     val displayedSchools = remember(
         schools,
+        normalizedSchoolMetadataById,
         invitesBySchool,
         levelFilter,
         hideInactiveInvites,
@@ -344,29 +362,18 @@ internal fun AdminSchoolsScreen(
                 if (normalizedQuery.isEmpty()) {
                     return@filter true
                 }
+                if (isGlobalAdmin) {
+                    val normalizedSchoolMetadata = normalizedSchoolMetadataById[school.id].orEmpty()
+                    if (normalizedSchoolMetadata.contains(normalizedQuery)) {
+                        return@filter true
+                    }
+                }
                 val schoolInvites = invitesBySchool[school.id].orEmpty()
-                val visibleInvites = if (hideInactiveInvites) {
-                    schoolInvites.filter { item ->
+                schoolInvites.any { item ->
+                    val isVisibleInvite = !hideInactiveInvites ||
                         resolveInviteStatus(item.invite, item.expiresMillis, nowMillis).tone == InviteVisualTone.ACTIVE
-                    }
-                } else {
-                    schoolInvites
+                    isVisibleInvite && item.normalizedCode.contains(normalizedQuery)
                 }
-                val searchableParts = buildString {
-                    if (isGlobalAdmin) {
-                        append(school.name)
-                        append(' ')
-                        append(school.id)
-                        append(' ')
-                        append(school.level)
-                        append(' ')
-                    }
-                    for (item in visibleInvites) {
-                        append(item.invite.code)
-                        append(' ')
-                    }
-                }
-                StaffPortalHelpers.normalizeSearchText(searchableParts).contains(normalizedQuery)
             }
         }
     }

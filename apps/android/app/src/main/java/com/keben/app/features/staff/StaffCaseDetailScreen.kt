@@ -2473,7 +2473,7 @@ private fun StaffRestorativeChecklistSection(
     val steps = StaffPortalHelpers.restorativeSteps
     val completedCount = steps.count { step -> step.id in checkedSteps }
     val targetFraction = if (steps.isEmpty()) 0f else completedCount.toFloat() / steps.size.toFloat()
-    val animatedFraction by animateFloatAsState(
+    val animatedFractionState = animateFloatAsState(
         targetValue = targetFraction,
         animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
         label = "restorativeProgress",
@@ -2514,7 +2514,7 @@ private fun StaffRestorativeChecklistSection(
                         .fillMaxWidth()
                         .fillMaxHeight()
                         .graphicsLayer {
-                            scaleX = animatedFraction.coerceIn(0f, 1f)
+                            scaleX = animatedFractionState.value.coerceIn(0f, 1f)
                             transformOrigin = TransformOrigin(0f, 0.5f)
                         }
                         .background(colors.laneGreen, CircleShape),

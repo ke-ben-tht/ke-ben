@@ -342,9 +342,35 @@ internal fun AdminUsersScreen(
         StaffPortalHelpers.normalizeSearchText(searchQuery.trim())
     }
 
+    val normalizedUserSearchById = remember(users, schoolsById) {
+        val index = HashMap<String, String>(users.size * 2)
+        for (item in users) {
+            val searchable = buildString {
+                append(item.username)
+                append(' ')
+                append(item.name.orEmpty())
+                append(' ')
+                item.schoolId?.let { id ->
+                    append(id)
+                    append(' ')
+                    append(schoolsById[id]?.name.orEmpty())
+                    append(' ')
+                }
+                for (id in item.schoolIds.orEmpty()) {
+                    append(id)
+                    append(' ')
+                    append(schoolsById[id]?.name.orEmpty())
+                    append(' ')
+                }
+            }
+            index[item.id] = StaffPortalHelpers.normalizeSearchText(searchable)
+        }
+        index
+    }
+
     val filteredUsers = remember(
         users,
-        schoolsById,
+        normalizedUserSearchById,
         roleFilter,
         schoolFilter,
         statusFilter,
@@ -373,25 +399,8 @@ internal fun AdminUsersScreen(
                     return@filter false
                 }
                 if (normalizedQuery.isNotEmpty()) {
-                    val searchable = buildString {
-                        append(item.username)
-                        append(' ')
-                        append(item.name.orEmpty())
-                        append(' ')
-                        item.schoolId?.let { id ->
-                            append(id)
-                            append(' ')
-                            append(schoolsById[id]?.name.orEmpty())
-                            append(' ')
-                        }
-                        for (id in item.schoolIds.orEmpty()) {
-                            append(id)
-                            append(' ')
-                            append(schoolsById[id]?.name.orEmpty())
-                            append(' ')
-                        }
-                    }
-                    if (!StaffPortalHelpers.normalizeSearchText(searchable).contains(normalizedQuery)) {
+                    val normalizedSearchable = normalizedUserSearchById[item.id].orEmpty()
+                    if (!normalizedSearchable.contains(normalizedQuery)) {
                         return@filter false
                     }
                 }

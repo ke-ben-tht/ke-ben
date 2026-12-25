@@ -2097,7 +2097,7 @@ private fun MoodDailyBreakdownRow(
     val density = LocalDensity.current
     val useStackedRow = isAccessibilityFontScale || density.fontScale >= ANALYTICS_COMPACT_FONT_SCALE
     val toneColor = analyticsMoodToneColor(day.stat.avgMood, colors)
-    val animatedFill by animateFloatAsState(
+    val animatedFillState = animateFloatAsState(
         targetValue = day.fillFraction.coerceIn(0.06f, 1f),
         animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
         label = "moodDailyBarFill",
@@ -2147,7 +2147,7 @@ private fun MoodDailyBreakdownRow(
                     )
                 }
                 HorizontalMetricBar(
-                    fraction = animatedFill,
+                    fractionProvider = { animatedFillState.value },
                     fillColor = toneColor,
                 )
             }
@@ -2168,7 +2168,7 @@ private fun MoodDailyBreakdownRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 HorizontalMetricBar(
-                    fraction = animatedFill,
+                    fractionProvider = { animatedFillState.value },
                     fillColor = toneColor,
                     modifier = Modifier.weight(1f),
                 )
@@ -2191,12 +2191,11 @@ private fun MoodDailyBreakdownRow(
 
 @Composable
 private fun HorizontalMetricBar(
-    fraction: Float,
+    fractionProvider: () -> Float,
     fillColor: Color,
     modifier: Modifier = Modifier,
 ) {
     val colors = KeBenTheme.colors
-    val clamped = fraction.coerceIn(0f, 1f)
 
     Canvas(
         modifier = modifier
@@ -2204,6 +2203,7 @@ private fun HorizontalMetricBar(
             .height(8.dp)
             .semantics { hideFromAccessibility() },
     ) {
+        val clamped = fractionProvider().coerceIn(0f, 1f)
         val radius = CornerRadius(size.height * 0.5f, size.height * 0.5f)
         drawRoundRect(
             color = colors.pillTrackBackground,
@@ -2378,7 +2378,7 @@ private fun HeatmapDimensionCard(
                         } else {
                             0f
                         }
-                        val animatedFraction by animateFloatAsState(
+                        val animatedFractionState = animateFloatAsState(
                             targetValue = targetBarFraction,
                             animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
                             label = "heatmapBarFraction",
@@ -2415,7 +2415,7 @@ private fun HeatmapDimensionCard(
                                 )
                             }
                             HorizontalMetricBar(
-                                fraction = animatedFraction,
+                                fractionProvider = { animatedFractionState.value },
                                 fillColor = barColor,
                             )
                         }
