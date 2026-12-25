@@ -774,7 +774,13 @@ final class CaseTriageAndFormatTests: XCTestCase {
             viewportHeightPt: 860,
             spanPt: min(400, 860 * 0.56),
             scalePx: 3,
-            input: ParabolicDomeInput(enabled: true, progress: 0),
+            input: ParabolicDomeInput(
+                enabled: true,
+                progress: 0,
+                offsetY: 14,
+                apexBounce: 12,
+                rippleOffset: 8
+            ),
             isHighContrast: false
         )
         let midMorphMetrics = computeParabolicDomeMetrics(
@@ -785,12 +791,20 @@ final class CaseTriageAndFormatTests: XCTestCase {
             input: ParabolicDomeInput(enabled: true, progress: 0.4),
             isHighContrast: false
         )
+        let settlingCircleMetrics = computeParabolicDomeMetrics(
+            viewportWidthPt: 400,
+            viewportHeightPt: 860,
+            spanPt: min(400, 860 * 0.56),
+            scalePx: 3,
+            input: ParabolicDomeInput(enabled: true, progress: 1, ringsReveal: 0.55),
+            isHighContrast: false
+        )
         let circleMetrics = computeParabolicDomeMetrics(
             viewportWidthPt: 400,
             viewportHeightPt: 860,
             spanPt: min(400, 860 * 0.56),
             scalePx: 3,
-            input: ParabolicDomeInput(enabled: true, progress: 1),
+            input: ParabolicDomeInput(enabled: true, progress: 1, ringsReveal: 1, offsetY: -12),
             isHighContrast: false
         )
         let largeCircleMetrics = computeParabolicDomeMetrics(
@@ -798,14 +812,17 @@ final class CaseTriageAndFormatTests: XCTestCase {
             viewportHeightPt: 1024,
             spanPt: min(768, 1024 * 0.56),
             scalePx: 3,
-            input: ParabolicDomeInput(enabled: true, progress: 1),
+            input: ParabolicDomeInput(enabled: true, progress: 1, ringsReveal: 1),
             isHighContrast: false
         )
         XCTAssertEqual(domeMetrics.morph, 0, accuracy: 0.0001)
         XCTAssertEqual(domeMetrics.tintWeight, 1, accuracy: 0.0001)
         XCTAssertEqual(domeMetrics.waveAttenuation, 1, accuracy: 0.0001)
+        XCTAssertEqual(domeMetrics.aberrationPx, 0, accuracy: 0.0001)
         XCTAssertGreaterThanOrEqual(domeMetrics.bottomPlaneYPx, 860 * 3 + domeMetrics.bevelPx)
-        XCTAssertGreaterThan(midMorphMetrics.aberrationPx, domeMetrics.aberrationPx * 2.0)
+        XCTAssertGreaterThanOrEqual(midMorphMetrics.aberrationPx, 120)
+        XCTAssertGreaterThan(settlingCircleMetrics.aberrationPx, 0)
+        XCTAssertLessThan(settlingCircleMetrics.aberrationPx, midMorphMetrics.aberrationPx)
         XCTAssertEqual(circleMetrics.morph, 1, accuracy: 0.0001)
         XCTAssertEqual(circleMetrics.tintWeight, 0, accuracy: 0.0001)
         XCTAssertEqual(circleMetrics.waveAttenuation, 0, accuracy: 0.0001)

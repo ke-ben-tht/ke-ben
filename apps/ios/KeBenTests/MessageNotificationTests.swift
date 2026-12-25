@@ -1595,6 +1595,76 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertGreaterThan(center.caseEventSequence(for: "case_evict_target"), 0)
     }
 
+    @MainActor
+    func testDiscreetModePurgesDeliveredMessageCategoryAndHashesPreferenceKeys() async throws {
+        let suiteName = "keben.notif.security.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        let snapshotDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KeBenNotifSecurity-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            testDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: snapshotDir)
+        }
+
+        let userID = "usr_sec_hash_42"
+        let legacyEnabledKey = "keben.msg.enabled.\(userID)"
+        let legacyPromptedKey = "keben.msg.prompted.\(userID)"
+        let hashedSuffix = MessageNotificationCenter.hashedPreferenceKeySuffix(for: userID)
+        let hashedEnabledKey = "keben.msg.enabled.\(hashedSuffix)"
+        let hashedPromptedKey = "keben.msg.prompted.\(hashedSuffix)"
+
+        testDefaults.set(true, forKey: legacyEnabledKey)
+        testDefaults.set(true, forKey: legacyPromptedKey)
+
+        let removedCategoriesLock = OSAllocatedUnfairLock<[Set<String>]>(initialState: [])
+        let center = MessageNotificationCenter(
+            defaults: testDefaults,
+            snapshotDirectoryURL: snapshotDir,
+            deliverNotificationHandler: { _, _, _ in },
+            removeNotificationsHandler: { _ in },
+            authorizationStatusHandler: { .authorized },
+            removeCategoryNotificationsHandler: { categories in
+                removedCategoriesLock.withLock { $0.append(categories) }
+            }
+        )
+
+        center.migrateLegacySnapshotsIfAvailable(isProtectedDataAvailable: true)
+        XCTAssertNil(testDefaults.object(forKey: legacyEnabledKey))
+        XCTAssertNil(testDefaults.object(forKey: legacyPromptedKey))
+        XCTAssertEqual(testDefaults.object(forKey: hashedEnabledKey) as? Bool, true)
+        XCTAssertEqual(testDefaults.object(forKey: hashedPromptedKey) as? Bool, true)
+
+        let session = AuthSession(
+            userID: userID,
+            username: "hs42",
+            name: "An",
+            role: "student",
+            prefs: UserPreferences(discreet_notifications: false),
+            hasPasscode: false,
+            token: "tok_sec_42",
+            serverHost: "https://kebenba.example.com"
+        )
+        await center.bindSessionAsync(session)
+        XCTAssertTrue(center.isEnabled)
+
+        center.syncUserPreferences(UserPreferences(discreet_notifications: true))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(center.activeBanner)
+        let categoriesAfterDiscreet = removedCategoriesLock.withLock { $0 }
+        XCTAssertTrue(
+            categoriesAfterDiscreet.contains([MessageNotificationCenter.messageCategoryIdentifier])
+        )
+
+        await center.removeDeliveredQuickReplyNotifications()
+        let categoriesAfterQuickReply = removedCategoriesLock.withLock { $0 }
+        XCTAssertTrue(
+            categoriesAfterQuickReply.contains([
+                MessageNotificationCenter.messageCategoryIdentifier,
+                MessageNotificationCenter.caseCategoryIdentifier
+            ])
+        )
+    }
+
     private func makeFriend(id: String, lastMessageAt: String?) -> FriendEntry {
         FriendEntry(
             friendship_id: id,

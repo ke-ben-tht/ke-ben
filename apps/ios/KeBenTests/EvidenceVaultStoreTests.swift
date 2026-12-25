@@ -2538,4 +2538,123 @@ final class EvidenceVaultStoreTests: XCTestCase {
             }
         }
     }
+
+    func testAuthenticateBiometricsRefusesUnlockWithoutLocalSharedPasscodeOrTOFU() async throws {
+        let evaluatorInvoked = NSLock()
+        nonisolated(unsafe) var evaluationCount = 0
+        let localKeychain = InMemoryVaultKeychainBacking()
+        let bioStore = EvidenceVaultStore(
+            rootURL: tempRoot.appendingPathComponent("ios01-no-tofu", isDirectory: true),
+            keychain: localKeychain,
+            biometricsAvailable: { true },
+            biometricEvaluator: { _ in
+                evaluatorInvoked.withLock { evaluationCount += 1 }
+                return .unlocked
+            },
+            biometryDomainStateProvider: { Data("bio-tofu-v1".utf8) }
+        )
+
+        XCTAssertFalse(bioStore.hasSharedPasscode)
+        let firstAttempt = await bioStore.authenticateBiometrics()
+        guard case .failed = firstAttempt else {
+            return XCTFail("Expected fail-closed rejection without local shared passcode, got \(firstAttempt)")
+        }
+        XCTAssertEqual(evaluatorInvoked.withLock { evaluationCount }, 0)
+        XCTAssertNil(
+            try localKeychain.loadItem(
+                service: EvidenceVaultStore.keychainService,
+                account: "vault.biometry.domain.shared.v1"
+            )
+        )
+
+        try localKeychain.saveItem(
+            data: Data("bio-tofu-v1".utf8),
+            service: EvidenceVaultStore.keychainService,
+            account: "vault.biometry.domain.shared.v1"
+        )
+        let strayDomainAttempt = await bioStore.authenticateBiometrics()
+        guard case .failed = strayDomainAttempt else {
+            return XCTFail("Expected fail-closed rejection even with stray domain state when local passcode is absent")
+        }
+        XCTAssertEqual(evaluatorInvoked.withLock { evaluationCount }, 0)
+
+        try await bioStore.syncSharedPasscodeAsync("1357")
+        XCTAssertTrue(bioStore.hasSharedPasscode)
+        let enrolledAttempt = await bioStore.authenticateBiometrics()
+        XCTAssertEqual(enrolledAttempt, .unlocked)
+        XCTAssertEqual(evaluatorInvoked.withLock { evaluationCount }, 1)
+    }
+
+    func testPickedMovieTransferRAIIAndDeferredSetupPINHydration() async throws {
+        let unownedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keben-picked-raii-drop-\(UUID().uuidString).mp4")
+        try Data("video-bytes".utf8).write(to: unownedURL)
+        EvidenceVaultStore.registerActiveTemporaryArtifact(unownedURL)
+        do {
+            let transfer = PickedMovieTransfer(fileURL: unownedURL, sha256Hex: "abc", byteCount: 11)
+            XCTAssertEqual(transfer.fileURL, unownedURL)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unownedURL.path))
+
+        let ownedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keben-picked-raii-keep-\(UUID().uuidString).mp4")
+        try Data("video-bytes".utf8).write(to: ownedURL)
+        EvidenceVaultStore.registerActiveTemporaryArtifact(ownedURL)
+        defer {
+            EvidenceVaultStore.unregisterActiveTemporaryArtifact(ownedURL)
+            try? FileManager.default.removeItem(at: ownedURL)
+        }
+        let takenURL: URL
+        do {
+            let transfer = PickedMovieTransfer(fileURL: ownedURL, sha256Hex: "abc", byteCount: 11)
+            takenURL = transfer.takeFileOwnership()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(takenURL, ownedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ownedURL.path))
+
+        let sourceURL = tempRoot.appendingPathComponent("cancel-src.mp4")
+        let destURL = tempRoot.appendingPathComponent("cancel-dst.mp4")
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 64).write(to: sourceURL)
+        let cancelledTask = Task { () throws -> Void in
+            try Task.checkCancellation()
+            try PickedMovieTransfer.copyWithCompleteFileProtection(from: sourceURL, to: destURL)
+        }
+        cancelledTask.cancel()
+        do {
+            try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destURL.path))
+        }
+
+        let sharedKeychain = InMemoryVaultKeychainBacking()
+        let deferredRoot = tempRoot.appendingPathComponent("ios10-deferred-pin", isDirectory: true)
+        let seedStore = EvidenceVaultStore(
+            rootURL: deferredRoot,
+            keychain: sharedKeychain,
+            biometricsAvailable: { false }
+        )
+        try seedStore.setupPINAndUnlock("2468")
+        seedStore.lock()
+
+        let deferredStore = EvidenceVaultStore(
+            rootURL: deferredRoot,
+            keychain: sharedKeychain,
+            biometricsAvailable: { false },
+            deferInitialProbe: true
+        )
+        XCTAssertFalse(deferredStore.hasPIN)
+        do {
+            try await deferredStore.setupPINAndUnlockAsync("9999")
+            XCTFail("Expected locked error after deferred hydration discovers existing PIN")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .locked)
+        }
+        XCTAssertTrue(deferredStore.hasPIN)
+        XCTAssertTrue(deferredStore.unlockWithPIN("2468"))
+        XCTAssertFalse(deferredStore.unlockWithPIN("9999"))
+    }
 }

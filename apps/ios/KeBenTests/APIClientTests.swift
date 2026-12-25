@@ -422,7 +422,7 @@ final class APIClientTests: XCTestCase {
             throw URLError(.cancelled)
         }
 
-        for unsafeID in ["../other", "case?admin=1", "case#frag", "case%2f1", "case\n1"] {
+        for unsafeID in [".", " . ", "../other", "case?admin=1", "case#frag", "case%2f1", "case\n1"] {
             do {
                 _ = try await client.caseDetail(id: unsafeID, for: session)
                 XCTFail("Expected APIErr.badURL for \(unsafeID)")
@@ -2007,6 +2007,7 @@ final class APIClientTests: XCTestCase {
             let input = ParabolicDomeInput(
                 enabled: true,
                 progress: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -0.2, max: 1.2),
+                ringsReveal: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -0.2, max: 1.2),
                 innerGlowIntensity: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: 0, max: 1.5),
                 offsetX: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -600, max: 600),
                 offsetY: useExtreme ? extremeFloats[rng.nextInt(extremeFloats.count)] : rng.nextFloat(min: -600, max: 600),
@@ -2233,6 +2234,16 @@ final class APIClientTests: XCTestCase {
         XCTAssertFalse(fallback.summary.contains("113"))
         XCTAssertFalse(fallback.headline.contains("111"))
         XCTAssertFalse(fallback.headline.contains("113"))
+
+        let lockedFallback = WHO5LocalFallbackBuilder.build(
+            from: lowResult,
+            includeHistoricalComparison: false
+        )
+        XCTAssertNil(lockedFallback.score_delta)
+        XCTAssertNil(lockedFallback.previous_total_score)
+        XCTAssertNil(lockedFallback.previous_created_at)
+        XCTAssertFalse(lockedFallback.headline.contains("lần trước"))
+        XCTAssertFalse(lockedFallback.summary.contains("lần trước"))
     }
 
     private static func waitForSemaphore(
