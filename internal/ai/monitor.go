@@ -246,37 +246,42 @@ func (m *Monitor) recordTurn(event turnTelemetry) {
 	if m.logger == nil {
 		return
 	}
-	attrs := []any{
-		"outcome", event.outcome,
-		"level", event.level,
-		"flow", event.flow,
-		"turn", event.turn,
-		"latency_ms", event.latency.Milliseconds(),
+	isWarning := event.outcome != OutcomeOK && event.outcome != OutcomeTurnLimit || event.fallback
+	logLevel := slog.LevelInfo
+	if isWarning {
+		logLevel = slog.LevelWarn
 	}
+	if !m.logger.Enabled(context.Background(), logLevel) {
+		return
+	}
+	var attrBuf [12]slog.Attr
+	attrs := attrBuf[:0]
+	attrs = append(attrs,
+		slog.String("outcome", event.outcome),
+		slog.String("level", event.level),
+		slog.String("flow", event.flow),
+		slog.Int("turn", event.turn),
+		slog.Int64("latency_ms", event.latency.Milliseconds()),
+	)
 	if event.provider != "" {
-		attrs = append(attrs, "provider", event.provider)
+		attrs = append(attrs, slog.String("provider", event.provider))
 	}
 	if event.fallback {
-		attrs = append(attrs, "fallback", true)
+		attrs = append(attrs, slog.Bool("fallback", true))
 		if event.fallbackReason != "" {
-			attrs = append(attrs, "fallback_reason", event.fallbackReason)
+			attrs = append(attrs, slog.String("fallback_reason", event.fallbackReason))
 		}
 	}
 	if event.reason != "" {
-		attrs = append(attrs, "reason", event.reason)
+		attrs = append(attrs, slog.String("reason", event.reason))
 	}
 	if event.outcome == OutcomeJailbreak {
-		attrs = append(attrs, "jailbreak_count", event.jailbreakCount)
+		attrs = append(attrs, slog.Uint64("jailbreak_count", uint64(event.jailbreakCount)))
 	}
-	isWarning := event.outcome != OutcomeOK && event.outcome != OutcomeTurnLimit || event.fallback
-	if isWarning {
-		if event.userID != "" {
-			attrs = append(attrs, "user_id", event.userID)
-		}
-		m.logger.Warn("ai_turn", attrs...)
-		return
+	if isWarning && event.userID != "" {
+		attrs = append(attrs, slog.String("user_id", event.userID))
 	}
-	m.logger.Info("ai_turn", attrs...)
+	m.logger.LogAttrs(context.Background(), logLevel, "ai_turn", attrs...)
 }
 
 func (m *Monitor) recordWHO5(source, provider string, fallback bool, fallbackReason, reason string, latency time.Duration) {
@@ -292,27 +297,32 @@ func (m *Monitor) recordWHO5(source, provider string, fallback bool, fallbackRea
 	if m.logger == nil {
 		return
 	}
-	attrs := []any{
-		"source", source,
-		"latency_ms", latency.Milliseconds(),
+	logLevel := slog.LevelWarn
+	if source == WHO5SourceAI && !fallback {
+		logLevel = slog.LevelInfo
 	}
+	if !m.logger.Enabled(context.Background(), logLevel) {
+		return
+	}
+	var attrBuf [8]slog.Attr
+	attrs := attrBuf[:0]
+	attrs = append(attrs,
+		slog.String("source", source),
+		slog.Int64("latency_ms", latency.Milliseconds()),
+	)
 	if provider != "" {
-		attrs = append(attrs, "provider", provider)
+		attrs = append(attrs, slog.String("provider", provider))
 	}
 	if fallback {
-		attrs = append(attrs, "fallback", true)
+		attrs = append(attrs, slog.Bool("fallback", true))
 		if fallbackReason != "" {
-			attrs = append(attrs, "fallback_reason", fallbackReason)
+			attrs = append(attrs, slog.String("fallback_reason", fallbackReason))
 		}
 	}
 	if reason != "" {
-		attrs = append(attrs, "reason", reason)
+		attrs = append(attrs, slog.String("reason", reason))
 	}
-	if source == WHO5SourceAI && !fallback {
-		m.logger.Info("ai_who5", attrs...)
-		return
-	}
-	m.logger.Warn("ai_who5", attrs...)
+	m.logger.LogAttrs(context.Background(), logLevel, "ai_who5", attrs...)
 }
 
 func (m *Monitor) snapshot() MonitorSnapshot {

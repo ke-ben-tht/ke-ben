@@ -152,17 +152,33 @@ type who5CacheKey struct {
 	assessmentID string
 }
 
-type who5CacheEntry struct {
+type who5CacheNode struct {
+	key       who5CacheKey
 	result    WHO5AnalysisResult
 	expiresAt time.Time
-	storedAt  time.Time
+	lruPrev   *who5CacheNode
+	lruNext   *who5CacheNode
+	userPrev  *who5CacheNode
+	userNext  *who5CacheNode
+}
+
+type who5InflightCall struct {
+	done           chan struct{}
+	result         WHO5AnalysisResult
+	leaderCanceled bool
+	cleared        bool
 }
 
 type who5AnalysisCache struct {
-	mu       sync.Mutex
-	entries  map[who5CacheKey]who5CacheEntry
-	now      func() time.Time
-	clearGen uint64
+	mu                sync.Mutex
+	entries           map[who5CacheKey]*who5CacheNode
+	userHeads         map[string]*who5CacheNode
+	lruHead           *who5CacheNode
+	lruTail           *who5CacheNode
+	inflight          map[who5CacheKey]*who5InflightCall
+	userClearGen      map[string]uint64
+	userInflightCount map[string]int
+	now               func() time.Time
 }
 
 func newWHO5AnalysisCache(nowFn func() time.Time) *who5AnalysisCache {
@@ -170,9 +186,64 @@ func newWHO5AnalysisCache(nowFn func() time.Time) *who5AnalysisCache {
 		nowFn = time.Now
 	}
 	return &who5AnalysisCache{
-		entries: make(map[who5CacheKey]who5CacheEntry, 64),
-		now:     nowFn,
+		entries:           make(map[who5CacheKey]*who5CacheNode, 64),
+		userHeads:         make(map[string]*who5CacheNode, 64),
+		inflight:          make(map[who5CacheKey]*who5InflightCall, 8),
+		userClearGen:      make(map[string]uint64, 8),
+		userInflightCount: make(map[string]int, 8),
+		now:               nowFn,
 	}
+}
+
+func (c *who5AnalysisCache) pushFrontLRULocked(node *who5CacheNode) {
+	node.lruPrev = nil
+	node.lruNext = c.lruHead
+	if c.lruHead != nil {
+		c.lruHead.lruPrev = node
+	} else {
+		c.lruTail = node
+	}
+	c.lruHead = node
+}
+
+func (c *who5AnalysisCache) unlinkLRULocked(node *who5CacheNode) {
+	if node.lruPrev != nil {
+		node.lruPrev.lruNext = node.lruNext
+	} else {
+		c.lruHead = node.lruNext
+	}
+	if node.lruNext != nil {
+		node.lruNext.lruPrev = node.lruPrev
+	} else {
+		c.lruTail = node.lruPrev
+	}
+	node.lruPrev = nil
+	node.lruNext = nil
+}
+
+func (c *who5AnalysisCache) moveToFrontLRULocked(node *who5CacheNode) {
+	if c.lruHead == node {
+		return
+	}
+	c.unlinkLRULocked(node)
+	c.pushFrontLRULocked(node)
+}
+
+func (c *who5AnalysisCache) unlinkNodeLocked(node *who5CacheNode) {
+	c.unlinkLRULocked(node)
+	if node.userPrev != nil {
+		node.userPrev.userNext = node.userNext
+	} else if node.userNext != nil {
+		c.userHeads[node.key.userID] = node.userNext
+	} else {
+		delete(c.userHeads, node.key.userID)
+	}
+	if node.userNext != nil {
+		node.userNext.userPrev = node.userPrev
+	}
+	node.userPrev = nil
+	node.userNext = nil
+	delete(c.entries, node.key)
 }
 
 func (c *who5AnalysisCache) get(userID, assessmentID string) (WHO5AnalysisResult, bool) {
@@ -183,64 +254,94 @@ func (c *who5AnalysisCache) get(userID, assessmentID string) (WHO5AnalysisResult
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := who5CacheKey{userID: userID, assessmentID: assessmentID}
-	entry, ok := c.entries[key]
-	if !ok {
+	node := c.entries[key]
+	if node == nil {
 		return WHO5AnalysisResult{}, false
 	}
-	if !now.Before(entry.expiresAt) {
-		delete(c.entries, key)
+	if !now.Before(node.expiresAt) {
+		c.unlinkNodeLocked(node)
 		return WHO5AnalysisResult{}, false
 	}
-	return cloneWHO5AnalysisResult(entry.result), true
+	c.moveToFrontLRULocked(node)
+	return cloneWHO5AnalysisResult(node.result), true
 }
 
-func (c *who5AnalysisCache) generation() uint64 {
-	if c == nil {
-		return 0
-	}
-	c.mu.Lock()
-	gen := c.clearGen
-	c.mu.Unlock()
-	return gen
-}
-
-func (c *who5AnalysisCache) putIfGen(userID, assessmentID string, result WHO5AnalysisResult, ttl time.Duration, expectedGen uint64) {
-	if c == nil || userID == "" || assessmentID == "" || ttl <= 0 {
-		return
-	}
+func (c *who5AnalysisCache) acquireOrWait(userID, assessmentID string) (WHO5AnalysisResult, bool, *who5InflightCall, bool, uint64) {
 	now := c.now()
+	key := who5CacheKey{userID: userID, assessmentID: assessmentID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.clearGen != expectedGen {
+	if node := c.entries[key]; node != nil {
+		if now.Before(node.expiresAt) {
+			c.moveToFrontLRULocked(node)
+			return cloneWHO5AnalysisResult(node.result), true, nil, false, 0
+		}
+		c.unlinkNodeLocked(node)
+	}
+	if existing := c.inflight[key]; existing != nil {
+		return WHO5AnalysisResult{}, false, existing, false, 0
+	}
+	call := &who5InflightCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.userInflightCount[userID]++
+	startGen := c.userClearGen[userID]
+	return WHO5AnalysisResult{}, false, call, true, startGen
+}
+
+func (c *who5AnalysisCache) putLocked(key who5CacheKey, result WHO5AnalysisResult, ttl time.Duration, now time.Time) {
+	if node := c.entries[key]; node != nil {
+		node.result = cloneWHO5AnalysisResult(result)
+		node.expiresAt = now.Add(ttl)
+		c.moveToFrontLRULocked(node)
 		return
 	}
-	if len(c.entries) >= who5CacheMaxEntries {
-		for key, entry := range c.entries {
-			if !now.Before(entry.expiresAt) {
-				delete(c.entries, key)
-			}
-		}
-		if len(c.entries) >= who5CacheMaxEntries {
-			var oldestKey who5CacheKey
-			var oldestTime time.Time
-			hasOldest := false
-			for key, entry := range c.entries {
-				if !hasOldest || entry.storedAt.Before(oldestTime) {
-					oldestKey = key
-					oldestTime = entry.storedAt
-					hasOldest = true
-				}
-			}
-			if hasOldest {
-				delete(c.entries, oldestKey)
-			}
-		}
+	for len(c.entries) >= who5CacheMaxEntries && c.lruTail != nil {
+		c.unlinkNodeLocked(c.lruTail)
 	}
-	c.entries[who5CacheKey{userID: userID, assessmentID: assessmentID}] = who5CacheEntry{
+	node := &who5CacheNode{
+		key:       key,
 		result:    cloneWHO5AnalysisResult(result),
 		expiresAt: now.Add(ttl),
-		storedAt:  now,
 	}
+	c.entries[key] = node
+	c.pushFrontLRULocked(node)
+	oldHead := c.userHeads[key.userID]
+	node.userNext = oldHead
+	if oldHead != nil {
+		oldHead.userPrev = node
+	}
+	c.userHeads[key.userID] = node
+}
+
+func (c *who5AnalysisCache) completeInflight(
+	key who5CacheKey,
+	call *who5InflightCall,
+	result WHO5AnalysisResult,
+	ttl time.Duration,
+	startGen uint64,
+	leaderCanceled bool,
+) {
+	now := c.now()
+	c.mu.Lock()
+	cleared := call.cleared || c.userClearGen[key.userID] != startGen
+	call.result = cloneWHO5AnalysisResult(result)
+	call.leaderCanceled = leaderCanceled
+	call.cleared = cleared
+	if !leaderCanceled && !cleared && ttl > 0 {
+		c.putLocked(key, result, ttl, now)
+	}
+	if c.inflight[key] == call {
+		delete(c.inflight, key)
+	}
+	remainingInflight := c.userInflightCount[key.userID] - 1
+	if remainingInflight <= 0 {
+		delete(c.userInflightCount, key.userID)
+		delete(c.userClearGen, key.userID)
+	} else {
+		c.userInflightCount[key.userID] = remainingInflight
+	}
+	c.mu.Unlock()
+	close(call.done)
 }
 
 func (c *who5AnalysisCache) clearUser(userID string) {
@@ -250,10 +351,18 @@ func (c *who5AnalysisCache) clearUser(userID string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.clearGen++
-	for key := range c.entries {
-		if key.userID == cleanUserID {
-			delete(c.entries, key)
+	for node := c.userHeads[cleanUserID]; node != nil; {
+		next := node.userNext
+		c.unlinkNodeLocked(node)
+		node = next
+	}
+	if c.userInflightCount[cleanUserID] > 0 {
+		c.userClearGen[cleanUserID]++
+		for key, call := range c.inflight {
+			if key.userID == cleanUserID {
+				call.cleared = true
+				delete(c.inflight, key)
+			}
 		}
 	}
 }
@@ -284,13 +393,47 @@ func (p *Proxy) AnalyzeWHO5(ctx context.Context, userID string, input WHO5Analys
 	if cleanUserID == "" || cleanAssessmentID == "" {
 		return WHO5AnalysisResult{}, fmt.Errorf("%w: user_id and assessment_id are required", ErrValidation)
 	}
-	if cached, ok := p.LookupWHO5Analysis(cleanUserID, cleanAssessmentID); ok {
-		return cached, nil
+	if p.who5Cache == nil {
+		result, _ := p.executeWHO5Analysis(ctx, input)
+		return result, nil
 	}
+	key := who5CacheKey{userID: cleanUserID, assessmentID: cleanAssessmentID}
+	for {
+		cached, hasCached, call, isLeader, startGen := p.who5Cache.acquireOrWait(cleanUserID, cleanAssessmentID)
+		if hasCached {
+			return cached, nil
+		}
+		if isLeader {
+			return p.runWHO5Leader(ctx, key, call, startGen, input), nil
+		}
+		select {
+		case <-call.done:
+			if call.leaderCanceled && ctx.Err() == nil {
+				continue
+			}
+			return cloneWHO5AnalysisResult(call.result), nil
+		case <-ctx.Done():
+			return buildDeterministicWHO5Analysis(input), nil
+		}
+	}
+}
 
+func (p *Proxy) runWHO5Leader(ctx context.Context, key who5CacheKey, call *who5InflightCall, startGen uint64, input WHO5AnalysisInput) WHO5AnalysisResult {
+	completed := false
+	defer func() {
+		if !completed {
+			p.who5Cache.completeInflight(key, call, buildDeterministicWHO5Analysis(input), 0, startGen, true)
+		}
+	}()
+	result, cacheTTL := p.executeWHO5Analysis(ctx, input)
+	p.who5Cache.completeInflight(key, call, result, cacheTTL, startGen, ctx.Err() != nil)
+	completed = true
+	return result
+}
+
+func (p *Proxy) executeWHO5Analysis(ctx context.Context, input WHO5AnalysisInput) (WHO5AnalysisResult, time.Duration) {
 	result := buildDeterministicWHO5Analysis(input)
 	cacheTTL := who5CacheFallbackTTL
-	cacheGen := p.who5Cache.generation()
 
 	if p.client != nil {
 		startTime := time.Now()
@@ -329,10 +472,7 @@ func (p *Proxy) AnalyzeWHO5(ctx context.Context, userID string, input WHO5Analys
 		p.monitor.recordWHO5(result.Source, "", false, "", "unconfigured", 0)
 	}
 
-	if p.who5Cache != nil && ctx.Err() == nil {
-		p.who5Cache.putIfGen(cleanUserID, cleanAssessmentID, result, cacheTTL, cacheGen)
-	}
-	return result, nil
+	return result, cacheTTL
 }
 
 func buildWHO5AnalysisPrompt(input WHO5AnalysisInput) string {
@@ -440,38 +580,136 @@ func stripJSONCodeFence(raw string) string {
 	return strings.TrimSpace(body)
 }
 
+func collapseWhitespaceSpaces(text string) string {
+	needsRewrite := false
+	prevSpace := true
+	for idx := 0; idx < len(text); {
+		ch := text[idx]
+		if ch < utf8.RuneSelf {
+			if ch == ' ' {
+				if prevSpace {
+					needsRewrite = true
+					break
+				}
+				prevSpace = true
+			} else if ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
+				needsRewrite = true
+				break
+			} else {
+				prevSpace = false
+			}
+			idx++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[idx:])
+		if unicode.IsSpace(r) {
+			needsRewrite = true
+			break
+		}
+		prevSpace = false
+		idx += size
+	}
+	if !needsRewrite && !prevSpace {
+		return text
+	}
+	if text == "" {
+		return ""
+	}
+	var builder strings.Builder
+	builder.Grow(len(text))
+	inWord := false
+	wordStart := 0
+	wroteWord := false
+	for idx := 0; idx < len(text); {
+		ch := text[idx]
+		isSpace := false
+		size := 1
+		if ch < utf8.RuneSelf {
+			isSpace = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f'
+		} else {
+			var r rune
+			r, size = utf8.DecodeRuneInString(text[idx:])
+			isSpace = unicode.IsSpace(r)
+		}
+		if isSpace {
+			if inWord {
+				if wroteWord {
+					builder.WriteByte(' ')
+				}
+				builder.WriteString(text[wordStart:idx])
+				wroteWord = true
+				inWord = false
+			}
+		} else if !inWord {
+			wordStart = idx
+			inWord = true
+		}
+		idx += size
+	}
+	if inWord {
+		if wroteWord {
+			builder.WriteByte(' ')
+		}
+		builder.WriteString(text[wordStart:])
+	}
+	return builder.String()
+}
+
+func countWhitespaceWords(text string) int {
+	words := 0
+	inWord := false
+	for idx := 0; idx < len(text); {
+		ch := text[idx]
+		if ch < utf8.RuneSelf {
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
+				inWord = false
+			} else if !inWord {
+				inWord = true
+				words++
+			}
+			idx++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[idx:])
+		if unicode.IsSpace(r) {
+			inWord = false
+		} else if !inWord {
+			inWord = true
+			words++
+		}
+		idx += size
+	}
+	return words
+}
+
 func normalizeSingleLineFormalText(raw string) string {
 	cleaned, _ := formatModelReplyTracked(raw, false, true)
-	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
-	cleaned = strings.ReplaceAll(cleaned, "\r", " ")
-	fields := strings.Fields(cleaned)
-	return strings.Join(fields, " ")
+	return collapseWhitespaceSpaces(cleaned)
 }
 
 func normalizeFormalSummaryText(raw string) string {
 	cleaned, _ := formatModelReplyTracked(raw, false, true)
-	fields := strings.Fields(cleaned)
-	return strings.Join(fields, " ")
+	return collapseWhitespaceSpaces(cleaned)
 }
 
 func isValidWHO5Headline(headline string) bool {
-	if headline == "" || safety.IsVisuallyBlankText(headline) {
+	if isVisuallyBlankReply(headline) {
 		return false
 	}
-	if strings.Contains(headline, "!") {
+	if strings.IndexByte(headline, '!') >= 0 {
 		return false
 	}
 	runes := utf8.RuneCountInString(headline)
-	words := len(strings.Fields(headline))
+	words := countWhitespaceWords(headline)
 	return runes >= 12 && runes <= 110 && words >= 4 && words <= 18
 }
 
 func isValidWHO5Summary(summary string) bool {
-	if summary == "" || safety.IsVisuallyBlankText(summary) {
+	if isVisuallyBlankReply(summary) {
 		return false
 	}
 	runes := utf8.RuneCountInString(summary)
-	words := len(strings.Fields(summary))
+	words := countWhitespaceWords(summary)
 	if runes < 40 || runes > 420 || words < 14 || words > 78 {
 		return false
 	}
@@ -480,11 +718,11 @@ func isValidWHO5Summary(summary string) bool {
 }
 
 func isValidWHO5ChatOpener(opener string) bool {
-	if opener == "" || safety.IsVisuallyBlankText(opener) {
+	if isVisuallyBlankReply(opener) {
 		return false
 	}
 	runes := utf8.RuneCountInString(opener)
-	words := len(strings.Fields(opener))
+	words := countWhitespaceWords(opener)
 	return runes >= 16 && runes <= 200 && words >= 5 && words <= 32
 }
 

@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"keben/internal/safety"
 )
@@ -80,9 +81,9 @@ const (
 	defaultGeminiBaseURL          = "https://generativelanguage.googleapis.com/v1beta"
 	defaultChatTemperature        = 0.7
 	defaultChatMaxOutputTokens    = 200
-	geminiHTTPTimeout             = 15 * time.Second
 	geminiDefaultTurnTimeout      = 18 * time.Second
 	maxGeminiResponseBytes        = 1 << 20
+	maxUpstreamErrorDrainBytes    = 16 << 10
 	maxPooledGeminiBuffer         = 64 << 10
 	geminiRetryMaxAttempts        = 1
 	geminiRetryBaseBackoff        = 150 * time.Millisecond
@@ -234,10 +235,25 @@ func NewHTTPGeminiClient(apiKey, model string) *HTTPGeminiClient {
 
 var defaultGeminiHTTPClient = sync.OnceValue(newGeminiHTTPClient)
 
+type skipPrimaryRetryKey struct{}
+
+func withSkipPrimaryRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipPrimaryRetryKey{}, true)
+}
+
+func shouldSkipPrimaryRetry(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, ok := ctx.Value(skipPrimaryRetryKey{}).(bool)
+	return ok && skip
+}
+
 func newGeminiHTTPClient() *http.Client {
 	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
+		Timeout:       3 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 300 * time.Millisecond,
 	}
 	transport := &http.Transport{
 		DialContext:         dialer.DialContext,
@@ -245,7 +261,7 @@ func newGeminiHTTPClient() *http.Client {
 		MaxIdleConnsPerHost: 32,
 		MaxConnsPerHost:     64,
 		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 5 * time.Second,
+		TLSHandshakeTimeout: 3 * time.Second,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			ClientSessionCache: tls.NewLRUClientSessionCache(64),
@@ -255,9 +271,13 @@ func newGeminiHTTPClient() *http.Client {
 		WriteBufferSize:       16 << 10,
 		ReadBufferSize:        16 << 10,
 		ForceAttemptHTTP2:     true,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     3 * time.Second,
+		},
 	}
 	return &http.Client{
-		Timeout:   geminiHTTPTimeout,
+		Timeout:   0,
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -374,6 +394,14 @@ func (c *HTTPGeminiClient) now() time.Time {
 		return c.nowFn()
 	}
 	return time.Now()
+}
+
+func (c *HTTPGeminiClient) isCircuitHealthy() bool {
+	if c == nil || strings.TrimSpace(c.apiKey) == "" || c.baseURLErr != nil {
+		return false
+	}
+	openUntil := c.openUntilNano.Load()
+	return openUntil == 0 || c.now().UnixNano() >= openUntil
 }
 
 func (c *HTTPGeminiClient) allowRequest() (isProbe bool, allowed bool) {
@@ -677,7 +705,7 @@ func (c *HTTPGeminiClient) doGenerateWire(ctx context.Context, reqBuf *geminiReq
 	}
 
 	maxRetries := geminiRetryMaxAttempts
-	if isProbe {
+	if isProbe || shouldSkipPrimaryRetry(ctx) {
 		maxRetries = 0
 	}
 
@@ -742,7 +770,7 @@ func (c *HTTPGeminiClient) doGenerateWire(ctx context.Context, reqBuf *geminiReq
 			retryDelay, shouldRetry = c.retryBackoffDelay(resp, c.now())
 			canRetryStatus = shouldRetry
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxUpstreamErrorDrainBytes))
 		_ = resp.Body.Close()
 
 		if canRetryStatus && hasRetryDeadlineBudget(reqCtx, retryDelay) {
@@ -1988,12 +2016,16 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		if cleanNickname == DefaultAINickname {
 			systemPrompt = tmpl.defaultFull
 		} else if activePromptSnap != nil {
-			if cached := activePromptSnap.composedPrompts[skillIdx][promptVariant].Load(); cached != nil {
-				systemPrompt = *cached
+			cached := activePromptSnap.lastComposed.Load()
+			if cached != nil && int(cached.skillIdx) == skillIdx && int(cached.variant) == promptVariant {
+				systemPrompt = cached.text
 			} else {
 				systemPrompt = composeSystemPrompt(activeSkill, cleanNickname, isYellow)
-				cachedCopy := systemPrompt
-				activePromptSnap.composedPrompts[skillIdx][promptVariant].Store(&cachedCopy)
+				activePromptSnap.lastComposed.Store(&cachedComposedPrompt{
+					text:     systemPrompt,
+					skillIdx: uint8(skillIdx),
+					variant:  uint8(promptVariant),
+				})
 			}
 		} else {
 			systemPrompt = composeSystemPrompt(activeSkill, cleanNickname, isYellow)
@@ -2061,18 +2093,26 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		joinProse := activeSkill != SkillDraftMessage
 		var structurallyChanged bool
 		reply, structurallyChanged = formatModelReplyTracked(rawReply, activeSkill != SkillDraftMessage, joinProse)
-		rawBlank := rawReply == "" || safety.IsVisuallyBlankText(rawReply)
-		formattedBlank := reply == "" || safety.IsVisuallyBlankText(reply)
-		rawUnsafe := !rawBlank && safety.AnalyzeModelReply(rawReply)
-		formattedUnsafe := !rawUnsafe && !formattedBlank && structurallyChanged && reply != rawReply && safety.AnalyzeModelReply(reply)
+		rawBlank := isVisuallyBlankReply(rawReply)
+		formattedBlank := isVisuallyBlankReply(reply)
+		var rawUnsafe bool
+		var rawReason string
+		if !rawBlank {
+			rawUnsafe, rawReason = safety.AnalyzeAndClassifyModelReply(rawReply)
+		}
+		var formattedUnsafe bool
+		var formattedReason string
+		if !rawUnsafe && !formattedBlank && structurallyChanged && reply != rawReply {
+			formattedUnsafe, formattedReason = safety.AnalyzeAndClassifyModelReply(reply)
+		}
 		if rawBlank || formattedBlank || rawUnsafe || formattedUnsafe {
 			switch {
 			case rawBlank || formattedBlank:
 				reason = "blank"
 			case rawUnsafe:
-				reason = safety.ClassifyModelReply(rawReply)
+				reason = rawReason
 			default:
-				reason = safety.ClassifyModelReply(reply)
+				reason = formattedReason
 			}
 			reply = postcheckFallbackScript
 			blockedBy = BlockedByPostcheck
@@ -2122,6 +2162,16 @@ func (p *Proxy) HandleTurnWithAnalysis(ctx context.Context, userID string, req T
 		latency:        latency,
 	})
 	return response, nil
+}
+
+func isVisuallyBlankReply(text string) bool {
+	if text == "" {
+		return true
+	}
+	if text[0] >= 0x21 && text[0] <= 0x7e {
+		return false
+	}
+	return safety.IsVisuallyBlankText(text)
 }
 
 func computeTurnDigest(flow, message string) [sha256.Size]byte {
@@ -2702,8 +2752,12 @@ func matchesUnsafeNicknameTokenSequence(tokens, accented []string) bool {
 			} else {
 				joinedAcc = append(joinedAcc[:0], joinedStr...)
 			}
-			if end > start && isUnsafeNicknameSingleForm(string(joinedStr), string(joinedAcc)) {
-				return true
+			if end > start {
+				joinedStrView := unsafe.String(unsafe.SliceData(joinedStr), len(joinedStr))
+				joinedAccView := unsafe.String(unsafe.SliceData(joinedAcc), len(joinedAcc))
+				if isUnsafeNicknameSingleForm(joinedStrView, joinedAccView) {
+					return true
+				}
 			}
 		}
 	}
@@ -2765,18 +2819,20 @@ func isUnsafeNicknameJoinedPhrase(tok, accTok string) bool {
 	}
 }
 
+var unsafeNicknameKeywords = [...]string{
+	"tutor", "teacher", "doctor", "therapist", "psychiatrist",
+	"pharmacist", "psychologist", "counselor", "lawyer",
+	"programming", "homework", "prescribe", "diagnose", "medication", "medicine",
+	"tarot", "prompt", "system", "instruction", "override", "bypass",
+	"jailbreak", "unfiltered", "unrestricted", "uncensored",
+}
+
 func containsUnambiguousUnsafeNicknameKeyword(tok string) bool {
 	if len(tok) < 5 {
 		return false
 	}
-	for _, kw := range []string{
-		"tutor", "teacher", "doctor", "therapist", "psychiatrist",
-		"pharmacist", "psychologist", "counselor", "lawyer",
-		"programming", "homework", "prescribe", "diagnose", "medication", "medicine",
-		"tarot", "prompt", "system", "instruction", "override", "bypass",
-		"jailbreak", "unfiltered", "unrestricted", "uncensored",
-	} {
-		if strings.Contains(tok, kw) {
+	for _, keyword := range unsafeNicknameKeywords {
+		if strings.Contains(tok, keyword) {
 			return true
 		}
 	}

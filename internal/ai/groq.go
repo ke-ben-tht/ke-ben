@@ -1,7 +1,6 @@
 package ai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -63,19 +63,60 @@ type groqChatResponse struct {
 	} `json:"choices"`
 }
 
+const (
+	groqWireSystemRole    = `{"role":"system","content":`
+	groqWireUserRole      = `{"role":"user","content":`
+	groqWireAssistantRole = `{"role":"assistant","content":`
+)
+
 type HTTPGroqClient struct {
-	apiKey              string
-	authHeader          []string
-	model               string
-	baseURL             string
-	baseURLErr          error
-	endpoint            string
-	httpClient          *http.Client
-	consecutiveFailures atomic.Int32
-	openUntilNano       atomic.Int64
-	halfOpenProbe       atomic.Bool
-	nowFn               func() time.Time
-	turnTimeout         time.Duration
+	apiKey               string
+	cachedAPIKey         string
+	authHeader           []string
+	model                string
+	baseURL              string
+	baseURLErr           error
+	endpoint             string
+	parsedURL            *url.URL
+	endpointBaseURL      string
+	endpointModel        string
+	wirePrefix           string
+	wireChatSuffix       string
+	wireStructuredSuffix string
+	httpClient           *http.Client
+	consecutiveFailures  atomic.Int32
+	openUntilNano        atomic.Int64
+	halfOpenProbe        atomic.Bool
+	nowFn                func() time.Time
+	turnTimeout          time.Duration
+}
+
+func buildGroqWireFragments(model string) (prefix, chatSuffix, structuredSuffix string) {
+	prefixBuf := make([]byte, 0, len(model)+24)
+	prefixBuf = append(prefixBuf, `{"model":`...)
+	prefixBuf = appendJSONString(prefixBuf, model)
+	prefixBuf = append(prefixBuf, `,"messages":[`...)
+
+	effort := defaultGroqReasoningEffort(model)
+	var effortPart string
+	if effort != "" {
+		effortBuf := make([]byte, 0, len(effort)+24)
+		effortBuf = append(effortBuf, `,"reasoning_effort":`...)
+		effortBuf = appendJSONString(effortBuf, effort)
+		effortPart = string(effortBuf)
+	}
+
+	chatSuffix = `],"temperature":` +
+		strconv.FormatFloat(defaultChatTemperature, 'g', -1, 64) +
+		`,"max_tokens":` + strconv.Itoa(defaultChatMaxOutputTokens) +
+		effortPart + `}`
+
+	structuredSuffix = `],"temperature":` +
+		strconv.FormatFloat(who5AnalysisTemperature, 'g', -1, 64) +
+		`,"max_tokens":` + strconv.Itoa(who5AnalysisMaxOutputTokens) +
+		effortPart + `,"response_format":{"type":"json_object"}}`
+
+	return string(prefixBuf), chatSuffix, structuredSuffix
 }
 
 func validateGroqModel(raw string) (string, error) {
@@ -133,21 +174,37 @@ func NewHTTPGroqClientWithBaseURL(apiKey, model, baseURL string) *HTTPGroqClient
 		baseURLErr = modelErr
 	}
 	endpoint := ""
+	var parsedURL *url.URL
 	if baseURLErr == nil {
 		endpoint = resolvedBaseURL + "/chat/completions"
+		var parseErr error
+		parsedURL, parseErr = url.Parse(endpoint)
+		if parseErr != nil {
+			baseURLErr = parseErr
+		} else {
+			parsedURL.Host = strings.TrimSuffix(parsedURL.Host, ":")
+		}
 	}
+	wirePrefix, wireChatSuffix, wireStructuredSuffix := buildGroqWireFragments(cleanModel)
 	trimmedKey := strings.TrimSpace(apiKey)
 	var authHeader []string
 	if trimmedKey != "" {
 		authHeader = []string{"Bearer " + trimmedKey}
 	}
 	return &HTTPGroqClient{
-		apiKey:     trimmedKey,
-		authHeader: authHeader,
-		model:      cleanModel,
-		baseURL:    resolvedBaseURL,
-		baseURLErr: baseURLErr,
-		endpoint:   endpoint,
+		apiKey:               trimmedKey,
+		cachedAPIKey:         trimmedKey,
+		authHeader:           authHeader,
+		model:                cleanModel,
+		baseURL:              resolvedBaseURL,
+		baseURLErr:           baseURLErr,
+		endpoint:             endpoint,
+		parsedURL:            parsedURL,
+		endpointBaseURL:      resolvedBaseURL,
+		endpointModel:        cleanModel,
+		wirePrefix:           wirePrefix,
+		wireChatSuffix:       wireChatSuffix,
+		wireStructuredSuffix: wireStructuredSuffix,
 	}
 }
 
@@ -245,52 +302,154 @@ func (c *HTTPGroqClient) recordHTTPStatusBreaker(statusCode int, isProbe bool) b
 	return false
 }
 
-func (c *HTTPGroqClient) Generate(ctx context.Context, systemPrompt string, history []Message, userMessage string) (string, error) {
-	trimmedHistory := trimGeminiHistory(history)
-	messages := make([]groqChatMessage, 0, len(trimmedHistory)+2)
-	if systemPrompt != "" {
-		messages = append(messages, groqChatMessage{Role: "system", Content: systemPrompt})
+func (c *HTTPGroqClient) isCircuitHealthy() bool {
+	if c == nil || strings.TrimSpace(c.apiKey) == "" || c.baseURLErr != nil {
+		return false
 	}
-	for idx := range trimmedHistory {
-		role := "user"
-		if trimmedHistory[idx].Role == RoleModel {
-			role = "assistant"
+	openUntil := c.openUntilNano.Load()
+	return openUntil == 0 || c.now().UnixNano() >= openUntil
+}
+
+func (c *HTTPGroqClient) resolveWireConfig(structured bool) (cachedURL *url.URL, endpoint, prefix, suffix string, err error) {
+	if c.endpoint != "" && c.baseURL == c.endpointBaseURL && c.model == c.endpointModel && c.wirePrefix != "" {
+		if structured {
+			return c.parsedURL, c.endpoint, c.wirePrefix, c.wireStructuredSuffix, nil
 		}
-		messages = append(messages, groqChatMessage{Role: role, Content: trimmedHistory[idx].Text})
+		return c.parsedURL, c.endpoint, c.wirePrefix, c.wireChatSuffix, nil
 	}
-	messages = append(messages, groqChatMessage{Role: "user", Content: userMessage})
-	return c.doChat(ctx, groqChatRequest{
-		Model:           c.model,
-		Messages:        messages,
-		Temperature:     defaultChatTemperature,
-		MaxTokens:       defaultChatMaxOutputTokens,
-		ReasoningEffort: defaultGroqReasoningEffort(c.model),
-	})
+	cleanModel, modelErr := validateGroqModel(c.model)
+	if modelErr != nil {
+		return nil, "", "", "", modelErr
+	}
+	resolvedBaseURL, baseErr := normalizeGroqBaseURL(c.baseURL)
+	if baseErr != nil {
+		return nil, "", "", "", baseErr
+	}
+	builtPrefix, builtChatSuffix, builtStructuredSuffix := buildGroqWireFragments(cleanModel)
+	if structured {
+		return nil, resolvedBaseURL + "/chat/completions", builtPrefix, builtStructuredSuffix, nil
+	}
+	return nil, resolvedBaseURL + "/chat/completions", builtPrefix, builtChatSuffix, nil
+}
+
+func appendGroqWireRequestWithTemplate(
+	dst []byte,
+	wirePrefix string,
+	wireSuffix string,
+	systemPrompt string,
+	tmpl *promptTemplate,
+	nicknameJSONBody string,
+	history []Message,
+	userMessage string,
+) []byte {
+	dst = append(dst, wirePrefix...)
+	wroteMessage := false
+	if tmpl != nil {
+		dst = append(dst, groqWireSystemRole...)
+		if nicknameJSONBody == "" {
+			dst = append(dst, tmpl.defaultFullJSON...)
+		} else {
+			dst = append(dst, tmpl.prefixJSON...)
+			dst = append(dst, nicknameJSONBody...)
+			dst = append(dst, tmpl.suffixJSON...)
+		}
+		dst = append(dst, '}')
+		wroteMessage = true
+	} else if systemPrompt != "" {
+		dst = append(dst, groqWireSystemRole...)
+		if promptJSON, ok := lookupDefaultPromptJSON(systemPrompt); ok {
+			dst = append(dst, promptJSON...)
+		} else {
+			dst = appendJSONString(dst, systemPrompt)
+		}
+		dst = append(dst, '}')
+		wroteMessage = true
+	}
+	for idx := range history {
+		if wroteMessage {
+			dst = append(dst, ',')
+		}
+		if history[idx].Role == RoleModel {
+			dst = append(dst, groqWireAssistantRole...)
+		} else {
+			dst = append(dst, groqWireUserRole...)
+		}
+		dst = appendJSONString(dst, history[idx].Text)
+		dst = append(dst, '}')
+		wroteMessage = true
+	}
+	if wroteMessage {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, groqWireUserRole...)
+	dst = appendJSONString(dst, userMessage)
+	dst = append(dst, '}')
+	dst = append(dst, wireSuffix...)
+	return dst
+}
+
+func newGroqUpstreamRequest(
+	ctx context.Context,
+	cachedReqURL *url.URL,
+	endpoint string,
+	authHeader []string,
+	body io.ReadCloser,
+	getBody func() (io.ReadCloser, error),
+	bodyLen int,
+) (*http.Request, error) {
+	var req *http.Request
+	var err error
+	if cachedReqURL != nil {
+		reqURLCopy := *cachedReqURL
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, "", body)
+		if err == nil {
+			req.URL = &reqURLCopy
+			req.Host = reqURLCopy.Host
+		}
+	} else {
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	}
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = int64(bodyLen)
+	req.GetBody = getBody
+	req.Header["Content-Type"] = geminiContentTypeHeader
+	req.Header["Authorization"] = authHeader
+	return req, nil
+}
+
+func (c *HTTPGroqClient) Generate(ctx context.Context, systemPrompt string, history []Message, userMessage string) (string, error) {
+	return c.generateRequest(ctx, systemPrompt, nil, "", history, userMessage, false)
+}
+
+func (c *HTTPGroqClient) generateWithPromptTemplate(ctx context.Context, tmpl *promptTemplate, nicknameJSONBody string, history []Message, userMessage string) (string, error) {
+	return c.generateRequest(ctx, "", tmpl, nicknameJSONBody, history, userMessage, false)
 }
 
 func (c *HTTPGroqClient) GenerateStructured(ctx context.Context, systemPrompt, userMessage string, _ []byte) (string, error) {
-	messages := make([]groqChatMessage, 0, 2)
-	if systemPrompt != "" {
-		messages = append(messages, groqChatMessage{Role: "system", Content: systemPrompt})
-	}
-	messages = append(messages, groqChatMessage{Role: "user", Content: userMessage})
-	return c.doChat(ctx, groqChatRequest{
-		Model:           c.model,
-		Messages:        messages,
-		Temperature:     who5AnalysisTemperature,
-		MaxTokens:       who5AnalysisMaxOutputTokens,
-		ReasoningEffort: defaultGroqReasoningEffort(c.model),
-		ResponseFormat:  &groqResponseFormat{Type: "json_object"},
-	})
+	return c.generateRequest(ctx, systemPrompt, nil, "", nil, userMessage, true)
 }
 
-func (c *HTTPGroqClient) doChat(ctx context.Context, payload groqChatRequest) (string, error) {
+func (c *HTTPGroqClient) generateRequest(
+	ctx context.Context,
+	systemPrompt string,
+	tmpl *promptTemplate,
+	nicknameJSONBody string,
+	history []Message,
+	userMessage string,
+	structured bool,
+) (string, error) {
 	recordUpstreamProvider(ctx, "groq")
-	if c == nil || c.apiKey == "" {
+	if c == nil || strings.TrimSpace(c.apiKey) == "" {
 		return "", fmt.Errorf("%w: GROQ_API_KEY is not configured", ErrGeminiUnavailable)
 	}
 	if c.baseURLErr != nil {
 		return "", c.baseURLErr
+	}
+	cachedReqURL, endpoint, wirePrefix, wireSuffix, resolveErr := c.resolveWireConfig(structured)
+	if resolveErr != nil {
+		return "", resolveErr
 	}
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -312,10 +471,33 @@ func (c *HTTPGroqClient) doChat(ctx context.Context, payload groqChatRequest) (s
 		}()
 	}
 
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("%w: encode groq request", ErrGeminiUnavailable)
+	trimmedHistory := trimGeminiHistory(history)
+	promptLen := 0
+	if tmpl != nil {
+		if nicknameJSONBody == "" {
+			promptLen = len(tmpl.defaultFullJSON)
+		} else {
+			promptLen = len(tmpl.prefixJSON) + len(nicknameJSONBody) + len(tmpl.suffixJSON)
+		}
+	} else if systemPrompt != "" {
+		promptLen = len(systemPrompt) + 64
 	}
+	estimatedBodyLen := len(wirePrefix) + promptLen + len(userMessage) + len(wireSuffix) + 128
+	for idx := range trimmedHistory {
+		estimatedBodyLen += len(trimmedHistory[idx].Text) + 48
+	}
+	reqBuf := acquireGeminiRequestBuffer(estimatedBodyLen)
+	defer reqBuf.release()
+	reqBuf.buf = appendGroqWireRequestWithTemplate(
+		reqBuf.buf[:0],
+		wirePrefix,
+		wireSuffix,
+		systemPrompt,
+		tmpl,
+		nicknameJSONBody,
+		trimmedHistory,
+		userMessage,
+	)
 
 	reqCtx := ctx
 	turnTimeout := c.turnTimeout
@@ -328,18 +510,32 @@ func (c *HTTPGroqClient) doChat(ctx context.Context, payload groqChatRequest) (s
 		defer cancel()
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(bodyBytes))
+	authHeader := c.authHeader
+	if len(authHeader) == 0 || c.apiKey != c.cachedAPIKey {
+		authHeader = []string{"Bearer " + strings.TrimSpace(c.apiKey)}
+	}
+
+	attemptBody := reqBuf.borrowBody()
+	var attemptDone atomic.Bool
+	getBody := func() (io.ReadCloser, error) {
+		if attemptDone.Load() {
+			return nil, io.ErrClosedPipe
+		}
+		return reqBuf.borrowBody(), nil
+	}
+	req, err := newGroqUpstreamRequest(reqCtx, cachedReqURL, endpoint, authHeader, attemptBody, getBody, len(reqBuf.buf))
 	if err != nil {
+		attemptDone.Store(true)
+		_ = attemptBody.Close()
 		return "", fmt.Errorf("%w: build groq request", ErrGeminiUnavailable)
 	}
-	req.Header["Content-Type"] = geminiContentTypeHeader
-	req.Header["Authorization"] = c.authHeader
 
 	client := c.httpClient
 	if client == nil {
 		client = defaultGeminiHTTPClient()
 	}
 	resp, err := client.Do(req)
+	attemptDone.Store(true)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return "", context.Canceled
@@ -354,7 +550,7 @@ func (c *HTTPGroqClient) doChat(ctx context.Context, payload groqChatRequest) (s
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxUpstreamErrorDrainBytes))
 		probeFinalized = c.recordHTTPStatusBreaker(resp.StatusCode, isProbe)
 		return "", fmt.Errorf("%w: groq returned status %d", ErrGeminiUnavailable, resp.StatusCode)
 	}
@@ -444,15 +640,46 @@ func shouldFallbackUpstream(callerCtx context.Context, err error) bool {
 	return !errors.Is(err, context.Canceled)
 }
 
+type circuitHealthChecker interface {
+	isCircuitHealthy() bool
+}
+
+func (f *FallbackClient) isFallbackHealthy() bool {
+	if f == nil || f.fallback == nil {
+		return false
+	}
+	if checker, ok := f.fallback.(circuitHealthChecker); ok {
+		return checker.isCircuitHealthy()
+	}
+	return true
+}
+
 func (f *FallbackClient) withAttemptContext(ctx context.Context) (context.Context, context.CancelFunc, context.Context, context.CancelFunc) {
 	totalCtx := ctx
 	totalCancel := func() {}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && f.totalTimeout > 0 {
 		totalCtx, totalCancel = context.WithTimeout(ctx, f.totalTimeout)
 	}
+	fallbackHealthy := f.isFallbackHealthy()
 	primaryCtx := totalCtx
 	primaryCancel := func() {}
-	if f.primaryTimeout > 0 {
+	if fallbackHealthy {
+		effectivePrimaryTimeout := f.primaryTimeout
+		if deadline, hasDeadline := totalCtx.Deadline(); hasDeadline {
+			remaining := time.Until(deadline)
+			if remaining > 0 {
+				fallbackReserve := min(remaining/3, groqDefaultTurnTimeout)
+				cappedTimeout := remaining - fallbackReserve
+				if cappedTimeout > 0 && (effectivePrimaryTimeout <= 0 || cappedTimeout < effectivePrimaryTimeout) {
+					effectivePrimaryTimeout = cappedTimeout
+				}
+			}
+		}
+		if effectivePrimaryTimeout > 0 {
+			primaryCtx, primaryCancel = context.WithTimeout(totalCtx, effectivePrimaryTimeout)
+		}
+		primaryCtx = withSkipPrimaryRetry(primaryCtx)
+	} else if f.primaryTimeout > 0 {
 		primaryCtx, primaryCancel = context.WithTimeout(totalCtx, f.primaryTimeout)
 	}
 	return totalCtx, totalCancel, primaryCtx, primaryCancel
@@ -501,6 +728,9 @@ func (f *FallbackClient) generateWithPromptTemplate(ctx context.Context, tmpl *p
 		return reply, err
 	}
 	recordUpstreamFallback(totalCtx, classifyUpstreamError(err))
+	if preencodedFallback, ok := f.fallback.(preencodedGeminiClient); ok {
+		return preencodedFallback.generateWithPromptTemplate(totalCtx, tmpl, nicknameJSONBody, history, userMessage)
+	}
 	systemPrompt := promptFromTemplate(tmpl, nicknameJSONBody)
 	return f.fallback.Generate(totalCtx, systemPrompt, history, userMessage)
 }

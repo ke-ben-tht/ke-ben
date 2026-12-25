@@ -554,10 +554,18 @@ func cleanMarkdownLine(trimmed string) string {
 		if hasBold || hasUnderline {
 			work = stripDoubleMarkers(work, hasBold, hasUnderline)
 		}
-		work = unwrapPairedDoubleTilde(work)
-		work = unwrapPairedBackticks(work)
-		work = unwrapPairedSingleEmphasis(work, '*', false)
-		work = unwrapPairedSingleEmphasis(work, '_', true)
+		if hasDoubleTilde {
+			work = unwrapPairedDoubleTilde(work)
+		}
+		if hasBacktick {
+			work = unwrapPairedBackticks(work)
+		}
+		if hasSingleStar || hasBold {
+			work = unwrapPairedSingleEmphasis(work, '*', false)
+		}
+		if hasSingleUnder || hasUnderline {
+			work = unwrapPairedSingleEmphasis(work, '_', true)
+		}
 		work = strings.TrimSpace(work)
 		if !hasBullet {
 			work = stripLeadingMarkdownHeadings(work)
@@ -688,9 +696,11 @@ func formatModelReplyTracked(raw string, stripTrailingPunctuation bool, joinPros
 		if alteredByJoin {
 			mayAlterTokens = true
 		}
-		if cleanedJoined := cleanMarkdownLine(joined); cleanedJoined != joined {
-			mayAlterTokens = true
-			joined = cleanedJoined
+		if joined != "" && (joined[0] == '#' || (len(joined) >= 2 && joined[0] == '*' && joined[1] == ' ') || hasMarkdownOrNewline(joined)) {
+			if cleanedJoined := cleanMarkdownLine(joined); cleanedJoined != joined {
+				mayAlterTokens = true
+				joined = cleanedJoined
+			}
 		}
 		if stripTrailingPunctuation {
 			var altered bool

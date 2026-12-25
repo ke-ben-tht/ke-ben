@@ -49,11 +49,17 @@ type sessionKey struct {
 	sessionID string
 }
 
+type cachedComposedPrompt struct {
+	text     string
+	skillIdx uint8
+	variant  uint8
+}
+
 type userPromptCacheSnapshot struct {
 	lastRawNickname   string
 	sanitizedNickname string
 	nicknameJSONBody  string
-	composedPrompts   [routableSkillCount][2]atomic.Pointer[string]
+	lastComposed      atomic.Pointer[cachedComposedPrompt]
 }
 
 type userPromptCache struct {
@@ -169,8 +175,7 @@ type Session struct {
 	sessionID          string
 	owner              *userState
 	historySlab        *sessionHistorySlab
-	receipts           map[string]turnReceipt
-	receiptOrder       []string
+	receipts           []turnReceiptEntry
 	lruLinks           [sessionLRUCount]sessionLRULink
 	inlineReceipts     [inlineSessionReceiptCap]turnReceiptEntry
 	LastActiveAt       time.Time
@@ -211,8 +216,12 @@ func receiptByteSize(turnID, reply string) int {
 
 func (sess *Session) getReceipt(turnID string) (turnReceipt, bool) {
 	if sess.receipts != nil {
-		receipt, ok := sess.receipts[turnID]
-		return receipt, ok
+		for idx := range sess.receipts {
+			if sess.receipts[idx].turnID == turnID {
+				return sess.receipts[idx].receipt, true
+			}
+		}
+		return turnReceipt{}, false
 	}
 	for idx := uint8(0); idx < sess.inlineReceiptCount; idx++ {
 		if sess.inlineReceipts[idx].turnID == turnID {
@@ -253,33 +262,38 @@ func (sess *Session) storeReceipt(turnID string, receipt turnReceipt) int {
 			sess.receiptBytes += int32(newBytes)
 			return newBytes
 		}
-		sess.receipts = make(map[string]turnReceipt, 8)
-		sess.receiptOrder = make([]string, 0, 8)
+		promoted := make([]turnReceiptEntry, 0, 8)
 		for idx := uint8(0); idx < sess.inlineReceiptCount; idx++ {
-			entry := sess.inlineReceipts[idx]
-			sess.receipts[entry.turnID] = entry.receipt
-			sess.receiptOrder = append(sess.receiptOrder, entry.turnID)
+			promoted = append(promoted, sess.inlineReceipts[idx])
 			sess.inlineReceipts[idx] = turnReceiptEntry{}
 		}
 		sess.inlineReceiptCount = 0
+		sess.receipts = promoted
+	}
+	for idx := range sess.receipts {
+		if sess.receipts[idx].turnID == turnID {
+			oldBytes := receiptByteSize(turnID, sess.receipts[idx].receipt.reply)
+			sess.receipts[idx].receipt = receipt
+			delta := newBytes - oldBytes
+			sess.receiptBytes += int32(delta)
+			return delta
+		}
 	}
 	delta := newBytes
-	if existing, exists := sess.receipts[turnID]; exists {
-		delta -= receiptByteSize(turnID, existing.reply)
-	} else {
-		if len(sess.receipts) >= maxSessionReceipts && len(sess.receiptOrder) > 0 {
-			evictedID := sess.receiptOrder[0]
-			copy(sess.receiptOrder, sess.receiptOrder[1:])
-			sess.receiptOrder[len(sess.receiptOrder)-1] = ""
-			sess.receiptOrder = sess.receiptOrder[:len(sess.receiptOrder)-1]
-			if evicted, ok := sess.receipts[evictedID]; ok {
-				delta -= receiptByteSize(evictedID, evicted.reply)
-				delete(sess.receipts, evictedID)
-			}
+	if len(sess.receipts) >= maxSessionReceipts {
+		evicted := sess.receipts[0]
+		delta -= receiptByteSize(evicted.turnID, evicted.receipt.reply)
+		copy(sess.receipts, sess.receipts[1:])
+		sess.receipts[len(sess.receipts)-1] = turnReceiptEntry{
+			turnID:  turnID,
+			receipt: receipt,
 		}
-		sess.receiptOrder = append(sess.receiptOrder, turnID)
+	} else {
+		sess.receipts = append(sess.receipts, turnReceiptEntry{
+			turnID:  turnID,
+			receipt: receipt,
+		})
 	}
-	sess.receipts[turnID] = receipt
 	sess.receiptBytes += int32(delta)
 	return delta
 }
@@ -298,17 +312,19 @@ func (sess *Session) trimReceiptsToBudget(maxSessionBytes int) int {
 		}
 		return dropped
 	}
-	for len(sess.receiptOrder) > 1 && sess.retainedBytes() > maxSessionBytes {
-		evictedID := sess.receiptOrder[0]
-		copy(sess.receiptOrder, sess.receiptOrder[1:])
-		sess.receiptOrder[len(sess.receiptOrder)-1] = ""
-		sess.receiptOrder = sess.receiptOrder[:len(sess.receiptOrder)-1]
-		if evicted, ok := sess.receipts[evictedID]; ok {
-			evictedBytes := receiptByteSize(evictedID, evicted.reply)
-			delete(sess.receipts, evictedID)
-			sess.receiptBytes -= int32(evictedBytes)
-			dropped += evictedBytes
-		}
+	dropCount := 0
+	for len(sess.receipts)-dropCount > 1 && sess.retainedBytes() > maxSessionBytes {
+		evicted := sess.receipts[dropCount]
+		evictedBytes := receiptByteSize(evicted.turnID, evicted.receipt.reply)
+		sess.receiptBytes -= int32(evictedBytes)
+		dropped += evictedBytes
+		dropCount++
+	}
+	if dropCount > 0 {
+		remaining := len(sess.receipts) - dropCount
+		copy(sess.receipts, sess.receipts[dropCount:])
+		clear(sess.receipts[remaining:])
+		sess.receipts = sess.receipts[:remaining]
 	}
 	return dropped
 }
@@ -1190,6 +1206,9 @@ func (ss *SessionStore) deleteSessionNodeNoSyncLocked(shard *sessionShard, sess 
 	if user != nil {
 		user.deleteSession(sess.sessionID)
 		user.lru.remove(sess, sessionLRUUser)
+		if user.lru.count == 0 && user.singleActive == nil && len(user.activeMap) == 0 {
+			user.promptCache = nil
+		}
 	}
 	shard.lru.remove(sess, sessionLRUShard)
 	if wasInGlobal {
@@ -1255,6 +1274,38 @@ func (ss *SessionStore) needGlobalEviction(maxHistoryBytes int64) bool {
 		(maxHistoryBytes > 0 && ss.totalHistoryBytes.Load() > maxHistoryBytes)
 }
 
+type shardEvictCandidate struct {
+	shardIdx   int
+	oldestNano int64
+}
+
+func insertSortedEvictCandidate(candidates []shardEvictCandidate, count int, maxCount int, shardIdx int, oldestNano int64, boundNano int64) (int, int64) {
+	if oldestNano >= boundNano {
+		return count, boundNano
+	}
+	if count == maxCount && oldestNano >= candidates[count-1].oldestNano {
+		if oldestNano < boundNano {
+			return count, oldestNano
+		}
+		return count, boundNano
+	}
+	insertPos := count
+	if insertPos == maxCount {
+		if candidates[maxCount-1].oldestNano < boundNano {
+			boundNano = candidates[maxCount-1].oldestNano
+		}
+		insertPos = maxCount - 1
+	} else {
+		count++
+	}
+	for insertPos > 0 && oldestNano < candidates[insertPos-1].oldestNano {
+		candidates[insertPos] = candidates[insertPos-1]
+		insertPos--
+	}
+	candidates[insertPos] = shardEvictCandidate{shardIdx: shardIdx, oldestNano: oldestNano}
+	return count, boundNano
+}
+
 func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions int, maxHistoryBytes int64) {
 	ss.evictMu.Lock()
 	defer ss.evictMu.Unlock()
@@ -1262,14 +1313,24 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 	now := ss.now().UTC()
 	expireCutoffNano := now.Add(-ss.ttl).UnixNano()
 	excludeShardIdx := shardIndexForUser(excludeKey.userID)
+
+	sessionTarget := maxSessions
+	if maxSessions >= 32 && ss.totalSessions.Load() > int64(maxSessions) {
+		batchSlack := min(max(maxSessions/8, 8), 16)
+		sessionTarget = maxSessions - batchSlack
+	}
+
+	const maxBatchCandidates = 16
+	var candidatesBuf [maxBatchCandidates]shardEvictCandidate
+	var evictedBuf [16]*Session
 	var skipMask uint64
 	hasExcludeOverride := false
 	excludeOverrideNano := int64(0)
 	lastRequireHistory := false
-	var evictedBuf [8]*Session
 
 	for {
-		overSessions := maxSessions > 0 && ss.totalSessions.Load() > int64(maxSessions)
+		curSessions := ss.totalSessions.Load()
+		overSessions := sessionTarget > 0 && curSessions > int64(sessionTarget)
 		overHistory := maxHistoryBytes > 0 && ss.totalHistoryBytes.Load() > maxHistoryBytes
 		if !overSessions && !overHistory {
 			return
@@ -1281,9 +1342,18 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 			lastRequireHistory = requireHistory
 		}
 
-		bestShard := -1
-		bestNano := int64(math.MaxInt64)
-		secondBestNano := int64(math.MaxInt64)
+		candCap := 4
+		if overSessions {
+			excess := int(curSessions - int64(sessionTarget))
+			if excess < 1 {
+				excess = 1
+			}
+			candCap = min(excess, maxBatchCandidates)
+		}
+
+		candCount := 0
+		boundNano := int64(math.MaxInt64)
+		worstTrackedNano := int64(math.MaxInt64)
 		var expiredMask uint64
 		for shardIdx := range sessionShardCount {
 			shard := &ss.shards[shardIdx]
@@ -1301,12 +1371,27 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 			if excludeKey.userID != "" && shardIdx == excludeShardIdx && hasExcludeOverride && candidateNano < excludeOverrideNano {
 				candidateNano = excludeOverrideNano
 			}
-			if candidateNano < bestNano {
-				secondBestNano = bestNano
-				bestNano = candidateNano
-				bestShard = shardIdx
-			} else if candidateNano < secondBestNano {
-				secondBestNano = candidateNano
+			if candidateNano >= worstTrackedNano {
+				if candidateNano < boundNano {
+					boundNano = candidateNano
+				}
+				continue
+			}
+			if candCap == 1 {
+				if candCount == 1 {
+					if candidatesBuf[0].oldestNano < boundNano {
+						boundNano = candidatesBuf[0].oldestNano
+					}
+				} else {
+					candCount = 1
+				}
+				candidatesBuf[0] = shardEvictCandidate{shardIdx: shardIdx, oldestNano: candidateNano}
+				worstTrackedNano = candidateNano
+				continue
+			}
+			candCount, boundNano = insertSortedEvictCandidate(candidatesBuf[:], candCount, candCap, shardIdx, candidateNano, boundNano)
+			if candCount == candCap {
+				worstTrackedNano = candidatesBuf[candCap-1].oldestNano
 			}
 		}
 		if expiredMask != 0 {
@@ -1328,70 +1413,104 @@ func (ss *SessionStore) evictGlobalSessions(excludeKey sessionKey, maxSessions i
 				continue
 			}
 		}
-		if bestShard < 0 {
+		if candCount == 0 {
 			return
 		}
 
-		shard := &ss.shards[bestShard]
-		evicted := evictedBuf[:0]
-		noCandidate := false
-		var nextExcludeOverride int64
-		setExcludeOverride := false
-
-		shard.mu.Lock()
-		ss.removeExpiredLocked(shard, now)
-		for {
-			overSessions = maxSessions > 0 && ss.totalSessions.Load() > int64(maxSessions)
+		evictedAnyInPass := false
+		for candCount > 0 {
+			overSessions = sessionTarget > 0 && ss.totalSessions.Load() > int64(sessionTarget)
 			overHistory = maxHistoryBytes > 0 && ss.totalHistoryBytes.Load() > maxHistoryBytes
 			if !overSessions && !overHistory {
-				break
-			}
-			requireHistoryNow := !overSessions
-			if requireHistoryNow != requireHistory {
-				break
-			}
-			victim := ss.findOldestIdleShardSessionLocked(shard, excludeKey, requireHistoryNow)
-			if victim == nil {
-				if len(evicted) == 0 {
-					noCandidate = true
-				}
-				break
-			}
-			victimNano := victim.LastActiveAt.UnixNano()
-			if victimNano > secondBestNano {
-				if len(evicted) == 0 && excludeKey.userID != "" && bestShard == excludeShardIdx {
-					setExcludeOverride = true
-					nextExcludeOverride = victimNano
-				}
-				break
-			}
-			ss.deleteSessionNodeNoSyncLocked(shard, victim, true)
-			evicted = append(evicted, victim)
-		}
-		if len(evicted) > 0 {
-			syncSessionEvictSummaryLocked(shard)
-		}
-		shard.mu.Unlock()
-
-		for idx, victim := range evicted {
-			recycleEvictedSession(victim)
-			evicted[idx] = nil
-		}
-		if len(evicted) > 0 {
-			skipMask = 0
-			hasExcludeOverride = false
-			continue
-		}
-		if setExcludeOverride {
-			hasExcludeOverride = true
-			excludeOverrideNano = nextExcludeOverride
-			continue
-		}
-		if noCandidate {
-			skipMask |= uint64(1) << uint(bestShard)
-			if skipMask == ^uint64(0) {
 				return
 			}
+			if !overSessions != requireHistory {
+				break
+			}
+
+			selected := candidatesBuf[0]
+			candCount--
+			if candCount > 0 {
+				copy(candidatesBuf[:candCount], candidatesBuf[1:candCount+1])
+			}
+			limitNano := boundNano
+			if candCount > 0 && candidatesBuf[0].oldestNano < limitNano {
+				limitNano = candidatesBuf[0].oldestNano
+			}
+
+			shard := &ss.shards[selected.shardIdx]
+			evicted := evictedBuf[:0]
+			noCandidate := false
+			nextVictimNano := int64(math.MaxInt64)
+			var nextExcludeOverride int64
+			setExcludeOverride := false
+
+			shard.mu.Lock()
+			ss.removeExpiredLocked(shard, now)
+			for {
+				overSessions = sessionTarget > 0 && ss.totalSessions.Load() > int64(sessionTarget)
+				overHistory = maxHistoryBytes > 0 && ss.totalHistoryBytes.Load() > maxHistoryBytes
+				if !overSessions && !overHistory {
+					break
+				}
+				requireHistoryNow := !overSessions
+				if requireHistoryNow != requireHistory {
+					break
+				}
+				victim := ss.findOldestIdleShardSessionLocked(shard, excludeKey, requireHistoryNow)
+				if victim == nil {
+					if len(evicted) == 0 {
+						noCandidate = true
+					}
+					break
+				}
+				victimNano := victim.LastActiveAt.UnixNano()
+				if victimNano > limitNano {
+					nextVictimNano = victimNano
+					if len(evicted) == 0 && excludeKey.userID != "" && selected.shardIdx == excludeShardIdx {
+						setExcludeOverride = true
+						nextExcludeOverride = victimNano
+					}
+					break
+				}
+				ss.deleteSessionNodeNoSyncLocked(shard, victim, true)
+				evicted = append(evicted, victim)
+			}
+			if len(evicted) > 0 {
+				syncSessionEvictSummaryLocked(shard)
+			}
+			shard.mu.Unlock()
+
+			for idx, victim := range evicted {
+				recycleEvictedSession(victim)
+				evicted[idx] = nil
+			}
+			if len(evicted) > 0 {
+				evictedAnyInPass = true
+				skipMask = 0
+				hasExcludeOverride = false
+				if nextVictimNano < boundNano {
+					candCount, boundNano = insertSortedEvictCandidate(candidatesBuf[:], candCount, maxBatchCandidates, selected.shardIdx, nextVictimNano, boundNano)
+				}
+				continue
+			}
+			if setExcludeOverride {
+				hasExcludeOverride = true
+				excludeOverrideNano = nextExcludeOverride
+				if nextVictimNano < boundNano {
+					candCount, boundNano = insertSortedEvictCandidate(candidatesBuf[:], candCount, maxBatchCandidates, selected.shardIdx, nextVictimNano, boundNano)
+				}
+				continue
+			}
+			if noCandidate {
+				skipMask |= uint64(1) << uint(selected.shardIdx)
+				if skipMask == ^uint64(0) {
+					return
+				}
+			}
+		}
+		if !evictedAnyInPass && !hasExcludeOverride && skipMask == ^uint64(0) {
+			return
 		}
 	}
 }
@@ -1957,7 +2076,8 @@ func (ss *SessionStore) recordTurnStateInternal(
 					remaining := sess.History[dropPairs*2:]
 					oldSlab := sess.historySlab
 					oldHeapExposed := sess.heapHistoryExposed
-					compacted := make([]Message, len(remaining))
+					compactedCap := min(len(remaining)+2, DefaultMaxTurns*2)
+					compacted := make([]Message, len(remaining), compactedCap)
 					copy(compacted, remaining)
 					sess.History = compacted
 					sess.historySlab = nil
