@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { StrandsOrb } from '../../../shared/components/StrandsOrb';
 import { SpeakingShield } from '../../../shared/components/SpeakingShield';
@@ -208,6 +208,60 @@ function MiniScoreRing({ score, tone }: { score: number; tone: WHO5AnalysisTone 
     );
 }
 
+const StreamingSummaryText = memo(function StreamingSummaryText({
+    summary,
+    reducedMotion,
+    showAll,
+    onComplete,
+}: {
+    summary: string;
+    reducedMotion: boolean;
+    showAll: boolean;
+    onComplete: () => void;
+}) {
+    const words = useMemo(() => summary.trim().split(/\s+/).filter(Boolean), [summary]);
+    const [revealedCount, setRevealedCount] = useState(0);
+    const onCompleteRef = useRef(onComplete);
+    onCompleteRef.current = onComplete;
+
+    useEffect(() => {
+        if (reducedMotion || showAll || !words.length) {
+            onCompleteRef.current();
+            return;
+        }
+        setRevealedCount(0);
+        let current = 0;
+        const step = () => {
+            current += 1;
+            setRevealedCount(current);
+            if (current < words.length) {
+                const currentWord = words[current - 1] ?? '';
+                const delay = /[.!?…]$/.test(currentWord) ? 140 : /[,;:]$/.test(currentWord) ? 85 : 36;
+                timer = window.setTimeout(step, delay);
+            } else {
+                onCompleteRef.current();
+            }
+        };
+        let timer = window.setTimeout(step, 120);
+        return () => window.clearTimeout(timer);
+    }, [reducedMotion, showAll, words]);
+
+    const isStreaming = !reducedMotion && !showAll && revealedCount < words.length;
+    const visibleSummary = isStreaming ? words.slice(0, revealedCount).join(' ') : summary;
+
+    return (
+        <p className="st-who5-summary">
+            <span className="sr-only">{summary}</span>
+            <span aria-hidden="true">{visibleSummary}</span>
+            {isStreaming ? (
+                <span aria-hidden="true" className="st-who5-summary-pending">
+                    {revealedCount > 0 ? ' ' : ''}{words.slice(revealedCount).join(' ')}
+                </span>
+            ) : null}
+        </p>
+    );
+});
+
 export interface WHO5ResultStageProps {
     result: WHO5Result;
     analysis: WHO5AnalysisResult;
@@ -221,33 +275,26 @@ export const WHO5ResultStage = memo(function WHO5ResultStage({
 }: WHO5ResultStageProps) {
     const [breakdownOpen, setBreakdownOpen] = useState(false);
     const breakdownId = useId();
-    const words = useMemo(() => analysis.summary.trim().split(/\s+/).filter(Boolean), [analysis.summary]);
     const reducedMotion = usePrefersReducedMotion();
+    const hasSummaryWords = analysis.summary.trim().length > 0;
     const [showAll, setShowAll] = useState(() => !isMotionAllowed());
-    const [revealedCount, setRevealedCount] = useState(0);
+    const [isSpeaking, setIsSpeaking] = useState(
+        () => !reducedMotion && isMotionAllowed() && hasSummaryWords,
+    );
 
     useEffect(() => {
-        if (reducedMotion || showAll || !words.length) {
+        if (reducedMotion || showAll || !hasSummaryWords) {
             setShowAll(true);
+            setIsSpeaking(false);
             return;
         }
-        setRevealedCount(0);
-        let current = 0;
-        const step = () => {
-            current += 1;
-            setRevealedCount(current);
-            if (current < words.length) {
-                const currentWord = words[current - 1] ?? '';
-                const delay = /[.!?…]$/.test(currentWord) ? 140 : /[,;:]$/.test(currentWord) ? 85 : 36;
-                timer = window.setTimeout(step, delay);
-            }
-        };
-        let timer = window.setTimeout(step, 120);
-        return () => window.clearTimeout(timer);
-    }, [reducedMotion, showAll, words]);
+        setIsSpeaking(true);
+    }, [analysis.summary, hasSummaryWords, reducedMotion, showAll]);
 
-    const isSpeaking = !reducedMotion && !showAll && revealedCount < words.length;
-    const visibleSummary = isSpeaking ? words.slice(0, revealedCount).join(' ') : analysis.summary;
+    const handleStreamComplete = useCallback(() => {
+        setIsSpeaking(false);
+    }, []);
+
     const totalScore = result.assessment.total_score;
     const previousScore = analysis.previous_total_score ?? result.previous_total_score;
     const scoreDelta = analysis.score_delta ?? result.score_delta
@@ -286,21 +333,19 @@ export const WHO5ResultStage = memo(function WHO5ResultStage({
 
             <article className="st-who5-speech-card">
                 <h3 className="st-who5-headline">{analysis.headline}</h3>
-                <p className="st-who5-summary">
-                    <span className="sr-only">{analysis.summary}</span>
-                    <span aria-hidden="true">{visibleSummary}</span>
-                    {isSpeaking ? (
-                        <span aria-hidden="true" className="st-who5-summary-pending">
-                            {revealedCount > 0 ? ' ' : ''}{words.slice(revealedCount).join(' ')}
-                        </span>
-                    ) : null}
-                </p>
+                <StreamingSummaryText
+                    summary={analysis.summary}
+                    reducedMotion={reducedMotion}
+                    showAll={showAll}
+                    onComplete={handleStreamComplete}
+                />
                 {isSpeaking ? (
                     <button
                         type="button"
                         className="st-btn st-btn--ghost st-btn--sm st-who5-read-all"
                         onClick={() => {
                             setShowAll(true);
+                            setIsSpeaking(false);
                             focusRef?.current?.focus({ preventScroll: true });
                         }}
                     >

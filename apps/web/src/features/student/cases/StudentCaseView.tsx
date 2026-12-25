@@ -72,6 +72,7 @@ export interface StudentCaseViewProps {
     caseSyncNonce?: number;
     sseConnected?: boolean;
     onCaseRead?: (caseId: string) => void;
+    active?: boolean;
     client?: ApiClient;
 }
 
@@ -107,7 +108,7 @@ function errorText(error: unknown, fallback: string): string {
 const EMPTY_CASE_MESSAGES: CaseMessage[] = [];
 const EMPTY_CASE_ATTACHMENTS: CaseAttachment[] = [];
 
-export function StudentCaseView({
+export const StudentCaseView = memo(function StudentCaseView({
     caseId,
     initialCase,
     initialDraft = '',
@@ -118,6 +119,7 @@ export function StudentCaseView({
     caseSyncNonce = 0,
     sseConnected = false,
     onCaseRead,
+    active = true,
     client = apiClient,
 }: StudentCaseViewProps) {
     const { isDesktop } = useDeviceCapabilities();
@@ -345,7 +347,7 @@ export function StudentCaseView({
     }, [loadDetail, scrollTimelineToBottom]);
 
     useEffect(() => {
-        if (isClosed || sseConnected) return;
+        if (!active || isClosed || sseConnected) return;
         let cancelled = false;
 
         const clearPollTimer = () => {
@@ -429,7 +431,7 @@ export function StudentCaseView({
             window.removeEventListener('online', wakeAndSync);
             window.removeEventListener('offline', handleOffline);
         };
-    }, [isClosed, loadDetail, sseConnected]);
+    }, [active, isClosed, loadDetail, sseConnected]);
 
     useEffect(() => {
         if (isTimelinePinned) {
@@ -445,7 +447,7 @@ export function StudentCaseView({
     }, [caseSyncNonce, loadDetail]);
 
     useEffect(() => {
-        if (detail?.case.id !== caseId) {
+        if (!active || detail?.case.id !== caseId) {
             return;
         }
         const markReadIfVisible = () => {
@@ -458,7 +460,7 @@ export function StudentCaseView({
         return () => {
             document.removeEventListener('visibilitychange', markReadIfVisible);
         };
-    }, [caseId, detail?.case.id, detail?.case.updated_at, onCaseRead]);
+    }, [active, caseId, detail?.case.id, detail?.case.updated_at, onCaseRead]);
 
     useEffect(() => {
         if (isClosed && messageError) {
@@ -499,6 +501,7 @@ export function StudentCaseView({
         const latestMessage = messages[messages.length - 1];
         prevLastMessageIdRef.current = lastMessageId;
         if (
+            active &&
             latestMessage &&
             latestMessage.sender_role !== 'student' &&
             typeof document !== 'undefined' &&
@@ -515,7 +518,7 @@ export function StudentCaseView({
         if (!isTimelinePinnedRef.current) {
             setHasUnseenReply(true);
         }
-    }, [detail, isTimelinePinnedRef, lastMessageId, messages, scrollTimelineToBottom]);
+    }, [active, detail, isTimelinePinnedRef, lastMessageId, messages, scrollTimelineToBottom]);
 
     const sendMessage = useCallback(
         async (text: string): Promise<boolean> => {
@@ -1331,7 +1334,7 @@ export function StudentCaseView({
             ) : null}
         </div>
     );
-}
+});
 
 const CloseCaseSheet = memo(function CloseCaseSheet({
     closingCase,

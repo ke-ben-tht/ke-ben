@@ -155,7 +155,7 @@ interface CompanionComposerHandle {
     loadDraft: (text: string, flow: CompanionFlow | null) => void;
 }
 
-export function CompanionView({
+export const CompanionView = memo(function CompanionView({
     user,
     sessionState,
     onSessionStateChange,
@@ -693,7 +693,7 @@ export function CompanionView({
             ) : null}
         </div>
     );
-}
+});
 
 const CompanionMessageItem = memo(function CompanionMessageItem({
     message,

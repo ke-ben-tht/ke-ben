@@ -12,7 +12,6 @@ import {
     useState,
     type FormEvent,
     type PointerEvent as ReactPointerEvent,
-    type ReactNode,
 } from 'react';
 import {
     ArrowRight,
@@ -49,20 +48,23 @@ import type {
 import { formatShortDateTime, type WHO5ChatHandoff } from '../shared/meta';
 import { MOOD_LEVELS, MOOD_META } from '../shared/wellnessMeta';
 import { SectionErrorBoundary } from '../../errors/AppErrorBoundary';
-import { Notice, Sheet } from '../shared/ui';
-import {
-    buildLocalWHO5FallbackAnalysis,
-    WHO5_MIN_ANALYSIS_MS,
-    WHO5_REASONING_STEPS,
-    WHO5AnalyzingStage,
-    WHO5ResultStage,
-} from './WHO5AnalysisView';
+import { Notice, Sheet, Spinner } from '../shared/ui';
 import './WellnessView.css';
 import './WellnessWho5.css';
 
 const PasscodeSheet = lazy(() =>
     import('../shared/PasscodeSheet').then((module) => ({ default: module.PasscodeSheet })),
 );
+const loadWHO5AnalysisModule = () => import('./WHO5AnalysisView');
+const WHO5AnalyzingStage = lazy(() =>
+    loadWHO5AnalysisModule().then((module) => ({ default: module.WHO5AnalyzingStage })),
+);
+const WHO5ResultStage = lazy(() =>
+    loadWHO5AnalysisModule().then((module) => ({ default: module.WHO5ResultStage })),
+);
+
+const WHO5_MIN_ANALYSIS_MS = 10_000;
+const WHO5_REASONING_STEP_STARTS_MS = [0, 3_300, 6_700] as const;
 
 export interface WellnessViewProps {
     user: UserProfile;
@@ -72,6 +74,7 @@ export interface WellnessViewProps {
     onPasscodeLocked?: () => void;
     onOpenCompanion: (handoff?: WHO5ChatHandoff) => void;
     onOpenReport: () => void;
+    active?: boolean;
 }
 
 const CONTEXT_TAGS: { label: string; icon: LucideIcon }[] = [
@@ -398,12 +401,10 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
     resetNonce,
     getLockGeneration,
     onCheckinSaved,
-    children,
 }: {
     resetNonce: number;
     getLockGeneration: () => number;
     onCheckinSaved: (result: MoodCheckinResult, generationAtStart: number) => void;
-    children: ReactNode;
 }) {
     const [selectedMood, setSelectedMood] = useState<number | null>(null);
     const artworkRef = useRef<HTMLDivElement>(null);
@@ -471,8 +472,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
                 <h1 className="st-page-title" id="st-well-question">Hôm nay bạn thế nào?</h1>
             </header>
 
-            <div className="st-well-stack">
-                <form className="st-well-checkin" onSubmit={submitCheckin}>
+            <form className="st-well-checkin" onSubmit={submitCheckin}>
                     <fieldset className="st-well-fieldset" aria-labelledby="st-well-question">
                         <div
                             ref={moodMagnifier.groupRef}
@@ -571,14 +571,11 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
                         </Notice>
                     ) : null}
                 </form>
-
-                {children}
-            </div>
         </>
     );
 });
 
-export function WellnessView({
+export const WellnessView = memo(function WellnessView({
     user,
     onUserUpdated,
     passcodeUnlocked,
@@ -586,6 +583,7 @@ export function WellnessView({
     onPasscodeLocked,
     onOpenCompanion,
     onOpenReport,
+    active = true,
 }: WellnessViewProps) {
     const [lastCheckinResult, setLastCheckinResult] = useState<MoodCheckinResult | null>(null);
 
@@ -734,7 +732,7 @@ export function WellnessView({
     }, []);
 
     useEffect(() => {
-        if (!isWHO5TouchHintOpen) return;
+        if (!active || !isWHO5TouchHintOpen) return;
         function handleOutsidePointerDown(event: PointerEvent) {
             const target = event.target;
             if (target instanceof Node && !who5TriggerRef.current?.contains(target)) {
@@ -752,22 +750,47 @@ export function WellnessView({
             document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [isWHO5TouchHintOpen]);
+    }, [active, isWHO5TouchHintOpen]);
 
-    function handleWHO5Click() {
+    const handleOpenCompanionPlain = useCallback(() => {
+        onOpenCompanion();
+    }, [onOpenCompanion]);
+
+    const handleCloseWHO5 = useCallback(() => {
+        setIsWHO5Open(false);
+    }, []);
+
+    const handleWHO5OpenCompanion = useCallback(
+        (handoff: WHO5ChatHandoff) => {
+            setIsWHO5Open(false);
+            onOpenCompanion(handoff);
+        },
+        [onOpenCompanion],
+    );
+
+    const handleWHO5OpenReport = useCallback(() => {
+        setIsWHO5Open(false);
+        onOpenReport();
+    }, [onOpenReport]);
+
+    const handleWHO5Click = useCallback(() => {
         setIsWHO5TouchHintOpen(false);
         setIsWHO5Open(true);
-    }
+        void loadWHO5AnalysisModule().catch(() => {});
+    }, []);
 
-    function completeWHO5(result: WHO5Result, analysis: WHO5AnalysisResult, generationAtStart: number) {
-        if (lockGenerationRef.current !== generationAtStart) {
-            return;
-        }
-        setLastWHO5Entry({ result, analysis });
-        if (isHistoryUnlockedRef.current) {
-            setAssessments((current) => [result.assessment, ...current]);
-        }
-    }
+    const completeWHO5 = useCallback(
+        (result: WHO5Result, analysis: WHO5AnalysisResult, generationAtStart: number) => {
+            if (lockGenerationRef.current !== generationAtStart) {
+                return;
+            }
+            setLastWHO5Entry({ result, analysis });
+            if (isHistoryUnlockedRef.current) {
+                setAssessments((current) => [result.assessment, ...current]);
+            }
+        },
+        [],
+    );
 
     const latestAssessment = isHistoryUnlocked ? assessments[0] : undefined;
     const latestTone = latestAssessment ? who5Tone(latestAssessment.total_score) : 'blue';
@@ -782,16 +805,18 @@ export function WellnessView({
                 resetNonce={checkinResetNonce}
                 getLockGeneration={getLockGeneration}
                 onCheckinSaved={handleCheckinSaved}
-            >
-                    <div className="st-well-feedback" role="status" aria-live="polite">
-                        {lastCheckinResult ? (
-                            <CheckinResultCard
-                                result={lastCheckinResult}
-                                onOpenCompanion={() => onOpenCompanion()}
-                                onOpenReport={onOpenReport}
-                            />
-                        ) : null}
-                    </div>
+            />
+
+            <div className="st-well-stack">
+                <div className="st-well-feedback" role="status" aria-live="polite">
+                    {lastCheckinResult ? (
+                        <CheckinResultCard
+                            result={lastCheckinResult}
+                            onOpenCompanion={handleOpenCompanionPlain}
+                            onOpenReport={onOpenReport}
+                        />
+                    ) : null}
+                </div>
 
                     <section className="st-well-who5" aria-labelledby="st-well-who5-title">
                         <div
@@ -921,7 +946,7 @@ export function WellnessView({
                         </button>
                     </section>
                 )}
-            </WellnessCheckinSection>
+            </div>
 
             {isPasscodeSheetOpen ? (
                 <SectionErrorBoundary
@@ -951,21 +976,15 @@ export function WellnessView({
             {isWHO5Open ? (
                 <WHO5Sheet
                     getLockGeneration={getLockGeneration}
-                    onClose={() => setIsWHO5Open(false)}
+                    onClose={handleCloseWHO5}
                     onCompleted={completeWHO5}
-                    onOpenCompanion={(handoff) => {
-                        setIsWHO5Open(false);
-                        onOpenCompanion(handoff);
-                    }}
-                    onOpenReport={() => {
-                        setIsWHO5Open(false);
-                        onOpenReport();
-                    }}
+                    onOpenCompanion={handleWHO5OpenCompanion}
+                    onOpenReport={handleWHO5OpenReport}
                 />
             ) : null}
         </div>
     );
-}
+});
 
 const WellnessJournal = memo(function WellnessJournal({
     moodDays,
@@ -1139,7 +1158,7 @@ const WellnessJournal = memo(function WellnessJournal({
     );
 });
 
-function CheckinResultCard({
+const CheckinResultCard = memo(function CheckinResultCard({
     result,
     onOpenCompanion,
     onOpenReport,
@@ -1173,7 +1192,7 @@ function CheckinResultCard({
             ) : null}
         </div>
     );
-}
+});
 
 function WHO5RingGauge({
     score,
@@ -1271,6 +1290,7 @@ function WHO5Sheet({
     }, []);
 
     useEffect(() => {
+        void loadWHO5AnalysisModule().catch(() => {});
         return () => {
             clearAnalysisTimers();
             analysisAbortRef.current?.abort();
@@ -1363,10 +1383,10 @@ function WHO5Sheet({
         setStage('analyzing');
 
         clearAnalysisTimers();
-        for (let stepIdx = 1; stepIdx < WHO5_REASONING_STEPS.length; stepIdx += 1) {
+        for (let stepIdx = 1; stepIdx < WHO5_REASONING_STEP_STARTS_MS.length; stepIdx += 1) {
             const stepTimer = window.setTimeout(() => {
                 setAnalyzingStepIndex(stepIdx);
-            }, WHO5_REASONING_STEPS[stepIdx].startMs);
+            }, WHO5_REASONING_STEP_STARTS_MS[stepIdx]);
             stepTimersRef.current.push(stepTimer);
         }
 
@@ -1378,7 +1398,10 @@ function WHO5Sheet({
         });
         const analysisPromise = apiClient
             .analyzeWHO5(createdResult.assessment.id, controller.signal)
-            .catch(() => buildLocalWHO5FallbackAnalysis(createdResult));
+            .catch(async () => {
+                const analysisModule = await loadWHO5AnalysisModule();
+                return analysisModule.buildLocalWHO5FallbackAnalysis(createdResult);
+            });
 
         try {
             const [resolvedAnalysis] = await Promise.all([analysisPromise, minWaitPromise]);
@@ -1401,7 +1424,9 @@ function WHO5Sheet({
     if (stage === 'analyzing') {
         return (
             <Sheet title="Nhìn lại 2 tuần" onClose={handleClose} preventClose>
-                <WHO5AnalyzingStage stepIndex={analyzingStepIndex} />
+                <Suspense fallback={<Spinner label="Đang phân tích…" />}>
+                    <WHO5AnalyzingStage stepIndex={analyzingStepIndex} />
+                </Suspense>
             </Sheet>
         );
     }
@@ -1446,7 +1471,9 @@ function WHO5Sheet({
                     </div>
                 }
             >
-                <WHO5ResultStage result={result} analysis={analysis} focusRef={resultHeadingRef} />
+                <Suspense fallback={<Spinner label="Đang tải kết quả…" />}>
+                    <WHO5ResultStage result={result} analysis={analysis} focusRef={resultHeadingRef} />
+                </Suspense>
             </Sheet>
         );
     }

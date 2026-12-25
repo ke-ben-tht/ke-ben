@@ -163,7 +163,11 @@ export function ProfileSheet({
             <div className="st-profile">
                 <section className="st-profile-identity" aria-label="Thông tin tài khoản">
                     <span className="st-profile-avatar" aria-hidden="true">
-                        {previewAvatar.src ? <img src={previewAvatar.src} alt="" /> : avatarInitial}
+                        {previewAvatar.src ? (
+                            <img src={previewAvatar.src} alt="" width={48} height={48} loading="lazy" decoding="async" />
+                        ) : (
+                            avatarInitial
+                        )}
                     </span>
                     <div className="st-profile-meta">
                         <h3 className="st-profile-name">{displayName}</h3>
@@ -209,7 +213,11 @@ export function ProfileSheet({
                                     }}
                                 >
                                     <span className="st-profile-avatar st-profile-avatar--choice" aria-hidden="true">
-                                        {option.src ? <img src={option.src} alt="" /> : avatarInitial}
+                                        {option.src ? (
+                                            <img src={option.src} alt="" width={48} height={48} loading="lazy" decoding="async" />
+                                        ) : (
+                                            avatarInitial
+                                        )}
                                         {previewAvatar.id === option.id ? <Check size={14} className="st-profile-avatar-check" /> : null}
                                     </span>
                                     <span>{option.label}</span>

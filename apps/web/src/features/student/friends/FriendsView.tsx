@@ -187,6 +187,7 @@ interface FriendsViewProps {
     closeMobileThreadNonce?: number;
     onFriendRead?: (friendshipId: string) => void;
     onFriendsLoaded?: (friends: FriendEntry[]) => void;
+    active?: boolean;
 }
 
 interface LocalOutgoingMessage {
@@ -292,7 +293,7 @@ interface FriendChatComposerHandle {
     loadDraft: (text: string) => void;
 }
 
-export function FriendsView({
+export const FriendsView = memo(function FriendsView({
     user,
     initialFriendId,
     initialFriendNonce = 0,
@@ -322,6 +323,7 @@ export function FriendsView({
     closeMobileThreadNonce = 0,
     onFriendRead,
     onFriendsLoaded,
+    active = true,
 }: FriendsViewProps) {
     const onFriendsLoadedRef = useRef(onFriendsLoaded);
     onFriendsLoadedRef.current = onFriendsLoaded;
@@ -456,6 +458,7 @@ export function FriendsView({
     unavailableSnapshotRef.current = unavailableFriendSnapshot;
     const selectedFriendIdRef = useRef<string | null>(selectedFriendId);
     selectedFriendIdRef.current = selectedFriendId;
+    const previousSelectedFriendIdRef = useRef<string | null>(selectedFriendId);
     const threadUnavailableRef = useRef(false);
     threadUnavailableRef.current = threadUnavailable;
     const pendingInitialFriendIdRef = useRef<string | null>(initialFriendId);
@@ -534,12 +537,15 @@ export function FriendsView({
         },
         [onCompanionSessionChange],
     );
+    const activeRef = useRef(active);
+    activeRef.current = active;
     const isNarrowViewportRef = useRef(isNarrowViewport);
     isNarrowViewportRef.current = isNarrowViewport;
     const mobileThreadOpenRef = useRef(mobileThreadOpen);
     mobileThreadOpenRef.current = mobileThreadOpen;
     const isViewingHumanThread = useCallback((friendshipId: string) => {
         return (
+            activeRef.current &&
             selectedFriendIdRef.current === friendshipId &&
             (!isNarrowViewportRef.current || mobileThreadOpenRef.current) &&
             (typeof document === 'undefined' || document.visibilityState === 'visible')
@@ -1161,6 +1167,31 @@ export function FriendsView({
         [clearReplyTargetForFriend, pruneMessageRefsForMessages],
     );
 
+    const trimBackgroundCachedThread = useCallback(
+        (friendshipId: string | null, nextActiveFriendId: string | null) => {
+            if (
+                !isHumanFriendId(friendshipId) ||
+                friendshipId === nextActiveFriendId ||
+                drainingFriendshipsRef.current.has(friendshipId) ||
+                outgoingQueueByFriendRef.current.has(friendshipId)
+            ) {
+                return;
+            }
+            const cached = messagesByFriendRef.current.get(friendshipId);
+            if (!cached || cached.length <= FRIEND_MESSAGES_PAGE_LIMIT) {
+                return;
+            }
+            const splitIndex = cached.length - FRIEND_MESSAGES_PAGE_LIMIT;
+            const evictedMessages = cached.slice(0, splitIndex);
+            const retainedMessages = cached.slice(splitIndex);
+            pruneMessageRefsForMessages(evictedMessages);
+            messagesByFriendRef.current.set(friendshipId, retainedMessages);
+            hasMoreByFriendRef.current.set(friendshipId, true);
+            exhaustedHistoryByFriendRef.current.delete(friendshipId);
+        },
+        [pruneMessageRefsForMessages],
+    );
+
     const touchCachedThread = useCallback((friendshipId: string) => {
         const cached = messagesByFriendRef.current.get(friendshipId);
         if (cached !== undefined) {
@@ -1172,10 +1203,23 @@ export function FriendsView({
 
     const setCachedFriendMessages = useCallback(
         (friendshipId: string, nextMessages: FriendMessage[]) => {
+            let storedMessages = nextMessages;
+            if (
+                friendshipId !== selectedFriendIdRef.current &&
+                !drainingFriendshipsRef.current.has(friendshipId) &&
+                !outgoingQueueByFriendRef.current.has(friendshipId) &&
+                nextMessages.length > FRIEND_MESSAGES_PAGE_LIMIT
+            ) {
+                const splitIndex = nextMessages.length - FRIEND_MESSAGES_PAGE_LIMIT;
+                pruneMessageRefsForMessages(nextMessages.slice(0, splitIndex));
+                storedMessages = nextMessages.slice(splitIndex);
+                hasMoreByFriendRef.current.set(friendshipId, true);
+                exhaustedHistoryByFriendRef.current.delete(friendshipId);
+            }
             if (messagesByFriendRef.current.has(friendshipId)) {
                 messagesByFriendRef.current.delete(friendshipId);
             }
-            messagesByFriendRef.current.set(friendshipId, nextMessages);
+            messagesByFriendRef.current.set(friendshipId, storedMessages);
             if (messagesByFriendRef.current.size > MAX_CACHED_FRIEND_THREADS) {
                 for (const candidateId of messagesByFriendRef.current.keys()) {
                     if (messagesByFriendRef.current.size <= MAX_CACHED_FRIEND_THREADS) {
@@ -1192,7 +1236,7 @@ export function FriendsView({
                 }
             }
         },
-        [evictCachedThread],
+        [evictCachedThread, pruneMessageRefsForMessages],
     );
 
     const appendConfirmedMessage = useCallback(
@@ -2087,7 +2131,7 @@ export function FriendsView({
 
     useEffect(() => {
         const isViewingThread =
-            Boolean(selectedFriendId) && (!isNarrowViewport || mobileThreadOpen);
+            active && Boolean(selectedFriendId) && (!isNarrowViewport || mobileThreadOpen);
         onActiveThreadChange?.(isViewingThread ? selectedFriendId : null);
         const markVisibleThreadRead = () => {
             if (
@@ -2105,7 +2149,7 @@ export function FriendsView({
             document.removeEventListener('visibilitychange', markVisibleThreadRead);
             onActiveThreadChange?.(null);
         };
-    }, [isNarrowViewport, mobileThreadOpen, onActiveThreadChange, onFriendRead, selectedFriendId]);
+    }, [active, isNarrowViewport, mobileThreadOpen, onActiveThreadChange, onFriendRead, selectedFriendId]);
 
     useEffect(() => {
         if (externalSseEnabled) {
@@ -2276,6 +2320,11 @@ export function FriendsView({
     }, [acceptedFriends, friendsLoading, isNarrowViewport, mobileThreadOpen, selectedFriendId]);
 
     useEffect(() => {
+        const previousFriendId = previousSelectedFriendIdRef.current;
+        previousSelectedFriendIdRef.current = selectedFriendId;
+        if (previousFriendId && previousFriendId !== selectedFriendId) {
+            trimBackgroundCachedThread(previousFriendId, selectedFriendId);
+        }
         setShowsFriendProfile(false);
         setMessagePopover(null);
         setPendingRecall(null);
@@ -2339,10 +2388,11 @@ export function FriendsView({
         selectedFriendId,
         setActiveThreadMessages,
         touchCachedThread,
+        trimBackgroundCachedThread,
     ]);
 
     useEffect(() => {
-        if (!messagePopover) {
+        if (!active || !messagePopover) {
             return;
         }
         const handleKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -2363,10 +2413,10 @@ export function FriendsView({
             document.removeEventListener('keydown', handleKeyDown);
             document.removeEventListener('pointerdown', handlePointerDown);
         };
-    }, [messagePopover]);
+    }, [active, messagePopover]);
 
     useEffect(() => {
-        if (sseConnected || sseGracePending) {
+        if (!active || sseConnected || sseGracePending) {
             resetPollScheduleRef.current = null;
             return;
         }
@@ -2504,7 +2554,7 @@ export function FriendsView({
             window.removeEventListener('online', handleStateChange);
             window.removeEventListener('offline', handleStateChange);
         };
-    }, [loadFriends, loadMessages, sseConnected, sseGracePending]);
+    }, [active, loadFriends, loadMessages, sseConnected, sseGracePending]);
 
     const lastDisplayMessageKey = displayMessages[displayMessages.length - 1]?.clientKey;
     useEffect(() => {
@@ -3558,11 +3608,11 @@ export function FriendsView({
     const isMobileThreadActive = mobileThreadOpen && Boolean(isAICompanionSelected || activeFriend);
 
     useEffect(() => {
-        onMobileThreadOpenChange?.(isMobileThreadActive);
+        onMobileThreadOpenChange?.(active && isMobileThreadActive);
         return () => {
             onMobileThreadOpenChange?.(false);
         };
-    }, [isMobileThreadActive, onMobileThreadOpenChange]);
+    }, [active, isMobileThreadActive, onMobileThreadOpenChange]);
     const showsWelcomeState =
         activeFriend !== null &&
         !messagesLoading &&
@@ -4240,7 +4290,7 @@ export function FriendsView({
             ) : null}
         </div>
     );
-}
+});
 
 const FriendInlineSearchForm = memo(function FriendInlineSearchForm({
     resetKey,

@@ -129,7 +129,19 @@
     overflow: hidden;
 }
 
+.st-tab-pane[hidden] {
+    display: none;
+}
+
 .st-main--fullbleed > [data-page-enter] {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.st-main--fullbleed > [data-page-enter] > .st-tab-pane:not([hidden]) {
     flex: 1;
     min-height: 0;
     display: flex;
@@ -144,6 +156,12 @@
 }
 
 .st-main--centered > [data-page-enter] {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+}
+
+.st-main--centered > [data-page-enter] > .st-tab-pane:not([hidden]) {
     flex: 1 0 auto;
     display: flex;
     flex-direction: column;

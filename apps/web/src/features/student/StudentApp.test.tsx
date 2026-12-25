@@ -2163,7 +2163,7 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
-    it('detects Android soft keyboard when interactive-widget=resizes-content shrinks innerHeight and visualViewport together', () => {
+    it('detects Android soft keyboard when interactive-widget=resizes-content shrinks innerHeight and visualViewport together', async () => {
         const listeners = new Map<string, Set<EventListener>>();
         const mockViewport = {
             width: 390,
@@ -2207,7 +2207,9 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
                     cb(new Event('resize'));
                 }
             });
-            expect(document.documentElement.getAttribute('data-keyboard-open')).toBe('true');
+            await waitFor(() => {
+                expect(document.documentElement.getAttribute('data-keyboard-open')).toBe('true');
+            });
 
             Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 844 });
             mockViewport.height = 844;
@@ -2216,7 +2218,9 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
                     cb(new Event('resize'));
                 }
             });
-            expect(document.documentElement.getAttribute('data-keyboard-open')).toBeNull();
+            await waitFor(() => {
+                expect(document.documentElement.getAttribute('data-keyboard-open')).toBeNull();
+            });
 
             view.unmount();
         } finally {

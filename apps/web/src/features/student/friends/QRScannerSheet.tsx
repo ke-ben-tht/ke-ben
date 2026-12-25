@@ -790,6 +790,14 @@ async function loadUploadedImageSource(file: File): Promise<LoadedImageSource> {
     };
 }
 
+function releaseScratchCanvas(canvas: HTMLCanvasElement | null): void {
+    if (!canvas) {
+        return;
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+}
+
 export function QRScannerSheet({
     canScanQR = detectDeviceCapabilities().supportsQRScanning,
     onClose,
@@ -916,6 +924,8 @@ export function QRScannerSheet({
         if (videoRef.current) {
             videoRef.current.srcObject = null;
         }
+        releaseScratchCanvas(canvasRef.current);
+        releaseScratchCanvas(roiCanvasRef.current);
     }, [clearScanSchedule]);
 
     useEffect(() => {
@@ -926,6 +936,8 @@ export function QRScannerSheet({
             decoderRef.current = null;
             nativeDetectorRef.current = null;
             nativeDetectorCheckedRef.current = false;
+            releaseScratchCanvas(canvasRef.current);
+            releaseScratchCanvas(roiCanvasRef.current);
             canvasRef.current = null;
             roiCanvasRef.current = null;
         };
@@ -1526,6 +1538,7 @@ export function QRScannerSheet({
         setScanNotice(null);
         setManualError(null);
         let loaded: LoadedImageSource | null = null;
+        let imageCanvas: HTMLCanvasElement | null = null;
         try {
             loaded = await loadUploadedImageSource(file);
             if (closedRef.current) {
@@ -1556,11 +1569,11 @@ export function QRScannerSheet({
                 }
             }
 
-            const canvas = document.createElement('canvas');
+            imageCanvas = document.createElement('canvas');
             const decoder = getDecoder();
 
             let rawValue = await decoder.decodeCanvas(
-                canvas,
+                imageCanvas,
                 loaded.source,
                 loaded.width,
                 loaded.height,
@@ -1574,7 +1587,7 @@ export function QRScannerSheet({
             let parsed = rawValue ? parseFriendQRPayload(rawValue) : null;
             if (!parsed && Math.max(loaded.width, loaded.height) > FAST_IMAGE_SCAN_DIMENSION) {
                 rawValue = await decoder.decodeCanvas(
-                    canvas,
+                    imageCanvas,
                     loaded.source,
                     loaded.width,
                     loaded.height,
@@ -1602,6 +1615,7 @@ export function QRScannerSheet({
                     : 'Không đọc được mã QR từ ảnh này.',
             );
         } finally {
+            releaseScratchCanvas(imageCanvas);
             loaded?.release();
             decodingImageRef.current = false;
             if (!closedRef.current) {

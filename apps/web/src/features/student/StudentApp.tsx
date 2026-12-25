@@ -25,11 +25,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiClient } from '../../shared/api/client';
 import { applyPollJitter } from '../../shared/api/pollJitter';
-import {
-    connectFriendEvents,
-    connectStudentCaseEvents,
-    type SSEConnectionStatus,
-} from '../../shared/api/sse';
+import type { SSEConnectionStatus } from '../../shared/api/sse';
 import { useDeviceCapabilities } from '../../shared/device';
 import { getAvatarPreset } from './profile/avatarPresets';
 import {
@@ -252,10 +248,13 @@ export function StudentApp({
 }: StudentAppProps) {
     const { supportsQRScanning } = useDeviceCapabilities();
     const [tab, setTab] = useState<StudentTab>('home');
+    const [mountedTabs, setMountedTabs] = useState<ReadonlySet<StudentTab>>(
+        () => new Set<StudentTab>(['home']),
+    );
     const desktopNavRef = useRef<HTMLElement>(null);
     const mobileTabbarRef = useRef<HTMLElement>(null);
-    const desktopNavIndicator = useSlidingIndicator(desktopNavRef, tab);
-    const mobileTabIndicator = useSlidingIndicator(mobileTabbarRef, tab);
+    const desktopNavIndicatorRef = useSlidingIndicator(desktopNavRef, tab);
+    const mobileTabIndicatorRef = useSlidingIndicator(mobileTabbarRef, tab);
     const [cases, setCases] = useState<CaseItem[]>([]);
     const [casesLoading, setCasesLoading] = useState(true);
     const [casesError, setCasesError] = useState<string | null>(null);
@@ -400,6 +399,7 @@ export function StudentApp({
             clearQRCodeCache();
             terminateSharedQRWorker();
             setTab('home');
+            setMountedTabs(new Set<StudentTab>(['home']));
             casesRef.current = [];
             setCases([]);
             setCasesError(null);
@@ -526,6 +526,34 @@ export function StudentApp({
             setActiveFriendChatId(null);
         }
     }, [tab]);
+
+    useEffect(() => {
+        if (tab === 'friends' && !passcodeUnlocked) {
+            return;
+        }
+        setMountedTabs((prev) => {
+            if (prev.has(tab)) {
+                return prev;
+            }
+            const next = new Set(prev);
+            next.add(tab);
+            return next;
+        });
+    }, [passcodeUnlocked, tab]);
+
+    useEffect(() => {
+        if (passcodeUnlocked) {
+            return;
+        }
+        setMountedTabs((prev) => {
+            if (!prev.has('friends')) {
+                return prev;
+            }
+            const next = new Set(prev);
+            next.delete('friends');
+            return next;
+        });
+    }, [passcodeUnlocked]);
 
     const selectTab = useCallback(
         (next: StudentTab) => {
@@ -773,6 +801,14 @@ export function StudentApp({
         passcodeUnlockedRef.current = false;
         friendSsePausedAtRef.current = Date.now();
         setPasscodeUnlocked(false);
+        setMountedTabs((prev) => {
+            if (!prev.has('friends')) {
+                return prev;
+            }
+            const next = new Set(prev);
+            next.delete('friends');
+            return next;
+        });
         setFriendsPasscodeOpen(false);
         setActiveFriendChatId(null);
         setActiveWHO5Handoff(null);
@@ -1213,9 +1249,29 @@ export function StudentApp({
     const shouldConnectFriendSse = !user.has_passcode || passcodeUnlocked;
 
     useEffect(() => {
+        if (!passcodeUnlocked || tabRef.current === 'friends' || !apiClient.getToken()) {
+            return;
+        }
+        let cancelled = false;
+        const controller = new AbortController();
+        void apiClient
+            .listFriends(controller.signal, { skipCache: true })
+            .then((loaded) => {
+                if (!cancelled && !controller.signal.aborted) {
+                    reconcileFriendsUnread(loaded);
+                }
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+            controller.abort();
+        };
+    }, [passcodeUnlocked, reconcileFriendsUnread, user.id]);
+
+    useEffect(() => {
         const token = apiClient.getToken();
         if (!token || !shouldConnectFriendSse) {
-            if (user.has_passcode && !passcodeUnlocked && friendSsePausedAtRef.current === null) {
+            if (!shouldConnectFriendSse && friendSsePausedAtRef.current === null) {
                 friendSsePausedAtRef.current = Date.now();
             }
             setFriendSseConnected(false);
@@ -1226,7 +1282,7 @@ export function StudentApp({
         let disposed = false;
         let hasConnectedOnce = false;
         let sawDisruption = false;
-        const refreshAbortController = new AbortController();
+        let disconnectFriends: (() => void) | null = null;
         setFriendSseGracePending(true);
         let graceTimerId: number | null = window.setTimeout(() => {
             graceTimerId = null;
@@ -1242,130 +1298,125 @@ export function StudentApp({
             }
         };
 
-        if (passcodeUnlocked && tabRef.current !== 'friends') {
-            void apiClient
-                .listFriends(refreshAbortController.signal, { skipCache: true })
-                .then((loaded) => {
-                    if (!disposed && !refreshAbortController.signal.aborted) {
-                        reconcileFriendsUnread(loaded);
-                    }
-                })
-                .catch(() => {});
-        }
-
-        const disconnectFriends = connectFriendEvents(
-            token,
-            (event) => {
-                if (disposed) return;
-                externalFriendSseListenerRef.current?.onEvent(event);
-                if (event.type === 'friend_message') {
-                    if (event.message.created_at) {
-                        seenFriendLastMessageAtRef.current.set(
-                            event.friendship_id,
-                            event.message.created_at,
-                        );
-                    }
-                    if (!event.message.is_mine && !event.message.recalled) {
-                        const targetId = event.friendship_id;
-                        const isVisible =
-                            typeof document === 'undefined' || document.visibilityState === 'visible';
-                        const isViewingThisThread =
-                            isVisible &&
-                            tabRef.current === 'friends' &&
-                            passcodeUnlockedRef.current &&
-                            activeViewedFriendIdRef.current === targetId;
-                        if (isViewingThisThread) {
-                            playNotificationSound('pop');
-                            return;
-                        }
-                        setUnreadFriendIds((current) => {
-                            if (current.has(targetId)) return current;
-                            const next = new Set(current);
-                            next.add(targetId);
-                            return next;
-                        });
-                        const discreet =
-                            !passcodeUnlockedRef.current ||
-                            userPrefsRef.current?.discreet_notifications === true;
-                        const sender = event.message.sender_name?.trim() || 'Bạn bè';
-                        const bodyPreview = event.message.body?.trim() || 'Đã gửi một tin nhắn mới.';
-                        const toastTitle = discreet ? 'Kề Bên' : sender;
-                        const toastBody = discreet ? 'Bạn có tin nhắn mới.' : bodyPreview;
-                        playNotificationSound('notify');
-                        if (isVisible) {
-                            setToastNotification({
-                                id: `friend-${event.message.id}`,
-                                kind: 'friend',
-                                targetId,
-                                title: toastTitle,
-                                body: toastBody,
-                                avatarInitial: discreet ? '' : Array.from(sender)[0] || '',
-                            });
-                        } else {
-                            showDesktopNotification(toastTitle, {
-                                body: toastBody,
-                                tag: `keben-friend-${targetId}`,
-                                onClick: () => {
-                                    if (disposed) return;
-                                    handleOpenFriendChat(targetId);
-                                },
-                            });
-                        }
-                    }
-                } else if (event.type === 'friendship_updated' && event.action === 'removed') {
-                    seenFriendLastMessageAtRef.current.delete(event.friendship_id);
-                    setUnreadFriendIds((current) => {
-                        if (!current.has(event.friendship_id)) return current;
-                        const next = new Set(current);
-                        next.delete(event.friendship_id);
-                        return next;
-                    });
+        void import('../../shared/api/sse')
+            .then(({ connectFriendEvents }) => {
+                if (disposed) {
+                    return;
                 }
-            },
-            (status: SSEConnectionStatus, reason?: string) => {
-                if (disposed) return;
-                if (status === 'unauthorized') {
-                    apiClient.expireSession(
-                        token,
-                        reason === 'account_disabled' ? 'Tài khoản đã bị khóa.' : undefined,
-                    );
-                }
-                const isConnected = status === 'connected';
-                setFriendSseConnected(isConnected);
-                setFriendSseReconnecting(status === 'reconnecting');
-                if (status !== 'connecting') {
+                disconnectFriends = connectFriendEvents(
+                    token,
+                    (event) => {
+                        if (disposed) return;
+                        externalFriendSseListenerRef.current?.onEvent(event);
+                        if (event.type === 'friend_message') {
+                            if (event.message.created_at) {
+                                seenFriendLastMessageAtRef.current.set(
+                                    event.friendship_id,
+                                    event.message.created_at,
+                                );
+                            }
+                            if (!event.message.is_mine && !event.message.recalled) {
+                                const targetId = event.friendship_id;
+                                const isVisible =
+                                    typeof document === 'undefined' || document.visibilityState === 'visible';
+                                const isViewingThisThread =
+                                    isVisible &&
+                                    tabRef.current === 'friends' &&
+                                    passcodeUnlockedRef.current &&
+                                    activeViewedFriendIdRef.current === targetId;
+                                if (isViewingThisThread) {
+                                    playNotificationSound('pop');
+                                    return;
+                                }
+                                setUnreadFriendIds((current) => {
+                                    if (current.has(targetId)) return current;
+                                    const next = new Set(current);
+                                    next.add(targetId);
+                                    return next;
+                                });
+                                const discreet =
+                                    !passcodeUnlockedRef.current ||
+                                    userPrefsRef.current?.discreet_notifications === true;
+                                const sender = event.message.sender_name?.trim() || 'Bạn bè';
+                                const bodyPreview = event.message.body?.trim() || 'Đã gửi một tin nhắn mới.';
+                                const toastTitle = discreet ? 'Kề Bên' : sender;
+                                const toastBody = discreet ? 'Bạn có tin nhắn mới.' : bodyPreview;
+                                playNotificationSound('notify');
+                                if (isVisible) {
+                                    setToastNotification({
+                                        id: `friend-${event.message.id}`,
+                                        kind: 'friend',
+                                        targetId,
+                                        title: toastTitle,
+                                        body: toastBody,
+                                        avatarInitial: discreet ? '' : Array.from(sender)[0] || '',
+                                    });
+                                } else {
+                                    showDesktopNotification(toastTitle, {
+                                        body: toastBody,
+                                        tag: `keben-friend-${targetId}`,
+                                        onClick: () => {
+                                            if (disposed) return;
+                                            handleOpenFriendChat(targetId);
+                                        },
+                                    });
+                                }
+                            }
+                        } else if (event.type === 'friendship_updated' && event.action === 'removed') {
+                            seenFriendLastMessageAtRef.current.delete(event.friendship_id);
+                            setUnreadFriendIds((current) => {
+                                if (!current.has(event.friendship_id)) return current;
+                                const next = new Set(current);
+                                next.delete(event.friendship_id);
+                                return next;
+                            });
+                        }
+                    },
+                    (status: SSEConnectionStatus, reason?: string) => {
+                        if (disposed) return;
+                        if (status === 'unauthorized') {
+                            apiClient.expireSession(
+                                token,
+                                reason === 'account_disabled' ? 'Tài khoản đã bị khóa.' : undefined,
+                            );
+                        }
+                        const isConnected = status === 'connected';
+                        setFriendSseConnected(isConnected);
+                        setFriendSseReconnecting(status === 'reconnecting');
+                        if (status !== 'connecting') {
+                            clearGrace();
+                            setFriendSseGracePending(false);
+                        }
+                        if (status === 'reconnecting' || status === 'disconnected') {
+                            sawDisruption = true;
+                        } else if (status === 'connected') {
+                            if (hasConnectedOnce || sawDisruption) {
+                                externalFriendSseListenerRef.current?.onResync?.();
+                            }
+                            hasConnectedOnce = true;
+                            sawDisruption = false;
+                        }
+                    },
+                );
+            })
+            .catch(() => {
+                if (!disposed) {
                     clearGrace();
+                    setFriendSseConnected(false);
+                    setFriendSseReconnecting(false);
                     setFriendSseGracePending(false);
                 }
-                if (status === 'reconnecting' || status === 'disconnected') {
-                    sawDisruption = true;
-                } else if (status === 'connected') {
-                    if (hasConnectedOnce || sawDisruption) {
-                        externalFriendSseListenerRef.current?.onResync?.();
-                    }
-                    hasConnectedOnce = true;
-                    sawDisruption = false;
-                }
-            },
-        );
+            });
 
         return () => {
             disposed = true;
-            refreshAbortController.abort();
             clearGrace();
             setFriendSseConnected(false);
             setFriendSseReconnecting(false);
             setFriendSseGracePending(false);
-            disconnectFriends();
+            disconnectFriends?.();
         };
-    }, [
-        handleOpenFriendChat,
-        passcodeUnlocked,
-        reconcileFriendsUnread,
-        shouldConnectFriendSse,
-        user.has_passcode,
-        user.id,
-    ]);
+    }, [handleOpenFriendChat, shouldConnectFriendSse, user.id]);
 
     useEffect(() => {
         const token = apiClient.getToken();
@@ -1375,6 +1426,7 @@ export function StudentApp({
             return;
         }
         let disposed = false;
+        let disconnectCases: (() => void) | null = null;
         setCaseSseGracePending(true);
         let caseGraceTimerId: number | null = window.setTimeout(() => {
             caseGraceTimerId = null;
@@ -1392,106 +1444,119 @@ export function StudentApp({
 
         let hasCasesConnectedOnce = false;
         let sawCasesDisruption = false;
-        const disconnectCases = connectStudentCaseEvents(
-            token,
-            (event) => {
-                if (disposed) return;
-                if (event.type === 'resync') {
-                    if (passcodeUnlockedRef.current) {
-                        if (openCaseRef.current !== null) {
-                            setCaseSyncNonce((count) => count + 1);
+        void import('../../shared/api/sse')
+            .then(({ connectStudentCaseEvents }) => {
+                if (disposed) {
+                    return;
+                }
+                disconnectCases = connectStudentCaseEvents(
+                    token,
+                    (event) => {
+                        if (disposed) return;
+                        if (event.type === 'resync') {
+                            if (passcodeUnlockedRef.current) {
+                                if (openCaseRef.current !== null) {
+                                    setCaseSyncNonce((count) => count + 1);
+                                }
+                                void loadCases('background');
+                            }
+                            return;
                         }
-                        void loadCases('background');
-                    }
-                    return;
-                }
-                if (event.type === 'case_deleted' && event.case_id) {
-                    handleCaseDeleted(event.case_id);
-                    return;
-                }
-                if (passcodeUnlockedRef.current) {
-                    if (openCaseRef.current?.id === event.case_id) {
-                        setCaseSyncNonce((count) => count + 1);
-                    }
-                    void loadCases('background');
-                }
-                if (event.type === 'case_message' && event.sender_role !== 'student' && event.case_id) {
-                    const isVisible =
-                        typeof document === 'undefined' || document.visibilityState === 'visible';
-                    const isViewingCase =
-                        isVisible &&
-                        tabRef.current === 'home' &&
-                        passcodeUnlockedRef.current &&
-                        openCaseRef.current?.id === event.case_id;
-                    if (isViewingCase) {
-                        return;
-                    }
-                    setUnreadCaseIds((current) => {
-                        if (current.has(event.case_id)) return current;
-                        const next = new Set(current);
-                        next.add(event.case_id);
-                        return next;
-                    });
-                    playNotificationSound('notify');
-                    if (isVisible) {
-                        setToastNotification({
-                            id: `case-${event.case_id}-${event.created_at}`,
-                            kind: 'case',
-                            targetId: event.case_id,
-                            title: 'Kề Bên',
-                            body: 'Bạn có phản hồi mới.',
-                        });
-                    } else {
-                        showDesktopNotification('Kề Bên', {
-                            body: 'Bạn có phản hồi mới.',
-                            tag: `keben-case-${event.case_id}`,
-                            onClick: () => {
-                                if (disposed) return;
-                                setTab('home');
-                                const matched = casesRef.current.find((item) => item.id === event.case_id);
-                                openCaseOrUnlock({ id: event.case_id, initial: matched });
-                            },
-                        });
-                    }
-                }
-            },
-            (status: SSEConnectionStatus, reason?: string) => {
-                if (disposed) return;
-                if (status === 'unauthorized') {
-                    apiClient.expireSession(
-                        token,
-                        reason === 'account_disabled' ? 'Tài khoản đã bị khóa.' : undefined,
-                    );
-                    return;
-                }
-                setCaseSseConnected(status === 'connected');
-                if (status !== 'connecting') {
-                    clearCaseGrace();
-                    setCaseSseGracePending(false);
-                }
-                if (status === 'reconnecting' || status === 'disconnected') {
-                    sawCasesDisruption = true;
-                } else if (status === 'connected') {
-                    if (hasCasesConnectedOnce || sawCasesDisruption) {
+                        if (event.type === 'case_deleted' && event.case_id) {
+                            handleCaseDeleted(event.case_id);
+                            return;
+                        }
                         if (passcodeUnlockedRef.current) {
-                            void loadCases('background');
-                            if (openCaseRef.current !== null) {
+                            if (openCaseRef.current?.id === event.case_id) {
                                 setCaseSyncNonce((count) => count + 1);
                             }
+                            void loadCases('background');
                         }
-                    }
-                    hasCasesConnectedOnce = true;
-                    sawCasesDisruption = false;
+                        if (event.type === 'case_message' && event.sender_role !== 'student' && event.case_id) {
+                            const isVisible =
+                                typeof document === 'undefined' || document.visibilityState === 'visible';
+                            const isViewingCase =
+                                isVisible &&
+                                tabRef.current === 'home' &&
+                                passcodeUnlockedRef.current &&
+                                openCaseRef.current?.id === event.case_id;
+                            if (isViewingCase) {
+                                return;
+                            }
+                            setUnreadCaseIds((current) => {
+                                if (current.has(event.case_id)) return current;
+                                const next = new Set(current);
+                                next.add(event.case_id);
+                                return next;
+                            });
+                            playNotificationSound('notify');
+                            if (isVisible) {
+                                setToastNotification({
+                                    id: `case-${event.case_id}-${event.created_at}`,
+                                    kind: 'case',
+                                    targetId: event.case_id,
+                                    title: 'Kề Bên',
+                                    body: 'Bạn có phản hồi mới.',
+                                });
+                            } else {
+                                showDesktopNotification('Kề Bên', {
+                                    body: 'Bạn có phản hồi mới.',
+                                    tag: `keben-case-${event.case_id}`,
+                                    onClick: () => {
+                                        if (disposed) return;
+                                        setTab('home');
+                                        const matched = casesRef.current.find((item) => item.id === event.case_id);
+                                        openCaseOrUnlock({ id: event.case_id, initial: matched });
+                                    },
+                                });
+                            }
+                        }
+                    },
+                    (status: SSEConnectionStatus, reason?: string) => {
+                        if (disposed) return;
+                        if (status === 'unauthorized') {
+                            apiClient.expireSession(
+                                token,
+                                reason === 'account_disabled' ? 'Tài khoản đã bị khóa.' : undefined,
+                            );
+                            return;
+                        }
+                        setCaseSseConnected(status === 'connected');
+                        if (status !== 'connecting') {
+                            clearCaseGrace();
+                            setCaseSseGracePending(false);
+                        }
+                        if (status === 'reconnecting' || status === 'disconnected') {
+                            sawCasesDisruption = true;
+                        } else if (status === 'connected') {
+                            if (hasCasesConnectedOnce || sawCasesDisruption) {
+                                if (passcodeUnlockedRef.current) {
+                                    void loadCases('background');
+                                    if (openCaseRef.current !== null) {
+                                        setCaseSyncNonce((count) => count + 1);
+                                    }
+                                }
+                            }
+                            hasCasesConnectedOnce = true;
+                            sawCasesDisruption = false;
+                        }
+                    },
+                );
+            })
+            .catch(() => {
+                if (!disposed) {
+                    clearCaseGrace();
+                    setCaseSseConnected(false);
+                    setCaseSseGracePending(false);
                 }
-            },
-        );
+            });
 
         return () => {
             disposed = true;
             clearCaseGrace();
             setCaseSseConnected(false);
             setCaseSseGracePending(false);
-            disconnectCases();
+            disconnectCases?.();
         };
     }, [handleCaseDeleted, loadCases, openCaseOrUnlock, user.id]);
 
@@ -1743,119 +1808,146 @@ export function StudentApp({
         }
     }, []);
 
-    let content: ReactNode;
-    if (tab === 'home') {
-        content = canViewCases && openCase ? (
-            <SectionErrorBoundary resetKey={openCase.id} label="hồ sơ" onDismiss={handleCloseOpenCase}>
-                <Suspense fallback={<Spinner label="Đang tải hồ sơ…" />}>
-                    <StudentCaseView
-                        key={openCase.id}
-                        caseId={openCase.id}
-                        initialCase={openCase.initial ?? cases.find((item) => item.id === openCase.id)}
-                        initialDraft={caseDraftsRef.current.get(openCase.id) ?? ''}
-                        onDraftChange={handleCaseDraftChange}
-                        onBack={handleCloseOpenCase}
-                        onCaseUpdated={handleCaseUpdated}
-                        onCaseDeleted={handleCaseDeleted}
-                        caseSyncNonce={caseSyncNonce}
-                        sseConnected={suppressCasePolling}
-                        onCaseRead={handleMarkCaseRead}
-                    />
-                </Suspense>
-            </SectionErrorBoundary>
-        ) : (
-            <StudentHome
-                user={user}
-                cases={canViewCases ? cases : EMPTY_CASES}
-                unreadCaseIds={canViewCases ? unreadCaseIds : EMPTY_STRING_SET}
-                loading={casesLoading}
-                error={casesError}
-                onRetry={handleRetryCases}
-                onOpenReport={setReportLaunch}
-                onOpenCase={handleOpenCase}
-                casesUnlocked={canViewCases}
-                onUnlockCases={handleOpenCasesPasscode}
-                onLockCases={handleLockPasscode}
-            />
-        );
-    } else if (tab === 'wellness') {
-        content = (
-            <SectionErrorBoundary resetKey="wellness" label="mục Cảm xúc">
-                <Suspense fallback={<Spinner label="Đang tải…" />}>
-                    <WellnessView
+    const shouldMountWellness = mountedTabs.has('wellness') || tab === 'wellness';
+    const shouldMountFriends = passcodeUnlocked && (mountedTabs.has('friends') || tab === 'friends');
+
+    const content: ReactNode = (
+        <>
+            <div
+                className="st-tab-pane"
+                hidden={tab !== 'home'}
+                inert={tab !== 'home' || undefined}
+            >
+                {canViewCases && openCase ? (
+                    <SectionErrorBoundary resetKey={openCase.id} label="hồ sơ" onDismiss={handleCloseOpenCase}>
+                        <Suspense fallback={<Spinner label="Đang tải hồ sơ…" />}>
+                            <StudentCaseView
+                                key={openCase.id}
+                                caseId={openCase.id}
+                                initialCase={openCase.initial ?? cases.find((item) => item.id === openCase.id)}
+                                initialDraft={caseDraftsRef.current.get(openCase.id) ?? ''}
+                                onDraftChange={handleCaseDraftChange}
+                                onBack={handleCloseOpenCase}
+                                onCaseUpdated={handleCaseUpdated}
+                                onCaseDeleted={handleCaseDeleted}
+                                caseSyncNonce={caseSyncNonce}
+                                sseConnected={suppressCasePolling}
+                                onCaseRead={handleMarkCaseRead}
+                                active={tab === 'home'}
+                            />
+                        </Suspense>
+                    </SectionErrorBoundary>
+                ) : (
+                    <StudentHome
                         user={user}
-                        onUserUpdated={onUserUpdated}
-                        passcodeUnlocked={passcodeUnlocked}
-                        onPasscodeUnlocked={handlePasscodeUnlocked}
-                        onPasscodeLocked={handleLockPasscode}
-                        onOpenCompanion={handleOpenCompanion}
-                        onOpenReport={handleOpenDefaultReport}
+                        cases={canViewCases ? cases : EMPTY_CASES}
+                        unreadCaseIds={canViewCases ? unreadCaseIds : EMPTY_STRING_SET}
+                        loading={casesLoading}
+                        error={casesError}
+                        onRetry={handleRetryCases}
+                        onOpenReport={setReportLaunch}
+                        onOpenCase={handleOpenCase}
+                        casesUnlocked={canViewCases}
+                        onUnlockCases={handleOpenCasesPasscode}
+                        onLockCases={handleLockPasscode}
                     />
-                </Suspense>
-            </SectionErrorBoundary>
-        );
-    } else {
-        content = passcodeUnlocked ? (
-            <SectionErrorBoundary resetKey="friends" label="mục Bạn bè">
-                <Suspense fallback={<Spinner label="Đang tải bạn bè…" />}>
-                    <FriendsView
-                        user={user}
-                        initialFriendId={activeFriendChatId}
-                        initialFriendNonce={activeFriendChatNonce}
-                        refreshNonce={friendsRefreshNonce}
-                        companionSession={companionSessionRef.current}
-                        onCompanionSessionChange={handleCompanionSessionChange}
-                        who5Handoff={activeWHO5Handoff}
-                        onWHO5HandoffConsumed={handleWHO5HandoffConsumed}
-                        onLock={handleLockPasscode}
-                        onOpenProfile={openProfile}
-                        onShowMyQR={openMyQR}
-                        onOpenScanner={openScanner}
-                        canScanQR={supportsQRScanning}
-                        onSearchCode={handleLookupCode}
-                        onUserUpdated={onUserUpdated}
-                        onTriggerRedReport={handleTriggerRedReport}
-                        onOpenReport={handleOpenPrefilledReport}
-                        onOpenCases={handleOpenCasesTab}
-                        externalSseEnabled
-                        externalSseConnected={friendSseConnected}
-                        externalSseReconnecting={friendSseReconnecting}
-                        externalSseGracePending={friendSseGracePending}
-                        registerExternalFriendSse={registerExternalFriendSse}
-                        unreadFriendIds={unreadFriendIds}
-                        onActiveThreadChange={handleActiveFriendThreadChange}
-                        onMobileThreadOpenChange={handleMobileThreadOpenChange}
-                        closeMobileThreadNonce={closeMobileThreadNonce}
-                        onFriendRead={handleMarkFriendRead}
-                        onFriendsLoaded={reconcileFriendsUnread}
-                    />
-                </Suspense>
-            </SectionErrorBoundary>
-        ) : (
-            <div className="st-page st-page--narrow">
-                <section className="st-friends-locked" aria-labelledby="st-friends-locked-title">
-                    <span className="st-friends-locked-icon" aria-hidden="true">
-                        <Lock size={24} />
-                    </span>
-                    <h1 className="st-friends-locked-title" id="st-friends-locked-title">
-                        Bạn bè đang khóa
-                    </h1>
-                    <p className="st-muted st-friends-locked-copy">
-                        {user.has_passcode ? 'Nhập mã 4 số để mở.' : 'Tạo mã 4 số để khóa.'}
-                    </p>
-                    <button
-                        type="button"
-                        className="st-btn st-btn--primary st-btn--lg"
-                        aria-label="Mở khóa bằng mã 4 chữ số"
-                        onClick={() => setFriendsPasscodeOpen(true)}
-                    >
-                        <Lock size={17} aria-hidden="true" />
-                        Mở khóa
-                    </button>
-                </section>
+                )}
             </div>
-        );
-    }
+
+            {shouldMountWellness ? (
+                <div
+                    className="st-tab-pane"
+                    hidden={tab !== 'wellness'}
+                    inert={tab !== 'wellness' || undefined}
+                >
+                    <SectionErrorBoundary resetKey="wellness" label="mục Cảm xúc">
+                        <Suspense fallback={<Spinner label="Đang tải…" />}>
+                            <WellnessView
+                                user={user}
+                                onUserUpdated={onUserUpdated}
+                                passcodeUnlocked={passcodeUnlocked}
+                                onPasscodeUnlocked={handlePasscodeUnlocked}
+                                onPasscodeLocked={handleLockPasscode}
+                                onOpenCompanion={handleOpenCompanion}
+                                onOpenReport={handleOpenDefaultReport}
+                                active={tab === 'wellness'}
+                            />
+                        </Suspense>
+                    </SectionErrorBoundary>
+                </div>
+            ) : null}
+
+            {shouldMountFriends ? (
+                <div
+                    className="st-tab-pane"
+                    hidden={tab !== 'friends'}
+                    inert={tab !== 'friends' || undefined}
+                >
+                    <SectionErrorBoundary resetKey="friends" label="mục Bạn bè">
+                        <Suspense fallback={<Spinner label="Đang tải bạn bè…" />}>
+                            <FriendsView
+                                user={user}
+                                active={tab === 'friends'}
+                                initialFriendId={activeFriendChatId}
+                                initialFriendNonce={activeFriendChatNonce}
+                                refreshNonce={friendsRefreshNonce}
+                                companionSession={companionSessionRef.current}
+                                onCompanionSessionChange={handleCompanionSessionChange}
+                                who5Handoff={activeWHO5Handoff}
+                                onWHO5HandoffConsumed={handleWHO5HandoffConsumed}
+                                onLock={handleLockPasscode}
+                                onOpenProfile={openProfile}
+                                onShowMyQR={openMyQR}
+                                onOpenScanner={openScanner}
+                                canScanQR={supportsQRScanning}
+                                onSearchCode={handleLookupCode}
+                                onUserUpdated={onUserUpdated}
+                                onTriggerRedReport={handleTriggerRedReport}
+                                onOpenReport={handleOpenPrefilledReport}
+                                onOpenCases={handleOpenCasesTab}
+                                externalSseEnabled
+                                externalSseConnected={friendSseConnected}
+                                externalSseReconnecting={friendSseReconnecting}
+                                externalSseGracePending={friendSseGracePending}
+                                registerExternalFriendSse={registerExternalFriendSse}
+                                unreadFriendIds={unreadFriendIds}
+                                onActiveThreadChange={handleActiveFriendThreadChange}
+                                onMobileThreadOpenChange={handleMobileThreadOpenChange}
+                                closeMobileThreadNonce={closeMobileThreadNonce}
+                                onFriendRead={handleMarkFriendRead}
+                                onFriendsLoaded={reconcileFriendsUnread}
+                            />
+                        </Suspense>
+                    </SectionErrorBoundary>
+                </div>
+            ) : tab === 'friends' ? (
+                <div className="st-tab-pane">
+                    <div className="st-page st-page--narrow">
+                        <section className="st-friends-locked" aria-labelledby="st-friends-locked-title">
+                            <span className="st-friends-locked-icon" aria-hidden="true">
+                                <Lock size={24} />
+                            </span>
+                            <h1 className="st-friends-locked-title" id="st-friends-locked-title">
+                                Bạn bè đang khóa
+                            </h1>
+                            <p className="st-muted st-friends-locked-copy">
+                                {user.has_passcode ? 'Nhập mã 4 số để mở.' : 'Tạo mã 4 số để khóa.'}
+                            </p>
+                            <button
+                                type="button"
+                                className="st-btn st-btn--primary st-btn--lg"
+                                aria-label="Mở khóa bằng mã 4 chữ số"
+                                onClick={() => setFriendsPasscodeOpen(true)}
+                            >
+                                <Lock size={17} aria-hidden="true" />
+                                Mở khóa
+                            </button>
+                        </section>
+                    </div>
+                </div>
+            ) : null}
+        </>
+    );
 
     return (
         <div
@@ -1891,10 +1983,8 @@ export function StudentApp({
 
                     <nav ref={desktopNavRef} className="st-nav" aria-label="Danh mục chính">
                         <span
+                            ref={desktopNavIndicatorRef}
                             className="sliding-indicator st-nav-indicator"
-                            style={desktopNavIndicator.style}
-                            data-ready={desktopNavIndicator.ready ? 'true' : undefined}
-                            data-animated={desktopNavIndicator.animated ? 'true' : undefined}
                             aria-hidden="true"
                         />
                         {TABS.map((item) => {
@@ -2037,10 +2127,8 @@ export function StudentApp({
 
             <nav ref={mobileTabbarRef} className="st-tabbar" aria-label="Thanh điều hướng nhanh" data-covers-scroll-end>
                 <span
+                    ref={mobileTabIndicatorRef}
                     className="sliding-indicator st-tab-indicator"
-                    style={mobileTabIndicator.style}
-                    data-ready={mobileTabIndicator.ready ? 'true' : undefined}
-                    data-animated={mobileTabIndicator.animated ? 'true' : undefined}
                     aria-hidden="true"
                 />
                 {TABS.map((item) => {

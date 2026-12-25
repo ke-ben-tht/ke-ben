@@ -99,6 +99,9 @@ let savedBodyOverflow = '';
 let savedBodyPaddingRight = '';
 let activeViewportSyncCount = 0;
 let detachViewportListeners: (() => void) | null = null;
+let viewportSyncRafId = 0;
+let lastViewportHeightPx: number | null = null;
+let lastKeyboardOpen: boolean | null = null;
 const viewportBaselineHeightByOrientation = new Map<'portrait' | 'landscape', number>();
 let lastViewportOrientation: 'portrait' | 'landscape' = 'portrait';
 
@@ -165,7 +168,8 @@ function syncVisualViewportVars(): void {
     if (typeof window === 'undefined' || !window.visualViewport) return;
     const viewport = window.visualViewport;
     const heightPx = Math.round(viewport.height);
-    if (heightPx > 0) {
+    if (heightPx > 0 && heightPx !== lastViewportHeightPx) {
+        lastViewportHeightPx = heightPx;
         document.documentElement.style.setProperty('--st-viewport-height', `${heightPx}px`);
     }
     const editableFocused = isEditableElementFocused();
@@ -182,11 +186,24 @@ function syncVisualViewportVars(): void {
         virtualKeyboardHeight > 120 ||
         layoutDelta > 120 ||
         (baselineDelta > 120 && editableFocused);
-    if (keyboardOpen) {
-        document.documentElement.setAttribute('data-keyboard-open', 'true');
-    } else {
-        document.documentElement.removeAttribute('data-keyboard-open');
+    if (keyboardOpen !== lastKeyboardOpen) {
+        lastKeyboardOpen = keyboardOpen;
+        if (keyboardOpen) {
+            document.documentElement.setAttribute('data-keyboard-open', 'true');
+        } else {
+            document.documentElement.removeAttribute('data-keyboard-open');
+        }
     }
+}
+
+function scheduleVisualViewportSync(): void {
+    if (viewportSyncRafId !== 0 || typeof window === 'undefined') {
+        return;
+    }
+    viewportSyncRafId = window.requestAnimationFrame(() => {
+        viewportSyncRafId = 0;
+        syncVisualViewportVars();
+    });
 }
 
 export function useVisualViewportSync(active: boolean): void {
@@ -198,21 +215,27 @@ export function useVisualViewportSync(active: boolean): void {
         activeViewportSyncCount += 1;
         if (activeViewportSyncCount === 1 && viewport) {
             syncVisualViewportVars();
-            viewport.addEventListener('resize', syncVisualViewportVars);
-            viewport.addEventListener('scroll', syncVisualViewportVars);
-            window.addEventListener('resize', syncVisualViewportVars);
-            window.addEventListener('orientationchange', syncVisualViewportVars);
-            document.addEventListener('focusin', syncVisualViewportVars);
-            document.addEventListener('focusout', syncVisualViewportVars);
+            viewport.addEventListener('resize', scheduleVisualViewportSync, { passive: true });
+            viewport.addEventListener('scroll', scheduleVisualViewportSync, { passive: true });
+            window.addEventListener('resize', scheduleVisualViewportSync, { passive: true });
+            window.addEventListener('orientationchange', scheduleVisualViewportSync, { passive: true });
+            document.addEventListener('focusin', scheduleVisualViewportSync);
+            document.addEventListener('focusout', scheduleVisualViewportSync);
             detachViewportListeners = () => {
-                viewport.removeEventListener('resize', syncVisualViewportVars);
-                viewport.removeEventListener('scroll', syncVisualViewportVars);
-                window.removeEventListener('resize', syncVisualViewportVars);
-                window.removeEventListener('orientationchange', syncVisualViewportVars);
-                document.removeEventListener('focusin', syncVisualViewportVars);
-                document.removeEventListener('focusout', syncVisualViewportVars);
+                if (viewportSyncRafId !== 0) {
+                    window.cancelAnimationFrame(viewportSyncRafId);
+                    viewportSyncRafId = 0;
+                }
+                viewport.removeEventListener('resize', scheduleVisualViewportSync);
+                viewport.removeEventListener('scroll', scheduleVisualViewportSync);
+                window.removeEventListener('resize', scheduleVisualViewportSync);
+                window.removeEventListener('orientationchange', scheduleVisualViewportSync);
+                document.removeEventListener('focusin', scheduleVisualViewportSync);
+                document.removeEventListener('focusout', scheduleVisualViewportSync);
                 viewportBaselineHeightByOrientation.clear();
                 lastViewportOrientation = 'portrait';
+                lastViewportHeightPx = null;
+                lastKeyboardOpen = null;
                 document.documentElement.style.removeProperty('--st-viewport-height');
                 document.documentElement.removeAttribute('data-keyboard-open');
             };
