@@ -10,19 +10,22 @@ struct UserPreferences: Codable, Equatable, Sendable {
     var silent_vibrate: Bool?
     var notification_sound_off: Bool?
     var discreet_notifications: Bool?
+    var avatar_id: String?
 
     init(
         quick_report_label: String? = nil,
         ai_nickname: String? = nil,
         silent_vibrate: Bool? = nil,
         notification_sound_off: Bool? = nil,
-        discreet_notifications: Bool? = nil
+        discreet_notifications: Bool? = nil,
+        avatar_id: String? = nil
     ) {
         self.quick_report_label = quick_report_label
         self.ai_nickname = ai_nickname
         self.silent_vibrate = silent_vibrate
         self.notification_sound_off = notification_sound_off
         self.discreet_notifications = discreet_notifications
+        self.avatar_id = avatar_id
     }
 
     var effectiveQuickReportLabel: String {

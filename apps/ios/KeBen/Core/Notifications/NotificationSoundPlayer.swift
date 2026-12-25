@@ -79,8 +79,9 @@ private final class NotificationSoundAudioWorker: @unchecked Sendable {
             }
         }
         if activate && hasConfiguredCategory && !hasActivatedSession {
-            try? session.setActive(true)
-            hasActivatedSession = true
+            if (try? session.setActive(true)) != nil {
+                hasActivatedSession = true
+            }
         }
     }
 

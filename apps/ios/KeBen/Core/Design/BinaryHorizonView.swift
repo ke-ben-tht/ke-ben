@@ -1426,6 +1426,8 @@ final class BinaryHorizonDriver {
         }
         if (next.progress == 0 && current.progress != 0)
             || (next.progress == 1 && current.progress != 1)
+            || (next.ringsReveal == 0 && current.ringsReveal != 0)
+            || (next.ringsReveal == 1 && current.ringsReveal != 1)
             || (next.offsetX == 0 && current.offsetX != 0)
             || (next.offsetY == 0 && current.offsetY != 0)
             || (next.apexBounce == 0 && current.apexBounce != 0)
@@ -1434,6 +1436,7 @@ final class BinaryHorizonDriver {
             return false
         }
         return abs(current.progress - next.progress) < 0.0001
+            && abs(current.ringsReveal - next.ringsReveal) < 0.001
             && abs(current.innerGlowIntensity - next.innerGlowIntensity) < 0.001
             && abs(current.offsetX - next.offsetX) < 0.05
             && abs(current.offsetY - next.offsetY) < 0.05

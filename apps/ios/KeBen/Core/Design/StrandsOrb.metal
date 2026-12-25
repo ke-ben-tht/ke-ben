@@ -24,11 +24,6 @@ static inline float sstep(float edge0, float edge1, float value) {
     return ratio * ratio * (3.0f - 2.0f * ratio);
 }
 
-static inline half sstepHalf(half edge0, half edge1, half value) {
-    half ratio = saturate((value - edge0) / (edge1 - edge0));
-    return ratio * ratio * (3.0h - 2.0h * ratio);
-}
-
 static inline float fastErf(float value) {
     float magnitude = fabs(value);
     float term = 1.0f + magnitude * (0.278393f + magnitude * (0.230389f + magnitude * (0.000972f + magnitude * 0.078108f)));
@@ -53,28 +48,39 @@ static inline float softp(float value) {
     return 0.03f * log(1.0f + exp(value * 33.333333f));
 }
 
-static inline half3 grad4(
-    half3 color0,
-    half3 color1,
-    half3 color2,
-    half3 color3,
-    half stop1,
-    half stop2,
-    half factor
+static inline float3 grad4(
+    float3 color0,
+    float3 color1,
+    float3 color2,
+    float3 color3,
+    float stop1,
+    float stop2,
+    float factor
 ) {
-    half3 blended = mix(color0, color1, sstepHalf(0.0h, stop1, factor));
-    blended = mix(blended, color2, sstepHalf(stop1, stop2, factor));
-    return mix(blended, color3, sstepHalf(stop2, 1.0h, factor));
+    float3 blended = mix(color0, color1, sstep(0.0f, stop1, factor));
+    blended = mix(blended, color2, sstep(stop1, stop2, factor));
+    return mix(blended, color3, sstep(stop2, 1.0f, factor));
 }
 
-static inline float sheetFillOnly(float offset, float height, float sigma, float isLight) {
-    float invSigma = 1.0f / sigma;
-    float fill = 0.5f * (fastErf(offset * invSigma) - fastErf((offset - height) * invSigma)) / height;
+static inline float2 sheetFillPair(float offset, float shift, float height, float sigma, float invSigma) {
+    float invHeight = 1.0f / height;
     float edgeWidth = 0.04f * height;
     float edgeSigma = sqrt(sigma * sigma + 0.25f * edgeWidth * edgeWidth);
-    float edgeDist = (offset - height + 0.5f * edgeWidth) / edgeSigma;
-    float edgeGlow = exp(-edgeDist * edgeDist) / (edgeSigma * 1.7724539f);
-    return 0.6f * fill * (1.0f - 0.55f * isLight) + (0.056704f * edgeGlow) * (1.0f + 1.3f * isLight);
+    float invEdgeSigma = 1.0f / edgeSigma;
+    float edgeGain = 0.056704f * 0.56418958f * invEdgeSigma;
+    float edgeCenter = height - 0.5f * edgeWidth;
+
+    float red = offset - shift;
+    float redFill = 0.5f * (fastErf(red * invSigma) - fastErf((red - height) * invSigma)) * invHeight;
+    float redEdge = (red - edgeCenter) * invEdgeSigma;
+    float blue = offset + shift;
+    float blueFill = 0.5f * (fastErf(blue * invSigma) - fastErf((blue - height) * invSigma)) * invHeight;
+    float blueEdge = (blue - edgeCenter) * invEdgeSigma;
+
+    return float2(
+        0.6f * redFill + edgeGain * exp(-redEdge * redEdge),
+        0.6f * blueFill + edgeGain * exp(-blueEdge * blueEdge)
+    );
 }
 
 static inline float2 sheetWeights(
@@ -82,8 +88,7 @@ static inline float2 sheetWeights(
     float height,
     float sigma,
     float sigmaBlur,
-    bool hasRidges,
-    float isLight
+    bool hasRidges
 ) {
     float invHeight = 1.0f / height;
     float edgeWidth = 0.04f * height;
@@ -100,37 +105,16 @@ static inline float2 sheetWeights(
         float ridgeDist2 = (offset - 0.241f * height) * invRidgeWidth;
         ridgeWeight = 0.0225676f * (exp(-ridgeDist1 * ridgeDist1) + 0.7f * exp(-ridgeDist2 * ridgeDist2)) * invRidgeWidth;
     }
-    float lightScale = 1.0f + 1.3f * isLight;
-    float fillScale = 0.6f * (1.0f - 0.55f * isLight);
-    float sharpWeight = fillScale * fillSharp + (0.056704f * edgeGlowSharp + ridgeWeight) * lightScale;
+    float sharpWeight = 0.6f * fillSharp + 0.056704f * edgeGlowSharp + ridgeWeight;
 
     float invSigmaBlur = 1.0f / sigmaBlur;
     float fillBlur = 0.5f * (fastErf(offset * invSigmaBlur) - fastErf((offset - height) * invSigmaBlur)) * invHeight;
     float edgeSigmaBlur = sqrt(sigmaBlur * sigmaBlur + 0.25f * edgeWidth * edgeWidth);
     float edgeDistBlur = (offset - height + 0.5f * edgeWidth) / edgeSigmaBlur;
     float edgeGlowBlur = exp(-edgeDistBlur * edgeDistBlur) / (edgeSigmaBlur * 1.7724539f);
-    float blurWeight = fillScale * fillBlur + (0.056704f * edgeGlowBlur) * lightScale;
+    float blurWeight = 0.6f * fillBlur + 0.056704f * edgeGlowBlur;
 
     return float2(sharpWeight, blurWeight);
-}
-
-static inline half3 lightInk(half3 totalLight, half halo, half3 body, half3 warmWhite) {
-    half luminance = dot(totalLight, half3(0.2126h, 0.7152h, 0.0722h));
-    half coverage = 1.0h - exp(-luminance * 2.6h);
-    half maxChannel = max(max(totalLight.r, max(totalLight.g, totalLight.b)), 1e-4h);
-    half3 hue = totalLight / maxChannel;
-    half minHue = saturate(min(hue.r, min(hue.g, hue.b)));
-    half whiteness = minHue * sqrt(minHue);
-    half3 ink = hue * hue * 0.88h;
-    half coreAmount = whiteness * smoothstep(0.05h, 2.2h, luminance) * 0.92h;
-    half3 cream = mix(
-        mix(warmWhite, half3(1.0h), 0.3h),
-        half3(1.0h, 0.985h, 0.95h),
-        smoothstep(1.2h, 3.5h, luminance)
-    );
-    half3 surface = mix(body, half3(0.66h, 0.69h, 0.76h), halo * 0.32h);
-    surface = mix(surface, ink, coverage * (1.0h - whiteness));
-    return mix(surface, cream, saturate(coreAmount));
 }
 
 vertex StrandsOrbVertexOut strandsOrbVertex(uint vertexId [[vertex_id]]) {
@@ -152,7 +136,6 @@ fragment half4 strandsOrbFragment(
     float pixelStep = uniforms.params0.y;
     float appear = uniforms.params0.z;
     float opacity = uniforms.params0.w;
-    float isLight = uniforms.params4.w;
 
     float2 resolution = uniforms.resolution.xy;
     float minDimension = min(resolution.x, resolution.y);
@@ -162,16 +145,7 @@ fragment half4 strandsOrbFragment(
     float outerLimit = 1.0f + 2.0f * pixelStep;
 
     if (rhoSquared > outerLimit * outerLimit) {
-        if (isLight < 0.5f) {
-            return half4(0.0h);
-        }
-        float rhoOut = sqrt(rhoSquared);
-        float shadowDist = (rhoOut - 0.985f) * 14.285714f;
-        float shadowAlpha = 0.07f * exp(-shadowDist * shadowDist)
-            * smoothstep(-0.6f, 0.4f, -orbCoord.y)
-            * appear
-            * opacity;
-        return half4(0.0h, 0.0h, 0.0h, half(shadowAlpha));
+        return half4(0.0h);
     }
 
     float rho = sqrt(rhoSquared);
@@ -210,77 +184,73 @@ fragment half4 strandsOrbFragment(
     float absMaskX = fabs(coordX + 0.0421f) * 2.361275f;
     float endMask = exp(-absMaskX * absMaskX * (0.88f + 0.14f * absMaskX));
 
-    half3 warmWhite = half3(uniforms.palette[3].xyz);
+    float3 warmWhite = uniforms.palette[3].xyz;
     float warmHeight = max(fabs(warmHeightSigned), 1e-4f);
     float warmOffset = coordY - axisY;
-    float2 warmWeights = sheetWeights(warmOffset, warmHeight, sigma, sigmaBlur, true, isLight);
-    half warmFraction = half(saturate(warmOffset / warmHeight));
-    half3 warmGrad = grad4(
+    float2 warmWeights = sheetWeights(warmOffset, warmHeight, sigma, sigmaBlur, true);
+    float warmFraction = saturate(warmOffset / warmHeight);
+    float3 warmGrad = grad4(
         warmWhite,
-        half3(uniforms.palette[2].xyz),
-        half3(uniforms.palette[1].xyz),
-        half3(uniforms.palette[7].xyz),
-        0.2351h,
-        0.5643h,
+        uniforms.palette[2].xyz,
+        uniforms.palette[1].xyz,
+        uniforms.palette[7].xyz,
+        0.2351f,
+        0.5643f,
         warmFraction
     );
     warmGrad = mix(
         warmGrad,
-        half3(uniforms.palette[0].xyz),
-        sstepHalf(0.75h, 1.0h, warmFraction) * half(sstep(0.196f, 0.3376f, warmHeightSigned))
+        uniforms.palette[0].xyz,
+        sstep(0.75f, 1.0f, warmFraction) * sstep(0.196f, 0.3376f, warmHeightSigned)
     );
-    half3 warmMean = half3(uniforms.palette[9].xyz);
-    half3 warmColor = mix(warmGrad, warmMean, half(sstep(0.3f, 1.2f, sigma / warmHeight)));
-    half3 warmColorBlur = mix(warmGrad, warmMean, half(sstep(0.3f, 1.2f, sigmaBlur / warmHeight)));
+    float3 warmMean = uniforms.palette[9].xyz;
+    float3 warmColor = mix(warmGrad, warmMean, sstep(0.3f, 1.2f, sigma / warmHeight));
+    float3 warmColorBlur = mix(warmGrad, warmMean, sstep(0.3f, 1.2f, sigmaBlur / warmHeight));
 
     float coolHeight = max(fabs(coolHeightSigned), 1e-4f);
     float coolSign = coolHeightSigned >= 0.0f ? 1.0f : -1.0f;
     float coolOffset = warmOffset * coolSign;
-    float2 coolWeights = sheetWeights(coolOffset, coolHeight, sigma, sigmaBlur, false, isLight);
-    half coolFraction = half(saturate(coolOffset / coolHeight));
-    half3 coolGrad = grad4(
-        half3(uniforms.palette[8].xyz),
-        half3(uniforms.palette[4].xyz),
-        half3(uniforms.palette[5].xyz),
-        half3(uniforms.palette[6].xyz),
-        0.15h,
-        0.7931h,
+    float2 coolWeights = sheetWeights(coolOffset, coolHeight, sigma, sigmaBlur, false);
+    float coolFraction = saturate(coolOffset / coolHeight);
+    float3 coolGrad = grad4(
+        uniforms.palette[8].xyz,
+        uniforms.palette[4].xyz,
+        uniforms.palette[5].xyz,
+        uniforms.palette[6].xyz,
+        0.15f,
+        0.7931f,
         coolFraction
     );
-    half3 coolMean = half3(uniforms.palette[10].xyz);
-    half3 coolColor = mix(coolGrad, coolMean, half(sstep(0.3f, 1.2f, sigma / coolHeight)));
-    half3 coolColorBlur = mix(coolGrad, coolMean, half(sstep(0.3f, 1.2f, sigmaBlur / coolHeight)));
+    float3 coolMean = uniforms.palette[10].xyz;
+    float3 coolColor = mix(coolGrad, coolMean, sstep(0.3f, 1.2f, sigma / coolHeight));
+    float3 coolColorBlur = mix(coolGrad, coolMean, sstep(0.3f, 1.2f, sigmaBlur / coolHeight));
 
     float warmMaskScale = 0.2101f * endMask;
     float coolMaskScale = 0.28f * endMask;
-    half3 sharpLight = warmColor * half(warmWeights.x * warmMaskScale)
-        + coolColor * half(coolWeights.x * coolMaskScale);
-    half3 blurLight = warmColorBlur * half(warmWeights.y * warmMaskScale)
-        + coolColorBlur * half(coolWeights.y * coolMaskScale);
+    float3 sharpLight = warmColor * (warmWeights.x * warmMaskScale)
+        + coolColor * (coolWeights.x * coolMaskScale);
+    float3 blurLight = warmColorBlur * (warmWeights.y * warmMaskScale)
+        + coolColorBlur * (coolWeights.y * coolMaskScale);
 
     if (bend > 0.12f) {
         float dispShift = 0.023f * bend * coordY;
-        float redWarm = sheetFillOnly(warmOffset - dispShift, warmHeight, sigma, isLight);
-        float blueWarm = sheetFillOnly(warmOffset + dispShift, warmHeight, sigma, isLight);
-        float redCool = sheetFillOnly(coolOffset - dispShift * coolSign, coolHeight, sigma, isLight);
-        float blueCool = sheetFillOnly(coolOffset + dispShift * coolSign, coolHeight, sigma, isLight);
-        sharpLight.r = warmColor.r * half(redWarm * warmMaskScale) + coolColor.r * half(redCool * coolMaskScale);
-        sharpLight.b = warmColor.b * half(blueWarm * warmMaskScale) + coolColor.b * half(blueCool * coolMaskScale);
+        float invSigma = 1.0f / sigma;
+        float2 warmPair = sheetFillPair(warmOffset, dispShift, warmHeight, sigma, invSigma);
+        float2 coolPair = sheetFillPair(coolOffset, dispShift * coolSign, coolHeight, sigma, invSigma);
+        sharpLight.r = warmColor.r * (warmPair.x * warmMaskScale) + coolColor.r * (coolPair.x * coolMaskScale);
+        sharpLight.b = warmColor.b * (warmPair.y * warmMaskScale) + coolColor.b * (coolPair.y * coolMaskScale);
     }
 
     float glowWidth = sqrt(0.0256f + coolEnvelope * coolEnvelope * cosPhase * cosPhase);
     float glowDist = warmOffset / glowWidth;
-    half3 glowLight = half3(1.0h, 0.97h, 0.92h) * half(exp(-glowDist * glowDist) * 0.03402f / glowWidth * endMask);
+    float3 glowLight = float3(1.0f, 0.97f, 0.92f) * (exp(-glowDist * glowDist) * 0.03402f / glowWidth * endMask);
 
     float mintX = (coordX - uniforms.params3.z) * 5.40833f;
     float mintY = (coordY - uniforms.params3.w) * uniforms.params4.x;
-    glowLight += half3(uniforms.palette[11].xyz) * half(exp(-mintX * mintX - mintY * mintY) * uniforms.params4.y);
-
-    float haloDist = (warmOffset - 0.3f * warmHeightSigned) / (0.07f + 0.45f * warmHeightSigned + 0.3f * coolEnvelope);
-    float halo = exp(-haloDist * haloDist) * endMask * appear;
+    glowLight += uniforms.palette[11].xyz * (exp(-mintX * mintX - mintY * mintY) * uniforms.params4.y);
 
     float introClip = sstep(uniforms.params5.x, uniforms.params5.x - 0.5f, fabs(coordX));
-    half3 totalLight = (sharpLight + 0.1728h * blurLight + 1.16h * glowLight) * half(uniforms.params4.z * introClip);
+    float3 totalLight = (sharpLight + 0.1728f * blurLight + 1.16f * glowLight) * (uniforms.params4.z * introClip);
 
     float2 radialDir = orbCoord / max(rho, 1e-6f);
     float keyTerm1 = max(0.0f, radialDir.x * 0.94f - radialDir.y * 0.34f);
@@ -298,36 +268,19 @@ fragment half4 strandsOrbFragment(
     float hazeDist = (1.0f - radius) * 11.1111f;
     float haze = exp(-hazeDist * hazeDist) * hazeKey * 0.143f;
 
-    half3 orbColor;
-    if (isLight > 0.5f) {
-        float lightDot = dot(radialDir * radius, float2(-0.55f, 0.83f));
-        half3 body = mix(
-            half3(0.885h, 0.893h, 0.915h),
-            half3(0.972h, 0.975h, 0.983h),
-            half(0.5f + 0.5f * lightDot)
-        );
-        half fresnel = half(smoothstep(0.8f, 1.0f, radius));
-        body = mix(body, half3(0.82h, 0.83h, 0.86h), fresnel * fresnel * 0.5h);
-        orbColor = lightInk(totalLight, half(halo), body, warmWhite);
-        float specDist = (radius - 0.955f) * 33.3333f;
-        float specDot = max(0.0f, dot(radialDir, float2(-0.55f, 0.83f)));
-        float specular = exp(-specDist * specDist) * (specDot * specDot * specDot);
-        orbColor = mix(orbColor, half3(1.0h), half(saturate(specular * 0.935f + haze * 0.6f)));
-        float edgeDist = (1.0f - radius) / (0.01f + 1.2f * pixelStep);
-        orbColor *= half(1.0f - 0.12f * exp(-edgeDist * edgeDist));
-    } else {
-        half3 toneMapped = 1.0h - exp(-totalLight);
-        orbColor = half3(0.04h)
-            + toneMapped * half(1.0f + 0.11f * bend)
-            + half(ring * rimKey * uniforms.params1.y)
-            + half(haze) * half3(1.0h, 1.02h, 1.04h);
-        orbColor = saturate(orbColor);
-        half gray = dot(orbColor, half3(0.2126h, 0.7152h, 0.0722h));
-        orbColor = saturate(mix(half3(gray), orbColor, 1.53h));
-    }
+    float3 toneMapped = 1.0f - exp(-totalLight);
+    float3 orbColor = toneMapped * (1.0f + 0.11f * bend)
+        + (ring * rimKey * uniforms.params1.y)
+        + haze * float3(1.0f, 1.02f, 1.04f);
+    orbColor = saturate(orbColor);
+    float gray = dot(orbColor, float3(0.2126f, 0.7152f, 0.0722f));
+    orbColor = saturate(mix(float3(gray), orbColor, 1.53f));
+    orbColor *= 1.0f - smoothstep(0.42f, 0.8f, orbCoord.y);
+    float bottomFade = smoothstep(0.08f, 0.98f, -orbCoord.y);
+    float bodyShade = mix(0.04f, 0.46f, bottomFade);
+    orbColor = mix(float3(bodyShade), float3(1.0f), orbColor);
 
-    half inside = half(saturate((1.0f - rho) / pixelStep + 0.5f) * appear);
-    half3 rgb = orbColor * inside;
-    half alpha = max(inside * mix(0.92h, 1.0h, half(isLight)), max(max(rgb.r, rgb.g), rgb.b));
-    return half4(rgb, alpha) * half(opacity);
+    float inside = saturate((1.0f - rho) / pixelStep + 0.5f);
+    float alpha = mix(1.0f, 0.52f, bottomFade) * inside * appear * saturate(opacity);
+    return half4(half3(orbColor * alpha), half(alpha));
 }

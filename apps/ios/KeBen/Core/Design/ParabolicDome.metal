@@ -209,32 +209,36 @@ static inline half3 sampleChromaticAberration(
     texture2d<half, access::sample> blurTex,
     float2 centerUv,
     float2 stepUv,
-    half blurMix
+    half blurMix,
+    half chromaBoost
 ) {
     float2 stepHalf = stepUv * 0.5f;
 
-    half3 tapPos2 = sharpTex.sample(parabolicLinearClampSampler, centerUv + stepUv).rgb;
-    half3 tapPos1 = sharpTex.sample(parabolicLinearClampSampler, centerUv + stepHalf).rgb;
+    half tapPos2R = sharpTex.sample(parabolicLinearClampSampler, centerUv + stepUv).r;
+    half2 tapPos1RG = sharpTex.sample(parabolicLinearClampSampler, centerUv + stepHalf).rg;
     half3 tapZero = sharpTex.sample(parabolicLinearClampSampler, centerUv).rgb;
-    half3 tapNeg1 = sharpTex.sample(parabolicLinearClampSampler, centerUv - stepHalf).rgb;
-    half3 tapNeg2 = sharpTex.sample(parabolicLinearClampSampler, centerUv - stepUv).rgb;
+    half2 tapNeg1GB = sharpTex.sample(parabolicLinearClampSampler, centerUv - stepHalf).gb;
+    half tapNeg2B = sharpTex.sample(parabolicLinearClampSampler, centerUv - stepUv).b;
 
-    half redChannel = fma(tapPos2.r, 0.55h, fma(tapPos1.r, 0.40h, tapZero.r * 0.05h));
-    half greenChannel = fma(
-        tapPos2.g + tapNeg2.g,
-        0.025h,
-        fma(tapPos1.g + tapNeg1.g, 0.225h, tapZero.g * 0.50h)
-    );
-    half blueChannel = fma(tapNeg2.b, 0.55h, fma(tapNeg1.b, 0.40h, tapZero.b * 0.05h));
+    half redChannel = fma(tapPos2R, 0.78h, tapPos1RG.x * 0.22h);
+    half greenChannel = fma(tapPos1RG.y + tapNeg1GB.x, 0.12h, tapZero.g * 0.76h);
+    half blueChannel = fma(tapNeg2B, 0.78h, tapNeg1GB.y * 0.22h);
 
     half3 sharpRgb = half3(redChannel, greenChannel, blueChannel);
+    if (chromaBoost > 0.0h) {
+        half3 dispersionDelta = sharpRgb - tapZero;
+        half dispersionLuma = dot(dispersionDelta, rec709LumaWeights);
+        half chromaGain = 1.0h + chromaBoost;
+        sharpRgb = saturate(
+            fma(dispersionDelta - half3(dispersionLuma), half3(chromaGain), tapZero + half3(dispersionLuma))
+        );
+    }
     if (blurMix <= 0.005h) {
         return sharpRgb;
     }
 
-    float2 stepThreeQuarter = stepUv * 0.75f;
-    half3 blurPos = blurTex.sample(parabolicLinearClampSampler, centerUv + stepThreeQuarter).rgb;
-    half3 blurNeg = blurTex.sample(parabolicLinearClampSampler, centerUv - stepThreeQuarter).rgb;
+    half3 blurPos = blurTex.sample(parabolicLinearClampSampler, centerUv + stepUv).rgb;
+    half3 blurNeg = blurTex.sample(parabolicLinearClampSampler, centerUv - stepUv).rgb;
     half3 blurRgb = half3(
         blurPos.r,
         (blurPos.g + blurNeg.g) * 0.5h,
@@ -365,22 +369,17 @@ static inline half3 sampleRefractedInnerRgb(
 ) {
     float2 innerUv = innerCoord * invViewport;
     if (inward < uniforms.opticsParams2.w) {
-        float aberrationRatio = inward * uniforms.opticsParams2.z;
-        float aberrationProfile = 1.0f - sqrt(saturate(fma(-aberrationRatio, aberrationRatio, 2.0f * aberrationRatio)));
+        float invAberrationRatio = saturate(1.0f - inward * uniforms.opticsParams2.z);
+        float aberrationProfile = invAberrationRatio * invAberrationRatio;
         float2 aberrationStepUv = outward2D * (uniforms.opticsParams2.x * aberrationProfile) * invViewport;
-        half3 innerRgb = sampleChromaticAberration(
+        return sampleChromaticAberration(
             backdropTex,
             blurredBackdropTex,
             innerUv,
             aberrationStepUv,
-            baseBlurMix
+            baseBlurMix,
+            half(uniforms.opticsParams2.y * aberrationProfile)
         );
-        if (uniforms.opticsParams2.y > 0.0f) {
-            half aberrationLuma = dot(innerRgb, rec709LumaWeights);
-            half chromaGain = fma(half(uniforms.opticsParams2.y), half(aberrationProfile), 1.0h);
-            innerRgb = saturate(fma(innerRgb - half3(aberrationLuma), half3(chromaGain), half3(aberrationLuma)));
-        }
-        return innerRgb;
     }
     return sampleBlendedBackdropUv(backdropTex, blurredBackdropTex, innerUv, baseBlurMix);
 }

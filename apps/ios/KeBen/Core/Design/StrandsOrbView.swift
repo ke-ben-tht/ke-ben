@@ -5,11 +5,11 @@ import SwiftUI
 import UIKit
 
 struct StrandsOrbParameters: Equatable, Sendable {
-    var energy: Double = 0.5
+    var energy: Double = 0.56
     var speed: Double = 0.95
-    var flowSpeed: Double = 1.15
+    var flowSpeed: Double = 1.2
     var waviness: Double = 1.0
-    var spread: Double = 0.94
+    var spread: Double = 0.96
     var amplitude: Double = 1.0
     var glow: Double = 1.08
     var intensity: Double = 1.04
@@ -37,7 +37,7 @@ private struct StrandsOrbShaderUniforms {
 }
 
 private enum StrandsOrbPalettePrecomputer {
-    static let darkPalette: StrandsOrbPaletteTuple = precompute(hexValues: [
+    static let palette: StrandsOrbPaletteTuple = precompute(hexValues: [
         0x8b6cff,
         0xe29a6c,
         0xffca85,
@@ -45,16 +45,6 @@ private enum StrandsOrbPalettePrecomputer {
         0x8ceeff,
         0x2563eb,
         0x142c80
-    ])
-
-    static let lightPalette: StrandsOrbPaletteTuple = precompute(hexValues: [
-        0x6d4aff,
-        0xd97736,
-        0xe8a24a,
-        0xfff6e8,
-        0x22b8cf,
-        0x1d4ed8,
-        0x172554
     ])
 
     private static func rgbFromHex(_ value: UInt32) -> SIMD3<Float> {
@@ -203,7 +193,7 @@ private final class StrandsOrbMetalHostView: UIView {
     func updateDrawableGeometry() {
         guard bounds.width > 1, bounds.height > 1 else { return }
         let rawScale = window?.screen.scale ?? max(traitCollection.displayScale, 1.0)
-        let cappedScale = min(max(rawScale, 1.0), 2.0)
+        let cappedScale = min(max(rawScale, 1.0), 1.75)
         var changed = false
         if metalLayer.contentsScale != cappedScale {
             metalLayer.contentsScale = cappedScale
@@ -270,6 +260,7 @@ private final class StrandsOrbMetalRenderer {
 
         layer.device = resources.device
         layer.pixelFormat = .bgra8Unorm
+        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.framebufferOnly = true
         layer.presentsWithTransaction = false
         layer.maximumDrawableCount = 3
@@ -345,7 +336,6 @@ private final class StrandsOrbDriver {
     nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
     private var targetParameters = StrandsOrbParameters()
-    private var isLightMode = false
     private var reduceMotion = false
     private var enableIntro = true
     private var isSceneActive = true
@@ -353,12 +343,12 @@ private final class StrandsOrbDriver {
 
     private var clock: Double = 0
     private var flowPhase: Double = 0
-    private var flowSpeed: Double = 1.15
+    private var flowSpeed: Double = 1.2
     private var pace: Double = 0
-    private var activity: Double = 0.5
+    private var activity: Double = 0.56
     private var speed: Double = 0.95
     private var waviness: Double = 1.0
-    private var spread: Double = 0.94
+    private var spread: Double = 0.96
     private var burst: Double = 0
     private var leanX: Double = 0
     private var leanY: Double = 0
@@ -450,20 +440,20 @@ private final class StrandsOrbDriver {
 
     func configure(
         parameters: StrandsOrbParameters,
-        isLightMode: Bool,
         reduceMotion: Bool,
         isSceneActive: Bool,
         enableIntro: Bool,
         pulseTrigger: Int,
         pulseStrength: Double
     ) {
-        let appearanceChanged = self.isLightMode != isLightMode
+        let parametersChanged = targetParameters != parameters
         let motionChanged = self.reduceMotion != reduceMotion
         let activeChanged = self.isSceneActive != isSceneActive
         let firstSetup = !hasConfigured
         hasConfigured = true
 
         if firstSetup {
+            lastPulseTrigger = pulseTrigger
             self.activity = parameters.energy
             self.speed = parameters.speed
             self.flowSpeed = parameters.flowSpeed
@@ -473,7 +463,6 @@ private final class StrandsOrbDriver {
         }
 
         self.targetParameters = parameters
-        self.isLightMode = isLightMode
         self.reduceMotion = reduceMotion
         self.enableIntro = enableIntro
         self.isSceneActive = isSceneActive
@@ -495,14 +484,14 @@ private final class StrandsOrbDriver {
         if reduceMotion {
             stopDisplayLink()
             applyStaticState()
-            if motionChanged || appearanceChanged || activeChanged || firstSetup {
+            if motionChanged || parametersChanged || activeChanged || firstSetup {
                 renderOnce()
             }
             return
         }
 
         startDisplayLink()
-        if motionChanged || appearanceChanged || activeChanged {
+        if motionChanged || activeChanged {
             renderOnce()
         }
     }
@@ -611,13 +600,13 @@ private final class StrandsOrbDriver {
         }
         let dt = lastTimestamp > 0
             ? clampDouble(timestamp - lastTimestamp, min: 0.001, max: 0.05)
-            : (1.0 / 60.0)
+            : 0.016
         lastTimestamp = timestamp
 
         if introStartTimestamp < 0 {
             introStartTimestamp = timestamp
         }
-        if enableIntro {
+        if enableIntro && intro < 1 {
             let introProgress = clampDouble((timestamp - introStartTimestamp) / 1.1, min: 0.0, max: 1.0)
             let inverse = 1.0 - introProgress
             intro = 1.0 - inverse * inverse * inverse
@@ -714,7 +703,7 @@ private final class StrandsOrbDriver {
                 Float(mintScaleYInv),
                 Float(mintGain),
                 Float(lightGain),
-                isLightMode ? 1.0 : 0.0
+                0.0
             ),
             params5: SIMD4<Float>(
                 Float(intro * 1.6),
@@ -722,9 +711,7 @@ private final class StrandsOrbDriver {
                 Float(invRefractDenom),
                 Float(waviness)
             ),
-            palette: isLightMode
-                ? StrandsOrbPalettePrecomputer.lightPalette
-                : StrandsOrbPalettePrecomputer.darkPalette
+            palette: StrandsOrbPalettePrecomputer.palette
         )
     }
 
@@ -741,7 +728,6 @@ private final class StrandsOrbDriver {
 private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
     let resources: StrandsOrbMetalResources
     let parameters: StrandsOrbParameters
-    let isLightMode: Bool
     let reduceMotion: Bool
     let isSceneActive: Bool
     let enableIntro: Bool
@@ -766,7 +752,6 @@ private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
         }
         driver.configure(
             parameters: parameters,
-            isLightMode: isLightMode,
             reduceMotion: reduceMotion,
             isSceneActive: isSceneActive,
             enableIntro: enableIntro,
@@ -781,7 +766,6 @@ private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
         uiView.updateDrawableGeometry()
         context.coordinator.driver.configure(
             parameters: parameters,
-            isLightMode: isLightMode,
             reduceMotion: reduceMotion,
             isSceneActive: isSceneActive,
             enableIntro: enableIntro,
@@ -797,80 +781,84 @@ private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
 }
 
 private struct StrandsOrbFallbackView: View {
-    let isLightMode: Bool
     let reduceMotion: Bool
     let isSceneActive: Bool
 
     @State private var breathe = false
 
     var body: some View {
-        let gradientColors: [Color] = isLightMode
-            ? [
-                Color(red: 1.0, green: 0.965, blue: 0.910),
-                Color(red: 0.133, green: 0.722, blue: 0.812),
-                Color(red: 0.114, green: 0.306, blue: 0.847),
-                Color(red: 0.427, green: 0.290, blue: 1.0)
-            ]
-            : [
-                Color(red: 1.0, green: 0.953, blue: 0.871),
-                Color(red: 0.549, green: 0.933, blue: 1.0),
-                Color(red: 0.145, green: 0.388, blue: 0.922),
-                Color(red: 0.078, green: 0.173, blue: 0.502)
-            ]
-
-        Circle()
-            .fill(
-                RadialGradient(
-                    colors: gradientColors,
-                    center: UnitPoint(x: 0.36, y: 0.34),
-                    startRadius: 6,
-                    endRadius: 96
-                )
+        ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: Color(white: 0.04), location: 0.54),
+                    .init(color: Color(white: 0.106), location: 0.6525),
+                    .init(color: Color(white: 0.25), location: 0.765),
+                    .init(color: Color(white: 0.394), location: 0.8775),
+                    .init(color: Color(white: 0.46), location: 0.99)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
             )
-            .overlay {
-                Circle()
-                    .strokeBorder(
-                        isLightMode ? Color.white.opacity(0.65) : Color.white.opacity(0.24),
-                        lineWidth: 1.2
-                    )
-            }
-            .shadow(
-                color: Color(red: 0.145, green: 0.388, blue: 0.922).opacity(isLightMode ? 0.20 : 0.36),
-                radius: 20,
-                y: 6
+            EllipticalGradient(
+                colors: [Color(red: 0.55, green: 0.93, blue: 1), Color(red: 0.15, green: 0.39, blue: 0.92), .clear],
+                center: .center,
+                endRadiusFraction: 0.5
             )
-            .padding(12)
-            .scaleEffect(!reduceMotion && isSceneActive && breathe ? 1.03 : 0.98)
-            .onAppear {
-                guard !reduceMotion, isSceneActive else { return }
-                withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
+            .scaleEffect(x: 0.78, y: 0.42)
+            .offset(y: 22)
+            EllipticalGradient(
+                colors: [Color(red: 1, green: 0.79, blue: 0.52), Color(red: 0.55, green: 0.42, blue: 1).opacity(0.65), .clear],
+                center: .center,
+                endRadiusFraction: 0.5
+            )
+            .scaleEffect(x: 0.88, y: 0.36)
+            .offset(y: 8)
+            EllipticalGradient(
+                colors: [Color(red: 1, green: 0.95, blue: 0.87), .clear],
+                center: .center,
+                endRadiusFraction: 0.5
+            )
+            .scaleEffect(x: 0.84, y: 0.1)
+            .offset(y: 18)
+        }
+        .clipShape(Circle())
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0.54),
+                    .init(color: .black.opacity(0.925), location: 0.6525),
+                    .init(color: .black.opacity(0.76), location: 0.765),
+                    .init(color: .black.opacity(0.595), location: 0.8775),
+                    .init(color: .black.opacity(0.52), location: 0.99)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .scaleEffect(0.8736)
+        .scaleEffect(breathe ? 1.015 : 0.985)
+        .onChange(of: isSceneActive && !reduceMotion, initial: true) { _, animate in
+            if animate {
+                withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
                     breathe = true
                 }
+            } else {
+                breathe = false
             }
-            .onChange(of: isSceneActive) { _, active in
-                if !active || reduceMotion {
-                    breathe = false
-                } else {
-                    withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
-                        breathe = true
-                    }
-                }
-            }
+        }
     }
 }
 
 struct StrandsOrbView: View {
     var parameters: StrandsOrbParameters = StrandsOrbParameters()
     var pulseTrigger: Int = 0
-    var pulseStrength: Double = 0.5
+    var pulseStrength: Double = 0.62
     var enableIntro: Bool = true
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        let isLightMode = colorScheme == .light
         let isActive = scenePhase == .active
 
         Group {
@@ -878,7 +866,6 @@ struct StrandsOrbView: View {
                 StrandsOrbMetalRepresentable(
                     resources: resources,
                     parameters: parameters,
-                    isLightMode: isLightMode,
                     reduceMotion: reduceMotion,
                     isSceneActive: isActive,
                     enableIntro: enableIntro,
@@ -887,10 +874,10 @@ struct StrandsOrbView: View {
                 )
             } else {
                 StrandsOrbFallbackView(
-                    isLightMode: isLightMode,
                     reduceMotion: reduceMotion,
                     isSceneActive: isActive
                 )
+                .opacity(parameters.opacity)
             }
         }
         .allowsHitTesting(false)

@@ -2207,6 +2207,7 @@ final class APIClient: Sendable {
     private func validatedPathID(_ raw: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
+              trimmed != ".",
               !trimmed.contains("/"),
               !trimmed.contains("\\"),
               !trimmed.contains(".."),
@@ -2219,12 +2220,25 @@ final class APIClient: Sendable {
         return trimmed
     }
 
+    #if DEBUG || targetEnvironment(simulator)
     private static func isLoopbackHost(_ rawHost: String) -> Bool {
         let normalized = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized == "localhost"
             || normalized == "127.0.0.1"
             || normalized == "::1"
             || normalized == "[::1]"
+    }
+    #endif
+
+    private static func isAllowedScheme(_ scheme: String, hostName: String) -> Bool {
+        if scheme == "https" {
+            return true
+        }
+        #if DEBUG || targetEnvironment(simulator)
+        return scheme == "http" && isLoopbackHost(hostName)
+        #else
+        return false
+        #endif
     }
 
     fileprivate static func buildRequest(
@@ -2239,7 +2253,7 @@ final class APIClient: Sendable {
               let scheme = base.scheme?.lowercased(),
               let hostName = base.host,
               !hostName.isEmpty,
-              scheme == "https" || (scheme == "http" && Self.isLoopbackHost(hostName)) else {
+              Self.isAllowedScheme(scheme, hostName: hostName) else {
             throw APIErr.badURL
         }
         var url = pathComponents.reduce(base) { partial, component in
@@ -2422,11 +2436,17 @@ final class APIClient: Sendable {
                        token: auth.token,
                        expectedEpoch: startEpoch
                    ) {
-                    if let refreshedETag = http.value(forHTTPHeaderField: "ETag")?
-                        .trimmingCharacters(in: .whitespacesAndNewlines),
-                       !refreshedETag.isEmpty {
+                    let refreshedETag = http.value(forHTTPHeaderField: "ETag")?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveETag: String
+                    if let refreshedETag, !refreshedETag.isEmpty {
+                        effectiveETag = refreshedETag
+                    } else {
+                        effectiveETag = cached.etag
+                    }
+                    if effectiveETag != cached.etag {
                         await self.etagCache.updateETag(
-                            refreshedETag,
+                            effectiveETag,
                             for: cacheKey,
                             token: auth.token,
                             expectedEpoch: startEpoch
@@ -2439,7 +2459,7 @@ final class APIClient: Sendable {
                         throw APIErr.decode
                     }
                     await self.etagCache.store(
-                        etag: cached.etag,
+                        etag: effectiveETag,
                         data: cached.data,
                         decodedValue: decoded,
                         for: cacheKey,

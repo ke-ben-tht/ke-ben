@@ -96,6 +96,7 @@ struct ContentView: View {
     @State private var app: AppState
     @State private var vault: EvidenceVaultStore
     private static let backgroundAutoLockGraceSeconds: TimeInterval = 20
+    private static let isScreenCaptureShieldEnabled = false
 
     @State private var selectedTab: StudentTab = .home
     @State private var activeSheet: ActiveStudentSheet?
@@ -111,7 +112,8 @@ struct ContentView: View {
     @State private var needsSessionRestoreOnActive = false
     @State private var backgroundLockTask: Task<Void, Never>?
     @State private var backgroundLockTaskBox: BackgroundTaskBox?
-    @State private var isScreenCaptured = ContentView.isAnyConnectedSceneCaptured()
+    @State private var isScreenCaptured = ContentView.isScreenCaptureShieldEnabled
+        && ContentView.isAnyConnectedSceneCaptured()
     @ScaledMetric(relativeTo: .largeTitle) private var privacyShieldIconSize: CGFloat = 42
 
     init() {
@@ -150,8 +152,9 @@ struct ContentView: View {
         }
         .background(privacyShieldBackground)
         .onChange(of: isScreenCaptured) { _, captured in
-            if captured {
+            if Self.isScreenCaptureShieldEnabled && captured {
                 vault.lock()
+                app.lockPasscodeSession(manual: false)
             }
         }
         .onChange(of: app.lastTrustedServerDate) { _, serverDate in
@@ -228,7 +231,9 @@ struct ContentView: View {
                 app: app,
                 vault: vault,
                 mode: hasSharedPasscode ? .unlock : .setup,
-                reason: "Nhập mã 4 số để mở hồ sơ của bạn.",
+                reason: hasSharedPasscode
+                    ? "Nhập mã 4 số để mở hồ sơ của bạn."
+                    : "Tạo mã 4 số để bảo vệ hồ sơ của bạn.",
                 biometricReason: "Mở khóa Hồ sơ của bạn.",
                 initialErrorMessage: biometricNotice
             ) {
@@ -276,18 +281,27 @@ struct ContentView: View {
     }
 
     private var privacyShieldBackground: some View {
-        PrivacyShieldWindowPresenter(
+        let captureProtected = Self.isScreenCaptureShieldEnabled && isScreenCaptured
+        return PrivacyShieldWindowPresenter(
             isEnabled: true,
             shouldShieldOnInactive: app.session != nil,
-            isPresented: (scenePhase != .active && app.session != nil) || isScreenCaptured,
-            isScreenCaptureProtected: isScreenCaptured,
+            isPresented: (scenePhase != .active && app.session != nil) || captureProtected,
+            isScreenCaptureShieldEnabled: Self.isScreenCaptureShieldEnabled,
+            isScreenCaptureProtected: captureProtected,
             appearance: appearance,
             onScreenCaptureChange: { captured in
+                guard Self.isScreenCaptureShieldEnabled else {
+                    if isScreenCaptured {
+                        isScreenCaptured = false
+                    }
+                    return
+                }
                 if isScreenCaptured != captured {
                     isScreenCaptured = captured
                 }
                 if captured {
                     vault.lock()
+                    app.lockPasscodeSession(manual: false)
                 }
             }
         ) {
@@ -375,6 +389,9 @@ struct ContentView: View {
             }
             backgroundLockTask = Task {
                 defer {
+                    if backgroundLockTaskBox === taskBox {
+                        backgroundLockTask = nil
+                    }
                     endBackgroundLockTask(in: taskBox)
                 }
                 try? await Task.sleep(for: .seconds(Self.backgroundAutoLockGraceSeconds))
@@ -383,7 +400,9 @@ struct ContentView: View {
                 app.lockPasscodeSession(manual: false)
                 needsSessionRestoreOnActive = true
                 backgroundedAtUptime = nil
-                backgroundLockTask = nil
+                async let notificationPurge: Void = app.notifications.removeDeliveredQuickReplyNotifications()
+                async let tempCleanup: Void = vault.waitForPendingCleanup()
+                _ = await (notificationPurge, tempCleanup)
             }
             app.notifications.setActiveThread(nil)
             app.notifications.requestFriendsReconcile()
@@ -412,9 +431,14 @@ struct ContentView: View {
                     needsSessionRestoreOnActive = true
                 }
             }
-            isScreenCaptured = Self.isAnyConnectedSceneCaptured()
-            if isScreenCaptured {
-                vault.lock()
+            if Self.isScreenCaptureShieldEnabled {
+                isScreenCaptured = Self.isAnyConnectedSceneCaptured()
+                if isScreenCaptured {
+                    vault.lock()
+                    app.lockPasscodeSession(manual: false)
+                }
+            } else if isScreenCaptured {
+                isScreenCaptured = false
             }
             let shouldRestoreSession = needsSessionRestoreOnActive
             needsSessionRestoreOnActive = false
@@ -595,7 +619,7 @@ struct ContentView: View {
                 Text("Kề Bên")
                     .font(AppTheme.font(.title2, weight: .semibold))
                     .foregroundStyle(.primary)
-                if isScreenCaptured {
+                if Self.isScreenCaptureShieldEnabled && isScreenCaptured {
                     Text("Nội dung tạm ẩn khi đang ghi hoặc chia sẻ màn hình.")
                         .font(AppTheme.detail)
                         .foregroundStyle(.secondary)
@@ -606,7 +630,7 @@ struct ContentView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-            isScreenCaptured
+            Self.isScreenCaptureShieldEnabled && isScreenCaptured
                 ? "Màn hình bảo vệ riêng tư Kề Bên. Nội dung tạm ẩn khi đang ghi hoặc chia sẻ màn hình."
                 : "Màn hình bảo vệ riêng tư Kề Bên"
         )
@@ -1049,6 +1073,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
     let isEnabled: Bool
     let shouldShieldOnInactive: Bool
     let isPresented: Bool
+    let isScreenCaptureShieldEnabled: Bool
     let isScreenCaptureProtected: Bool
     let appearance: AppAppearance
     let onScreenCaptureChange: (Bool) -> Void
@@ -1061,6 +1086,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
         private var latestIsEnabled = false
         private var latestShouldShieldOnInactive = false
         private var latestIsPresented = false
+        private var latestIsScreenCaptureShieldEnabled = false
         private var latestIsScreenCaptureProtected = false
         private var isLifecycleInactive = false
         private var isScreenCaptured = false
@@ -1205,7 +1231,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
 
         private func shouldPresentShield() -> Bool {
             let inactiveProtection = latestShouldShieldOnInactive && isLifecycleInactive
-            let captureProtection = isScreenCaptured || latestIsScreenCaptureProtected
+            let captureProtection = latestIsScreenCaptureShieldEnabled && (isScreenCaptured || latestIsScreenCaptureProtected)
             return latestIsEnabled && (latestIsPresented || inactiveProtection || captureProtection)
         }
 
@@ -1264,13 +1290,22 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
 
         private func handleLifecycleActivated() {
             isLifecycleInactive = false
-            let captured = currentScreenCapturedState()
+            let captured = latestIsScreenCaptureShieldEnabled ? currentScreenCapturedState() : false
             isScreenCaptured = captured
-            latestOnScreenCaptureChange?(captured)
+            if latestIsScreenCaptureShieldEnabled {
+                latestOnScreenCaptureChange?(captured)
+            }
             applyCurrentShieldVisibility()
         }
 
         func handleSceneCaptureTraitChanged(isCaptured: Bool) {
+            guard latestIsScreenCaptureShieldEnabled else {
+                if isScreenCaptured {
+                    isScreenCaptured = false
+                    applyCurrentShieldVisibility()
+                }
+                return
+            }
             isScreenCaptured = isCaptured
             latestOnScreenCaptureChange?(isCaptured)
             if let scene = observedWindow?.windowScene, shouldPresentShield() {
@@ -1359,7 +1394,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
                 return
             }
             let wasHidden = window.isHidden
-            let isCaptureActive = isScreenCaptured || latestIsScreenCaptureProtected
+            let isCaptureActive = latestIsScreenCaptureShieldEnabled && (isScreenCaptured || latestIsScreenCaptureProtected)
             if isCaptureActive || wasHidden {
                 for sceneWindow in scene.windows where sceneWindow !== window {
                     sceneWindow.endEditing(true)
@@ -1399,24 +1434,27 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
             isEnabled: Bool,
             shouldShieldOnInactive: Bool,
             isPresented: Bool,
+            isScreenCaptureShieldEnabled: Bool,
             isScreenCaptureProtected: Bool,
             appearance: AppAppearance,
             onScreenCaptureChange: @escaping (Bool) -> Void,
             contentBuilder: @escaping () -> ShieldContent
         ) {
             installLifecycleObserversIfNeeded()
+            let effectiveCaptureProtected = isScreenCaptureShieldEnabled && isScreenCaptureProtected
             let appearanceChanged = latestAppearance != appearance
-            let captureStateChanged = lastAppliedCaptureState != isScreenCaptureProtected
+            let captureStateChanged = lastAppliedCaptureState != effectiveCaptureProtected
             observedWindow = window
             latestIsEnabled = isEnabled
             latestShouldShieldOnInactive = shouldShieldOnInactive
             latestIsPresented = isPresented
-            latestIsScreenCaptureProtected = isScreenCaptureProtected
+            latestIsScreenCaptureShieldEnabled = isScreenCaptureShieldEnabled
+            latestIsScreenCaptureProtected = effectiveCaptureProtected
             latestAppearance = appearance
             latestOnScreenCaptureChange = onScreenCaptureChange
             latestContentBuilder = contentBuilder
-            lastAppliedCaptureState = isScreenCaptureProtected
-            isScreenCaptured = currentScreenCapturedState()
+            lastAppliedCaptureState = effectiveCaptureProtected
+            isScreenCaptured = isScreenCaptureShieldEnabled ? currentScreenCapturedState() : false
             let scene = window?.windowScene
             applyAppearanceIfNeeded(to: scene, fallbackWindow: window)
 
@@ -1455,6 +1493,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
                 isEnabled: latestIsEnabled,
                 shouldShieldOnInactive: latestShouldShieldOnInactive,
                 isPresented: latestIsPresented,
+                isScreenCaptureShieldEnabled: latestIsScreenCaptureShieldEnabled,
                 isScreenCaptureProtected: latestIsScreenCaptureProtected,
                 appearance: latestAppearance,
                 onScreenCaptureChange: captureCallback,
@@ -1470,6 +1509,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
             }
             isLifecycleInactive = false
             isScreenCaptured = false
+            latestIsScreenCaptureShieldEnabled = false
             lastAppliedCaptureState = false
             observedWindow = nil
             destroyShieldWindow()
@@ -1512,6 +1552,7 @@ private struct PrivacyShieldWindowPresenter<ShieldContent: View>: UIViewRepresen
             isEnabled: isEnabled,
             shouldShieldOnInactive: shouldShieldOnInactive,
             isPresented: isPresented,
+            isScreenCaptureShieldEnabled: isScreenCaptureShieldEnabled,
             isScreenCaptureProtected: isScreenCaptureProtected,
             appearance: appearance,
             onScreenCaptureChange: onScreenCaptureChange,

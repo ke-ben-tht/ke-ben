@@ -904,9 +904,16 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         if locked {
             dismissBanner()
             Task {
-                await Self.removeDeliveredQuickReplyNotifications()
+                await removeDeliveredQuickReplyNotifications()
             }
         }
+    }
+
+    func removeDeliveredQuickReplyNotifications() async {
+        await removeCategoryNotificationsHandler([
+            Self.messageCategoryIdentifier,
+            Self.caseCategoryIdentifier
+        ])
     }
 
     var unreadFriendCount: Int { unreadFriendIDs.count }
@@ -931,6 +938,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     @ObservationIgnored private let snapshotWriter: NotificationSnapshotWriter
     @ObservationIgnored private let deliverNotificationHandler: @Sendable (MessageNotificationPayload, Int, Bool) async -> Void
     @ObservationIgnored private let removeNotificationsHandler: @Sendable ([String]) async -> Void
+    @ObservationIgnored private let removeCategoryNotificationsHandler: @Sendable (Set<String>) async -> Void
     @ObservationIgnored private let authorizationStatusHandler: @Sendable () async -> UNAuthorizationStatus
     @ObservationIgnored private let incomingImpactGenerator = UIImpactFeedbackGenerator(style: .light)
     @ObservationIgnored private var boundUserID: String?
@@ -972,6 +980,9 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         },
         authorizationStatusHandler: @escaping @Sendable () async -> UNAuthorizationStatus = {
             await MessageNotificationCenter.authorizationStatus()
+        },
+        removeCategoryNotificationsHandler: @escaping @Sendable (Set<String>) async -> Void = { categories in
+            await MessageNotificationCenter.removeNotifications(matchingCategories: categories)
         }
     ) {
         self.defaults = defaults
@@ -989,6 +1000,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         )
         self.deliverNotificationHandler = deliverNotificationHandler
         self.removeNotificationsHandler = removeNotificationsHandler
+        self.removeCategoryNotificationsHandler = removeCategoryNotificationsHandler
         self.authorizationStatusHandler = authorizationStatusHandler
         super.init()
         self.incomingImpactGenerator.prepare()
@@ -999,6 +1011,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     ) {
         guard !hasCompletedLegacySnapshotMigration, isProtectedDataAvailable else { return }
         hasCompletedLegacySnapshotMigration = true
+        migrateLegacyPreferenceKeys()
         snapshotWriter.migrateLegacyUserDefaultsSnapshotsAsync()
     }
 
@@ -1074,8 +1087,16 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     }
 
     func syncUserPreferences(_ prefs: UserPreferences) {
+        let wasDiscreet = isDiscreetFriendMode
         isSoundEnabled = prefs.isNotificationSoundEnabled
         isDiscreetFriendMode = prefs.isDiscreetNotificationsEnabled
+        if isDiscreetFriendMode && !wasDiscreet {
+            dismissBanner()
+            let handler = removeCategoryNotificationsHandler
+            Task {
+                await handler([Self.messageCategoryIdentifier])
+            }
+        }
         preloadSoundIfActiveAndEnabled()
     }
 
@@ -2309,12 +2330,51 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         "keben.msg.snapshot.\(userID)"
     }
 
-    private func enabledPreferenceKey(for userID: String) -> String {
+    nonisolated static func hashedPreferenceKeySuffix(for userID: String) -> String {
+        let digest = SHA256.hash(data: Data(userID.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated private static func isSHA256HexDigest(_ value: String) -> Bool {
+        guard value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
+    }
+
+    private func legacyEnabledPreferenceKey(for userID: String) -> String {
         "keben.msg.enabled.\(userID)"
     }
 
-    private func promptedInContextKey(for userID: String) -> String {
+    private func legacyPromptedInContextKey(for userID: String) -> String {
         "keben.msg.prompted.\(userID)"
+    }
+
+    private func enabledPreferenceKey(for userID: String) -> String {
+        "keben.msg.enabled.\(Self.hashedPreferenceKeySuffix(for: userID))"
+    }
+
+    private func promptedInContextKey(for userID: String) -> String {
+        "keben.msg.prompted.\(Self.hashedPreferenceKeySuffix(for: userID))"
+    }
+
+    private func migrateLegacyPreferenceKeys() {
+        let prefixes = ["keben.msg.enabled.", "keben.msg.prompted."]
+        let existingKeys = Array(defaults.dictionaryRepresentation().keys)
+        for key in existingKeys {
+            for prefix in prefixes where key.hasPrefix(prefix) {
+                let suffix = String(key.dropFirst(prefix.count))
+                guard !suffix.isEmpty, !Self.isSHA256HexDigest(suffix) else {
+                    continue
+                }
+                let hashedKey = "\(prefix)\(Self.hashedPreferenceKeySuffix(for: suffix))"
+                if defaults.object(forKey: hashedKey) == nil,
+                   let legacyValue = defaults.object(forKey: key) {
+                    defaults.set(legacyValue, forKey: hashedKey)
+                }
+                defaults.removeObject(forKey: key)
+            }
+        }
     }
 
     func flushPendingSnapshotAsync() async {
@@ -2376,11 +2436,14 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         }
         let writer = snapshotWriter
         let taskIDBox = NotificationBackgroundTaskBox()
-        taskIDBox.taskID = UIApplication.shared.beginBackgroundTask(withName: "NotificationSnapshotFlush") {
-            let expiredID = taskIDBox.claimForEnd()
+        let startedTaskID = UIApplication.shared.beginBackgroundTask(withName: "NotificationSnapshotFlush") {
+            let expiredID = taskIDBox.claimForEnd(expired: true)
             if expiredID != .invalid {
                 UIApplication.shared.endBackgroundTask(expiredID)
             }
+        }
+        if !taskIDBox.store(startedTaskID), startedTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(startedTaskID)
         }
         Task.detached(priority: .utility) {
             if let encoded = try? SharedJSONCodec.persistence.encode(snapshot) {
@@ -2466,20 +2529,56 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
 
     private func readEnabledPreference(for userID: String) -> Bool? {
         let key = enabledPreferenceKey(for: userID)
-        guard defaults.object(forKey: key) != nil else { return nil }
-        return defaults.bool(forKey: key)
+        let legacyKey = legacyEnabledPreferenceKey(for: userID)
+        if defaults.object(forKey: key) != nil {
+            if legacyKey != key && defaults.object(forKey: legacyKey) != nil {
+                defaults.removeObject(forKey: legacyKey)
+            }
+            return defaults.bool(forKey: key)
+        }
+        if legacyKey != key, defaults.object(forKey: legacyKey) != nil {
+            let legacyValue = defaults.bool(forKey: legacyKey)
+            defaults.set(legacyValue, forKey: key)
+            defaults.removeObject(forKey: legacyKey)
+            return legacyValue
+        }
+        return nil
     }
 
     private func writeEnabledPreference(_ enabled: Bool, for userID: String) {
-        defaults.set(enabled, forKey: enabledPreferenceKey(for: userID))
+        let key = enabledPreferenceKey(for: userID)
+        let legacyKey = legacyEnabledPreferenceKey(for: userID)
+        defaults.set(enabled, forKey: key)
+        if legacyKey != key {
+            defaults.removeObject(forKey: legacyKey)
+        }
     }
 
     private func hasPromptedInContext(for userID: String) -> Bool {
-        defaults.bool(forKey: promptedInContextKey(for: userID))
+        let key = promptedInContextKey(for: userID)
+        let legacyKey = legacyPromptedInContextKey(for: userID)
+        if defaults.object(forKey: key) != nil {
+            if legacyKey != key && defaults.object(forKey: legacyKey) != nil {
+                defaults.removeObject(forKey: legacyKey)
+            }
+            return defaults.bool(forKey: key)
+        }
+        if legacyKey != key, defaults.object(forKey: legacyKey) != nil {
+            let legacyValue = defaults.bool(forKey: legacyKey)
+            defaults.set(legacyValue, forKey: key)
+            defaults.removeObject(forKey: legacyKey)
+            return legacyValue
+        }
+        return false
     }
 
     private func markPromptedInContext(for userID: String) {
-        defaults.set(true, forKey: promptedInContextKey(for: userID))
+        let key = promptedInContextKey(for: userID)
+        let legacyKey = legacyPromptedInContextKey(for: userID)
+        defaults.set(true, forKey: key)
+        if legacyKey != key {
+            defaults.removeObject(forKey: legacyKey)
+        }
     }
 
     private func deletePersistedState(for userID: String) {
@@ -2491,6 +2590,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         )
         defaults.removeObject(forKey: enabledPreferenceKey(for: userID))
         defaults.removeObject(forKey: promptedInContextKey(for: userID))
+        defaults.removeObject(forKey: legacyEnabledPreferenceKey(for: userID))
+        defaults.removeObject(forKey: legacyPromptedInContextKey(for: userID))
     }
 
     nonisolated static func authorizationStatus() async -> UNAuthorizationStatus {
@@ -2707,11 +2808,14 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         guard let auth = resolvedAuth, boundUserID == route.userID else { return }
 
         let bgTaskBox = NotificationBackgroundTaskBox()
-        bgTaskBox.taskID = UIApplication.shared.beginBackgroundTask(withName: "KebenQuickReply") {
-            let expiredID = bgTaskBox.claimForEnd()
+        let startedTaskID = UIApplication.shared.beginBackgroundTask(withName: "KebenQuickReply") {
+            let expiredID = bgTaskBox.claimForEnd(expired: true)
             if expiredID != .invalid {
                 UIApplication.shared.endBackgroundTask(expiredID)
             }
+        }
+        if !bgTaskBox.store(startedTaskID), startedTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(startedTaskID)
         }
         defer {
             let finishedID = bgTaskBox.claimForEnd()
@@ -2745,7 +2849,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
                 await syncBadgeCount(isEnabled ? totalUnreadCount : 0, force: false)
             }
         } catch {
-            if isEnabled {
+            if boundUserID == route.userID && isEnabled {
                 let failurePayload = MessageNotificationPayload(
                     identifier: route.thread.replyErrorNotificationIdentifier,
                     threadIdentifier: route.thread.notificationIdentifier,
@@ -2796,22 +2900,23 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         categoryIdentifier == messageCategoryIdentifier || categoryIdentifier == caseCategoryIdentifier
     }
 
-    nonisolated private static func removeDeliveredQuickReplyNotifications() async {
+    nonisolated private static func removeNotifications(matchingCategories categories: Set<String>) async {
+        guard !categories.isEmpty else { return }
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
-        let pendingInteractiveIDs = pending
-            .filter { isInteractiveNotificationCategory($0.content.categoryIdentifier) }
+        let pendingMatchingIDs = pending
+            .filter { categories.contains($0.content.categoryIdentifier) }
             .map(\.identifier)
-        if !pendingInteractiveIDs.isEmpty {
-            center.removePendingNotificationRequests(withIdentifiers: pendingInteractiveIDs)
+        if !pendingMatchingIDs.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: pendingMatchingIDs)
         }
 
         let delivered = await center.deliveredNotifications()
-        let deliveredInteractiveIDs = delivered
-            .filter { isInteractiveNotificationCategory($0.request.content.categoryIdentifier) }
+        let deliveredMatchingIDs = delivered
+            .filter { categories.contains($0.request.content.categoryIdentifier) }
             .map(\.request.identifier)
-        if !deliveredInteractiveIDs.isEmpty {
-            center.removeDeliveredNotifications(withIdentifiers: deliveredInteractiveIDs)
+        if !deliveredMatchingIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: deliveredMatchingIDs)
         }
     }
 
@@ -3054,17 +3159,30 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
 }
 
 private final class NotificationBackgroundTaskBox: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
-
-    var taskID: UIBackgroundTaskIdentifier {
-        get { lock.withLock { $0 } }
-        set { lock.withLock { $0 = newValue } }
+    private struct State {
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        var didExpire = false
     }
 
-    func claimForEnd() -> UIBackgroundTaskIdentifier {
-        lock.withLock { current in
-            let captured = current
-            current = .invalid
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func store(_ taskID: UIBackgroundTaskIdentifier) -> Bool {
+        lock.withLock { state in
+            if state.didExpire {
+                return false
+            }
+            state.taskID = taskID
+            return true
+        }
+    }
+
+    func claimForEnd(expired: Bool = false) -> UIBackgroundTaskIdentifier {
+        lock.withLock { state in
+            if expired {
+                state.didExpire = true
+            }
+            let captured = state.taskID
+            state.taskID = .invalid
             return captured
         }
     }

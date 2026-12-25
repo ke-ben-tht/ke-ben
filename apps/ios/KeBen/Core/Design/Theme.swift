@@ -1056,14 +1056,14 @@ private struct HotlineFallbackAlertModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .statusToast($copiedToast)
-            .alert("Tổng đài \(number) (24/7, miễn phí)", isPresented: $isPresented) {
+            .alert("Tổng đài \(number)", isPresented: $isPresented) {
                 Button("Sao chép số \(number)") {
                     PrivateClipboard.copy(number)
                     copiedToast = StatusToast(message: "Đã sao chép số \(number)")
                 }
                 Button("Đóng", role: .cancel) {}
             } message: {
-                Text("Thiết bị không gọi trực tiếp được. Hãy gọi \(number) miễn phí 24/7.")
+                Text("Thiết bị không gọi trực tiếp được. Hãy gọi \(number) (miễn phí, 24/7).")
             }
     }
 }
