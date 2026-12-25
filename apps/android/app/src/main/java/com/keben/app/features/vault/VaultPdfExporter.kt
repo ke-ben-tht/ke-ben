@@ -61,6 +61,7 @@ class VaultPdfExporter internal constructor(
         exportInstant: Instant,
         imageProvider: (VaultItem) -> ByteArray?,
         outputStream: OutputStream,
+        bitmapProvider: ((VaultItem, Int, Int) -> Bitmap?)? = null,
     ) {
         require(items.isNotEmpty()) { "Chưa có bằng chứng nào để xuất PDF." }
         if (isAndroidRuntime()) {
@@ -69,6 +70,7 @@ class VaultPdfExporter internal constructor(
                 exportInstant = exportInstant,
                 imageProvider = imageProvider,
                 outputStream = outputStream,
+                bitmapProvider = bitmapProvider,
             )
             if (!rendered) {
                 throw IOException("Không thể tạo tệp PDF bằng chứng đầy đủ ảnh và tiếng Việt.")
@@ -138,6 +140,7 @@ class VaultPdfExporter internal constructor(
         exportInstant: Instant,
         imageProvider: (VaultItem) -> ByteArray?,
         outputStream: OutputStream,
+        bitmapProvider: ((VaultItem, Int, Int) -> Bitmap?)? = null,
     ): Boolean {
         val document = try {
             PdfDocument()
@@ -295,19 +298,28 @@ class VaultPdfExporter internal constructor(
         }
 
         fun drawFittedBitmap(
-            imageBytes: ByteArray,
+            item: VaultItem,
             maxWidthPt: Float,
             maxHeightPt: Float,
         ): Boolean {
             val fittedMaxWidthPt = min(CONTENT_WIDTH_PT, maxWidthPt)
             val targetWidthPx = max(1, ceil(fittedMaxWidthPt * PDF_BITMAP_TARGET_DENSITY).toInt())
             val targetHeightPx = max(1, ceil(maxHeightPt * PDF_BITMAP_TARGET_DENSITY).toInt())
-            val decodedBitmap = MediaBitmapSupport.decodeBitmapForPdf(
-                imageBytes = imageBytes,
-                targetWidthPx = targetWidthPx,
-                targetHeightPx = targetHeightPx,
-                preferRgb565ForJpeg = true,
-            ) ?: return true
+            val decodedBitmap = if (bitmapProvider != null) {
+                bitmapProvider(item, targetWidthPx, targetHeightPx)
+            } else {
+                val imageBytes = imageProvider(item)?.takeIf { bytes -> bytes.isNotEmpty() }
+                if (imageBytes != null) {
+                    MediaBitmapSupport.decodeBitmapForPdf(
+                        imageBytes = imageBytes,
+                        targetWidthPx = targetWidthPx,
+                        targetHeightPx = targetHeightPx,
+                        preferRgb565ForJpeg = true,
+                    )
+                } else {
+                    null
+                }
+            } ?: return true
             var handedOffToPage = false
             try {
                 val bitmapWidth = decodedBitmap.width
@@ -403,7 +415,6 @@ class VaultPdfExporter internal constructor(
                 }
                 if (!drawWrappedText("SHA-256: ${item.sha256Hash}", hashPaint, spacingAfterPt = 8f)) return false
 
-                val mediaBytes = imageProvider(item)?.takeIf { bytes -> bytes.isNotEmpty() }
                 if (item.isVideo) {
                     if (!drawWrappedText(
                             "Tệp video (${item.mimeType}) · Đối chiếu toàn vẹn qua mã băm SHA-256.",
@@ -411,17 +422,15 @@ class VaultPdfExporter internal constructor(
                             spacingAfterPt = 6f,
                         )
                     ) return false
-                    if (mediaBytes != null) {
-                        if (!drawFittedBitmap(
-                                imageBytes = mediaBytes,
-                                maxWidthPt = VIDEO_POSTER_MAX_WIDTH_PT,
-                                maxHeightPt = VIDEO_POSTER_MAX_HEIGHT_PT,
-                            )
-                        ) return false
-                    }
-                } else if (mediaBytes != null) {
                     if (!drawFittedBitmap(
-                            imageBytes = mediaBytes,
+                            item = item,
+                            maxWidthPt = VIDEO_POSTER_MAX_WIDTH_PT,
+                            maxHeightPt = VIDEO_POSTER_MAX_HEIGHT_PT,
+                        )
+                    ) return false
+                } else {
+                    if (!drawFittedBitmap(
+                            item = item,
                             maxWidthPt = IMAGE_MAX_WIDTH_PT,
                             maxHeightPt = IMAGE_MAX_HEIGHT_PT,
                         )

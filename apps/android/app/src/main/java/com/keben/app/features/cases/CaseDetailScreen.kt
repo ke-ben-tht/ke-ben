@@ -108,8 +108,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -385,6 +387,7 @@ fun CaseDetailScreen(
     val currentOnCaseDeleted by rememberUpdatedState(onCaseDeleted)
 
     val session by appState.session.collectAsStateWithLifecycle()
+    val isCaseRealtimeConnected by appState.isCaseRealtimeConnected.collectAsStateWithLifecycle()
     val isVaultUnlocked by vault.isUnlocked.collectAsStateWithLifecycle()
     val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val isForeground = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
@@ -1498,8 +1501,8 @@ fun CaseDetailScreen(
         }
     }
 
-    LaunchedEffect(caseId, isForeground, isTabVisible, session?.userId, isClosed) {
-        if (!isForeground || !isTabVisible || session == null || isClosed) {
+    LaunchedEffect(caseId, isForeground, isTabVisible, session?.userId, isClosed, isCaseRealtimeConnected) {
+        if (!isForeground || !isTabVisible || session == null || isClosed || isCaseRealtimeConnected) {
             return@LaunchedEffect
         }
         var consecutiveErrors = 0
@@ -1513,7 +1516,13 @@ fun CaseDetailScreen(
                 baseSeconds * Random.nextDouble(POLL_JITTER_MIN, POLL_JITTER_MAX) * 1000.0
                 ).toLong()
             delay(jitteredMillis)
-            if (!currentIsForeground() || !latestIsTabVisible || appState.currentSession == null || currentIsClosed()) {
+            if (
+                !currentIsForeground() ||
+                !latestIsTabVisible ||
+                appState.currentSession == null ||
+                currentIsClosed() ||
+                appState.isCaseRealtimeConnected.value
+            ) {
                 break
             }
             if (isLoading || isUploadingAttachment || isSendingMessage) {
@@ -2676,7 +2685,7 @@ private fun CaseStatusProgressStrip(
             } else {
                 colors.pillTrackBackground
             }
-            val segmentColor by animateColorAsState(
+            val segmentColorState = animateColorAsState(
                 targetValue = targetColor,
                 animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
                 label = "caseProgressSegmentColor_$step",
@@ -2685,8 +2694,13 @@ private fun CaseStatusProgressStrip(
                 modifier = Modifier
                     .weight(1f)
                     .height(5.dp)
-                    .clip(CircleShape)
-                    .background(segmentColor, CircleShape),
+                    .drawBehind {
+                        val radius = size.height * 0.5f
+                        drawRoundRect(
+                            color = segmentColorState.value,
+                            cornerRadius = CornerRadius(radius, radius),
+                        )
+                    },
             )
         }
     }
@@ -2743,7 +2757,7 @@ private fun CaseStatusStepper(
             val isCurrent = stage.step == currentStep
             val isActive = stage.step <= currentStep
 
-            val circleFill by animateColorAsState(
+            val circleFillState = animateColorAsState(
                 targetValue = if (isActive) {
                     statusColor.copy(alpha = if (isCurrent) 0.20f else 0.14f)
                 } else {
@@ -2767,7 +2781,9 @@ private fun CaseStatusStepper(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(circleFill, CircleShape)
+                        .drawBehind {
+                            drawCircle(color = circleFillState.value)
+                        }
                         .then(
                             if (isCurrent) {
                                 Modifier.border(BorderStroke(1.5.dp, statusColor), CircleShape)
@@ -2805,7 +2821,7 @@ private fun CaseStatusStepper(
             }
 
             if (index < caseProgressStages.lastIndex) {
-                val connectorColor by animateColorAsState(
+                val connectorColorState = animateColorAsState(
                     targetValue = if (stage.step < currentStep) {
                         statusColor
                     } else {
@@ -2819,8 +2835,13 @@ private fun CaseStatusStepper(
                         .padding(top = 16.5.dp)
                         .width(24.dp)
                         .height(3.dp)
-                        .clip(CircleShape)
-                        .background(connectorColor, CircleShape),
+                        .drawBehind {
+                            val radius = size.height * 0.5f
+                            drawRoundRect(
+                                color = connectorColorState.value,
+                                cornerRadius = CornerRadius(radius, radius),
+                            )
+                        },
                 )
             }
         }

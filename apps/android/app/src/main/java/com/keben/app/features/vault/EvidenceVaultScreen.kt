@@ -3,7 +3,6 @@ package com.keben.app.features.vault
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -13,8 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -124,6 +121,7 @@ import com.keben.app.core.design.StableList
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
 import com.keben.app.core.design.horizontalShake
+import com.keben.app.core.design.pressScaleAlpha
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.security.BiometricAuthenticator
 import com.keben.app.core.security.BiometricOutcome
@@ -513,7 +511,7 @@ fun EvidenceVaultScreen(
             return@LaunchedEffect
         }
         vault.hydrateInitialStateIfNeeded()
-        vault.refreshBiometricsStateAsync()
+        vault.refreshExistingVaultDataAsync()
         vault.refreshLockoutState()
     }
 
@@ -629,9 +627,6 @@ fun EvidenceVaultScreen(
                 Lifecycle.Event.ON_RESUME -> {
                     if (currentIsStudentAccount) {
                         vault.refreshLockoutState()
-                        coroutineScope.launch {
-                            vault.refreshBiometricsStateAsync()
-                        }
                     }
                 }
                 Lifecycle.Event.ON_PAUSE,
@@ -1788,26 +1783,12 @@ private fun VaultItemCard(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val reduceMotion = LocalReduceMotion.current
     val view = LocalView.current
 
     var thumbnailBitmap by remember(item.id) { mutableStateOf<ImageBitmap?>(null) }
     var blurredThumbnailBitmap by remember(item.id) { mutableStateOf<ImageBitmap?>(null) }
     var loadFailed by remember(item.id) { mutableStateOf(false) }
     var showsMenu by remember(item.id) { mutableStateOf(false) }
-
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (isPressed && !reduceMotion) VAULT_CARD_PRESSED_SCALE else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "vaultCardScale",
-    )
-    val alphaState = animateFloatAsState(
-        targetValue = if (isPressed) VAULT_CARD_PRESSED_ALPHA else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
-        label = "vaultCardAlpha",
-    )
 
     val displayTitle = item.platform.ifEmpty { item.filename }
     val formattedDate = remember(item.createdAtIso) {
@@ -1929,14 +1910,14 @@ private fun VaultItemCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer {
-                    scaleX = scaleState.value
-                    scaleY = scaleState.value
-                    alpha = alphaState.value
-                }
+                .pressScaleAlpha(
+                    enabled = true,
+                    pressedScale = VAULT_CARD_PRESSED_SCALE,
+                    pressedAlpha = VAULT_CARD_PRESSED_ALPHA,
+                )
                 .clip(thumbnailShape)
                 .combinedClickable(
-                    interactionSource = interactionSource,
+                    interactionSource = null,
                     indication = null,
                     onClickLabel = if (isSelecting) {
                         "Nhấn để bật hoặc tắt chọn"

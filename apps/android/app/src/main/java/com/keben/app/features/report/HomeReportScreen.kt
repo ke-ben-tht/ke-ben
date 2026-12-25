@@ -129,6 +129,7 @@ import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
 import com.keben.app.core.design.StatusToastData
 import com.keben.app.core.design.StatusToastHost
+import com.keben.app.core.design.pressScaleAlpha
 import com.keben.app.core.design.StatusToastTone
 import com.keben.app.core.design.launchHotlineDial
 import com.keben.app.core.models.CaseItem
@@ -214,6 +215,7 @@ fun HomeReportScreen(
 
     val session by appState.session.collectAsStateWithLifecycle()
     val isPasscodeUnlocked by appState.isPasscodeUnlocked.collectAsStateWithLifecycle()
+    val isCaseRealtimeConnected by appState.isCaseRealtimeConnected.collectAsStateWithLifecycle()
     val caseMutationSignal by appState.caseMutationSignal.collectAsStateWithLifecycle()
     val vaultHasSharedPasscode by vault.hasSharedPasscode.collectAsStateWithLifecycle()
     val caseEventNonce by notifications.caseEventNonce.collectAsStateWithLifecycle()
@@ -490,8 +492,8 @@ fun HomeReportScreen(
         }
     }
 
-    LaunchedEffect(session?.userId, isForeground, isTabVisible, canViewCases) {
-        if (!isForeground || !isTabVisible || !canViewCases) {
+    LaunchedEffect(session?.userId, isForeground, isTabVisible, canViewCases, isCaseRealtimeConnected) {
+        if (!isForeground || !isTabVisible || !canViewCases || isCaseRealtimeConnected) {
             return@LaunchedEffect
         }
         var consecutiveErrors = 0
@@ -507,7 +509,7 @@ fun HomeReportScreen(
             val jitteredMillis =
                 (baseSeconds * Random.nextDouble(POLL_JITTER_MIN, POLL_JITTER_MAX) * 1000.0).toLong()
             delay(jitteredMillis)
-            if (!isActive || !isForeground || !isTabVisible || !canViewCases) {
+            if (!isActive || !isForeground || !isTabVisible || !canViewCases || appState.isCaseRealtimeConnected.value) {
                 break
             }
             if (isLoadingCases || isRefreshingCases) {
@@ -1573,20 +1575,6 @@ private fun CaseSummaryRowContent(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val reduceMotion = LocalReduceMotion.current
-
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (isPressed && !reduceMotion) CASE_ROW_PRESSED_SCALE else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "caseSummaryRowScale",
-    )
-    val alphaState = animateFloatAsState(
-        targetValue = if (isPressed) CASE_ROW_PRESSED_ALPHA else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
-        label = "caseSummaryRowAlpha",
-    )
 
     val laneColor = KeBenTheme.laneColor(item.lane.rawValue, colors)
     val stripColor = if (isClosedSection) laneColor.copy(alpha = 0.65f) else laneColor
@@ -1616,14 +1604,13 @@ private fun CaseSummaryRowContent(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = AppLayout.minTouchTarget)
-            .graphicsLayer {
-                val scale = scaleState.value
-                scaleX = scale
-                scaleY = scale
-                alpha = alphaState.value
-            }
+            .pressScaleAlpha(
+                enabled = true,
+                pressedScale = CASE_ROW_PRESSED_SCALE,
+                pressedAlpha = CASE_ROW_PRESSED_ALPHA,
+            )
             .clickable(
-                interactionSource = interactionSource,
+                interactionSource = null,
                 indication = null,
                 role = Role.Button,
                 onClickLabel = "Mở chi tiết hồ sơ",
