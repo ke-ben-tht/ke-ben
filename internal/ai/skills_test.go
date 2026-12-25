@@ -387,6 +387,10 @@ func TestMarkdownAndPunctuationEdgeCases(t *testing.T) {
 		}
 	}
 
+	if got := formatModelReply("10. Bước mười\n11. Bước mười một", true, true); got != "10. Bước mười\n11. Bước mười một" {
+		t.Fatalf("multi-digit list was flattened: %q", got)
+	}
+
 	nestedPairs := strings.Repeat(" *a", 2000) + strings.Repeat("b*", 2000)
 	gotNested := unwrapPairedSingleEmphasis(nestedPairs, '*', false)
 	wantNested := strings.Repeat(" a", 2000) + strings.Repeat("b", 2000)

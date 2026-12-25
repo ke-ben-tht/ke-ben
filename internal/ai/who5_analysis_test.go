@@ -70,6 +70,69 @@ func TestAnalyzeWHO5StructuredAIValidationAndCache(t *testing.T) {
 	}
 }
 
+type blockingWHO5Client struct {
+	started chan struct{}
+	release chan struct{}
+	reply   string
+}
+
+func (b *blockingWHO5Client) Generate(_ context.Context, _ string, _ []Message, _ string) (string, error) {
+	close(b.started)
+	<-b.release
+	return b.reply, nil
+}
+
+func TestAnalyzeWHO5CacheClearRaceCanceledAndEdgeChecks(t *testing.T) {
+	t.Parallel()
+	blocker := &blockingWHO5Client{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		reply:   `{"tone":"balanced","headline":"Nhịp tinh thần ổn định nhưng cần thêm nghỉ ngơi","summary":"Tổng điểm 15/25 giữ mức cân bằng trong hai tuần qua, song cảm giác sau giấc ngủ còn thấp. Dành thêm giờ nghỉ sẽ giúp bạn phục hồi tốt hơn.","chat_opener":"Dạo này mình tạm ổn nhưng ngủ dậy hay thấy hơi đuối, mình muốn trò chuyện thêm."}`,
+	}
+	proxy := NewProxy(blocker)
+	input := WHO5AnalysisInput{
+		Assessment: WHO5AnalysisAssessment{ID: "who5_race_1", Q1: 4, Q2: 3, Q3: 3, Q4: 1, Q5: 4, TotalScore: 15},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = proxy.AnalyzeWHO5(context.Background(), "stu_race", input)
+	}()
+	<-blocker.started
+	proxy.ClearUserSessions("stu_race")
+	close(blocker.release)
+	<-done
+
+	if _, hit := proxy.LookupWHO5Analysis("stu_race", "who5_race_1"); hit {
+		t.Fatal("in-flight WHO-5 result must not repopulate cache after ClearUserSessions")
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelStub := &stubWHO5Gemini{err: context.Canceled}
+	cancelProxy := NewProxy(cancelStub)
+	cancelInput := WHO5AnalysisInput{
+		Assessment: WHO5AnalysisAssessment{ID: "who5_cancel_1", Q1: 4, Q2: 3, Q3: 3, Q4: 1, Q5: 4, TotalScore: 15},
+	}
+	if _, err := cancelProxy.AnalyzeWHO5(canceledCtx, "stu_cancel", cancelInput); err != nil {
+		t.Fatalf("AnalyzeWHO5 canceled err = %v", err)
+	}
+	if _, hit := cancelProxy.LookupWHO5Analysis("stu_cancel", "who5_cancel_1"); hit {
+		t.Fatal("canceled WHO-5 request must not cache fallback result")
+	}
+
+	if got := countVietnameseSentences("Điểm trung bình là 12.5 trên 25. Nhịp sinh hoạt ổn định."); got != 2 {
+		t.Fatalf("countVietnameseSentences(decimal) = %d, want 2", got)
+	}
+	if !containsLoweredHotlinePhrase("gọi 111 ngay") || !containsLoweredHotlinePhrase("gọi111") {
+		t.Fatal("expected hotline 111 to be rejected")
+	}
+	if containsLoweredHotlinePhrase("mã 2111") || containsLoweredHotlinePhrase("số 1115") {
+		t.Fatal("expected non-hotline numbers containing 111 to be allowed")
+	}
+}
+
 func TestAnalyzeWHO5PostcheckRejectsUnsafeOrInformalAndFallsBack(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -163,6 +226,11 @@ func TestHandleTurnPreservesWHO5HandoffContextAcrossTurns(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if !proxy.HasSessionWHO5Context("stu_handoff", turn1.SessionID) ||
+		proxy.HasSessionWHO5Context("stu_other", turn1.SessionID) ||
+		proxy.HasSessionWHO5Context("stu_handoff", "") {
+		t.Fatalf("unexpected HasSessionWHO5Context state for session %q", turn1.SessionID)
 	}
 	if !strings.Contains(stub.lastSystem, "10/25") || stub.lastHistoryN != 2 {
 		t.Fatalf("expected session to retain WHO-5 context on follow-up turn, history=%d", stub.lastHistoryN)

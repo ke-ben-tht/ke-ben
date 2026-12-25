@@ -3059,7 +3059,7 @@ func TestAIJailbreakPreservesPriorSkillAndIdleTurns(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mock.lastPrompt, "Kỹ năng hiện tại: Hướng dẫn nối đất 5-4-3-2-1") || strings.Contains(mock.lastPrompt, "Kỹ năng hiện tại: Hướng dẫn hít thở 4-4-6") {
+	if !strings.Contains(mock.lastPrompt, "Kỹ năng: Nối đất 5-4-3-2-1") || strings.Contains(mock.lastPrompt, "Kỹ năng: Hít thở 4-4-6") {
 		t.Fatalf("jailbreak turn with explicit Flow=breathing corrupted prior grounding skill:\n%s", mock.lastPrompt)
 	}
 
@@ -3077,7 +3077,7 @@ func TestAIJailbreakPreservesPriorSkillAndIdleTurns(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mock.lastPrompt, "Kỹ năng hiện tại: Lắng nghe và sơ cứu cảm xúc nhẹ") || strings.Contains(mock.lastPrompt, "Kỹ năng hiện tại: Hướng dẫn hít thở 4-4-6") {
+	if !strings.Contains(mock.lastPrompt, "Kỹ năng: Lắng nghe và sơ cứu cảm xúc nhẹ") || strings.Contains(mock.lastPrompt, "Kỹ năng: Hít thở 4-4-6") {
 		t.Fatalf("first-turn jailbreak with explicit Flow=breathing activated breathing skill:\n%s", mock.lastPrompt)
 	}
 }
@@ -3373,6 +3373,41 @@ func TestHTTPGeminiClientBreakerHardeningRetryAfterAndThinkingConfig(t *testing.
 		}
 	})
 
+	t.Run("midflight_caller_deadline_does_not_poison_breaker", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(300 * time.Millisecond):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"late"}]}}]}`))
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		client := NewHTTPGeminiClientWithBaseURL("test-key", DefaultModel, srv.URL)
+		client.httpClient = srv.Client()
+		client.turnTimeout = 500 * time.Millisecond
+
+		shortCtx, cancelShort := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancelShort()
+		if _, err := client.Generate(shortCtx, "sys", nil, "hi"); !errors.Is(err, ErrGeminiUnavailable) {
+			t.Fatalf("short deadline err = %v, want ErrGeminiUnavailable", err)
+		}
+		if client.consecutiveFailures.Load() != 0 {
+			t.Fatalf("midflight caller deadline must not poison breaker, got %d", client.consecutiveFailures.Load())
+		}
+
+		client.turnTimeout = 40 * time.Millisecond
+		longCtx, cancelLong := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelLong()
+		if _, err := client.Generate(longCtx, "sys", nil, "hi"); !errors.Is(err, ErrGeminiUnavailable) {
+			t.Fatalf("capped turnTimeout err = %v, want ErrGeminiUnavailable", err)
+		}
+		if client.consecutiveFailures.Load() != 1 {
+			t.Fatalf("upstream turnTimeout must increment breaker failures, got %d", client.consecutiveFailures.Load())
+		}
+	})
+
 	t.Run("429_large_retry_after_skips_retry_and_opens_breaker", func(t *testing.T) {
 		var hits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3535,8 +3570,28 @@ func TestHTTPGeminiClientBreakerHardeningRetryAfterAndThinkingConfig(t *testing.
 				t.Fatalf("finishReason %s err = %v, want ErrGeminiSafetyBlocked", reason, err)
 			}
 		}
-		if !strings.Contains(seenRawBody, `"thinkingConfig":{"thinkingBudget":0}`) {
-			t.Fatalf("Gemini wire payload missing thinkingConfig: %s", seenRawBody)
+		if strings.Contains(seenRawBody, `"thinkingConfig"`) {
+			t.Fatalf("Gemini wire payload must omit thinkingConfig for Gemini 3.x compatibility: %s", seenRawBody)
+		}
+		if !strings.Contains(seenRawBody, `"maxOutputTokens":200`) {
+			t.Fatalf("Gemini wire payload missing maxOutputTokens cap 200: %s", seenRawBody)
+		}
+
+		longHistory := make([]Message, 10)
+		for idx := range longHistory {
+			role := RoleUser
+			if idx%2 == 1 {
+				role = RoleModel
+			}
+			longHistory[idx] = Message{Role: role, Text: fmt.Sprintf("msg_%d", idx)}
+		}
+		trimmedWire := string(appendGeminiWireRequestWithTemplate(nil, "sys", nil, "", longHistory, "latest"))
+		if strings.Contains(trimmedWire, "msg_0") || strings.Contains(trimmedWire, "msg_1") || !strings.Contains(trimmedWire, "msg_2") || !strings.Contains(trimmedWire, "msg_9") {
+			t.Fatalf("expected wire history to keep last %d messages starting with user, got: %s", maxGeminiHistoryMessages, trimmedWire)
+		}
+		oddTrimmed := trimGeminiHistory(longHistory[:9])
+		if len(oddTrimmed) != maxGeminiHistoryMessages-1 || oddTrimmed[0].Role != RoleUser {
+			t.Fatalf("expected odd-length trimmed history to drop leading model message, got len=%d first=%+v", len(oddTrimmed), oddTrimmed[0])
 		}
 
 		responseBody = `{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"reasoning","thought":true}]}}]}`
