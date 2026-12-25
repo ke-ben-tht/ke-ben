@@ -658,6 +658,10 @@ func TestContainsFriendMessagesProfanity(t *testing.T) {
 		{[]string{"mình muốn chơi"}, "mẹ bạn"},
 		{[]string{"b", "u", "c", "u", "t", "a", "o", "d"}, "i"},
 		{[]string{"liếm"}, "dái"},
+		{[]string{"a", "b", "f", "c", "k"}, "u"},
+		{[]string{"a", "f", "u", "c", "k"}, "u"},
+		{[]string{"đị"}, "t"},
+		{[]string{"fuc"}, "k"},
 	}
 	for _, tc := range mustBlockSequences {
 		if !ContainsFriendMessagesProfanity(tc.curr, tc.recent) {

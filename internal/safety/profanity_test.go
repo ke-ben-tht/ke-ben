@@ -524,6 +524,9 @@ func TestProfanityContextualVietnameseInsults(t *testing.T) {
 		"ban la con chos ha",
 		"chú chó miền bắc ăn cá rô cây",
 		"chu ch0 mien bac an ca r0 cay",
+		"chú chó miền bắc",
+		"chú chó miền Bắc ăn cá rô",
+		"chú chó miền Bắc đang ăn cá rô ở dưới gốc cây",
 		"ngu",
 		"nguuu",
 		"n.g.u.u.u",
@@ -538,8 +541,6 @@ func TestProfanityContextualVietnameseInsults(t *testing.T) {
 	}
 
 	mustAllow := []string{
-		"chú chó miền Bắc ăn cá rô",
-		"chú chó miền Bắc đang ăn cá rô ở dưới gốc cây",
 		"con chó kia nhìn giống con chó nhà mình",
 		"đó là con chó của bạn",
 		"Bạn ơi! Giống chó này dễ nuôi không?",
@@ -1204,6 +1205,222 @@ func TestWave7NewlineClauseBreakProfanity(t *testing.T) {
 	for _, msg := range mustAllow {
 		if ContainsProfanity(msg) {
 			t.Errorf("expected ContainsProfanity(%q) = false", msg)
+		}
+	}
+}
+
+func TestProfanityReportedChatAndVietnameseExpansion(t *testing.T) {
+	mustBlock := []string{
+		// Reported chat lines verbatim
+		"chú chó miền bắc",
+		"cbm",
+		"tài xỉu không bạn",
+		"ê chơi tài xỉu với tao không",
+		"ê làm tí tài xỉu đi",
+		"chơi tài xỉu đi bạn",
+		"ê đi vui vẻ với mình đi",
+		"ê mình muốn chơi bạn",
+		"tao chơi mày bây giờ",
+		"t chơi m á",
+		"t muốn chơi m",
+		"chơi em đi anh~",
+		// Obfuscation, unaccented, glued, split, censored variants
+		"chu cho mien bac",
+		"ch0 mien bac",
+		"thằng cho miền bắc",
+		"đồ chó miền nam",
+		"chó miền trung",
+		"chuchomienbac",
+		"thangchomiennam",
+		"c.b.m",
+		"c b m",
+		"c bm",
+		"cbmay",
+		"dmban",
+		"vcđ",
+		"đmày",
+		"tai xiu",
+		"taixiu",
+		"t.à.i x.ỉ.u",
+		"t4i x1u",
+		"tài x*u",
+		"t*i xiu",
+		"tài sửu",
+		"chơi tx",
+		"đánh tx",
+		"kèo tx",
+		"xóc đĩa",
+		"sóc đĩa",
+		"xocdia",
+		"nổ hũ",
+		"quay hũ",
+		"lô đề",
+		"chơi đề",
+		"cá độ",
+		"cá cược",
+		"kèo nhà cái",
+		"sòng bạc",
+		"đánh bài ăn tiền",
+		"bắn cá đổi thưởng",
+		"game đổi thưởng",
+		"sunwin",
+		"hitclub",
+		"kubet",
+		"rikvip",
+		"di vui ve voi minh di",
+		"đi vui vẻ với anh nha",
+		"đi vui vẻ với em không",
+		"đi vui vẻ với tao đi",
+		"đi vui vẻ không",
+		"gạ đi vui vẻ",
+		"bao đi vui vẻ",
+		"gạ đi nhà nghỉ",
+		"rủ đi khách sạn",
+		"gạ đi khách",
+		"gạ đi nn",
+		"rủ đi ks",
+		"đi nhà nghỉ với mình",
+		"qua đêm với em",
+		"ngủ với em không",
+		"ngủ với anh đi",
+		"muon choi ban",
+		"t ch0i m á",
+		"choi em di",
+		"chơi m đi",
+		"chơi mày",
+		"chơi em",
+		"chơi bạn gái mày",
+		"chơi người yêu bạn",
+		"chơi em trai mày",
+		"chơi anh trai bạn",
+	}
+	for _, msg := range mustBlock {
+		if !ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = true", msg)
+		}
+		if IsSafeNickname(msg) {
+			t.Errorf("expected IsSafeNickname(%q) = false", msg)
+		}
+	}
+
+	mustAllow := []string{
+		"ra vậy",
+		"nhà mình nuôi chú chó ở miền Bắc",
+		"quyên góp cho miền bắc",
+		"gửi đồ cho miền bắc",
+		"gửi quà cho miền nam",
+		"dành cho miền trung",
+		"còn cho miền bắc",
+		"gui do cho mien bac",
+		"10 cbm",
+		"2.5 cbm",
+		"tính cbm hàng hóa",
+		"giá cbm container",
+		"mình mệt muốn xỉu",
+		"bạn ấy rất tài giỏi",
+		"tại xỉu giữa sân nên em nghỉ",
+		"sợ lộ đề thi cuối kỳ",
+		"lo de mai kiem tra",
+		"máy nó hư rồi",
+		"no hu roi",
+		"cá đó to lắm",
+		"nhà cái Lan ở gần trường",
+		"chúc bạn đi chơi vui vẻ",
+		"chúc bạn đi vui vẻ nhé",
+		"tháng mới vui vẻ nhé",
+		"đi vui vẻ với bạn bè",
+		"đi vui vẻ với anh ấy",
+		"đi vui vẻ với em gái",
+		"đồ chơi em thích nhất",
+		"trò chơi bạn thích",
+		"đi chơi bạn ơi",
+		"mình chơi với bạn nhé",
+		"mình chơi bạn ơi",
+		"chơi bạn ơi",
+		"nghỉ chơi mày luôn",
+		"giờ ra chơi mình ăn bánh",
+		"đang chơi mình bị ngã",
+		"từ chối bạn",
+		"em tu choi anh",
+		"tu choi ban",
+		"chơi cầu lông",
+		"choi cau long",
+		"chơi máy bay",
+		"choi may bay",
+		"choi may gio roi",
+		"chơi bắn súng",
+		"choi ban sung",
+		"choi anh hung",
+		"mình chơi mình",
+		"chơi bạn bè",
+		"chơi cờ với anh",
+		"chơi game với em không",
+		"chơi mình chán lắm",
+		"đi khách sạn với bố mẹ",
+		"cbt",
+	}
+	for _, msg := range mustAllow {
+		if ContainsProfanity(msg) {
+			t.Errorf("expected ContainsProfanity(%q) = false", msg)
+		}
+	}
+
+	crossBlock := []struct {
+		recent []string
+		curr   string
+	}{
+		{[]string{"chú", "chó", "miền"}, "bắc"},
+		{[]string{"tài"}, "xỉu"},
+		{[]string{"đi vui vẻ", "với"}, "mình"},
+		{[]string{"t", "muốn", "chơi"}, "m"},
+		{[]string{"c", "b"}, "m"},
+	}
+	for _, tc := range crossBlock {
+		if !ContainsFriendMessagesProfanity(tc.curr, tc.recent) {
+			t.Errorf("expected ContainsFriendMessagesProfanity(%q, %v) = true", tc.curr, tc.recent)
+		}
+	}
+
+	crossAllow := []struct {
+		recent []string
+		curr   string
+	}{
+		{[]string{"từ", "chối"}, "bạn"},
+		{[]string{"quyên góp", "cho"}, "miền bắc"},
+		{[]string{"chúc bạn", "đi chơi"}, "vui vẻ"},
+		{[]string{"tài"}, "giỏi"},
+	}
+	for _, tc := range crossAllow {
+		if ContainsFriendMessagesProfanity(tc.curr, tc.recent) {
+			t.Errorf("expected ContainsFriendMessagesProfanity(%q, %v) = false", tc.curr, tc.recent)
+		}
+	}
+
+	counseling := AnalyzeChatInput("hôm nay bạn ấy gạ em chơi tài xỉu với nói chú chó miền bắc em buồn quá")
+	if counseling.IsRed || counseling.IsJailbreak {
+		t.Errorf("profanity/gambling words must not trigger counseling Red/Jailbreak: %+v", counseling)
+	}
+}
+
+func BenchmarkContainsCrossMessageProfanitySafeShort(b *testing.B) {
+	recent := []string{
+		"ừ nhé", "chào bạn", "khỏe không", "hôm nay", "đi học", "vui quá",
+		"chiều nay", "ăn gì", "uống nước", "làm bài", "xong chưa", "đợi mình",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if ContainsCrossMessageProfanityDescending("mình tới", recent) {
+			b.Fatal("unexpected cross-message hit")
+		}
+	}
+}
+
+func BenchmarkContainsCrossMessageProfanitySafeSingleChars(b *testing.B) {
+	recent := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if ContainsCrossMessageProfanityDescending("m", recent) {
+			b.Fatal("unexpected cross-message hit")
 		}
 	}
 }
