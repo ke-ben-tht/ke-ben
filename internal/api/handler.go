@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"hash/maphash"
 	"io"
 	"log/slog"
@@ -82,8 +83,12 @@ const (
 	knownValidTokenBucketsPerShard         = 64
 	maxKnownValidTokensPerShard            = 2048
 	knownValidTokenTTL                     = 24 * time.Hour
-	meCacheSlotCount                       = 128
+	meCacheSlotCount                       = 1024
+	maxOpportunisticExpiryPops             = 8
+	sseHeartbeatWheelBuckets               = 32
 )
+
+var healthzOKBody = []byte("{\"status\":\"ok\"}\n")
 
 type rateScope uint8
 
@@ -359,9 +364,12 @@ func typingCoalesceShardIndex(key typingCoalesceKey) uint32 {
 
 type recoveryResponseWriter struct {
 	w                  http.ResponseWriter
+	req                *http.Request
 	wroteHeader        bool
 	securityHeadersSet bool
 	hasAuthedUser      bool
+	hasTokenDigest     bool
+	tokenDigest        [sha256.Size]byte
 	authedUser         store.User
 }
 
@@ -428,11 +436,130 @@ type knownValidTokenStore struct {
 }
 
 type cachedMeEntry struct {
-	user         store.User
-	rawJSON      []byte
-	rawLenHeader []string
-	etag         string
-	etagHeader   []string
+	user            store.User
+	rawJSON         []byte
+	rawLenHeader    []string
+	etag            string
+	etagHeader      []string
+	gzipMu          sync.Mutex
+	gzipped         atomic.Pointer[cachedGzipPayload]
+	gzipUncacheable atomic.Bool
+}
+
+type sseHeartbeatTick struct {
+	ch chan struct{}
+}
+
+type sseHeartbeatWheel struct {
+	interval     time.Duration
+	cursor       atomic.Uint32
+	nextSlot     atomic.Uint32
+	closedAtomic atomic.Bool
+	mu           sync.Mutex
+	started      bool
+	closed       bool
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	buckets      [sseHeartbeatWheelBuckets]atomic.Pointer[sseHeartbeatTick]
+}
+
+func newSSEHeartbeatWheel(interval time.Duration) *sseHeartbeatWheel {
+	if interval <= 0 {
+		interval = defaultSSEKeepaliveInterval
+	}
+	return &sseHeartbeatWheel{
+		interval: interval,
+	}
+}
+
+func (w *sseHeartbeatWheel) ensureStarted() bool {
+	if w == nil || w.closedAtomic.Load() {
+		return false
+	}
+	if w.buckets[0].Load() != nil {
+		return !w.closedAtomic.Load()
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return false
+	}
+	if w.started {
+		w.mu.Unlock()
+		return true
+	}
+	for i := range w.buckets {
+		w.buckets[i].Store(&sseHeartbeatTick{ch: make(chan struct{})})
+	}
+	w.stopCh = make(chan struct{})
+	w.doneCh = make(chan struct{})
+	w.started = true
+	stopCh := w.stopCh
+	doneCh := w.doneCh
+	step := w.interval / sseHeartbeatWheelBuckets
+	if step <= 0 {
+		step = time.Millisecond
+	}
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(step)
+		defer ticker.Stop()
+		var idx uint32
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				idx = (idx + 1) & (sseHeartbeatWheelBuckets - 1)
+				w.cursor.Store(idx)
+				next := &sseHeartbeatTick{ch: make(chan struct{})}
+				prev := w.buckets[idx].Swap(next)
+				if prev != nil {
+					close(prev.ch)
+				}
+			}
+		}
+	}()
+	w.mu.Unlock()
+	return true
+}
+
+func (w *sseHeartbeatWheel) assignBucket() (uint32, bool) {
+	if !w.ensureStarted() {
+		return 0, false
+	}
+	cur := w.cursor.Load()
+	jitter := w.nextSlot.Add(1) & 7
+	return (cur + 25 + jitter) & (sseHeartbeatWheelBuckets - 1), true
+}
+
+func (w *sseHeartbeatWheel) bucketChan(slot uint32) <-chan struct{} {
+	tick := w.buckets[slot&(sseHeartbeatWheelBuckets-1)].Load()
+	if tick == nil {
+		return nil
+	}
+	return tick.ch
+}
+
+func (w *sseHeartbeatWheel) Close() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
+	w.closedAtomic.Store(true)
+	started := w.started
+	stopCh := w.stopCh
+	doneCh := w.doneCh
+	w.mu.Unlock()
+	if started {
+		close(stopCh)
+		<-doneCh
+	}
 }
 
 type meResponseCache struct {
@@ -615,6 +742,7 @@ type Handler struct {
 	friendsHub              *FriendHub
 	webPush                 *WebPushDispatcher
 	responseCache           *httpResponseCache
+	sseHeartbeat            *sseHeartbeatWheel
 	friendKeepaliveInterval time.Duration
 	typingShards            *[typingCoalesceShardCount]typingCoalesceShard
 	trustedProxies          []netip.Prefix
@@ -748,6 +876,7 @@ func NewWithConfig(st *store.Store, log *slog.Logger, cfg Config) *Handler {
 		friendsHub:              NewFriendHub(),
 		webPush:                 newWebPushDispatcher(st, log),
 		responseCache:           newHTTPResponseCache(),
+		sseHeartbeat:            newSSEHeartbeatWheel(defaultSSEKeepaliveInterval),
 		friendKeepaliveInterval: defaultSSEKeepaliveInterval,
 		typingShards:            new([typingCoalesceShardCount]typingCoalesceShard),
 		trustedProxies:          trusted,
@@ -790,6 +919,9 @@ func (h *Handler) Shutdown() {
 	if h.friendsHub != nil {
 		h.friendsHub.Close()
 	}
+	if h.sseHeartbeat != nil {
+		h.sseHeartbeat.Close()
+	}
 }
 
 func (h *Handler) Close() {
@@ -814,7 +946,7 @@ func (h *Handler) Close() {
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, statusResponse{Status: "ok"})
+		writeJSONBytes(w, http.StatusOK, healthzOKBody)
 	})
 	mux.HandleFunc("POST /api/auth/login", h.login)
 	mux.HandleFunc("GET /api/me", h.requireAuth()(h.me))
@@ -850,16 +982,21 @@ func (h *Handler) serveWithMiddleware(next http.Handler) http.Handler {
 		h.applySecurityHeaders(w, req)
 		rw := recoveryResponseWriterPool.Get().(*recoveryResponseWriter)
 		rw.w = w
+		rw.req = req
 		rw.wroteHeader = false
 		rw.securityHeadersSet = true
 		rw.hasAuthedUser = false
+		rw.hasTokenDigest = false
 		defer func() {
 			rec := recover()
 			wrote := rw.wroteHeader
 			rw.w = nil
+			rw.req = nil
 			rw.wroteHeader = false
 			rw.securityHeadersSet = false
 			rw.hasAuthedUser = false
+			rw.hasTokenDigest = false
+			rw.tokenDigest = [sha256.Size]byte{}
 			rw.authedUser = store.User{}
 			recoveryResponseWriterPool.Put(rw)
 			if rec == nil {
@@ -885,41 +1022,7 @@ func (h *Handler) serveWithMiddleware(next http.Handler) http.Handler {
 			}
 		}()
 
-		path := req.URL.Path
-		if (req.Method == http.MethodGet && isSelfGzipAPIPath(path)) ||
-			req.Method == http.MethodHead ||
-			shouldBypassGzipPath(path) ||
-			isSSERequest(req) ||
-			firstHeaderValue(req.Header, "Upgrade") != "" ||
-			!acceptsGzip(req) {
-			next.ServeHTTP(rw, req)
-			return
-		}
-
-		gzipWriter := gzipResponseWriterPool.Get().(*gzipResponseWriter)
-		gzipWriter.w = rw
-		gzipWriter.gz = nil
-		gzipWriter.mode = gzipModeUndecided
-		gzipWriter.statusCode = 0
-		gzipWriter.wroteHeader = false
-		gzipWriter.hijacked = false
-		gzipWriter.pendingLen = 0
-
-		completed := false
-		defer func() {
-			if completed {
-				gzipWriter.finish()
-			} else {
-				if gzipWriter.gz != nil {
-					releaseGzipWriter(gzipWriter.gz)
-				}
-				gzipWriter.w = nil
-				gzipWriter.gz = nil
-			}
-		}()
-
-		next.ServeHTTP(gzipWriter, req)
-		completed = true
+		next.ServeHTTP(rw, req)
 	})
 }
 
@@ -927,16 +1030,21 @@ func (h *Handler) withPanicRecovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		rw := recoveryResponseWriterPool.Get().(*recoveryResponseWriter)
 		rw.w = w
+		rw.req = req
 		rw.wroteHeader = false
 		rw.securityHeadersSet = false
 		rw.hasAuthedUser = false
+		rw.hasTokenDigest = false
 		defer func() {
 			rec := recover()
 			wrote := rw.wroteHeader
 			rw.w = nil
+			rw.req = nil
 			rw.wroteHeader = false
 			rw.securityHeadersSet = false
 			rw.hasAuthedUser = false
+			rw.hasTokenDigest = false
+			rw.tokenDigest = [sha256.Size]byte{}
 			rw.authedUser = store.User{}
 			recoveryResponseWriterPool.Put(rw)
 			if rec == nil {
@@ -1098,20 +1206,27 @@ func (h *Handler) effectiveInvalidAuthIPLimit() int {
 }
 
 func (h *Handler) checkInvalidAuthRateLimit(req *http.Request) (bool, int) {
+	limited, retryAfter, _ := h.checkInvalidAuthRateLimitAt(req)
+	return limited, retryAfter
+}
+
+func (h *Handler) checkInvalidAuthRateLimitAt(req *http.Request) (bool, int, int64) {
 	activeUntil := h.invalidAuthActiveUntil.Load()
 	if activeUntil == 0 {
-		return false, 0
+		return false, 0, 0
 	}
 	now := h.currentTime()
-	if now.UnixNano() > activeUntil {
-		return false, 0
+	nowNano := now.UnixNano()
+	if nowNano > activeUntil {
+		return false, 0, nowNano
 	}
-	return h.publicRateShards.peekWindowAt(
+	limited, retryAfter := h.publicRateShards.peekWindowAt(
 		now,
 		rateKey{scope: rateScopeAuthInvalidIP, key: h.rateLimitClientIP(req)},
 		h.effectiveInvalidAuthIPLimit(),
 		time.Minute,
 	)
+	return limited, retryAfter, nowNano
 }
 
 func (h *Handler) recordInvalidAuthAttempt(req *http.Request) (bool, int) {
@@ -1336,6 +1451,10 @@ func (h *Handler) forgetValidTokensForUser(userID string) {
 }
 
 func (h *Handler) isKnownValidTokenDigest(digest [32]byte) bool {
+	return h.isKnownValidTokenDigestAt(digest, 0)
+}
+
+func (h *Handler) isKnownValidTokenDigestAt(digest [32]byte, nowNano int64) bool {
 	if h == nil {
 		return false
 	}
@@ -1350,7 +1469,10 @@ func (h *Handler) isKnownValidTokenDigest(digest [32]byte) bool {
 	}
 	for index := range bucket.entries {
 		if bucket.entries[index].digest == digest {
-			return h.currentTime().UnixNano() < bucket.entries[index].expiresAtNano
+			if nowNano == 0 {
+				nowNano = h.currentTime().UnixNano()
+			}
+			return nowNano < bucket.entries[index].expiresAtNano
 		}
 	}
 	return false
@@ -1403,7 +1525,11 @@ func (h *Handler) login(w http.ResponseWriter, req *http.Request) {
 	if user.Status == store.UserStatusActive {
 		h.rememberValidTokenIfFreshRaw(token, user.ID, preExt, preAuthSeq)
 	}
-	writeJSON(w, http.StatusOK, authResponse{User: user, Token: token})
+	resp := authResponse{User: user, Token: token}
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = append(appendAuthResponseJSON(*bufPtr, &resp), '\n')
+	writeJSONBytes(w, http.StatusOK, *bufPtr)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func isValidLoginUsernameFormat(normalizedUsername string) bool {
@@ -1481,8 +1607,39 @@ func (h *Handler) me(w http.ResponseWriter, req *http.Request) {
 	}
 	headers["Content-Type"] = headerContentTypeJSON
 	if compressible {
-		if shouldServeGzipped(w, req) && writeDirectGzipResponse(w, http.StatusOK, entry.rawJSON) {
-			return
+		if shouldServeGzipped(w, req) {
+			if gz := entry.gzipped.Load(); gz != nil {
+				addVaryAcceptEncoding(headers)
+				headers["Content-Encoding"] = headerContentEncodingGzip
+				headers["Content-Length"] = gz.lenHeader
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(gz.data)
+				return
+			}
+			if !entry.gzipUncacheable.Load() {
+				entry.gzipMu.Lock()
+				gz := entry.gzipped.Load()
+				if gz == nil && !entry.gzipUncacheable.Load() {
+					if comp, ok := compressGzipOnce(entry.rawJSON); ok {
+						gz = &cachedGzipPayload{
+							data:      comp,
+							lenHeader: contentLengthHeader(len(comp)),
+						}
+						entry.gzipped.Store(gz)
+					} else {
+						entry.gzipUncacheable.Store(true)
+					}
+				}
+				entry.gzipMu.Unlock()
+				if gz != nil {
+					addVaryAcceptEncoding(headers)
+					headers["Content-Encoding"] = headerContentEncodingGzip
+					headers["Content-Length"] = gz.lenHeader
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(gz.data)
+					return
+				}
+			}
 		}
 		addVaryAcceptEncoding(headers)
 	}
@@ -1576,20 +1733,105 @@ func hashChatSpamText(raw string) (chatSpamDigest, bool) {
 
 func hashChatSpamRunes(raw string, alnumOnly bool) (chatSpamDigest, bool) {
 	var buf [512]byte
-	var h1 maphash.Hash
-	var h2 maphash.Hash
-	streaming := false
 	n := 0
 	inWord := false
 	hasContent := false
 
+	for i, r := range raw {
+		if r < utf8.RuneSelf {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+				inWord = false
+				continue
+			}
+			var outByte byte
+			if r >= 'A' && r <= 'Z' {
+				outByte = byte(r + ('a' - 'A'))
+			} else if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				outByte = byte(r)
+			} else if alnumOnly {
+				inWord = false
+				continue
+			} else {
+				outByte = byte(r)
+			}
+			need := 1
+			if hasContent && !inWord {
+				need = 2
+			}
+			if n+need > len(buf) {
+				return hashChatSpamRunesStreaming(buf[:n], raw[i:], alnumOnly, inWord, hasContent)
+			}
+			if need == 2 {
+				buf[n] = ' '
+				n++
+			}
+			buf[n] = outByte
+			n++
+			inWord = true
+			hasContent = true
+			continue
+		}
+		if unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			inWord = false
+			continue
+		}
+		if alnumOnly && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			inWord = false
+			continue
+		}
+		lower := unicode.ToLower(r)
+		sep := 0
+		if hasContent && !inWord {
+			sep = 1
+		}
+		if lower < utf8.RuneSelf {
+			if n+sep+1 > len(buf) {
+				return hashChatSpamRunesStreaming(buf[:n], raw[i:], alnumOnly, inWord, hasContent)
+			}
+			if sep == 1 {
+				buf[n] = ' '
+				n++
+			}
+			buf[n] = byte(lower)
+			n++
+		} else {
+			if n+sep+utf8.UTFMax > len(buf) {
+				return hashChatSpamRunesStreaming(buf[:n], raw[i:], alnumOnly, inWord, hasContent)
+			}
+			if sep == 1 {
+				buf[n] = ' '
+				n++
+			}
+			n += utf8.EncodeRune(buf[n:], lower)
+		}
+		inWord = true
+		hasContent = true
+	}
+	if !hasContent {
+		return chatSpamDigest{}, false
+	}
+	return chatSpamDigest{
+		maphash.Bytes(chatSpamHashSeed1, buf[:n]),
+		maphash.Bytes(chatSpamHashSeed2, buf[:n]),
+	}, true
+}
+
+func hashChatSpamRunesStreaming(prefix []byte, rest string, alnumOnly, inWord, hasContent bool) (chatSpamDigest, bool) {
+	var buf [512]byte
+	var h1 maphash.Hash
+	var h2 maphash.Hash
+	h1.SetSeed(chatSpamHashSeed1)
+	h2.SetSeed(chatSpamHashSeed2)
+	if len(prefix) > 0 {
+		_, _ = h1.Write(prefix)
+		_, _ = h2.Write(prefix)
+	}
+	n := 0
 	flush := func() {
 		if n > 0 {
-			if !streaming {
-				h1.SetSeed(chatSpamHashSeed1)
-				h2.SetSeed(chatSpamHashSeed2)
-				streaming = true
-			}
 			_, _ = h1.Write(buf[:n])
 			_, _ = h2.Write(buf[:n])
 			n = 0
@@ -1602,8 +1844,7 @@ func hashChatSpamRunes(raw string, alnumOnly bool) (chatSpamDigest, bool) {
 		buf[n] = b
 		n++
 	}
-
-	for _, r := range raw {
+	for _, r := range rest {
 		if r < utf8.RuneSelf {
 			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
 				inWord = false
@@ -1667,12 +1908,6 @@ func hashChatSpamRunes(raw string, alnumOnly bool) (chatSpamDigest, bool) {
 	}
 	if !hasContent {
 		return chatSpamDigest{}, false
-	}
-	if !streaming {
-		return chatSpamDigest{
-			maphash.Bytes(chatSpamHashSeed1, buf[:n]),
-			maphash.Bytes(chatSpamHashSeed2, buf[:n]),
-		}, true
 	}
 	flush()
 	return chatSpamDigest{h1.Sum64(), h2.Sum64()}, true
@@ -1779,9 +2014,11 @@ func (h *Handler) reserveChatDuplicateKeyAt(
 	if shard.recentMessages == nil {
 		shard.recentMessages = make(map[rateKey]*recentChatMessage)
 	}
-	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano {
+	pops := 0
+	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano && (len(shard.recentMessages) >= maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
 		expired := shard.recentHeap.pop()
 		delete(shard.recentMessages, expired.key)
+		pops++
 	}
 
 	rec, exists := shard.recentMessages[scopeKey]
@@ -1899,9 +2136,11 @@ func (h *Handler) commitChatDuplicateKeyAt(now time.Time, lease chatDuplicateLea
 	if shard.recentMessages == nil {
 		shard.recentMessages = make(map[rateKey]*recentChatMessage)
 	}
-	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano {
+	pops := 0
+	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano && (len(shard.recentMessages) >= maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
 		expired := shard.recentHeap.pop()
 		delete(shard.recentMessages, expired.key)
+		pops++
 	}
 
 	cleanSessionID := strings.TrimSpace(sessionID)
@@ -1994,9 +2233,11 @@ func (h *Handler) recordChatMessageDigestKeyAt(now time.Time, scopeKey rateKey, 
 	if shard.recentMessages == nil {
 		shard.recentMessages = make(map[rateKey]*recentChatMessage)
 	}
-	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano {
+	pops := 0
+	for len(shard.recentHeap) > 0 && nowNano >= shard.recentHeap[0].expiresAtNano && (len(shard.recentMessages) >= maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
 		expired := shard.recentHeap.pop()
 		delete(shard.recentMessages, expired.key)
+		pops++
 	}
 
 	cleanSessionID := strings.TrimSpace(sessionID)
@@ -2043,11 +2284,279 @@ func (h *Handler) recordChatMessageDigestKeyAt(now time.Time, scopeKey rateKey, 
 }
 
 func rateLimiterShardIndex(key rateKey) uint32 {
-	h := maphash.String(rateLimiterSeed, key.key) ^ (uint64(key.scope) * 0x9e3779b97f4a7c15)
+	h := maphash.String(rateLimiterSeed, key.key)
 	if key.subKey != "" {
 		h ^= maphash.String(rateLimiterSeed, key.subKey) * 0xbf58476d1ce4e5b9
 	}
 	return uint32(h^(h>>32)) & (rateLimiterShardCount - 1)
+}
+
+type rateWindowSpec struct {
+	scope  rateScope
+	limit  int
+	window time.Duration
+}
+
+type rateWindowEval struct {
+	key        rateKey
+	entry      *rateBucket
+	windowNS   int64
+	expNano    int64
+	hotThresh  uint16
+	prevCount  int
+	currCount  int
+	winStart   int64
+	exists     bool
+	reset      bool
+	slidWindow bool
+}
+
+func (l *shardedRateLimiter) allowWindowsAtomicAt(now time.Time, key string, specs []rateWindowSpec) (bool, int, int) {
+	if l == nil || len(specs) == 0 {
+		return true, 0, -1
+	}
+	for i := range specs {
+		if specs[i].limit <= 0 || specs[i].window <= 0 {
+			return false, 1, i
+		}
+	}
+	nowNano := now.UnixNano()
+	shard := &l[rateLimiterShardIndex(rateKey{key: key})]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if shard.attempts == nil {
+		shard.attempts = make(map[rateKey]*rateBucket)
+	}
+
+	var recycled [4]*rateBucket
+	recycledCount := 0
+	pops := 0
+	for len(shard.coldHeap) > 0 && nowNano >= shard.coldHeap[0].expiresNano && (len(shard.attempts)+len(specs) > maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
+		expired := shard.coldHeap.pop()
+		delete(shard.attempts, expired.key)
+		if recycledCount < len(recycled) {
+			recycled[recycledCount] = expired
+			recycledCount++
+		}
+		pops++
+	}
+	for len(shard.hotHeap) > 0 && nowNano >= shard.hotHeap[0].expiresNano && (len(shard.attempts)+len(specs) > maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
+		expired := shard.hotHeap.pop()
+		delete(shard.attempts, expired.key)
+		if recycledCount < len(recycled) {
+			recycled[recycledCount] = expired
+			recycledCount++
+		}
+		pops++
+	}
+
+	var evalBuf [4]rateWindowEval
+	var evals []rateWindowEval
+	if len(specs) <= len(evalBuf) {
+		evals = evalBuf[:len(specs)]
+	} else {
+		evals = make([]rateWindowEval, len(specs))
+	}
+
+	missingCount := 0
+	selfCold := 0
+	for i := range specs {
+		spec := specs[i]
+		rk := rateKey{scope: spec.scope, key: key}
+		windowNS := int64(spec.window)
+		ev := &evals[i]
+		ev.key = rk
+		ev.windowNS = windowNS
+		ev.expNano = nowNano + 2*windowNS
+		ev.hotThresh = hotPromotionThreshold(spec.limit)
+
+		entry, exists := shard.attempts[rk]
+		if !exists {
+			missingCount++
+			continue
+		}
+		ev.exists = true
+		ev.entry = entry
+		if !entry.inHotHeap {
+			selfCold++
+		}
+		elapsedNS := nowNano - entry.windowStartNano
+		if entry.window != spec.window || elapsedNS >= 2*windowNS {
+			ev.reset = true
+			continue
+		}
+		if elapsedNS < 0 {
+			elapsedNS = 0
+		}
+		prevCount := entry.prevCount
+		currCount := entry.currCount
+		winStart := entry.windowStartNano
+		slidWindow := false
+		if elapsedNS >= windowNS {
+			prevCount = currCount
+			currCount = 0
+			winStart += windowNS
+			elapsedNS = nowNano - winStart
+			if elapsedNS < 0 {
+				elapsedNS = 0
+			}
+			slidWindow = true
+		}
+		if prevCount == 0 {
+			if currCount >= spec.limit {
+				entry.hotThreshold = ev.hotThresh
+				if slidWindow {
+					entry.prevCount = prevCount
+					entry.currCount = currCount
+					entry.windowStartNano = winStart
+					entry.expiresNano = winStart + 2*windowNS
+				}
+				shard.promoteRejectedBucket(entry, slidWindow)
+				return false, ceilSeconds(windowNS - elapsedNS), i
+			}
+		} else {
+			remainingNS := windowNS - elapsedNS
+			effectiveScaled := int64(prevCount)*remainingNS + int64(currCount)*windowNS
+			limitScaled := int64(spec.limit) * windowNS
+			if effectiveScaled >= limitScaled {
+				entry.hotThreshold = ev.hotThresh
+				if slidWindow {
+					entry.prevCount = prevCount
+					entry.currCount = currCount
+					entry.windowStartNano = winStart
+					entry.expiresNano = winStart + 2*windowNS
+				}
+				shard.promoteRejectedBucket(entry, slidWindow)
+				var waitNS int64
+				if currCount < spec.limit {
+					deficit := int64(spec.limit - currCount)
+					maxRemainingNS := (deficit*windowNS - 1) / int64(prevCount)
+					waitNS = remainingNS - maxRemainingNS
+				} else {
+					waitNS = windowNS - elapsedNS
+				}
+				return false, ceilSeconds(waitNS), i
+			}
+		}
+		ev.prevCount = prevCount
+		ev.currCount = currCount
+		ev.winStart = winStart
+		ev.slidWindow = slidWindow
+	}
+
+	neededEvictions := len(shard.attempts) + missingCount - maxRateLimitBucketsPerShard
+	if neededEvictions > 0 && len(shard.coldHeap)-selfCold < neededEvictions {
+		if len(shard.hotHeap) > 0 {
+			return false, ceilSeconds(shard.hotHeap[0].expiresNano - nowNano), 0
+		}
+		return false, 60, 0
+	}
+
+	for i := range evals {
+		ev := &evals[i]
+		if !ev.exists {
+			continue
+		}
+		entry := ev.entry
+		entry.hotThreshold = ev.hotThresh
+		if ev.reset {
+			entry.prevCount = 0
+			entry.currCount = 1
+			entry.windowStartNano = nowNano
+			entry.window = specs[i].window
+			entry.expiresNano = ev.expNano
+			shard.syncBucketHeap(entry)
+			continue
+		}
+		if ev.slidWindow {
+			entry.prevCount = ev.prevCount
+			entry.currCount = ev.currCount + 1
+			entry.windowStartNano = ev.winStart
+			entry.expiresNano = ev.winStart + 2*ev.windowNS
+			shard.syncBucketHeap(entry)
+			continue
+		}
+		entry.currCount++
+		if !entry.inHotHeap {
+			shard.syncBucketHeap(entry)
+		}
+	}
+
+	isSpecEntry := func(rk rateKey) bool {
+		if rk.key != key || rk.subKey != "" {
+			return false
+		}
+		for j := range specs {
+			if specs[j].scope == rk.scope {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range evals {
+		ev := &evals[i]
+		if ev.exists {
+			continue
+		}
+		if len(shard.attempts) >= maxRateLimitBucketsPerShard {
+			var skippedBuf [4]*rateBucket
+			skipped := skippedBuf[:0]
+			var victim *rateBucket
+			for len(shard.coldHeap) > 0 {
+				cand := shard.coldHeap[0]
+				if isSpecEntry(cand.key) {
+					skipped = append(skipped, shard.coldHeap.pop())
+					continue
+				}
+				victim = cand
+				break
+			}
+			if victim != nil {
+				delete(shard.attempts, victim.key)
+				victim.key = ev.key
+				victim.prevCount = 0
+				victim.currCount = 1
+				victim.windowStartNano = nowNano
+				victim.window = specs[i].window
+				victim.expiresNano = ev.expNano
+				victim.hotThreshold = ev.hotThresh
+				shard.attempts[ev.key] = victim
+				shard.coldHeap.fix(0)
+			}
+			for _, s := range skipped {
+				shard.coldHeap.push(s)
+			}
+			if victim != nil {
+				continue
+			}
+		}
+		var entry *rateBucket
+		if recycledCount > 0 {
+			recycledCount--
+			entry = recycled[recycledCount]
+			entry.key = ev.key
+			entry.prevCount = 0
+			entry.currCount = 1
+			entry.windowStartNano = nowNano
+			entry.window = specs[i].window
+			entry.expiresNano = ev.expNano
+			entry.hotThreshold = ev.hotThresh
+			entry.inHotHeap = false
+		} else {
+			entry = &rateBucket{
+				key:             ev.key,
+				currCount:       1,
+				windowStartNano: nowNano,
+				window:          specs[i].window,
+				expiresNano:     ev.expNano,
+				hotThreshold:    ev.hotThresh,
+			}
+		}
+		shard.attempts[ev.key] = entry
+		shard.coldHeap.push(entry)
+	}
+	return true, 0, -1
 }
 
 func (l *shardedRateLimiter) stats() (int, int) {
@@ -2157,15 +2666,18 @@ func (l *shardedRateLimiter) allowWindowWithRetryAt(now time.Time, key rateKey, 
 	}
 
 	var recycled *rateBucket
-	for len(shard.coldHeap) > 0 && nowNano >= shard.coldHeap[0].expiresNano {
+	pops := 0
+	for len(shard.coldHeap) > 0 && nowNano >= shard.coldHeap[0].expiresNano && (len(shard.attempts) >= maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
 		expired := shard.coldHeap.pop()
 		delete(shard.attempts, expired.key)
 		recycled = expired
+		pops++
 	}
-	for len(shard.hotHeap) > 0 && nowNano >= shard.hotHeap[0].expiresNano {
+	for len(shard.hotHeap) > 0 && nowNano >= shard.hotHeap[0].expiresNano && (len(shard.attempts) >= maxRateLimitBucketsPerShard || pops < maxOpportunisticExpiryPops) {
 		expired := shard.hotHeap.pop()
 		delete(shard.attempts, expired.key)
 		recycled = expired
+		pops++
 	}
 
 	entry, exists := shard.attempts[key]

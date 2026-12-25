@@ -67,29 +67,29 @@ func (h *Handler) registerFriendRoutes(mux *http.ServeMux) {
 }
 
 func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopeSSEConnectUser, key: user.ID}, sseConnectUserAttemptsPerMinute); !allowed {
+	userID := user.ID
+	if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopeSSEConnectUser, key: userID}, sseConnectUserAttemptsPerMinute); !allowed {
 		writeRateLimited(w, retryAfter)
 		return
 	}
 
-	rawToken := bearerToken(req)
-	tokenDigest, tokenHash, hasToken := digestAndHashBearerToken(rawToken)
+	tokenDigest, tokenHash, hasToken := tokenDigestAndHashFromRequest(w, req)
 	if !hasToken {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	rawLastEventID := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
+	rawLastEventID := strings.TrimSpace(firstHeaderValue(req.Header, "Last-Event-Id"))
 	if rawLastEventID == "" {
 		rawLastEventID = strings.TrimSpace(queryParam(req.URL.RawQuery, "last_event_id"))
 	}
 
 	sub, replayedEvents, needsResync, resyncFrame, lastReplayedSeq, subErr := h.friendsHub.SubscribeStream(
-		user.ID,
+		userID,
 		tokenHash,
 		rawLastEventID,
 	)
@@ -108,28 +108,33 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, authErr)
 		return
 	}
-	if currentUser.ID != user.ID || currentUser.Status != store.UserStatusActive || currentUser.Role != store.RoleStudent {
+	if currentUser.ID != userID || currentUser.Status != store.UserStatusActive || currentUser.Role != store.RoleStudent {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	var tokenExpiresAtNano int64
+	if cachedUser, expNano, cachedOK := h.store.AuthenticateTokenDigestCachedWithExpiry(tokenDigest); cachedOK && cachedUser.ID == userID {
+		tokenExpiresAtNano = expNano
 	}
 	lastAuthVerifiedAt := time.Now()
 
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
+	fw := newSSEFrameWriter(w, req.ProtoMajor)
 
 	headers := w.Header()
-	headers.Set("Content-Type", "text/event-stream")
+	headers["Content-Type"] = headerContentTypeSSE
 	headers["Cache-Control"] = headerCacheControlSSE
 	if req.ProtoMajor == 1 {
-		headers.Set("Connection", "keep-alive")
+		headers["Connection"] = headerConnectionKeepAlive
 	}
-	headers.Set("X-Accel-Buffering", "no")
+	headers["X-Accel-Buffering"] = headerAccelBufferingNo
 
 	w.WriteHeader(http.StatusOK)
 	hasInitialExtra := (needsResync && len(resyncFrame) > 0) || (!needsResync && len(replayedEvents) > 0)
 	if !hasInitialExtra {
-		if err := writeAndFlushSSEFrame(w, rc, sseConnectedFrame); err != nil {
+		if err := fw.writeAndFlush(sseConnectedFrame); err != nil {
 			return
 		}
 	} else {
@@ -146,7 +151,7 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 		}
-		writeErr := writeAndFlushSSEFrame(w, rc, batchBuf.Bytes())
+		writeErr := fw.writeAndFlush(batchBuf.Bytes())
 		releaseSSEBatchBuf(batchBuf)
 		if writeErr != nil {
 			return
@@ -157,8 +162,24 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 	if keepalive <= 0 {
 		keepalive = defaultSSEKeepaliveInterval
 	}
-	timer := time.NewTimer(jitterKeepalive(keepalive))
-	defer timer.Stop()
+	var wheelSlot uint32
+	var wheelTickCh <-chan struct{}
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	useWheel := false
+	if keepalive == defaultSSEKeepaliveInterval && h.sseHeartbeat != nil {
+		if slot, assigned := h.sseHeartbeat.assignBucket(); assigned {
+			useWheel = true
+			wheelSlot = slot
+			wheelTickCh = h.sseHeartbeat.bucketChan(wheelSlot)
+		}
+	}
+	if !useWheel {
+		timer = time.NewTimer(jitterKeepalive(keepalive))
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+	wroteFrameSincePing := false
 
 	resolveFriendFrame := func(ev *FriendEvent) []byte {
 		if ev == nil || (ev.Seq > 0 && ev.Seq <= lastReplayedSeq) {
@@ -172,8 +193,12 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 			return true
 		}
 		if !forceAuth && h.store.AuthTokensFresh(snapExt, snapAuthSeq) {
-			if cachedUser, cachedOK := h.store.AuthenticateTokenDigestCachedOnly(tokenDigest); cachedOK {
-				return cachedUser.ID == user.ID &&
+			if tokenExpiresAtNano > 0 && time.Now().UnixNano() < tokenExpiresAtNano {
+				return true
+			}
+			if cachedUser, expNano, cachedOK := h.store.AuthenticateTokenDigestCachedWithExpiry(tokenDigest); cachedOK {
+				tokenExpiresAtNano = expNano
+				return cachedUser.ID == userID &&
 					cachedUser.Status == store.UserStatusActive &&
 					cachedUser.Role == store.RoleStudent
 			}
@@ -181,13 +206,17 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 		nextExt, nextAuthSeq := h.store.AuthCacheGen()
 		reauthedUser, reauthErr := h.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
 		if reauthErr != nil ||
-			reauthedUser.ID != user.ID ||
+			reauthedUser.ID != userID ||
 			reauthedUser.Status != store.UserStatusActive ||
 			reauthedUser.Role != store.RoleStudent {
 			return false
 		}
 		snapExt = nextExt
 		snapAuthSeq = nextAuthSeq
+		tokenExpiresAtNano = 0
+		if cachedUser, expNano, cachedOK := h.store.AuthenticateTokenDigestCachedWithExpiry(tokenDigest); cachedOK && cachedUser.ID == userID {
+			tokenExpiresAtNano = expNano
+		}
 		lastAuthVerifiedAt = time.Now()
 		return true
 	}
@@ -231,24 +260,43 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 				drainBatch[index] = nil
 			}
 			if batchBuf != nil {
-				writeErr := writeAndFlushSSEFrame(w, rc, batchBuf.Bytes())
+				writeErr := fw.writeAndFlush(batchBuf.Bytes())
 				releaseSSEBatchBuf(batchBuf)
 				if writeErr != nil {
 					return
 				}
+				wroteFrameSincePing = true
 			} else if len(firstFrame) > 0 {
-				if err := writeAndFlushSSEFrame(w, rc, firstFrame); err != nil {
+				if err := fw.writeAndFlush(firstFrame); err != nil {
 					return
 				}
+				wroteFrameSincePing = true
 			}
 			if !stillOpen {
 				return
 			}
-		case <-timer.C:
+		case <-wheelTickCh:
+			wheelTickCh = h.sseHeartbeat.bucketChan(wheelSlot)
 			if !verifyFriendStreamAuth(time.Since(lastAuthVerifiedAt) >= sseAuthMaxSkipInterval) {
 				return
 			}
-			if err := writeAndFlushSSEFrame(w, rc, ssePingFrame); err != nil {
+			if wroteFrameSincePing {
+				wroteFrameSincePing = false
+				continue
+			}
+			if err := fw.writeAndFlush(ssePingFrame); err != nil {
+				return
+			}
+		case <-timerCh:
+			if !verifyFriendStreamAuth(time.Since(lastAuthVerifiedAt) >= sseAuthMaxSkipInterval) {
+				return
+			}
+			if wroteFrameSincePing {
+				wroteFrameSincePing = false
+				timer.Reset(jitterKeepalive(keepalive))
+				continue
+			}
+			if err := fw.writeAndFlush(ssePingFrame); err != nil {
 				return
 			}
 			timer.Reset(jitterKeepalive(keepalive))
@@ -292,8 +340,18 @@ func (h *Handler) listFriends(w http.ResponseWriter, req *http.Request) {
 	}
 	preExt, preAuth, preFriend, preUserVer, cacheable := h.store.FriendsListCacheToken(user.ID)
 	preVer := responseCacheVersion{v0: preExt, v1: preAuth, v2: preFriend, v3: preUserVer}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-		actor := *user
+	var shardIdx uint32
+	var bucketIdx uint
+	var keyHash uint64
+	if cacheable {
+		var hit bool
+		shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+		if hit {
+			return
+		}
+	}
+	actor := *user
+	h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 		entries, err := h.store.ListFriendsView(ctx, actor)
 		if err != nil {
 			return responseCacheVersion{}, false, err
@@ -357,7 +415,7 @@ func (h *Handler) sendFriendRequest(w http.ResponseWriter, req *http.Request) {
 		h.friendsHub.PublishFriendshipUpdated(mutation.PeerUserID, &peerEv)
 		h.friendsHub.PublishFriendshipUpdated(user.ID, &actorEv)
 	}
-	writeJSON(w, status, mutation.Entry)
+	writeJSON(w, status, &mutation.Entry)
 }
 
 func (h *Handler) acceptFriendRequest(w http.ResponseWriter, req *http.Request) {
@@ -396,7 +454,7 @@ func (h *Handler) acceptFriendRequest(w http.ResponseWriter, req *http.Request) 
 		h.friendsHub.PublishFriendshipUpdated(mutation.PeerUserID, &peerEv)
 		h.friendsHub.PublishFriendshipUpdated(user.ID, &actorEv)
 	}
-	writeJSON(w, http.StatusOK, mutation.Entry)
+	writeJSON(w, http.StatusOK, &mutation.Entry)
 }
 
 func (h *Handler) deleteFriendship(w http.ResponseWriter, req *http.Request) {
@@ -437,36 +495,84 @@ func (h *Handler) listFriendMessages(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	limit, ok := parseOptionalIntQuery(w, req, "limit", true)
+	var rawLimit, rawAfterID, rawBeforeID string
+	var seenLimit, seenAfter, seenBefore bool
+	for remaining := req.URL.RawQuery; remaining != ""; {
+		var seg string
+		if amp := strings.IndexByte(remaining, '&'); amp >= 0 {
+			seg = remaining[:amp]
+			remaining = remaining[amp+1:]
+		} else {
+			seg = remaining
+			remaining = ""
+		}
+		k, v, ok := parseQueryKeyVal(seg)
+		if !ok {
+			continue
+		}
+		switch k {
+		case "limit":
+			if !seenLimit {
+				rawLimit = v
+				seenLimit = true
+			}
+		case "after_id":
+			if !seenAfter {
+				rawAfterID = v
+				seenAfter = true
+			}
+		case "before_id":
+			if !seenBefore {
+				rawBeforeID = v
+				seenBefore = true
+			}
+		}
+	}
+
+	limit, ok := parseOptionalIntValue(w, rawLimit, "limit", true)
 	if !ok {
 		return
 	}
 	limit = store.ClampFriendMessagesLimit(limit)
 
-	rawQuery := req.URL.RawQuery
-	afterID := strings.TrimSpace(queryParam(rawQuery, "after_id"))
-	beforeID := strings.TrimSpace(queryParam(rawQuery, "before_id"))
+	afterID := strings.TrimSpace(rawAfterID)
+	beforeID := strings.TrimSpace(rawBeforeID)
 	friendshipID := strings.TrimSpace(req.PathValue("id"))
 
-	if afterID == "" && beforeID == "" {
-		actor := *user
-		_, preExt, preAuth, preFriend, preMsgVer, cacheable, err := h.store.FriendMessagesAuthAndCacheToken(req.Context(), actor, friendshipID)
+	if (afterID == "" || beforeID == "") && len(afterID) <= maxCaseCursorIDLen && len(beforeID) <= maxCaseCursorIDLen {
+		_, preExt, preAuth, preFriend, preMsgVer, cacheable, err := h.store.FriendMessagesAuthAndCacheToken(req.Context(), *user, friendshipID)
 		if err != nil {
 			h.writeStoreError(w, err)
 			return
 		}
 		key := responseCacheKey{
-			route:   cachedRouteFriendMessages,
-			role:    actor.Role,
-			actorID: actor.ID,
-			scopeID: friendshipID,
-			limit:   limit,
+			route:         cachedRouteFriendMessages,
+			role:          user.Role,
+			actorID:       user.ID,
+			scopeID:       friendshipID,
+			primaryFilter: beforeID,
+			afterID:       afterID,
+			limit:         limit,
 		}
 		preVer := responseCacheVersion{v0: preExt, v1: preAuth, v2: preFriend, v3: preMsgVer}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			result, err := h.store.ListFriendMessagesPageView(ctx, actor, friendshipID, store.FriendMessagesQuery{
-				Limit: limit,
-			})
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		actor := *user
+		query := store.FriendMessagesQuery{
+			Limit:    limit,
+			AfterID:  afterID,
+			BeforeID: beforeID,
+		}
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			result, err := h.store.ListFriendMessagesPageView(ctx, actor, friendshipID, query)
 			if err != nil {
 				return responseCacheVersion{}, false, err
 			}
@@ -525,12 +631,16 @@ func (h *Handler) sendFriendMessage(w http.ResponseWriter, req *http.Request) {
 			h.releaseChatDuplicateKeyAt(h.currentTime(), dupLease)
 		}
 	}()
-	if allowed, retryAfter := h.socialRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeFriendMessageBurstUser, key: user.ID}, friendMessageUserBurstLimit, friendMessageUserBurstWindow); !allowed {
-		writeRateLimitedWithReason(w, retryAfter, "sending too fast")
-		return
+	friendMsgSpecs := [2]rateWindowSpec{
+		{scope: rateScopeFriendMessageBurstUser, limit: friendMessageUserBurstLimit, window: friendMessageUserBurstWindow},
+		{scope: rateScopeFriendMessageUser, limit: friendMessageUserAttemptsPerMinute, window: time.Minute},
 	}
-	if allowed, retryAfter := h.socialRateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeFriendMessageUser, key: user.ID}, friendMessageUserAttemptsPerMinute, time.Minute); !allowed {
-		writeRateLimited(w, retryAfter)
+	if allowed, retryAfter, rejectedIdx := h.socialRateShards.allowWindowsAtomicAt(now, user.ID, friendMsgSpecs[:]); !allowed {
+		if rejectedIdx == 0 {
+			writeRateLimitedWithReason(w, retryAfter, "sending too fast")
+		} else {
+			writeRateLimited(w, retryAfter)
+		}
 		return
 	}
 
@@ -562,7 +672,10 @@ func (h *Handler) sendFriendMessage(w http.ResponseWriter, req *http.Request) {
 		h.friendsHub.PublishFriendMessage(user.ID, &actorEv)
 	}
 	h.dispatchFriendMessagePush(req.Context(), mutation)
-	writeJSON(w, http.StatusCreated, mutation.Message)
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = append(appendFriendMessageJSON(*bufPtr, &mutation.Message), '\n')
+	writeJSONBytes(w, http.StatusCreated, *bufPtr)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func (h *Handler) recallFriendMessage(w http.ResponseWriter, req *http.Request) {
@@ -610,7 +723,10 @@ func (h *Handler) recallFriendMessage(w http.ResponseWriter, req *http.Request) 
 		h.friendsHub.PublishFriendMessageRecalled(mutation.PeerUserID, &peerEv)
 		h.friendsHub.PublishFriendMessageRecalled(user.ID, &actorEv)
 	}
-	writeJSON(w, http.StatusOK, mutation.Message)
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = append(appendFriendMessageJSON(*bufPtr, &mutation.Message), '\n')
+	writeJSONBytes(w, http.StatusOK, *bufPtr)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func (h *Handler) toggleFriendMessageReaction(w http.ResponseWriter, req *http.Request) {
@@ -662,7 +778,10 @@ func (h *Handler) toggleFriendMessageReaction(w http.ResponseWriter, req *http.R
 		h.friendsHub.PublishFriendReaction(peerUserID, &peerEv)
 		h.friendsHub.PublishFriendReaction(user.ID, &actorEv)
 	}
-	writeJSON(w, http.StatusOK, result)
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = append(appendFriendReactionResultJSON(*bufPtr, &result), '\n')
+	writeJSONBytes(w, http.StatusOK, *bufPtr)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func (h *Handler) sendFriendTyping(w http.ResponseWriter, req *http.Request) {

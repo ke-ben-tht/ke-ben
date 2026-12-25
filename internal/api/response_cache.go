@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -100,8 +101,8 @@ type cachedHTTPResponse struct {
 	ringNext        *cachedHTTPResponse
 }
 
-type responseCacheShard struct {
-	mu          sync.RWMutex
+type responseCacheShardData struct {
+	mu          sync.Mutex
 	entries     map[responseCacheKey]*cachedHTTPResponse
 	buckets     [responseCacheBucketsPerShard]atomic.Pointer[responseCacheBucketSnapshot]
 	totalBytes  int64
@@ -109,7 +110,11 @@ type responseCacheShard struct {
 	maxRouteGen [cachedRouteCount]responseCacheVersion
 	clockHead   *cachedHTTPResponse
 	clockHand   *cachedHTTPResponse
-	_           [40]byte
+}
+
+type responseCacheShard struct {
+	responseCacheShardData
+	_ [(64 - unsafe.Sizeof(responseCacheShardData{})%64) % 64]byte
 }
 
 type responseFlightKey struct {
@@ -129,11 +134,20 @@ type responseFlightCall struct {
 	result responseFlightResult
 }
 
-type responseFlightShard struct {
+type responseFlightShardData struct {
 	mu    sync.Mutex
 	calls map[responseFlightKey]*responseFlightCall
-	_     [40]byte
 }
+
+type responseFlightShard struct {
+	responseFlightShardData
+	_ [(64 - unsafe.Sizeof(responseFlightShardData{})%64) % 64]byte
+}
+
+var (
+	_ [0]byte = [unsafe.Sizeof(responseCacheShard{}) % 64]byte{}
+	_ [0]byte = [unsafe.Sizeof(responseFlightShard{}) % 64]byte{}
+)
 
 type httpResponseCache struct {
 	shards  [responseCacheShardCount]responseCacheShard
@@ -328,19 +342,38 @@ func (s *responseCacheShard) unlinkClockLocked(entry *cachedHTTPResponse) {
 	entry.ringNext = nil
 }
 
-func (s *responseCacheShard) publishBucketsLocked(dirtyMask uint64, addedBucketIdx uint, addedHash uint64, addedKey responseCacheKey, added *cachedHTTPResponse) {
+func (s *responseCacheShard) publishBucketsLocked(dirtyMask uint64, addedBucketIdx uint, addedHash uint64, addedKey responseCacheKey, added *cachedHTTPResponse, nowNano *int64, nowFn func() time.Time) {
 	for dirtyMask != 0 {
 		bucketIdx := uint(bits.TrailingZeros64(dirtyMask))
 		dirtyMask &= dirtyMask - 1
 		if added != nil && bucketIdx == addedBucketIdx {
-			s.rebuildBucketLocked(bucketIdx, addedHash, addedKey, added)
+			s.rebuildBucketLocked(bucketIdx, addedHash, addedKey, added, nowNano, nowFn)
 		} else {
-			s.rebuildBucketLocked(bucketIdx, 0, responseCacheKey{}, nil)
+			s.rebuildBucketLocked(bucketIdx, 0, responseCacheKey{}, nil, nowNano, nowFn)
 		}
 	}
 }
 
-func (s *responseCacheShard) rebuildBucketLocked(bucketIdx uint, addedHash uint64, addedKey responseCacheKey, added *cachedHTTPResponse) {
+func (s *responseCacheShard) isEntryExpiredOrStaleLocked(entry *cachedHTTPResponse, nowNano *int64, nowFn func() time.Time) bool {
+	if s.isStaleLocked(entry.key.route, entry.version) {
+		return true
+	}
+	if entry.expiresAtNano != 0 {
+		if *nowNano == 0 {
+			if nowFn != nil {
+				*nowNano = nowFn().UnixNano()
+			} else {
+				*nowNano = time.Now().UnixNano()
+			}
+		}
+		if *nowNano >= entry.expiresAtNano {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *responseCacheShard) rebuildBucketLocked(bucketIdx uint, addedHash uint64, addedKey responseCacheKey, added *cachedHTTPResponse, nowNano *int64, nowFn func() time.Time) {
 	oldSnap := s.buckets[bucketIdx].Load()
 	if oldSnap == nil && added == nil {
 		return
@@ -355,6 +388,15 @@ func (s *responseCacheShard) rebuildBucketLocked(bucketIdx uint, addedHash uint6
 				continue
 			}
 			if cur, alive := s.entries[entry.key]; alive && cur == entry {
+				if s.isEntryExpiredOrStaleLocked(entry, nowNano, nowFn) {
+					s.totalBytes -= entry.totalBytes
+					if s.totalBytes < 0 {
+						s.totalBytes = 0
+					}
+					s.unlinkClockLocked(entry)
+					delete(s.entries, entry.key)
+					continue
+				}
 				items = append(items, entry)
 			}
 		}
@@ -363,6 +405,15 @@ func (s *responseCacheShard) rebuildBucketLocked(bucketIdx uint, addedHash uint6
 				continue
 			}
 			if cur, alive := s.entries[entry.key]; alive && cur == entry {
+				if s.isEntryExpiredOrStaleLocked(entry, nowNano, nowFn) {
+					s.totalBytes -= entry.totalBytes
+					if s.totalBytes < 0 {
+						s.totalBytes = 0
+					}
+					s.unlinkClockLocked(entry)
+					delete(s.entries, entry.key)
+					continue
+				}
 				items = append(items, entry)
 			}
 		}
@@ -387,10 +438,9 @@ func (s *responseCacheShard) rebuildBucketLocked(bucketIdx uint, addedHash uint6
 	s.buckets[bucketIdx].Store(next)
 }
 
-func (s *responseCacheShard) evictLocked(needBytes int64, needSlot bool, hasProtect bool, protectKey responseCacheKey, nowNano int64, nowFn func() time.Time) (bool, uint64) {
+func (s *responseCacheShard) evictLocked(needBytes int64, needSlot bool, hasProtect bool, protectKey responseCacheKey, nowNano *int64, nowFn func() time.Time) (bool, uint64) {
 	evictedAny := false
 	var dirtyMask uint64
-	nowLoaded := nowNano != 0
 
 	needEvict := func() bool {
 		return s.totalBytes+needBytes > responseCacheMaxBytesPerShard || (needSlot && len(s.entries) >= responseCacheMaxEntriesPerShard)
@@ -413,15 +463,14 @@ func (s *responseCacheShard) evictLocked(needBytes int64, needSlot bool, hasProt
 			s.clockHand = next
 			continue
 		}
-		if !nowLoaded && cur.expiresAtNano != 0 {
+		if *nowNano == 0 && cur.expiresAtNano != 0 {
 			if nowFn != nil {
-				nowNano = nowFn().UnixNano()
+				*nowNano = nowFn().UnixNano()
 			} else {
-				nowNano = time.Now().UnixNano()
+				*nowNano = time.Now().UnixNano()
 			}
-			nowLoaded = true
 		}
-		expired := cur.expiresAtNano != 0 && nowLoaded && nowNano >= cur.expiresAtNano
+		expired := cur.expiresAtNano != 0 && *nowNano != 0 && *nowNano >= cur.expiresAtNano
 		stale := expired || s.isStaleLocked(cur.key.route, cur.version)
 		if !stale && cur.accessed.Load() {
 			cur.accessed.Store(false)
@@ -543,7 +592,7 @@ func (c *httpResponseCache) putAtWithHash(shardIdx uint32, bucketIdx uint, keyHa
 		dirtyMask |= uint64(1) << bucketIdx
 	}
 	if shard.totalBytes+entry.totalBytes > responseCacheMaxBytesPerShard || len(shard.entries) >= responseCacheMaxEntriesPerShard {
-		_, evictedMask := shard.evictLocked(entry.totalBytes, true, false, responseCacheKey{}, nowNano, c.now)
+		_, evictedMask := shard.evictLocked(entry.totalBytes, true, false, responseCacheKey{}, &nowNano, c.now)
 		dirtyMask |= evictedMask
 	}
 	var added *cachedHTTPResponse
@@ -557,7 +606,7 @@ func (c *httpResponseCache) putAtWithHash(shardIdx uint32, bucketIdx uint, keyHa
 		added = entry
 	}
 	if dirtyMask != 0 {
-		shard.publishBucketsLocked(dirtyMask, bucketIdx, keyHash, key, added)
+		shard.publishBucketsLocked(dirtyMask, bucketIdx, keyHash, key, added, &nowNano, c.now)
 	}
 	shard.mu.Unlock()
 }
@@ -580,6 +629,7 @@ func (c *httpResponseCache) ensureGzipped(shardIdx uint32, key responseCacheKey,
 	}
 	gzBytes, ok := compressGzipOnce(entry.rawJSON)
 	if !ok {
+		entry.gzipUncacheable.Store(true)
 		entry.gzipMu.Unlock()
 		return nil
 	}
@@ -603,8 +653,9 @@ func (c *httpResponseCache) ensureGzipped(shardIdx uint32, key responseCacheKey,
 			entry.totalBytes += delta
 			shard.totalBytes += delta
 			if shard.totalBytes > responseCacheMaxBytesPerShard {
-				if _, dirtyMask := shard.evictLocked(0, false, true, key, 0, c.now); dirtyMask != 0 {
-					shard.publishBucketsLocked(dirtyMask, 0, 0, responseCacheKey{}, nil)
+				var nowNano int64
+				if _, dirtyMask := shard.evictLocked(0, false, true, key, &nowNano, c.now); dirtyMask != 0 {
+					shard.publishBucketsLocked(dirtyMask, 0, 0, responseCacheKey{}, nil, &nowNano, c.now)
 				}
 			}
 		}
@@ -619,20 +670,20 @@ func (c *httpResponseCache) totalBytes() int64 {
 	}
 	var sum int64
 	for i := range c.shards {
-		c.shards[i].mu.RLock()
+		c.shards[i].mu.Lock()
 		sum += c.shards[i].totalBytes
-		c.shards[i].mu.RUnlock()
+		c.shards[i].mu.Unlock()
 	}
 	return sum
 }
 
 func compressGzipOnce(raw []byte) ([]byte, bool) {
-	compBuf := borrowGzipBuf()
-	gz := borrowGzipWriter(compBuf)
+	compBuf := borrowGzipBufFor(len(raw))
+	gz := borrowCachedGzipWriter(compBuf)
 	_, writeErr := gz.Write(raw)
 	closeErr := gz.Close()
-	releaseGzipWriter(gz)
-	if writeErr != nil || closeErr != nil {
+	releaseCachedGzipWriter(gz)
+	if writeErr != nil || closeErr != nil || compBuf.Len() >= len(raw) {
 		releaseGzipBuf(compBuf)
 		return nil, false
 	}
@@ -700,23 +751,38 @@ func marshalJSONWithNewline(buf *bytes.Buffer, payload any) error {
 	return buf.WriteByte('\n')
 }
 
-func (h *Handler) tryServeCachedJSON(w http.ResponseWriter, req *http.Request, key responseCacheKey, ver responseCacheVersion) bool {
-	if h == nil || h.responseCache == nil {
-		return false
-	}
+func (h *Handler) tryServeCachedJSONLocate(
+	w http.ResponseWriter,
+	req *http.Request,
+	key responseCacheKey,
+	ver responseCacheVersion,
+	ttl time.Duration,
+) (uint32, uint, uint64, bool) {
 	shardIdx, bucketIdx, keyHash := responseCacheLocate(key)
+	if h == nil || h.responseCache == nil {
+		return shardIdx, bucketIdx, keyHash, false
+	}
 	var nowNano int64
-	if key.route == cachedRouteSchoolHeatmap || key.route == cachedRouteSchoolMoodSummary {
+	if ttl > 0 {
 		nowNano = h.currentTime().UnixNano()
 	}
 	entry, hit := h.responseCache.getWithHash(shardIdx, bucketIdx, keyHash, key, ver, nowNano)
 	if !hit {
-		return false
+		return shardIdx, bucketIdx, keyHash, false
 	}
 	notModified := req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], entry.etag)
 	wantGzip := !notModified && len(entry.rawJSON) >= gzipMinBytes && shouldServeGzipped(w, req)
 	h.writeCachedHTTPResponse(w, req, shardIdx, key, entry, notModified, wantGzip, nil)
-	return true
+	return shardIdx, bucketIdx, keyHash, true
+}
+
+func (h *Handler) tryServeCachedJSON(w http.ResponseWriter, req *http.Request, key responseCacheKey, ver responseCacheVersion) bool {
+	var ttl time.Duration
+	if key.route == cachedRouteSchoolHeatmap || key.route == cachedRouteSchoolMoodSummary {
+		ttl = analyticsCacheTTL
+	}
+	_, _, _, hit := h.tryServeCachedJSONLocate(w, req, key, ver, ttl)
+	return hit
 }
 
 func (h *Handler) serveCachedRoute(
@@ -728,20 +794,31 @@ func (h *Handler) serveCachedRoute(
 	ttl time.Duration,
 	fetch func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error),
 ) {
-	var nowNano int64
-	if ttl > 0 && h != nil {
-		nowNano = h.currentTime().UnixNano()
-	}
-	shardIdx, bucketIdx, keyHash := responseCacheLocate(key)
-	if cacheable && h != nil && h.responseCache != nil {
-		if entry, hit := h.responseCache.getWithHash(shardIdx, bucketIdx, keyHash, key, initialVersion, nowNano); hit {
-			notModified := req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], entry.etag)
-			wantGzip := !notModified && len(entry.rawJSON) >= gzipMinBytes && shouldServeGzipped(w, req)
-			h.writeCachedHTTPResponse(w, req, shardIdx, key, entry, notModified, wantGzip, nil)
+	var shardIdx uint32
+	var bucketIdx uint
+	var keyHash uint64
+	if cacheable {
+		var hit bool
+		shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, initialVersion, ttl)
+		if hit {
 			return
 		}
 	}
+	h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, initialVersion, cacheable, ttl, fetch)
+}
 
+func (h *Handler) serveCachedRouteLocated(
+	w http.ResponseWriter,
+	req *http.Request,
+	shardIdx uint32,
+	bucketIdx uint,
+	keyHash uint64,
+	key responseCacheKey,
+	initialVersion responseCacheVersion,
+	cacheable bool,
+	ttl time.Duration,
+	fetch func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error),
+) {
 	if !cacheable || h == nil || h.responseCache == nil {
 		buf := borrowJSONBuffer()
 		var ctx context.Context
@@ -761,6 +838,11 @@ func (h *Handler) serveCachedRoute(
 		writeUncachedJSONBytesWithETag(w, req, body, etag)
 		releaseJSONBuffer(buf)
 		return
+	}
+
+	var nowNano int64
+	if ttl > 0 {
+		nowNano = h.currentTime().UnixNano()
 	}
 
 	flight := &h.responseCache.flights[shardIdx]
@@ -907,6 +989,8 @@ func (h *Handler) serveCachedRoute(
 			} else {
 				entry.gzipUncacheable.Store(true)
 			}
+		} else {
+			entry.gzipUncacheable.Store(true)
 		}
 	}
 
@@ -928,6 +1012,31 @@ func (h *Handler) writeAndCacheJSON(
 	postOK bool,
 	payload any,
 ) {
+	shardIdx, bucketIdx, keyHash := responseCacheLocate(key)
+	h.writeAndCacheJSONLocated(w, req, shardIdx, bucketIdx, keyHash, key, initialVersion, postVer, postOK, payload)
+}
+
+func (h *Handler) writeAndCacheJSONLocated(
+	w http.ResponseWriter,
+	req *http.Request,
+	shardIdx uint32,
+	bucketIdx uint,
+	keyHash uint64,
+	key responseCacheKey,
+	initialVersion responseCacheVersion,
+	postVer responseCacheVersion,
+	postOK bool,
+	payload any,
+) {
+	if h != nil && h.responseCache != nil && postOK && postVer == initialVersion {
+		if existing, hit := h.responseCache.getWithHash(shardIdx, bucketIdx, keyHash, key, initialVersion, 0); hit {
+			notModified := req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], existing.etag)
+			wantGzip := !notModified && len(existing.rawJSON) >= gzipMinBytes && shouldServeGzipped(w, req)
+			h.writeCachedHTTPResponse(w, req, shardIdx, key, existing, notModified, wantGzip, nil)
+			return
+		}
+	}
+
 	buf := borrowJSONBuffer()
 	if err := marshalJSONWithNewline(buf, payload); err != nil {
 		releaseJSONBuffer(buf)
@@ -941,6 +1050,14 @@ func (h *Handler) writeAndCacheJSON(
 	if !wantCache {
 		writeUncachedJSONBytesWithETag(w, req, body, etag)
 		releaseJSONBuffer(buf)
+		return
+	}
+
+	if existing, hit := h.responseCache.getWithHash(shardIdx, bucketIdx, keyHash, key, initialVersion, 0); hit {
+		releaseJSONBuffer(buf)
+		notModified := req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], existing.etag)
+		wantGzip := !notModified && len(existing.rawJSON) >= gzipMinBytes && shouldServeGzipped(w, req)
+		h.writeCachedHTTPResponse(w, req, shardIdx, key, existing, notModified, wantGzip, nil)
 		return
 	}
 
@@ -972,10 +1089,11 @@ func (h *Handler) writeAndCacheJSON(
 			} else {
 				entry.gzipUncacheable.Store(true)
 			}
+		} else {
+			entry.gzipUncacheable.Store(true)
 		}
 	}
 
-	shardIdx, bucketIdx, keyHash := responseCacheLocate(key)
 	h.responseCache.putAtWithHash(shardIdx, bucketIdx, keyHash, key, entry, 0)
 	h.writeCachedHTTPResponse(w, req, shardIdx, key, entry, notModified, wantGzip, preGzip)
 }

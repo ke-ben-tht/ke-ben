@@ -59,7 +59,32 @@ func stripImageMetadata(rawBytes []byte) ([]byte, bool) {
 		return stripGIFMetadata(rawBytes)
 	}
 	if len(rawBytes) >= 16 && bytes.Equal(rawBytes[4:8], isoBMFFFtypFourCC) {
-		return stripISOBMFFMetadata(rawBytes)
+		return stripISOBMFFMetadataMode(rawBytes, false)
+	}
+	return rawBytes, false
+}
+
+func stripImageMetadataInPlace(rawBytes []byte) ([]byte, bool) {
+	if len(rawBytes) < 2 {
+		return rawBytes, false
+	}
+	if rawBytes[0] == 0xFF && rawBytes[1] == 0xD8 {
+		return stripJPEGMetadataInPlace(rawBytes)
+	}
+	if len(rawBytes) >= 8 && bytes.Equal(rawBytes[:8], pngFileSignature) {
+		return stripPNGMetadataInPlace(rawBytes)
+	}
+	if len(rawBytes) >= 12 &&
+		bytes.Equal(rawBytes[0:4], riffContainerFourCC) &&
+		bytes.Equal(rawBytes[8:12], webpContainerFourCC) {
+		return stripWebPMetadataInPlace(rawBytes)
+	}
+	if len(rawBytes) >= 13 &&
+		(bytes.Equal(rawBytes[:6], gif87aSignature) || bytes.Equal(rawBytes[:6], gif89aSignature)) {
+		return stripGIFMetadataInPlace(rawBytes)
+	}
+	if len(rawBytes) >= 16 && bytes.Equal(rawBytes[4:8], isoBMFFFtypFourCC) {
+		return stripISOBMFFMetadataMode(rawBytes, true)
 	}
 	return rawBytes, false
 }
@@ -242,6 +267,150 @@ func stripJPEGMetadata(data []byte) ([]byte, bool) {
 	return sanitized, true
 }
 
+func stripJPEGMetadataInPlace(data []byte) ([]byte, bool) {
+	writePos := 0
+	modified := false
+	afterEntropyScan := false
+	offset := 2
+
+	markModified := func(prefixEnd int) {
+		if modified {
+			return
+		}
+		writePos = prefixEnd
+		modified = true
+	}
+	appendRange := func(start, end int) {
+		if writePos != start {
+			copy(data[writePos:], data[start:end])
+		}
+		writePos += end - start
+	}
+	finish := func() ([]byte, bool) {
+		if !modified {
+			return data, false
+		}
+		clear(data[writePos:])
+		return data[:writePos], true
+	}
+
+	for offset < len(data) {
+		if data[offset] != 0xFF {
+			if !modified {
+				return data, false
+			}
+			if !afterEntropyScan {
+				appendRange(offset, len(data))
+			}
+			return finish()
+		}
+
+		markerPos := offset + 1
+		for markerPos < len(data) && data[markerPos] == 0xFF {
+			markerPos++
+		}
+		if markerPos >= len(data) {
+			if !modified {
+				return data, false
+			}
+			appendRange(offset, len(data))
+			return finish()
+		}
+
+		marker := data[markerPos]
+		if marker == 0x00 {
+			if !modified {
+				return data, false
+			}
+			if !afterEntropyScan {
+				appendRange(offset, len(data))
+			}
+			return finish()
+		}
+
+		if marker == 0xD9 {
+			eoiEnd := markerPos + 1
+			if eoiEnd < len(data) {
+				markModified(offset)
+				appendRange(offset, eoiEnd)
+				return finish()
+			}
+			if !modified {
+				return data, false
+			}
+			appendRange(offset, eoiEnd)
+			return finish()
+		}
+
+		if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			segmentEnd := markerPos + 1
+			if modified {
+				appendRange(offset, segmentEnd)
+			}
+			if marker == 0xD8 || marker == 0x01 {
+				afterEntropyScan = false
+			}
+			offset = segmentEnd
+			continue
+		}
+
+		if markerPos+3 > len(data) {
+			if isJPEGMetadataMarker(marker) {
+				markModified(offset)
+				return finish()
+			}
+			if !modified {
+				return data, false
+			}
+			if !afterEntropyScan {
+				appendRange(offset, len(data))
+			}
+			return finish()
+		}
+
+		segmentLength := int(binary.BigEndian.Uint16(data[markerPos+1 : markerPos+3]))
+		segmentEnd := markerPos + 1 + segmentLength
+		if segmentLength < 2 || segmentEnd > len(data) {
+			if isJPEGMetadataMarker(marker) {
+				markModified(offset)
+				return finish()
+			}
+			if !modified {
+				return data, false
+			}
+			if !afterEntropyScan {
+				appendRange(offset, len(data))
+			}
+			return finish()
+		}
+
+		segmentPayload := data[markerPos+3 : segmentEnd]
+		if shouldStripJPEGSegment(marker, segmentPayload) {
+			markModified(offset)
+			offset = segmentEnd
+			continue
+		}
+
+		if marker == 0xDA {
+			nextMarkerOffset := scanJPEGEntropyEnd(data, segmentEnd)
+			if modified {
+				appendRange(offset, nextMarkerOffset)
+			}
+			afterEntropyScan = true
+			offset = nextMarkerOffset
+			continue
+		}
+
+		if modified {
+			appendRange(offset, segmentEnd)
+		}
+		afterEntropyScan = false
+		offset = segmentEnd
+	}
+
+	return finish()
+}
+
 func isValidPNGChunkType(chunkType []byte) bool {
 	if len(chunkType) != 4 {
 		return false
@@ -348,6 +517,96 @@ func stripPNGMetadata(data []byte) ([]byte, bool) {
 		return data, false
 	}
 	return sanitized, true
+}
+
+func stripPNGMetadataInPlace(data []byte) ([]byte, bool) {
+	writePos := 0
+	modified := false
+	offset := 8
+
+	markModified := func(prefixEnd int) {
+		if modified {
+			return
+		}
+		writePos = prefixEnd
+		modified = true
+	}
+	appendRange := func(start, end int) {
+		if writePos != start {
+			copy(data[writePos:], data[start:end])
+		}
+		writePos += end - start
+	}
+	finish := func() ([]byte, bool) {
+		if !modified {
+			return data, false
+		}
+		clear(data[writePos:])
+		return data[:writePos], true
+	}
+
+	for offset < len(data) {
+		if offset+12 > len(data) {
+			if !modified {
+				return data, false
+			}
+			appendRange(offset, len(data))
+			return finish()
+		}
+
+		chunkLength := uint64(binary.BigEndian.Uint32(data[offset : offset+4]))
+		chunkType := data[offset+4 : offset+8]
+		if !isValidPNGChunkType(chunkType) {
+			if !modified {
+				return data, false
+			}
+			appendRange(offset, len(data))
+			return finish()
+		}
+
+		isMetadata := isPNGMetadataChunkType(chunkType)
+		remainingBytes := uint64(len(data) - offset)
+		if chunkLength > remainingBytes-12 {
+			if isMetadata {
+				markModified(offset)
+				return finish()
+			}
+			if !modified {
+				return data, false
+			}
+			appendRange(offset, len(data))
+			return finish()
+		}
+
+		chunkTotal := int(12 + chunkLength)
+		chunkEnd := offset + chunkTotal
+
+		if isMetadata {
+			markModified(offset)
+			offset = chunkEnd
+			continue
+		}
+
+		if chunkType[0] == 'I' && chunkType[1] == 'E' && chunkType[2] == 'N' && chunkType[3] == 'D' {
+			if chunkEnd < len(data) {
+				markModified(offset)
+				appendRange(offset, chunkEnd)
+				return finish()
+			}
+			if !modified {
+				return data, false
+			}
+			appendRange(offset, chunkEnd)
+			return finish()
+		}
+
+		if modified {
+			appendRange(offset, chunkEnd)
+		}
+		offset = chunkEnd
+	}
+
+	return finish()
 }
 
 func clearWebPVP8XMetadataFlags(data []byte) bool {
@@ -476,6 +735,111 @@ func stripWebPMetadata(data []byte) ([]byte, bool) {
 		binary.LittleEndian.PutUint32(sanitized[4:8], uint32(len(sanitized)-8))
 	}
 	return sanitized, true
+}
+
+func stripWebPMetadataInPlace(data []byte) ([]byte, bool) {
+	writePos := 0
+	modified := false
+	hasVP8XMetadataFlags := false
+	offset := 12
+
+	markModified := func(prefixEnd int) {
+		if modified {
+			return
+		}
+		writePos = prefixEnd
+		modified = true
+	}
+	appendRange := func(start, end int) {
+		if writePos != start {
+			copy(data[writePos:], data[start:end])
+		}
+		writePos += end - start
+	}
+
+	for offset < len(data) {
+		if offset+8 > len(data) {
+			if modified {
+				appendRange(offset, len(data))
+			}
+			break
+		}
+
+		chunkFourCC := data[offset : offset+4]
+		chunkSize := uint64(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+		isMetadata := bytes.Equal(chunkFourCC, webpEXIFChunkFourCC) || bytes.Equal(chunkFourCC, webpXMPChunkFourCC)
+
+		remainingBytes := uint64(len(data) - offset)
+		if chunkSize > remainingBytes-8 {
+			if isMetadata {
+				markModified(offset)
+				break
+			}
+			if !modified {
+				if hasVP8XMetadataFlags {
+					clearWebPVP8XMetadataFlags(data)
+					binary.LittleEndian.PutUint32(data[4:8], uint32(len(data)-8))
+					return data, true
+				}
+				return data, false
+			}
+			appendRange(offset, len(data))
+			break
+		}
+
+		paddedSize := chunkSize + (chunkSize & 1)
+		rawEnd := offset + int(8+chunkSize)
+		paddedEnd := offset + int(8+paddedSize)
+		hasPadByte := paddedEnd <= len(data)
+		actualEnd := paddedEnd
+		if !hasPadByte {
+			actualEnd = rawEnd
+		}
+
+		if isMetadata {
+			markModified(offset)
+			offset = actualEnd
+			continue
+		}
+
+		if bytes.Equal(chunkFourCC, webpVP8XChunkFourCC) && chunkSize >= 10 {
+			if data[offset+8]&(webpVP8XFlagEXIF|webpVP8XFlagXMP) != 0 {
+				hasVP8XMetadataFlags = true
+			}
+		}
+
+		if modified {
+			appendRange(offset, actualEnd)
+			if chunkSize&1 == 1 && !hasPadByte {
+				if writePos < len(data) {
+					data[writePos] = 0
+				} else {
+					data = append(data, 0)
+				}
+				writePos++
+			}
+		}
+		offset = actualEnd
+	}
+
+	if !modified {
+		if hasVP8XMetadataFlags {
+			clearWebPVP8XMetadataFlags(data)
+			binary.LittleEndian.PutUint32(data[4:8], uint32(len(data)-8))
+			return data, true
+		}
+		return data, false
+	}
+
+	clear(data[writePos:])
+	out := data[:writePos]
+	if hasVP8XMetadataFlags {
+		clearWebPVP8XMetadataFlags(out)
+	}
+	if len(out) >= 12 {
+		binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
+	}
+	return out, true
 }
 
 func skipGIFSubBlocks(data []byte, pos int) (int, bool) {
@@ -637,6 +1001,155 @@ func stripGIFMetadata(data []byte) ([]byte, bool) {
 	return sanitized, true
 }
 
+func stripGIFMetadataInPlace(data []byte) ([]byte, bool) {
+	if len(data) < 13 {
+		return data, false
+	}
+	offset := 13
+	packedLSD := data[10]
+	if packedLSD&0x80 != 0 {
+		gctSize := 3 * (1 << ((packedLSD & 0x07) + 1))
+		if gctSize > len(data)-offset {
+			return data, false
+		}
+		offset += gctSize
+	}
+
+	writePos := 0
+	modified := false
+	markModified := func(prefixEnd int) {
+		if modified {
+			return
+		}
+		writePos = prefixEnd
+		modified = true
+	}
+	appendRange := func(start, end int) {
+		if writePos != start {
+			copy(data[writePos:], data[start:end])
+		}
+		writePos += end - start
+	}
+	finish := func() ([]byte, bool) {
+		if !modified {
+			return data, false
+		}
+		clear(data[writePos:])
+		return data[:writePos], true
+	}
+	abort := func() ([]byte, bool) {
+		if !modified {
+			return data, false
+		}
+		appendRange(offset, len(data))
+		return finish()
+	}
+
+	for offset < len(data) {
+		switch data[offset] {
+		case 0x3B:
+			trailerEnd := offset + 1
+			if trailerEnd < len(data) {
+				markModified(offset)
+				data[writePos] = 0x3B
+				writePos++
+				return finish()
+			}
+			if !modified {
+				return data, false
+			}
+			data[writePos] = 0x3B
+			writePos++
+			return finish()
+
+		case 0x2C:
+			if len(data)-offset < 10 {
+				return abort()
+			}
+			packedImg := data[offset+9]
+			pos := offset + 10
+			if packedImg&0x80 != 0 {
+				lctSize := 3 * (1 << ((packedImg & 0x07) + 1))
+				if lctSize > len(data)-pos {
+					return abort()
+				}
+				pos += lctSize
+			}
+			if pos >= len(data) {
+				return abort()
+			}
+			pos++
+			end, ok := skipGIFSubBlocks(data, pos)
+			if !ok {
+				return abort()
+			}
+			if modified {
+				appendRange(offset, end)
+			}
+			offset = end
+
+		case 0x21:
+			if len(data)-offset < 2 {
+				return abort()
+			}
+			switch data[offset+1] {
+			case 0xFE:
+				end, ok := skipGIFSubBlocks(data, offset+2)
+				if !ok {
+					markModified(offset)
+					return finish()
+				}
+				markModified(offset)
+				offset = end
+
+			case 0xFF:
+				if len(data)-offset < 3 {
+					return abort()
+				}
+				blockSize := int(data[offset+2])
+				if blockSize > len(data)-(offset+3) {
+					return abort()
+				}
+				headerEnd := offset + 3 + blockSize
+				isXMP := blockSize == len(gifXMPAppIdentifier) &&
+					bytes.Equal(data[offset+3:headerEnd], gifXMPAppIdentifier)
+				end, ok := skipGIFSubBlocks(data, headerEnd)
+				if isXMP {
+					if !ok {
+						markModified(offset)
+						return finish()
+					}
+					markModified(offset)
+					offset = end
+					continue
+				}
+				if !ok {
+					return abort()
+				}
+				if modified {
+					appendRange(offset, end)
+				}
+				offset = end
+
+			default:
+				end, ok := skipGIFSubBlocks(data, offset+2)
+				if !ok {
+					return abort()
+				}
+				if modified {
+					appendRange(offset, end)
+				}
+				offset = end
+			}
+
+		default:
+			return abort()
+		}
+	}
+
+	return finish()
+}
+
 type isoBMFFBox struct {
 	start      int
 	headerSize int
@@ -752,15 +1265,19 @@ func classifyISOBMFFFtyp(data []byte, ftypBox isoBMFFBox) isoBMFFKind {
 }
 
 func stripISOBMFFMetadata(data []byte) ([]byte, bool) {
+	return stripISOBMFFMetadataMode(data, false)
+}
+
+func stripISOBMFFMetadataMode(data []byte, inPlace bool) ([]byte, bool) {
 	ftypBox, ok := parseISOBMFFBox(data, 0, len(data))
 	if !ok || ftypBox.boxType != isoBMFFFtypBoxType {
 		return data, false
 	}
 	switch classifyISOBMFFFtyp(data, ftypBox) {
 	case isoBMFFKindVideo:
-		return stripISOBMFFVideoMetadata(data, ftypBox.end)
+		return stripISOBMFFVideoMetadata(data, ftypBox.end, inPlace)
 	case isoBMFFKindHEIF:
-		return stripHEIFMetadata(data, ftypBox.end)
+		return stripHEIFMetadata(data, ftypBox.end, inPlace)
 	default:
 		return data, false
 	}
@@ -801,15 +1318,19 @@ func scrubISOBMFFBoxInPlace(out []byte, box isoBMFFBox) {
 	clear(out[box.start+box.headerSize : box.end])
 }
 
-func stripISOBMFFVideoMetadata(data []byte, startOffset int) ([]byte, bool) {
+func stripISOBMFFVideoMetadata(data []byte, startOffset int, inPlace bool) ([]byte, bool) {
 	var out []byte
 	modified := false
 	ensureCopied := func() {
 		if modified {
 			return
 		}
-		out = make([]byte, len(data))
-		copy(out, data)
+		if inPlace {
+			out = data
+		} else {
+			out = make([]byte, len(data))
+			copy(out, data)
+		}
 		modified = true
 	}
 
@@ -1222,7 +1743,7 @@ func hasNonZeroByte(slice []byte) bool {
 	return false
 }
 
-func stripHEIFMetadata(data []byte, startOffset int) ([]byte, bool) {
+func stripHEIFMetadata(data []byte, startOffset int, inPlace bool) ([]byte, bool) {
 	var metaBox isoBMFFBox
 	hasMeta := false
 	var mdatRanges []mediaByteRange
@@ -1263,8 +1784,12 @@ func stripHEIFMetadata(data []byte, startOffset int) ([]byte, bool) {
 		if modified {
 			return
 		}
-		out = make([]byte, len(data))
-		copy(out, data)
+		if inPlace {
+			out = data
+		} else {
+			out = make([]byte, len(data))
+			copy(out, data)
+		}
 		modified = true
 	}
 

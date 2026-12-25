@@ -44,6 +44,7 @@ type passkeyCeremony struct {
 }
 
 type passkeyExpiryNode struct {
+	passkeyCeremony
 	id        string
 	expires   time.Time
 	heapIndex int
@@ -60,19 +61,15 @@ func (n *passkeyExpiryNode) setHeapIndex(idx int) {
 type passkeyService struct {
 	origins        map[string]*webauthn.WebAuthn
 	mu             sync.Mutex
-	pending        map[string]passkeyCeremony
-	expiryNodes    map[string]*passkeyExpiryNode
+	pending        map[string]*passkeyExpiryNode
 	expiryHeap     indexedMinHeap[*passkeyExpiryNode]
-	perUser        map[string]int
 	userChallenges map[string][]string
 }
 
 func newPasskeyService(log *slog.Logger, webHost, extraOrigins string) *passkeyService {
 	svc := &passkeyService{
 		origins:        make(map[string]*webauthn.WebAuthn),
-		pending:        make(map[string]passkeyCeremony),
-		expiryNodes:    make(map[string]*passkeyExpiryNode),
-		perUser:        make(map[string]int),
+		pending:        make(map[string]*passkeyExpiryNode),
 		userChallenges: make(map[string][]string),
 	}
 	var origins []string
@@ -142,13 +139,7 @@ func (s *passkeyService) saveWithStatus(ceremony passkeyCeremony) (passkeySaveOu
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pending == nil {
-		s.pending = make(map[string]passkeyCeremony)
-	}
-	if s.expiryNodes == nil {
-		s.expiryNodes = make(map[string]*passkeyExpiryNode)
-	}
-	if s.perUser == nil {
-		s.perUser = make(map[string]int)
+		s.pending = make(map[string]*passkeyExpiryNode)
 	}
 	if s.userChallenges == nil {
 		s.userChallenges = make(map[string][]string)
@@ -156,20 +147,20 @@ func (s *passkeyService) saveWithStatus(ceremony passkeyCeremony) (passkeySaveOu
 	now := time.Now()
 	for len(s.expiryHeap) > 0 && !s.expiryHeap[0].expires.After(now) {
 		expired := s.expiryHeap.pop()
-		delete(s.expiryNodes, expired.id)
-		if cur, ok := s.pending[expired.id]; ok {
-			s.drop(expired.id, cur.userID)
+		if cur, ok := s.pending[expired.id]; ok && cur == expired {
+			delete(s.pending, expired.id)
+			s.removeUserChallengeLocked(expired.userID, expired.id)
 		}
 	}
 	id := ceremony.session.Challenge
 	if _, exists := s.pending[id]; exists {
 		return passkeySaveDuplicate, 5
 	}
-	if s.perUser[ceremony.userID] >= maxPasskeyCeremoniesPerUser {
+	if len(s.userChallenges[ceremony.userID]) >= maxPasskeyCeremoniesPerUser {
 		retryAfter := int(passkeyLifetime / time.Second)
 		var soonest time.Time
 		for _, cid := range s.userChallenges[ceremony.userID] {
-			if node, ok := s.expiryNodes[cid]; ok {
+			if node, ok := s.pending[cid]; ok {
 				if soonest.IsZero() || node.expires.Before(soonest) {
 					soonest = node.expires
 				}
@@ -183,13 +174,12 @@ func (s *passkeyService) saveWithStatus(ceremony passkeyCeremony) (passkeySaveOu
 	if len(s.pending) >= maxPasskeyCeremonies {
 		return passkeySaveGlobalLimit, 5
 	}
-	s.perUser[ceremony.userID]++
-	s.pending[id] = ceremony
 	node := &passkeyExpiryNode{
-		id:      id,
-		expires: ceremony.session.Expires,
+		passkeyCeremony: ceremony,
+		id:              id,
+		expires:         ceremony.session.Expires,
 	}
-	s.expiryNodes[id] = node
+	s.pending[id] = node
 	s.expiryHeap.push(node)
 	s.userChallenges[ceremony.userID] = append(s.userChallenges[ceremony.userID], id)
 	return passkeySaveOK, 0
@@ -198,43 +188,42 @@ func (s *passkeyService) saveWithStatus(ceremony passkeyCeremony) (passkeySaveOu
 func (s *passkeyService) take(id string, userID, tokenHash, origin string, registration bool) (passkeyCeremony, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ceremony, ok := s.pending[id]
-	if !ok || ceremony.userID != userID || ceremony.tokenHash != tokenHash || ceremony.origin != origin || ceremony.registration != registration {
+	node, ok := s.pending[id]
+	if !ok || node.userID != userID || node.tokenHash != tokenHash || node.origin != origin || node.registration != registration {
 		return passkeyCeremony{}, false
 	}
-	s.drop(id, ceremony.userID)
+	ceremony := node.passkeyCeremony
+	s.dropNodeLocked(node)
 	return ceremony, ceremony.session.Expires.After(time.Now())
 }
 
-func (s *passkeyService) drop(id, userID string) {
-	delete(s.pending, id)
-	if node, ok := s.expiryNodes[id]; ok {
-		if node.heapIndex >= 0 && node.heapIndex < len(s.expiryHeap) {
-			s.expiryHeap.removeAt(node.heapIndex)
-		}
-		delete(s.expiryNodes, id)
+func (s *passkeyService) removeUserChallengeLocked(userID, id string) {
+	ids := s.userChallenges[userID]
+	if len(ids) == 0 {
+		return
 	}
-	if ids := s.userChallenges[userID]; len(ids) > 0 {
-		for i, cid := range ids {
-			if cid == id {
-				last := len(ids) - 1
-				ids[i] = ids[last]
-				ids[last] = ""
-				ids = ids[:last]
-				break
-			}
-		}
-		if len(ids) == 0 {
-			delete(s.userChallenges, userID)
-		} else {
-			s.userChallenges[userID] = ids
+	for i, cid := range ids {
+		if cid == id {
+			last := len(ids) - 1
+			ids[i] = ids[last]
+			ids[last] = ""
+			ids = ids[:last]
+			break
 		}
 	}
-	if n := s.perUser[userID] - 1; n > 0 {
-		s.perUser[userID] = n
+	if len(ids) == 0 {
+		delete(s.userChallenges, userID)
 	} else {
-		delete(s.perUser, userID)
+		s.userChallenges[userID] = ids
 	}
+}
+
+func (s *passkeyService) dropNodeLocked(node *passkeyExpiryNode) {
+	delete(s.pending, node.id)
+	if node.heapIndex >= 0 && node.heapIndex < len(s.expiryHeap) && s.expiryHeap[node.heapIndex] == node {
+		s.expiryHeap.removeAt(node.heapIndex)
+	}
+	s.removeUserChallengeLocked(node.userID, node.id)
 }
 
 func (s *passkeyService) clearUser(userID string) {
@@ -243,38 +232,23 @@ func (s *passkeyService) clearUser(userID string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.perUser[userID] == 0 && len(s.userChallenges[userID]) == 0 {
+	ids := s.userChallenges[userID]
+	if len(ids) == 0 {
 		return
 	}
-	if ids := s.userChallenges[userID]; len(ids) > 0 {
-		for _, id := range ids {
+	for _, id := range ids {
+		if node, ok := s.pending[id]; ok {
 			delete(s.pending, id)
-			if node, ok := s.expiryNodes[id]; ok {
-				if node.heapIndex >= 0 && node.heapIndex < len(s.expiryHeap) {
-					s.expiryHeap.removeAt(node.heapIndex)
-				}
-				delete(s.expiryNodes, id)
-			}
-		}
-		delete(s.userChallenges, userID)
-	} else if len(s.pending) > 0 {
-		for id, ceremony := range s.pending {
-			if ceremony.userID == userID {
-				delete(s.pending, id)
-				if node, ok := s.expiryNodes[id]; ok {
-					if node.heapIndex >= 0 && node.heapIndex < len(s.expiryHeap) {
-						s.expiryHeap.removeAt(node.heapIndex)
-					}
-					delete(s.expiryNodes, id)
-				}
+			if node.heapIndex >= 0 && node.heapIndex < len(s.expiryHeap) && s.expiryHeap[node.heapIndex] == node {
+				s.expiryHeap.removeAt(node.heapIndex)
 			}
 		}
 	}
-	delete(s.perUser, userID)
+	delete(s.userChallenges, userID)
 }
 
 func (h *Handler) passkeyRequest(w http.ResponseWriter, req *http.Request) (store.User, *webauthn.WebAuthn, string, bool) {
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header()["Cache-Control"] = headerCacheControlNoStore
 	user, ok := userFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -284,7 +258,7 @@ func (h *Handler) passkeyRequest(w http.ResponseWriter, req *http.Request) (stor
 		writeRateLimited(w, retryAfter)
 		return user, nil, "", false
 	}
-	normalizedOrigin := strings.ToLower(strings.TrimSpace(req.Header.Get("Origin")))
+	normalizedOrigin := strings.ToLower(strings.TrimSpace(firstHeaderValue(req.Header, "Origin")))
 	rp := h.passkeys.origins[normalizedOrigin]
 	if rp == nil {
 		writeError(w, http.StatusForbidden, "passkeys unavailable for this origin")
@@ -298,6 +272,9 @@ func (h *Handler) loadPasskeyUser(req *http.Request, user store.User, rpID strin
 	records, err := h.store.Passkeys(req.Context(), user.ID, rpID)
 	if err != nil {
 		return account, nil, err
+	}
+	if len(records) > 0 {
+		account.credentials = make(webauthn.Credentials, 0, len(records))
 	}
 	for _, record := range records {
 		var credential webauthn.Credential
@@ -315,8 +292,9 @@ func (h *Handler) passkeyOptions(registration bool) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		_, tokenHash, _ := tokenDigestAndHashFromRequest(w, req)
 		ceremony := passkeyCeremony{
-			userID: user.ID, tokenHash: hashBearerToken(bearerToken(req)),
+			userID: user.ID, tokenHash: tokenHash,
 			origin: normalizedOrigin, registration: registration,
 		}
 		if registration {
@@ -400,7 +378,8 @@ func (h *Handler) passkeyVerify(registration bool) http.HandlerFunc {
 		if !decodeJSON(w, req, &in, 32*1024) {
 			return
 		}
-		ceremony, ok := h.passkeys.take(in.ID, user.ID, hashBearerToken(bearerToken(req)), normalizedOrigin, registration)
+		_, tokenHash, _ := tokenDigestAndHashFromRequest(w, req)
+		ceremony, ok := h.passkeys.take(in.ID, user.ID, tokenHash, normalizedOrigin, registration)
 		if !ok {
 			writeError(w, http.StatusConflict, "passkey challenge expired")
 			return
@@ -459,8 +438,8 @@ func (h *Handler) passkeyVerify(registration bool) http.HandlerFunc {
 }
 
 func (h *Handler) deletePasskeys(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	user, ok := userFromRequest(w, req)
+	w.Header()["Cache-Control"] = headerCacheControlNoStore
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return

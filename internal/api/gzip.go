@@ -8,16 +8,16 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 )
 
 const (
-	gzipMinBytes         = 1024
-	maxBufferedGzipBytes = 256 * 1024
-	maxPooledGzipBufCap  = 256 * 1024
+	gzipMinBytes             = 1024
+	maxBufferedGzipBytes     = 256 * 1024
+	maxSmallPooledGzipBufCap = 8 * 1024
+	maxPooledGzipBufCap      = 64 * 1024
 )
 
 type gzipMode uint8
@@ -30,27 +30,40 @@ const (
 )
 
 var (
-	gzipWriterPool   = make(chan *gzip.Writer, max(4, runtime.GOMAXPROCS(0)*2))
-	gzipOverflowPool sync.Pool
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			gz, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			if err != nil {
+				return gzip.NewWriter(io.Discard)
+			}
+			return gz
+		},
+	}
+	cachedGzipWriterPool = sync.Pool{
+		New: func() any {
+			gz, err := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+			if err != nil {
+				return gzip.NewWriter(io.Discard)
+			}
+			return gz
+		},
+	}
+	smallGzipBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 2048))
+		},
+	}
+	largeGzipBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 16*1024))
+		},
+	}
 )
 
 func borrowGzipWriter(dst io.Writer) *gzip.Writer {
-	select {
-	case gz := <-gzipWriterPool:
-		gz.Reset(dst)
-		return gz
-	default:
-		if pooled := gzipOverflowPool.Get(); pooled != nil {
-			gz := pooled.(*gzip.Writer)
-			gz.Reset(dst)
-			return gz
-		}
-		gz, err := gzip.NewWriterLevel(dst, gzip.BestSpeed)
-		if err != nil {
-			return gzip.NewWriter(dst)
-		}
-		return gz
-	}
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(dst)
+	return gz
 }
 
 func releaseGzipWriter(gz *gzip.Writer) {
@@ -58,29 +71,51 @@ func releaseGzipWriter(gz *gzip.Writer) {
 		return
 	}
 	gz.Reset(io.Discard)
-	select {
-	case gzipWriterPool <- gz:
-	default:
-		gzipOverflowPool.Put(gz)
-	}
+	gzipWriterPool.Put(gz)
 }
 
-var gzipBufPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 2048))
-	},
+func borrowCachedGzipWriter(dst io.Writer) *gzip.Writer {
+	gz := cachedGzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(dst)
+	return gz
+}
+
+func releaseCachedGzipWriter(gz *gzip.Writer) {
+	if gz == nil {
+		return
+	}
+	gz.Reset(io.Discard)
+	cachedGzipWriterPool.Put(gz)
 }
 
 func borrowGzipBuf() *bytes.Buffer {
-	buf := gzipBufPool.Get().(*bytes.Buffer)
+	buf := smallGzipBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func borrowGzipBufFor(rawLen int) *bytes.Buffer {
+	if rawLen > 16*1024 {
+		buf := largeGzipBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		return buf
+	}
+	buf := smallGzipBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	return buf
 }
 
 func releaseGzipBuf(buf *bytes.Buffer) {
-	if buf != nil && buf.Cap() <= maxPooledGzipBufCap {
+	if buf == nil {
+		return
+	}
+	c := buf.Cap()
+	if c <= maxSmallPooledGzipBufCap {
 		buf.Reset()
-		gzipBufPool.Put(buf)
+		smallGzipBufPool.Put(buf)
+	} else if c <= maxPooledGzipBufCap {
+		buf.Reset()
+		largeGzipBufPool.Put(buf)
 	}
 }
 
@@ -146,7 +181,7 @@ func (g *gzipResponseWriter) writeBufferedResponse(status int, body []byte) bool
 		return false
 	}
 
-	compBuf := borrowGzipBuf()
+	compBuf := borrowGzipBufFor(len(body))
 	gz := borrowGzipWriter(compBuf)
 	_, writeErr := gz.Write(body)
 	closeErr := gz.Close()
@@ -154,6 +189,17 @@ func (g *gzipResponseWriter) writeBufferedResponse(status int, body []byte) bool
 	if writeErr != nil || closeErr != nil {
 		releaseGzipBuf(compBuf)
 		return false
+	}
+	if compBuf.Len() >= len(body) {
+		releaseGzipBuf(compBuf)
+		addVaryAcceptEncoding(headers)
+		headers["Content-Length"] = contentLengthHeader(len(body))
+		g.wroteHeader = true
+		g.statusCode = status
+		g.mode = gzipModePassthrough
+		g.w.WriteHeader(status)
+		_, _ = g.w.Write(body)
+		return true
 	}
 
 	headers["Content-Encoding"] = headerContentEncodingGzip
@@ -431,12 +477,12 @@ func writeDirectGzipResponse(w http.ResponseWriter, status int, body []byte) boo
 		return false
 	}
 	if len(body) <= maxBufferedGzipBytes {
-		compBuf := borrowGzipBuf()
+		compBuf := borrowGzipBufFor(len(body))
 		gz := borrowGzipWriter(compBuf)
 		_, writeErr := gz.Write(body)
 		closeErr := gz.Close()
 		releaseGzipWriter(gz)
-		if writeErr != nil || closeErr != nil {
+		if writeErr != nil || closeErr != nil || compBuf.Len() >= len(body) {
 			releaseGzipBuf(compBuf)
 			return false
 		}
@@ -527,7 +573,7 @@ func acceptsGzip(req *http.Request) bool {
 	}
 	if len(values) == 1 {
 		switch values[0] {
-		case "gzip", "gzip, deflate", "gzip, deflate, br", "gzip, deflate, br, zstd", "br, gzip, deflate":
+		case "gzip", "gzip, deflate", "gzip, deflate, br", "gzip, deflate, br, zstd", "br, gzip, deflate", "br, gzip", "zstd, br, gzip", "gzip, br":
 			return true
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"log/slog"
 	"mime"
@@ -240,7 +241,10 @@ func (ch *CaseHandler) handleCreateCase(h *Handler) http.HandlerFunc {
 			})
 		}
 
-		writeJSON(w, http.StatusCreated, created)
+		bufPtr := borrowJSONByteSlice()
+		*bufPtr = append(appendCaseJSON(*bufPtr, &created), '\n')
+		writeJSONBytes(w, http.StatusCreated, *bufPtr)
+		releaseJSONByteSlice(bufPtr)
 	}
 }
 
@@ -261,7 +265,17 @@ func (ch *CaseHandler) handleListStudentCases(h *Handler) http.HandlerFunc {
 		}
 		preExt, preStudentVer, cacheable := ch.store.StudentCasesCacheTokenFor(userID)
 		preVer := responseCacheVersion{v0: preExt, v1: preStudentVer}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			cases, err := ch.store.ListStudentCasesView(ctx, userID)
 			if err != nil {
 				return responseCacheVersion{}, false, err
@@ -294,7 +308,17 @@ func (ch *CaseHandler) handleGetStudentCase(h *Handler) http.HandlerFunc {
 		}
 		preExt, preDetailVer, cacheable := ch.store.CaseDetailCacheTokenFor(caseID)
 		preVer := responseCacheVersion{v0: preExt, v1: preDetailVer}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			detail, err := ch.store.GetStudentCaseDetailView(ctx, userID, caseID)
 			if err != nil {
 				return responseCacheVersion{}, false, err
@@ -346,7 +370,7 @@ func (ch *CaseHandler) handleCloseStudentCase(h *Handler) http.HandlerFunc {
 			CreatedAt:  closedCase.UpdatedAt,
 		})
 
-		writeJSON(w, http.StatusOK, closedCase)
+		writeJSON(w, http.StatusOK, &closedCase)
 	}
 }
 
@@ -377,16 +401,19 @@ func (ch *CaseHandler) handleReopenStudentCase(h *Handler) http.HandlerFunc {
 		if !isRedUrgent && strings.TrimSpace(payload.Note) != "" {
 			isRedUrgent = safety.AnalyzeCaseMessageText(payload.Note).Risk == safety.CaseRiskRed
 		}
+		var reopenSpecs [2]rateWindowSpec
 		if !isRedUrgent {
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseReopenUser, key: user.ID}, attachmentUserAttemptsPerMinute, time.Minute); !allowed {
-				writeRateLimited(w, retryAfter)
-				return
+			reopenSpecs = [2]rateWindowSpec{
+				{scope: rateScopeCaseReopenUser, limit: attachmentUserAttemptsPerMinute, window: time.Minute},
+				{scope: rateScopeCaseReopenCeilingUser, limit: ceilingLimit, window: time.Minute},
 			}
-		} else if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseReopenRedUser, key: user.ID}, caseReopenRedUserAttemptsPerMinute, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
+		} else {
+			reopenSpecs = [2]rateWindowSpec{
+				{scope: rateScopeCaseReopenRedUser, limit: caseReopenRedUserAttemptsPerMinute, window: time.Minute},
+				{scope: rateScopeCaseReopenCeilingUser, limit: ceilingLimit, window: time.Minute},
+			}
 		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, ceilingKey, ceilingLimit, time.Minute); !allowed {
+		if allowed, retryAfter, _ := h.rateShards.allowWindowsAtomicAt(now, user.ID, reopenSpecs[:]); !allowed {
 			writeRateLimited(w, retryAfter)
 			return
 		}
@@ -435,7 +462,7 @@ func (ch *CaseHandler) handleReopenStudentCase(h *Handler) http.HandlerFunc {
 			ch.dispatchCaseMessagePush(req.Context(), h, reopened, res.Message)
 		}
 
-		writeJSON(w, http.StatusOK, res.Detail)
+		writeJSON(w, http.StatusOK, &res.Detail)
 	}
 }
 
@@ -568,25 +595,35 @@ func (ch *CaseHandler) handleMessageRoute(h *Handler) http.HandlerFunc {
 			}
 			dupReserved = dupLease.inFlightToken != 0
 
-			burstKey := rateKey{scope: rateScopeCaseMessageBurstUser, key: user.ID}
+			burstScope := rateScopeCaseMessageBurstUser
 			if hasLatentSignal {
-				burstKey = rateKey{scope: rateScopeCaseMessageLatentBurstUser, key: user.ID}
+				burstScope = rateScopeCaseMessageLatentBurstUser
 			}
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, burstKey, burstLimit, caseMessageBurstWindow); !allowed {
-				writeRateLimitedWithReason(w, retryAfter, "sending too fast")
+			var msgSpecsBuf [3]rateWindowSpec
+			msgSpecs := msgSpecsBuf[:0]
+			msgSpecs = append(msgSpecs,
+				rateWindowSpec{scope: burstScope, limit: burstLimit, window: caseMessageBurstWindow},
+				rateWindowSpec{scope: rateScopeCaseMessageUser, limit: msgLimit, window: time.Minute},
+			)
+			if user.Role == store.RoleStudent {
+				msgSpecs = append(msgSpecs, rateWindowSpec{scope: rateScopeCaseMessageCeilingUser, limit: studentCeilingLimit, window: time.Minute})
+			}
+			if allowed, retryAfter, rejectedIdx := h.rateShards.allowWindowsAtomicAt(now, user.ID, msgSpecs); !allowed {
+				if rejectedIdx == 0 {
+					writeRateLimitedWithReason(w, retryAfter, "sending too fast")
+				} else {
+					writeRateLimited(w, retryAfter)
+				}
 				return
 			}
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMessageUser, key: user.ID}, msgLimit, time.Minute); !allowed {
-				writeRateLimited(w, retryAfter)
-				return
+		} else {
+			var crisisSpecsBuf [2]rateWindowSpec
+			crisisSpecs := crisisSpecsBuf[:0]
+			crisisSpecs = append(crisisSpecs, rateWindowSpec{scope: rateScopeCaseMessageCrisisUser, limit: caseMessageCrisisUserAttemptsPerMinute, window: time.Minute})
+			if user.Role == store.RoleStudent {
+				crisisSpecs = append(crisisSpecs, rateWindowSpec{scope: rateScopeCaseMessageCeilingUser, limit: studentCeilingLimit, window: time.Minute})
 			}
-		} else if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeCaseMessageCrisisUser, key: user.ID}, caseMessageCrisisUserAttemptsPerMinute, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-
-		if user.Role == store.RoleStudent {
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, studentCeilingKey, studentCeilingLimit, time.Minute); !allowed {
+			if allowed, retryAfter, _ := h.rateShards.allowWindowsAtomicAt(now, user.ID, crisisSpecs); !allowed {
 				writeRateLimited(w, retryAfter)
 				return
 			}
@@ -628,7 +665,10 @@ func (ch *CaseHandler) handleMessageRoute(h *Handler) http.HandlerFunc {
 		})
 		ch.dispatchCaseMessagePush(req.Context(), h, updatedCase, msg)
 
-		writeJSON(w, http.StatusCreated, msg)
+		bufPtr := borrowJSONByteSlice()
+		*bufPtr = append(appendCaseMessageJSON(*bufPtr, &msg), '\n')
+		writeJSONBytes(w, http.StatusCreated, *bufPtr)
+		releaseJSONByteSlice(bufPtr)
 	}
 }
 
@@ -645,7 +685,7 @@ func (ch *CaseHandler) handleAddStudentAttachment(h *Handler) http.HandlerFunc {
 			return
 		}
 
-		contentType := strings.TrimSpace(req.Header.Get("Content-Type"))
+		contentType := strings.TrimSpace(firstHeaderValue(req.Header, "Content-Type"))
 		isMultipart := false
 		if contentType != "" {
 			mediaType, _, err := mime.ParseMediaType(contentType)
@@ -758,7 +798,7 @@ func (ch *CaseHandler) handleAddStudentAttachment(h *Handler) http.HandlerFunc {
 			})
 		}
 
-		writeJSON(w, http.StatusCreated, att)
+		writeJSON(w, http.StatusCreated, &att)
 	}
 }
 
@@ -892,6 +932,13 @@ func parseMultipartAttachmentResolved(w http.ResponseWriter, req *http.Request, 
 	return in, ok
 }
 
+func sha256HexBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	var encoded [sha256.Size * 2]byte
+	hex.Encode(encoded[:], sum[:])
+	return string(encoded[:])
+}
+
 func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request, dataDir string, _ bool, caseIsSensitiveMedia bool, caseLatent safety.LatentCrisisFlags) (store.AddAttachmentInput, func(), bool) {
 	if req.Body == nil {
 		writeError(w, http.StatusBadRequest, "missing multipart body")
@@ -989,10 +1036,14 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 
 			bufPtr := attachmentCopyBufPool.Get().(*[]byte)
 			buf := *bufPtr
-			hasher := sha256.New()
+			var hasher hash.Hash
+			if !needInlineBuffer {
+				hasher = sha256.New()
+			}
 			var sniffHead []byte
 			var inlineBuf []byte
 			var totalSize int64
+			expandedUploadBuf := false
 
 			var readErr error
 			for {
@@ -1007,7 +1058,6 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 						return store.AddAttachmentInput{}, nil, false
 					}
 					chunk := buf[:n]
-					_, _ = hasher.Write(chunk)
 					if !knownSensitive && len(sniffHead) < attachmentSniffBytes {
 						rem := attachmentSniffBytes - len(sniffHead)
 						if len(chunk) < rem {
@@ -1019,11 +1069,19 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 						earlyMIMEChecked = true
 						if !isAllowedEarlyAttachmentMIME(sniffHead) {
 							earlyMIMERejected = true
+							if hasher == nil {
+								hasher = sha256.New()
+								if len(inlineBuf) > 0 {
+									_, _ = hasher.Write(inlineBuf)
+								}
+							}
 							needInlineBuffer = false
 							inlineBuf = nil
 						}
 					}
-					if needInlineBuffer {
+					if !needInlineBuffer {
+						_, _ = hasher.Write(chunk)
+					} else {
 						if len(inlineBuf)+n <= multipartInlineLimit {
 							inlineBuf = append(inlineBuf, chunk...)
 						} else {
@@ -1046,6 +1104,17 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 										inlineBuf = grown
 									}
 								}
+							} else if !expandedUploadBuf && len(inlineBuf)+n > multipartInitialBufferCap && req.ContentLength > int64(cap(inlineBuf)) {
+								expandedUploadBuf = true
+								targetCap := min(req.ContentLength, store.MaxAttachmentBytes)
+								if needCap := int64(len(inlineBuf) + n); needCap > targetCap {
+									targetCap = min(needCap, store.MaxAttachmentBytes)
+								}
+								if targetCap > int64(cap(inlineBuf)) {
+									grown := make([]byte, len(inlineBuf), int(targetCap))
+									copy(grown, inlineBuf)
+									inlineBuf = grown
+								}
 							}
 							inlineBuf = append(inlineBuf, chunk...)
 						}
@@ -1065,21 +1134,28 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 				writeMultipartReadError(w, readErr, "failed to read file part")
 				return store.AddAttachmentInput{}, nil, false
 			}
+			var fileHash string
 			if !knownSensitive && !earlyMIMEChecked && len(sniffHead) > 0 {
 				earlyMIMEChecked = true
 				if !isAllowedEarlyAttachmentMIME(sniffHead) {
 					earlyMIMERejected = true
+					if hasher == nil && len(inlineBuf) > 0 {
+						fileHash = sha256HexBytes(inlineBuf)
+					}
 					inlineBuf = nil
 				}
 			}
 			if totalSize > 0 {
-				var sum [sha256.Size]byte
-				hasher.Sum(sum[:0])
-				var encoded [sha256.Size * 2]byte
-				hex.Encode(encoded[:], sum[:])
+				if fileHash == "" && hasher != nil {
+					var sum [sha256.Size]byte
+					hasher.Sum(sum[:0])
+					var encoded [sha256.Size * 2]byte
+					hex.Encode(encoded[:], sum[:])
+					fileHash = string(encoded[:])
+				}
 				in.Streamed = &store.StreamedAttachmentContent{
 					Size:       totalSize,
-					SHA256Hash: string(encoded[:]),
+					SHA256Hash: fileHash,
 					SniffHead:  sniffHead,
 					Inline:     inlineBuf,
 				}
@@ -1145,6 +1221,9 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 	isSensitiveAfter := caseIsSensitive || in.SensitiveUnder18 || noteSensitiveAfter
 	if isSensitiveAfter {
 		if in.Streamed != nil {
+			if in.Streamed.SHA256Hash == "" && len(in.Streamed.Inline) > 0 {
+				in.Streamed.SHA256Hash = sha256HexBytes(in.Streamed.Inline)
+			}
 			in.Streamed.Cleanup()
 			in.Streamed.Inline = nil
 			in.Streamed.SniffHead = nil
@@ -1157,21 +1236,29 @@ func parseMultipartAttachmentWithLease(w http.ResponseWriter, req *http.Request,
 		}
 	} else if in.Streamed != nil && len(in.Streamed.Inline) > 0 {
 		providedHash := strings.ToLower(strings.TrimSpace(in.SHA256Hash))
-		if providedHash == "" || providedHash == in.Streamed.SHA256Hash {
-			if sanitizedBytes, stripped := stripImageMetadata(in.Streamed.Inline); stripped {
+		if providedHash != "" {
+			if in.Streamed.SHA256Hash == "" {
+				in.Streamed.SHA256Hash = sha256HexBytes(in.Streamed.Inline)
+			}
+			if providedHash == in.Streamed.SHA256Hash {
+				if sanitizedBytes, stripped := stripImageMetadataInPlace(in.Streamed.Inline); stripped {
+					in.Streamed.Inline = sanitizedBytes
+					in.Streamed.Size = int64(len(sanitizedBytes))
+					sniffLen := min(len(sanitizedBytes), attachmentSniffBytes)
+					in.Streamed.SniffHead = sanitizedBytes[:sniffLen]
+					sanitizedHash := sha256HexBytes(sanitizedBytes)
+					in.Streamed.SHA256Hash = sanitizedHash
+					in.SHA256Hash = sanitizedHash
+				}
+			}
+		} else {
+			if sanitizedBytes, stripped := stripImageMetadataInPlace(in.Streamed.Inline); stripped {
 				in.Streamed.Inline = sanitizedBytes
 				in.Streamed.Size = int64(len(sanitizedBytes))
 				sniffLen := min(len(sanitizedBytes), attachmentSniffBytes)
 				in.Streamed.SniffHead = sanitizedBytes[:sniffLen]
-				sanitizedSum := sha256.Sum256(sanitizedBytes)
-				var sanitizedEncoded [sha256.Size * 2]byte
-				hex.Encode(sanitizedEncoded[:], sanitizedSum[:])
-				sanitizedHash := string(sanitizedEncoded[:])
-				in.Streamed.SHA256Hash = sanitizedHash
-				if providedHash != "" {
-					in.SHA256Hash = sanitizedHash
-				}
 			}
+			in.Streamed.SHA256Hash = sha256HexBytes(in.Streamed.Inline)
 		}
 	}
 	if strings.TrimSpace(in.MIMEType) == "" && fileMIMEType != "" {
@@ -1242,7 +1329,17 @@ func (ch *CaseHandler) handleListCounselorSchools(h *Handler) http.HandlerFunc {
 		}
 		preExt, preSchool, preAssign, cacheable := ch.store.CounselorSchoolsCacheTokenFor(userID)
 		preVer := responseCacheVersion{v0: preExt, v1: preSchool, v2: preAssign}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			schools, err := ch.store.ListCounselorSchoolsView(ctx, userID)
 			if err != nil {
 				return responseCacheVersion{}, false, err
@@ -1268,11 +1365,59 @@ func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 
 		var filter store.CounselorCaseFilter
 		if rawQuery := req.URL.RawQuery; rawQuery != "" {
-			limit, ok := parseOptionalIntValue(w, queryParam(rawQuery, "limit"), "limit", true)
+			var rawLimit, rawOffset, rawSchoolID, rawLane, rawStatus, rawAfterID string
+			var seenLimit, seenOffset, seenSchool, seenLane, seenStatus, seenAfter bool
+			for remaining := rawQuery; remaining != ""; {
+				var seg string
+				if amp := strings.IndexByte(remaining, '&'); amp >= 0 {
+					seg = remaining[:amp]
+					remaining = remaining[amp+1:]
+				} else {
+					seg = remaining
+					remaining = ""
+				}
+				k, v, ok := parseQueryKeyVal(seg)
+				if !ok {
+					continue
+				}
+				switch k {
+				case "limit":
+					if !seenLimit {
+						rawLimit = v
+						seenLimit = true
+					}
+				case "offset":
+					if !seenOffset {
+						rawOffset = v
+						seenOffset = true
+					}
+				case "school_id":
+					if !seenSchool {
+						rawSchoolID = v
+						seenSchool = true
+					}
+				case "lane":
+					if !seenLane {
+						rawLane = v
+						seenLane = true
+					}
+				case "status":
+					if !seenStatus {
+						rawStatus = v
+						seenStatus = true
+					}
+				case "after_id":
+					if !seenAfter {
+						rawAfterID = v
+						seenAfter = true
+					}
+				}
+			}
+			limit, ok := parseOptionalIntValue(w, rawLimit, "limit", true)
 			if !ok {
 				return
 			}
-			offset, ok := parseOptionalIntValue(w, queryParam(rawQuery, "offset"), "offset", false)
+			offset, ok := parseOptionalIntValue(w, rawOffset, "offset", false)
 			if !ok {
 				return
 			}
@@ -1281,12 +1426,12 @@ func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 				return
 			}
 			filter = store.CounselorCaseFilter{
-				SchoolID: strings.TrimSpace(queryParam(rawQuery, "school_id")),
-				Lane:     strings.TrimSpace(queryParam(rawQuery, "lane")),
-				Status:   strings.TrimSpace(queryParam(rawQuery, "status")),
+				SchoolID: strings.TrimSpace(rawSchoolID),
+				Lane:     strings.TrimSpace(rawLane),
+				Status:   strings.TrimSpace(rawStatus),
 				Limit:    limit,
 				Offset:   offset,
-				AfterID:  strings.TrimSpace(queryParam(rawQuery, "after_id")),
+				AfterID:  strings.TrimSpace(rawAfterID),
 			}
 			if filter.AfterID != "" && (filter.Offset != 0 || len(filter.AfterID) > maxCaseCursorIDLen) {
 				writeError(w, http.StatusBadRequest, "invalid after_id")
@@ -1312,16 +1457,27 @@ func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 		}
 		preExt, preAuth, preAssign, preCase, cacheable := ch.store.CounselorCasesCacheTokenFor(actorID, filter.SchoolID)
 		preVer := responseCacheVersion{v0: preExt, v1: preAuth, v2: preAssign, v3: preCase}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			actor := *user
-			cases, err := ch.store.ListCounselorCasesView(ctx, actor, filter)
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		actor := *user
+		missFilter := filter
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			cases, err := ch.store.ListCounselorCasesView(ctx, actor, missFilter)
 			if err != nil {
 				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &cases); err != nil {
 				return responseCacheVersion{}, false, err
 			}
-			postExt, postAuth, postAssign, postCase, postOK := ch.store.CounselorCasesCacheTokenFor(actorID, filter.SchoolID)
+			postExt, postAuth, postAssign, postCase, postOK := ch.store.CounselorCasesCacheTokenFor(actorID, missFilter.SchoolID)
 			return responseCacheVersion{v0: postExt, v1: postAuth, v2: postAssign, v3: postCase}, postOK, nil
 		})
 	}
@@ -1329,7 +1485,7 @@ func (ch *CaseHandler) handleListCounselorCases(h *Handler) http.HandlerFunc {
 
 func (ch *CaseHandler) handleGetCounselorCase(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -1337,7 +1493,7 @@ func (ch *CaseHandler) handleGetCounselorCase(h *Handler) http.HandlerFunc {
 
 		caseID := strings.TrimSpace(req.PathValue("id"))
 		preExt, preCaseVer, preAuthGen, preOK := ch.store.CounselorCaseDetailCacheTokenFor(caseID)
-		detail, err := ch.store.GetCounselorCaseDetailView(req.Context(), user, caseID)
+		detail, err := ch.store.GetCounselorCaseDetailView(req.Context(), *user, caseID)
 		if err != nil {
 			h.writeStoreError(w, err)
 			return
@@ -1351,10 +1507,11 @@ func (ch *CaseHandler) handleGetCounselorCase(h *Handler) http.HandlerFunc {
 					route:   cachedRouteCounselorCaseDetail,
 					scopeID: caseID,
 				}
-				if h.tryServeCachedJSON(w, req, key, preVer) {
+				shardIdx, bucketIdx, keyHash, hit := h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+				if hit {
 					return
 				}
-				h.writeAndCacheJSON(w, req, key, preVer, postVer, postOK, &detail)
+				h.writeAndCacheJSONLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, postVer, postOK, &detail)
 				return
 			}
 		}
@@ -1423,13 +1580,13 @@ func (ch *CaseHandler) handlePatchCounselorCase(h *Handler) http.HandlerFunc {
 			}
 		}
 
-		writeJSON(w, http.StatusOK, res.Case)
+		writeJSON(w, http.StatusOK, &res.Case)
 	}
 }
 
 func (ch *CaseHandler) handleCounselorEvents(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -1451,25 +1608,26 @@ func (ch *CaseHandler) handleCounselorEvents(h *Handler) http.HandlerFunc {
 
 func (ch *CaseHandler) handleSchoolEvents(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		if strings.TrimSpace(user.SchoolID) == "" {
+		schoolID := user.SchoolID
+		if strings.TrimSpace(schoolID) == "" {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		subscribedSchools := []string{user.SchoolID}
+		subscribedSchools := []string{schoolID}
 		ch.streamCaseEvents(w, req, h, ch.schoolHub, store.RoleSchoolStaff, subscribedSchools, func(currentUser store.User) (bool, error) {
-			return currentUser.SchoolID == user.SchoolID, nil
+			return currentUser.SchoolID == schoolID, nil
 		}, "forbidden")
 	}
 }
 
 func (ch *CaseHandler) handleStudentCaseEvents(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -1489,12 +1647,14 @@ func (ch *CaseHandler) streamCaseEvents(
 	verifyAccess func(store.User) (bool, error),
 	scopeMismatchMessage string,
 ) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopeSSEConnectUser, key: user.ID}, sseConnectUserAttemptsPerMinute); !allowed {
+	userID := user.ID
+	userSchoolID := user.SchoolID
+	if allowed, retryAfter := h.allowAttempt(rateKey{scope: rateScopeSSEConnectUser, key: userID}, sseConnectUserAttemptsPerMinute); !allowed {
 		writeRateLimited(w, retryAfter)
 		return
 	}
@@ -1503,19 +1663,18 @@ func (ch *CaseHandler) streamCaseEvents(
 		return
 	}
 
-	rawToken := bearerToken(req)
-	tokenDigest, tokenHash, hasToken := digestAndHashBearerToken(rawToken)
+	tokenDigest, tokenHash, hasToken := tokenDigestAndHashFromRequest(w, req)
 	if !hasToken {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	rawLastEventID := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
+	rawLastEventID := strings.TrimSpace(firstHeaderValue(req.Header, "Last-Event-Id"))
 	if rawLastEventID == "" {
 		rawLastEventID = strings.TrimSpace(queryParam(req.URL.RawQuery, "last_event_id"))
 	}
 	sub, replayedEvents, needsResync, resyncFrame, resyncBarrierID, subErr := targetHub.SubscribeStream(
-		user.ID,
+		userID,
 		tokenHash,
 		subscribedScopes,
 		rawLastEventID,
@@ -1533,16 +1692,21 @@ func (ch *CaseHandler) streamCaseEvents(
 	var snapAssignExt, snapAssignVer uint64
 	snapAssignOK := false
 	if allowedRole == store.RoleCounselor {
-		snapAssignExt, _, snapAssignVer, snapAssignOK = ch.store.CounselorSchoolsCacheTokenFor(user.ID)
+		snapAssignExt, _, snapAssignVer, snapAssignOK = ch.store.CounselorSchoolsCacheTokenFor(userID)
 	}
 	currentUser, authErr := ch.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
 	if authErr != nil {
 		h.writeStoreError(w, authErr)
 		return
 	}
-	if currentUser.ID != user.ID || currentUser.Status != store.UserStatusActive || currentUser.Role != allowedRole {
+	if currentUser.ID != userID || currentUser.Status != store.UserStatusActive || currentUser.Role != allowedRole {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	verifiedUser := currentUser
+	var tokenExpiresAtNano int64
+	if cachedUser, expNano, cachedOK := ch.store.AuthenticateTokenDigestCachedWithExpiry(tokenDigest); cachedOK && cachedUser.ID == userID {
+		tokenExpiresAtNano = expNano
 	}
 	lastAuthVerifiedAt := time.Now()
 	if verifyAccess != nil {
@@ -1564,20 +1728,21 @@ func (ch *CaseHandler) streamCaseEvents(
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
+	fw := newSSEFrameWriter(w, req.ProtoMajor)
 
 	headers := w.Header()
-	headers.Set("Content-Type", "text/event-stream")
+	headers["Content-Type"] = headerContentTypeSSE
 	headers["Cache-Control"] = headerCacheControlSSE
 	if req.ProtoMajor == 1 {
-		headers.Set("Connection", "keep-alive")
+		headers["Connection"] = headerConnectionKeepAlive
 	}
-	headers.Set("X-Accel-Buffering", "no")
+	headers["X-Accel-Buffering"] = headerAccelBufferingNo
 
 	w.WriteHeader(http.StatusOK)
 	var lastReplayedByScope map[string]uint64
 	hasInitialExtra := (needsResync && len(resyncFrame) > 0) || (!needsResync && len(replayedEvents) > 0)
 	if !hasInitialExtra {
-		if err := writeAndFlushSSEFrame(w, rc, sseConnectedFrame); err != nil {
+		if err := fw.writeAndFlush(sseConnectedFrame); err != nil {
 			return
 		}
 	} else {
@@ -1604,7 +1769,7 @@ func (ch *CaseHandler) streamCaseEvents(
 				batchBuf.Write(frame)
 			}
 		}
-		writeErr := writeAndFlushSSEFrame(w, rc, batchBuf.Bytes())
+		writeErr := fw.writeAndFlush(batchBuf.Bytes())
 		releaseSSEBatchBuf(batchBuf)
 		if writeErr != nil {
 			return
@@ -1615,8 +1780,24 @@ func (ch *CaseHandler) streamCaseEvents(
 	if keepalive <= 0 {
 		keepalive = defaultSSEKeepaliveInterval
 	}
-	timer := time.NewTimer(jitterKeepalive(keepalive))
-	defer timer.Stop()
+	var wheelSlot uint32
+	var wheelTickCh <-chan struct{}
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	useWheel := false
+	if keepalive == defaultSSEKeepaliveInterval && h != nil && h.sseHeartbeat != nil {
+		if slot, assigned := h.sseHeartbeat.assignBucket(); assigned {
+			useWheel = true
+			wheelSlot = slot
+			wheelTickCh = h.sseHeartbeat.bucketChan(wheelSlot)
+		}
+	}
+	if !useWheel {
+		timer = time.NewTimer(jitterKeepalive(keepalive))
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+	wroteFrameSincePing := false
 
 	resolveCaseFrame := func(ev *CaseEvent) []byte {
 		if ev == nil {
@@ -1644,12 +1825,14 @@ func (ch *CaseHandler) streamCaseEvents(
 		if ch.store == nil {
 			return true
 		}
-		var cachedUser store.User
 		authFresh := false
 		if !forceAuth && ch.store.AuthTokensFresh(snapExt, snapAuthSeq) {
-			if u, ok := ch.store.AuthenticateTokenDigestCachedOnly(tokenDigest); ok &&
-				u.ID == user.ID && u.Status == store.UserStatusActive && u.Role == allowedRole {
-				cachedUser = u
+			if tokenExpiresAtNano > 0 && time.Now().UnixNano() < tokenExpiresAtNano {
+				authFresh = true
+			} else if u, expNano, ok := ch.store.AuthenticateTokenDigestCachedWithExpiry(tokenDigest); ok &&
+				u.ID == userID && u.Status == store.UserStatusActive && u.Role == allowedRole {
+				verifiedUser = u
+				tokenExpiresAtNano = expNano
 				authFresh = true
 			}
 		}
@@ -1658,14 +1841,19 @@ func (ch *CaseHandler) streamCaseEvents(
 			var nextAssignExt, nextAssignVer uint64
 			nextAssignOK := false
 			if allowedRole == store.RoleCounselor {
-				nextAssignExt, _, nextAssignVer, nextAssignOK = ch.store.CounselorSchoolsCacheTokenFor(user.ID)
+				nextAssignExt, _, nextAssignVer, nextAssignOK = ch.store.CounselorSchoolsCacheTokenFor(userID)
 			}
 			reauthedUser, reauthErr := ch.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
-			if reauthErr != nil || reauthedUser.ID != user.ID || reauthedUser.Status != store.UserStatusActive || reauthedUser.Role != allowedRole {
+			if reauthErr != nil || reauthedUser.ID != userID || reauthedUser.Status != store.UserStatusActive || reauthedUser.Role != allowedRole {
 				return false
 			}
 			snapExt = nextExt
 			snapAuthSeq = nextAuthSeq
+			verifiedUser = reauthedUser
+			tokenExpiresAtNano = 0
+			if cachedUser, expNano, cachedOK := ch.store.AuthenticateTokenDigestCachedWithExpiry(tokenDigest); cachedOK && cachedUser.ID == userID {
+				tokenExpiresAtNano = expNano
+			}
 			lastAuthVerifiedAt = time.Now()
 			if verifyAccess != nil {
 				if accessOK, accessErr := verifyAccess(reauthedUser); accessErr != nil || !accessOK {
@@ -1680,12 +1868,12 @@ func (ch *CaseHandler) streamCaseEvents(
 			return true
 		}
 		if allowedRole == store.RoleSchoolStaff {
-			return cachedUser.SchoolID == user.SchoolID
+			return verifiedUser.SchoolID == userSchoolID
 		}
 		if allowedRole == store.RoleCounselor && verifyAccess != nil {
-			curAssignExt, _, curAssignVer, curAssignOK := ch.store.CounselorSchoolsCacheTokenFor(user.ID)
+			curAssignExt, _, curAssignVer, curAssignOK := ch.store.CounselorSchoolsCacheTokenFor(userID)
 			if !snapAssignOK || !curAssignOK || curAssignExt != snapAssignExt || curAssignVer != snapAssignVer {
-				if accessOK, accessErr := verifyAccess(cachedUser); accessErr != nil || !accessOK {
+				if accessOK, accessErr := verifyAccess(verifiedUser); accessErr != nil || !accessOK {
 					return false
 				}
 				snapAssignExt = curAssignExt
@@ -1695,7 +1883,7 @@ func (ch *CaseHandler) streamCaseEvents(
 			return true
 		}
 		if checkAccessOnFresh && verifyAccess != nil {
-			if accessOK, accessErr := verifyAccess(cachedUser); accessErr != nil || !accessOK {
+			if accessOK, accessErr := verifyAccess(verifiedUser); accessErr != nil || !accessOK {
 				return false
 			}
 		}
@@ -1741,24 +1929,43 @@ func (ch *CaseHandler) streamCaseEvents(
 				drainBatch[index] = nil
 			}
 			if batchBuf != nil {
-				writeErr := writeAndFlushSSEFrame(w, rc, batchBuf.Bytes())
+				writeErr := fw.writeAndFlush(batchBuf.Bytes())
 				releaseSSEBatchBuf(batchBuf)
 				if writeErr != nil {
 					return
 				}
+				wroteFrameSincePing = true
 			} else if len(firstFrame) > 0 {
-				if err := writeAndFlushSSEFrame(w, rc, firstFrame); err != nil {
+				if err := fw.writeAndFlush(firstFrame); err != nil {
 					return
 				}
+				wroteFrameSincePing = true
 			}
 			if !stillOpen {
 				return
 			}
-		case <-timer.C:
+		case <-wheelTickCh:
+			wheelTickCh = h.sseHeartbeat.bucketChan(wheelSlot)
 			if !verifyStreamAccess(time.Since(lastAuthVerifiedAt) >= sseAuthMaxSkipInterval, true) {
 				return
 			}
-			if err := writeAndFlushSSEFrame(w, rc, ssePingFrame); err != nil {
+			if wroteFrameSincePing {
+				wroteFrameSincePing = false
+				continue
+			}
+			if err := fw.writeAndFlush(ssePingFrame); err != nil {
+				return
+			}
+		case <-timerCh:
+			if !verifyStreamAccess(time.Since(lastAuthVerifiedAt) >= sseAuthMaxSkipInterval, true) {
+				return
+			}
+			if wroteFrameSincePing {
+				wroteFrameSincePing = false
+				timer.Reset(jitterKeepalive(keepalive))
+				continue
+			}
+			if err := fw.writeAndFlush(ssePingFrame); err != nil {
 				return
 			}
 			timer.Reset(jitterKeepalive(keepalive))
@@ -1793,8 +2000,19 @@ func (ch *CaseHandler) handleListSchoolCases(h *Handler) http.HandlerFunc {
 		}
 		preExt, preCase, cacheable := ch.store.SchoolCasesCacheTokenFor(targetSchool)
 		preVer := responseCacheVersion{v0: preExt, v1: preCase}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			actor := *user
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		actor := *user
+		missTargetSchool := targetSchool
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
 			cases, err := ch.store.ListSchoolEscalatedCasesForActorView(ctx, actor, schoolID)
 			if err != nil {
 				return responseCacheVersion{}, false, err
@@ -1802,7 +2020,7 @@ func (ch *CaseHandler) handleListSchoolCases(h *Handler) http.HandlerFunc {
 			if err := marshalJSONWithNewline(buf, &cases); err != nil {
 				return responseCacheVersion{}, false, err
 			}
-			postExt, postCase, postOK := ch.store.SchoolCasesCacheTokenFor(targetSchool)
+			postExt, postCase, postOK := ch.store.SchoolCasesCacheTokenFor(missTargetSchool)
 			return responseCacheVersion{v0: postExt, v1: postCase}, postOK, nil
 		})
 	}
@@ -1810,7 +2028,7 @@ func (ch *CaseHandler) handleListSchoolCases(h *Handler) http.HandlerFunc {
 
 func (ch *CaseHandler) handleGetSchoolCase(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -1818,7 +2036,7 @@ func (ch *CaseHandler) handleGetSchoolCase(h *Handler) http.HandlerFunc {
 
 		caseID := strings.TrimSpace(req.PathValue("id"))
 		preExt, preCaseVer, preOK := ch.store.CaseDetailCacheTokenFor(caseID)
-		detail, err := ch.store.GetSchoolEscalatedCaseDetailView(req.Context(), user, caseID)
+		detail, err := ch.store.GetSchoolEscalatedCaseDetailView(req.Context(), *user, caseID)
 		if err != nil {
 			h.writeStoreError(w, err)
 			return
@@ -1832,10 +2050,11 @@ func (ch *CaseHandler) handleGetSchoolCase(h *Handler) http.HandlerFunc {
 					route:   cachedRouteSchoolCaseDetail,
 					scopeID: caseID,
 				}
-				if h.tryServeCachedJSON(w, req, key, preVer) {
+				shardIdx, bucketIdx, keyHash, hit := h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+				if hit {
 					return
 				}
-				h.writeAndCacheJSON(w, req, key, preVer, postVer, postOK, &detail)
+				h.writeAndCacheJSONLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, postVer, postOK, &detail)
 				return
 			}
 		}
@@ -1864,10 +2083,38 @@ func (ch *CaseHandler) handleSchoolHeatmap(h *Handler) http.HandlerFunc {
 		actorRole := user.Role
 		actorSchoolID := strings.TrimSpace(user.SchoolID)
 
+		var rawDays, rawSchoolID string
+		var seenDays, seenSchool bool
+		for remaining := req.URL.RawQuery; remaining != ""; {
+			var seg string
+			if amp := strings.IndexByte(remaining, '&'); amp >= 0 {
+				seg = remaining[:amp]
+				remaining = remaining[amp+1:]
+			} else {
+				seg = remaining
+				remaining = ""
+			}
+			k, v, ok := parseQueryKeyVal(seg)
+			if !ok {
+				continue
+			}
+			switch k {
+			case "days":
+				if !seenDays {
+					rawDays = v
+					seenDays = true
+				}
+			case "school_id":
+				if !seenSchool {
+					rawSchoolID = v
+					seenSchool = true
+				}
+			}
+		}
+
 		days := store.HeatmapDefaultDays
-		rawQuery := req.URL.RawQuery
-		if rawDays := strings.TrimSpace(queryParam(rawQuery, "days")); rawDays != "" {
-			parsed, err := strconv.Atoi(rawDays)
+		if trimmedDays := strings.TrimSpace(rawDays); trimmedDays != "" {
+			parsed, err := strconv.Atoi(trimmedDays)
 			if err != nil || parsed <= 0 {
 				writeError(w, http.StatusBadRequest, "invalid days parameter")
 				return
@@ -1876,7 +2123,7 @@ func (ch *CaseHandler) handleSchoolHeatmap(h *Handler) http.HandlerFunc {
 		}
 		days = store.NormalizeHeatmapDays(days)
 
-		schoolID := strings.TrimSpace(queryParam(rawQuery, "school_id"))
+		schoolID := strings.TrimSpace(rawSchoolID)
 		targetSchool := schoolID
 		if targetSchool == "" {
 			targetSchool = actorSchoolID
@@ -1889,16 +2136,28 @@ func (ch *CaseHandler) handleSchoolHeatmap(h *Handler) http.HandlerFunc {
 			limit:   days,
 		}
 		preVer, cacheable := ch.heatmapCacheToken(targetSchool)
-		h.serveCachedRoute(w, req, key, preVer, cacheable, analyticsCacheTTL, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			actor := *user
-			heatmap, err := ch.store.GetSchoolHeatmapForSchoolView(ctx, actor, schoolID, days)
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, analyticsCacheTTL)
+			if hit {
+				return
+			}
+		}
+		actor := *user
+		missDays := days
+		missTargetSchool := targetSchool
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, analyticsCacheTTL, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			heatmap, err := ch.store.GetSchoolHeatmapForSchoolView(ctx, actor, schoolID, missDays)
 			if err != nil {
 				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &heatmap); err != nil {
 				return responseCacheVersion{}, false, err
 			}
-			postVer, postOK := ch.heatmapCacheToken(targetSchool)
+			postVer, postOK := ch.heatmapCacheToken(missTargetSchool)
 			return postVer, postOK, nil
 		})
 	}
@@ -1928,6 +2187,78 @@ func hashBearerToken(rawToken string) string {
 		return ""
 	}
 	return tokenHash
+}
+
+type sseFlushErrorer interface {
+	FlushError() error
+}
+
+type sseWriteDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
+type sseFrameWriter struct {
+	w             http.ResponseWriter
+	flushErr      sseFlushErrorer
+	flusher       http.Flusher
+	deadliner     sseWriteDeadliner
+	skipDeadlines bool
+}
+
+func newSSEFrameWriter(w http.ResponseWriter, protoMajor int) sseFrameWriter {
+	fw := sseFrameWriter{
+		w:             w,
+		skipDeadlines: protoMajor >= 2,
+	}
+	cur := w
+	for cur != nil {
+		if fw.flushErr == nil {
+			if fe, ok := cur.(sseFlushErrorer); ok {
+				fw.flushErr = fe
+			}
+		}
+		if fw.flusher == nil {
+			if f, ok := cur.(http.Flusher); ok {
+				fw.flusher = f
+			}
+		}
+		if !fw.skipDeadlines && fw.deadliner == nil {
+			if d, ok := cur.(sseWriteDeadliner); ok {
+				fw.deadliner = d
+			}
+		}
+		if fw.flushErr != nil && (fw.skipDeadlines || fw.deadliner != nil) {
+			break
+		}
+		unwrapper, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		cur = unwrapper.Unwrap()
+	}
+	return fw
+}
+
+func (fw *sseFrameWriter) writeAndFlush(frame []byte) error {
+	if !fw.skipDeadlines && fw.deadliner != nil {
+		_ = fw.deadliner.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	}
+	_, writeErr := fw.w.Write(frame)
+	var flushErr error
+	if writeErr == nil {
+		if fw.flushErr != nil {
+			flushErr = fw.flushErr.FlushError()
+		} else if fw.flusher != nil {
+			fw.flusher.Flush()
+		}
+	}
+	if !fw.skipDeadlines && fw.deadliner != nil {
+		_ = fw.deadliner.SetWriteDeadline(time.Time{})
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return flushErr
 }
 
 func writeAndFlushSSEFrame(w http.ResponseWriter, rc *http.ResponseController, frame []byte) error {

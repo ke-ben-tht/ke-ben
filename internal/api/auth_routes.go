@@ -25,8 +25,10 @@ func (h *Handler) logout(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
-	h.forgetValidToken(rawToken)
-	tokenHash := hashBearerToken(rawToken)
+	tokenDigest, tokenHash, hasToken := tokenDigestAndHashFromRequest(w, req)
+	if hasToken {
+		h.forgetValidTokenDigest(tokenDigest)
+	}
 	if h.cases != nil {
 		if h.cases.hub != nil {
 			h.cases.hub.DisconnectToken(tokenHash)
@@ -64,11 +66,15 @@ func (h *Handler) registerStudent(w http.ResponseWriter, req *http.Request) {
 	if user.Status == store.UserStatusActive {
 		h.rememberValidTokenIfFreshRaw(token, user.ID, preExt, preAuthSeq)
 	}
-	writeJSON(w, http.StatusCreated, authResponse{User: user, Token: token})
+	resp := authResponse{User: user, Token: token}
+	bufPtr := borrowJSONByteSlice()
+	*bufPtr = append(appendAuthResponseJSON(*bufPtr, &resp), '\n')
+	writeJSONBytes(w, http.StatusCreated, *bufPtr)
+	releaseJSONByteSlice(bufPtr)
 }
 
 func (h *Handler) updatePreferences(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -88,11 +94,11 @@ func (h *Handler) updatePreferences(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, &updated)
 }
 
 func (h *Handler) setPasscode(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -115,11 +121,11 @@ func (h *Handler) setPasscode(w http.ResponseWriter, req *http.Request) {
 	if h.passkeys != nil {
 		h.passkeys.clearUser(user.ID)
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, &updated)
 }
 
 func (h *Handler) verifyPasscode(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return

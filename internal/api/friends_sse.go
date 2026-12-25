@@ -28,7 +28,7 @@ const (
 	maxFriendReplayTotalBytes          = 24 << 20
 	maxFriendReplayBytesPerShard       = maxFriendReplayTotalBytes / friendReplayShardCount
 	maxSSECoalesceFrames               = 16
-	maxSSECoalesceBufCap               = 4 * 1024
+	maxSSECoalesceBufCap               = 16 * 1024
 	friendTypingExpiresInMS            = 4500
 	friendTypingCoalesceWindow         = 1500 * time.Millisecond
 	maxTypingCoalesceEntries           = 4096
@@ -368,7 +368,7 @@ type evictedRingWatermark struct {
 	capacityEvicted bool
 }
 
-type friendReplayShard struct {
+type friendReplayShardData struct {
 	mu                    sync.Mutex
 	rings                 map[string]*userFriendEventRing
 	evictedRingMaxSeq     uint64
@@ -380,6 +380,11 @@ type friendReplayShard struct {
 	totalBytes            int64
 	lruHead               *userFriendEventRing
 	lruTail               *userFriendEventRing
+}
+
+type friendReplayShard struct {
+	friendReplayShardData
+	_ [(64 - unsafe.Sizeof(friendReplayShardData{})%64) % 64]byte
 }
 
 func (s *friendReplayShard) unlinkLRULocked(ring *userFriendEventRing) {
@@ -633,6 +638,9 @@ func (sub FriendSubscription) Drain(dst []*FriendEvent, maxCount int) ([]*Friend
 		subscriber.count -= uint16(toTake)
 		if subscriber.count == 0 {
 			subscriber.head = 0
+			if len(subscriber.overflow) >= 32 {
+				subscriber.overflow = nil
+			}
 		}
 	}
 	if subscriber.count > 0 && !subscriber.closed {
@@ -800,12 +808,21 @@ func (entry friendSubscriberEntry) remove(sub *friendSubscriber) (friendSubscrib
 	return entry, false
 }
 
-type friendSubscriberShard struct {
+type friendSubscriberShardData struct {
 	mu     sync.RWMutex
 	closed bool
 	slots  map[string]friendSubscriberEntry
-	_      [32]byte
 }
+
+type friendSubscriberShard struct {
+	friendSubscriberShardData
+	_ [(64 - unsafe.Sizeof(friendSubscriberShardData{})%64) % 64]byte
+}
+
+var (
+	_ [0]byte = [unsafe.Sizeof(friendReplayShard{}) % 64]byte{}
+	_ [0]byte = [unsafe.Sizeof(friendSubscriberShard{}) % 64]byte{}
+)
 
 type FriendHub struct {
 	bootNonce    string
@@ -1246,6 +1263,8 @@ func (hub *FriendHub) publishRaw(cleanUserID, safeType string, rawPayload []byte
 	shardIdx := friendReplayShardIndex(cleanUserID)
 	shard := &hub.replayShards[shardIdx]
 	userShard := &hub.userShards[shardIdx]
+	now := hub.currentTime()
+	cutoff := now.Add(-friendReplayEventMaxAge)
 
 	shard.mu.Lock()
 	if hub.closedAtomic.Load() {
@@ -1255,8 +1274,6 @@ func (hub *FriendHub) publishRaw(cleanUserID, safeType string, rawPayload []byte
 	seq := hub.nextEventSeq.Add(1)
 	ev := newFriendEventWithWireFrame(hub.bootNonce, seq, safeType, rawPayload)
 
-	now := hub.currentTime()
-	cutoff := now.Add(-friendReplayEventMaxAge)
 	ring := shard.rings[cleanUserID]
 	if ring == nil {
 		if len(shard.rings) >= maxFriendReplayUsersPerShard || shard.totalBytes >= maxFriendReplayBytesPerShard {

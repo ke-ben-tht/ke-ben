@@ -37,8 +37,19 @@ func (h *Handler) listAdminSchools(w http.ResponseWriter, req *http.Request) {
 	}
 	preExt, preSchool, cacheable := h.store.SchoolsCacheToken()
 	preVer := responseCacheVersion{v0: preExt, v1: preSchool}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-		schools, err := h.store.ListSchoolsView(ctx, *user)
+	var shardIdx uint32
+	var bucketIdx uint
+	var keyHash uint64
+	if cacheable {
+		var hit bool
+		shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+		if hit {
+			return
+		}
+	}
+	actor := *user
+	h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		schools, err := h.store.ListSchoolsView(ctx, actor)
 		if err != nil {
 			return responseCacheVersion{}, false, err
 		}
@@ -71,7 +82,7 @@ func (h *Handler) createAdminSchool(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, created)
+	writeJSON(w, http.StatusCreated, &created)
 }
 
 func (h *Handler) updateAdminSchool(w http.ResponseWriter, req *http.Request) {
@@ -95,7 +106,7 @@ func (h *Handler) updateAdminSchool(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, &updated)
 }
 
 func (h *Handler) listAdminInvites(w http.ResponseWriter, req *http.Request) {
@@ -113,8 +124,19 @@ func (h *Handler) listAdminInvites(w http.ResponseWriter, req *http.Request) {
 	}
 	preExt, preInvites, preSchool, cacheable := h.store.AdminInvitesCacheToken()
 	preVer := responseCacheVersion{v0: preExt, v1: preInvites, v2: preSchool}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-		invites, err := h.store.ListSchoolInviteCodesView(ctx, *user, schoolFilter)
+	var shardIdx uint32
+	var bucketIdx uint
+	var keyHash uint64
+	if cacheable {
+		var hit bool
+		shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+		if hit {
+			return
+		}
+	}
+	actor := *user
+	h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		invites, err := h.store.ListSchoolInviteCodesView(ctx, actor, schoolFilter)
 		if err != nil {
 			return responseCacheVersion{}, false, err
 		}
@@ -147,7 +169,7 @@ func (h *Handler) createAdminSchoolInvite(w http.ResponseWriter, req *http.Reque
 		h.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, invite)
+	writeJSON(w, http.StatusCreated, &invite)
 }
 
 func (h *Handler) listAdminUsers(w http.ResponseWriter, req *http.Request) {
@@ -156,9 +178,36 @@ func (h *Handler) listAdminUsers(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	rawQuery := req.URL.RawQuery
-	schoolFilter := strings.TrimSpace(queryParam(rawQuery, "school_id"))
-	roleFilter := strings.ToLower(strings.TrimSpace(queryParam(rawQuery, "role")))
+	var rawSchoolFilter, rawRoleFilter string
+	var seenSchool, seenRole bool
+	for remaining := req.URL.RawQuery; remaining != ""; {
+		var seg string
+		if amp := strings.IndexByte(remaining, '&'); amp >= 0 {
+			seg = remaining[:amp]
+			remaining = remaining[amp+1:]
+		} else {
+			seg = remaining
+			remaining = ""
+		}
+		k, v, ok := parseQueryKeyVal(seg)
+		if !ok {
+			continue
+		}
+		switch k {
+		case "school_id":
+			if !seenSchool {
+				rawSchoolFilter = v
+				seenSchool = true
+			}
+		case "role":
+			if !seenRole {
+				rawRoleFilter = v
+				seenRole = true
+			}
+		}
+	}
+	schoolFilter := strings.TrimSpace(rawSchoolFilter)
+	roleFilter := strings.ToLower(strings.TrimSpace(rawRoleFilter))
 	key := responseCacheKey{
 		route:         cachedRouteAdminUsers,
 		role:          user.Role,
@@ -168,8 +217,19 @@ func (h *Handler) listAdminUsers(w http.ResponseWriter, req *http.Request) {
 	}
 	preExt, preUsers, preAssign, preSchool, cacheable := h.store.AdminUsersCacheToken()
 	preVer := responseCacheVersion{v0: preExt, v1: preUsers, v2: preAssign, v3: preSchool}
-	h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-		users, err := h.store.ListManagedUsersFilteredView(ctx, *user, schoolFilter, roleFilter)
+	var shardIdx uint32
+	var bucketIdx uint
+	var keyHash uint64
+	if cacheable {
+		var hit bool
+		shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+		if hit {
+			return
+		}
+	}
+	actor := *user
+	h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+		users, err := h.store.ListManagedUsersFilteredView(ctx, actor, schoolFilter, roleFilter)
 		if err != nil {
 			return responseCacheVersion{}, false, err
 		}
@@ -202,7 +262,7 @@ func (h *Handler) createAdminUser(w http.ResponseWriter, req *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, created)
+	writeJSON(w, http.StatusCreated, &created)
 }
 
 func (h *Handler) updateAdminUserStatus(w http.ResponseWriter, req *http.Request) {
@@ -229,7 +289,7 @@ func (h *Handler) updateAdminUserStatus(w http.ResponseWriter, req *http.Request
 	if updated.Status != store.UserStatusActive {
 		h.revokeUserActiveSessions(updated.ID)
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, &updated)
 }
 
 func (h *Handler) resetAdminUserPassword(w http.ResponseWriter, req *http.Request) {
@@ -254,7 +314,7 @@ func (h *Handler) resetAdminUserPassword(w http.ResponseWriter, req *http.Reques
 		return
 	}
 	h.revokeUserActiveSessions(updated.ID)
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, &updated)
 }
 
 func (h *Handler) setAdminCounselorSchools(w http.ResponseWriter, req *http.Request) {
@@ -281,5 +341,5 @@ func (h *Handler) setAdminCounselorSchools(w http.ResponseWriter, req *http.Requ
 	if h.cases != nil && h.cases.hub != nil {
 		h.cases.hub.DisconnectUser(updated.ID)
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, &updated)
 }

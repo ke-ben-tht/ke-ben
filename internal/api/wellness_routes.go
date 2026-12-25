@@ -77,7 +77,7 @@ func (wh *WellnessHandler) createCheckin(h *Handler) http.HandlerFunc {
 			h.writeStoreError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, result)
+		writeJSON(w, http.StatusCreated, &result)
 	}
 }
 
@@ -105,8 +105,19 @@ func (wh *WellnessHandler) listCheckins(h *Handler) http.HandlerFunc {
 		}
 		preExt, preMood, cacheable := wh.store.UserCheckinsCacheTokenFor(userID)
 		preVer := responseCacheVersion{v0: preExt, v1: preMood}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			items, err := wh.store.ListMoodCheckinsView(ctx, userID, limit)
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		missLimit := limit
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			items, err := wh.store.ListMoodCheckinsView(ctx, userID, missLimit)
 			if err != nil {
 				return responseCacheVersion{}, false, err
 			}
@@ -142,31 +153,17 @@ func (wh *WellnessHandler) createWHO5(h *Handler) http.HandlerFunc {
 			return
 		}
 
-		cooldownKey := rateKey{scope: rateScopeWHO5CooldownUser, key: user.ID}
-		minuteKey := rateKey{scope: rateScopeWHO5User, key: user.ID}
-		hourKey := rateKey{scope: rateScopeWHO5HourlyUser, key: user.ID}
-		if limited, retryAfter := h.rateShards.peekWindowAt(now, cooldownKey, 1, who5UserCooldownWindow); limited {
-			writeRateLimitedWithReason(w, retryAfter, "who5 cooldown")
-			return
+		who5Specs := [3]rateWindowSpec{
+			{scope: rateScopeWHO5CooldownUser, limit: 1, window: who5UserCooldownWindow},
+			{scope: rateScopeWHO5User, limit: who5UserAttemptsPerMinute, window: time.Minute},
+			{scope: rateScopeWHO5HourlyUser, limit: who5UserAttemptsPerHour, window: time.Hour},
 		}
-		if limited, retryAfter := h.rateShards.peekWindowAt(now, minuteKey, who5UserAttemptsPerMinute, time.Minute); limited {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-		if limited, retryAfter := h.rateShards.peekWindowAt(now, hourKey, who5UserAttemptsPerHour, time.Hour); limited {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, cooldownKey, 1, who5UserCooldownWindow); !allowed {
-			writeRateLimitedWithReason(w, retryAfter, "who5 cooldown")
-			return
-		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, minuteKey, who5UserAttemptsPerMinute, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, hourKey, who5UserAttemptsPerHour, time.Hour); !allowed {
-			writeRateLimited(w, retryAfter)
+		if allowed, retryAfter, rejectedIdx := h.rateShards.allowWindowsAtomicAt(now, user.ID, who5Specs[:]); !allowed {
+			if rejectedIdx == 0 {
+				writeRateLimitedWithReason(w, retryAfter, "who5 cooldown")
+			} else {
+				writeRateLimited(w, retryAfter)
+			}
 			return
 		}
 
@@ -175,7 +172,7 @@ func (wh *WellnessHandler) createWHO5(h *Handler) http.HandlerFunc {
 			h.writeStoreError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, result)
+		writeJSON(w, http.StatusCreated, &result)
 	}
 }
 
@@ -208,7 +205,7 @@ func buildWHO5AnalysisInput(current store.WHO5Assessment, previous *store.WHO5As
 
 func (wh *WellnessHandler) analyzeWHO5(h *Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		user, ok := userFromRequest(w, req)
+		user, ok := userRefFromRequest(w, req)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -227,7 +224,10 @@ func (wh *WellnessHandler) analyzeWHO5(h *Handler) http.HandlerFunc {
 		}
 
 		if cached, hit := wh.proxy.LookupWHO5Analysis(user.ID, assessmentID); hit {
-			writeJSON(w, http.StatusOK, cached)
+			bufPtr := borrowJSONByteSlice()
+			*bufPtr = append(appendWHO5AnalysisResultJSON(*bufPtr, &cached), '\n')
+			writeJSONBytes(w, http.StatusOK, *bufPtr)
+			releaseJSONByteSlice(bufPtr)
 			return
 		}
 
@@ -237,31 +237,17 @@ func (wh *WellnessHandler) analyzeWHO5(h *Handler) http.HandlerFunc {
 			return
 		}
 
-		cooldownKey := rateKey{scope: rateScopeWHO5AnalyzeCooldownUser, key: user.ID}
-		minuteKey := rateKey{scope: rateScopeWHO5AnalyzeUser, key: user.ID}
-		hourKey := rateKey{scope: rateScopeWHO5AnalyzeHourlyUser, key: user.ID}
-		if limited, retryAfter := h.rateShards.peekWindowAt(now, cooldownKey, 1, who5AnalyzeUserCooldownWindow); limited {
-			writeRateLimitedWithReason(w, retryAfter, "who5 analyze cooldown")
-			return
+		analyzeSpecs := [3]rateWindowSpec{
+			{scope: rateScopeWHO5AnalyzeCooldownUser, limit: 1, window: who5AnalyzeUserCooldownWindow},
+			{scope: rateScopeWHO5AnalyzeUser, limit: who5AnalyzeUserAttemptsPerMinute, window: time.Minute},
+			{scope: rateScopeWHO5AnalyzeHourlyUser, limit: who5AnalyzeUserAttemptsPerHour, window: time.Hour},
 		}
-		if limited, retryAfter := h.rateShards.peekWindowAt(now, minuteKey, who5AnalyzeUserAttemptsPerMinute, time.Minute); limited {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-		if limited, retryAfter := h.rateShards.peekWindowAt(now, hourKey, who5AnalyzeUserAttemptsPerHour, time.Hour); limited {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, cooldownKey, 1, who5AnalyzeUserCooldownWindow); !allowed {
-			writeRateLimitedWithReason(w, retryAfter, "who5 analyze cooldown")
-			return
-		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, minuteKey, who5AnalyzeUserAttemptsPerMinute, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, hourKey, who5AnalyzeUserAttemptsPerHour, time.Hour); !allowed {
-			writeRateLimited(w, retryAfter)
+		if allowed, retryAfter, rejectedIdx := h.rateShards.allowWindowsAtomicAt(now, user.ID, analyzeSpecs[:]); !allowed {
+			if rejectedIdx == 0 {
+				writeRateLimitedWithReason(w, retryAfter, "who5 analyze cooldown")
+			} else {
+				writeRateLimited(w, retryAfter)
+			}
 			return
 		}
 
@@ -280,7 +266,10 @@ func (wh *WellnessHandler) analyzeWHO5(h *Handler) http.HandlerFunc {
 			writeServiceUnavailable(w, 5, "who5 analysis unavailable")
 			return
 		}
-		writeJSON(w, http.StatusOK, result)
+		bufPtr := borrowJSONByteSlice()
+		*bufPtr = append(appendWHO5AnalysisResultJSON(*bufPtr, &result), '\n')
+		writeJSONBytes(w, http.StatusOK, *bufPtr)
+		releaseJSONByteSlice(bufPtr)
 	}
 }
 
@@ -308,8 +297,19 @@ func (wh *WellnessHandler) listWHO5(h *Handler) http.HandlerFunc {
 		}
 		preExt, preWHO5, cacheable := wh.store.UserWHO5CacheTokenFor(userID)
 		preVer := responseCacheVersion{v0: preExt, v1: preWHO5}
-		h.serveCachedRoute(w, req, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			items, err := wh.store.ListWHO5AssessmentsView(ctx, userID, limit)
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, 0)
+			if hit {
+				return
+			}
+		}
+		missLimit := limit
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, 0, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			items, err := wh.store.ListWHO5AssessmentsView(ctx, userID, missLimit)
 			if err != nil {
 				return responseCacheVersion{}, false, err
 			}
@@ -345,13 +345,42 @@ func (wh *WellnessHandler) schoolMoodSummary(h *Handler) http.HandlerFunc {
 		actorSchoolID := strings.TrimSpace(user.SchoolID)
 		actorID := user.ID
 
-		days, ok := parseOptionalIntQuery(w, req, "days", true)
+		var rawDays, rawSchoolID string
+		var seenDays, seenSchool bool
+		for remaining := req.URL.RawQuery; remaining != ""; {
+			var seg string
+			if amp := strings.IndexByte(remaining, '&'); amp >= 0 {
+				seg = remaining[:amp]
+				remaining = remaining[amp+1:]
+			} else {
+				seg = remaining
+				remaining = ""
+			}
+			k, v, ok := parseQueryKeyVal(seg)
+			if !ok {
+				continue
+			}
+			switch k {
+			case "days":
+				if !seenDays {
+					rawDays = v
+					seenDays = true
+				}
+			case "school_id":
+				if !seenSchool {
+					rawSchoolID = v
+					seenSchool = true
+				}
+			}
+		}
+
+		days, ok := parseOptionalIntValue(w, rawDays, "days", true)
 		if !ok {
 			return
 		}
 		days = store.NormalizeMoodSummaryDays(days)
 
-		schoolID := strings.TrimSpace(queryParam(req.URL.RawQuery, "school_id"))
+		schoolID := strings.TrimSpace(rawSchoolID)
 		targetSchool := schoolID
 		if targetSchool == "" {
 			targetSchool = actorSchoolID
@@ -371,16 +400,29 @@ func (wh *WellnessHandler) schoolMoodSummary(h *Handler) http.HandlerFunc {
 			limit:   days,
 		}
 		preVer, cacheable := wh.moodSummaryCacheTokenFor(counselorID, targetSchool)
-		h.serveCachedRoute(w, req, key, preVer, cacheable, analyticsCacheTTL, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
-			actor := *user
-			summary, err := wh.store.GetSchoolMoodSummaryView(ctx, actor, schoolID, days)
+		var shardIdx uint32
+		var bucketIdx uint
+		var keyHash uint64
+		if cacheable {
+			var hit bool
+			shardIdx, bucketIdx, keyHash, hit = h.tryServeCachedJSONLocate(w, req, key, preVer, analyticsCacheTTL)
+			if hit {
+				return
+			}
+		}
+		actor := *user
+		missDays := days
+		missCounselorID := counselorID
+		missTargetSchool := targetSchool
+		h.serveCachedRouteLocated(w, req, shardIdx, bucketIdx, keyHash, key, preVer, cacheable, analyticsCacheTTL, func(ctx context.Context, buf *bytes.Buffer) (responseCacheVersion, bool, error) {
+			summary, err := wh.store.GetSchoolMoodSummaryView(ctx, actor, schoolID, missDays)
 			if err != nil {
 				return responseCacheVersion{}, false, err
 			}
 			if err := marshalJSONWithNewline(buf, &summary); err != nil {
 				return responseCacheVersion{}, false, err
 			}
-			postVer, postOK := wh.moodSummaryCacheTokenFor(counselorID, targetSchool)
+			postVer, postOK := wh.moodSummaryCacheTokenFor(missCounselorID, missTargetSchool)
 			return postVer, postOK, nil
 		})
 	}
@@ -448,28 +490,37 @@ func (wh *WellnessHandler) aiTurn(h *Handler) http.HandlerFunc {
 			}
 			dupReserved = dupLease.inFlightToken != 0
 
-			if !isIdempotentRetry {
-				burstKey := rateKey{scope: rateScopeAITurnBurstUser, key: user.ID}
+			var aiSpecsBuf [3]rateWindowSpec
+			aiSpecs := aiSpecsBuf[:0]
+			hasBurstSpec := !isIdempotentRetry
+			if hasBurstSpec {
+				burstScope := rateScopeAITurnBurstUser
 				if analysis.LatentFlags != 0 {
-					burstKey = rateKey{scope: rateScopeAITurnLatentBurstUser, key: user.ID}
+					burstScope = rateScopeAITurnLatentBurstUser
 				}
-				if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, burstKey, aiTurnUserBurstLimit, aiTurnUserBurstWindow); !allowed {
-					writeRateLimitedWithReason(w, retryAfter, "sending too fast")
-					return
-				}
+				aiSpecs = append(aiSpecs, rateWindowSpec{scope: burstScope, limit: aiTurnUserBurstLimit, window: aiTurnUserBurstWindow})
 			}
-			if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeAITurnUser, key: user.ID}, aiTurnUserAttemptsPerMinute, time.Minute); !allowed {
+			aiSpecs = append(aiSpecs,
+				rateWindowSpec{scope: rateScopeAITurnUser, limit: aiTurnUserAttemptsPerMinute, window: time.Minute},
+				rateWindowSpec{scope: rateScopeAITurnCeilingUser, limit: ceilingLimit, window: time.Minute},
+			)
+			if allowed, retryAfter, rejectedIdx := h.rateShards.allowWindowsAtomicAt(now, user.ID, aiSpecs); !allowed {
+				if hasBurstSpec && rejectedIdx == 0 {
+					writeRateLimitedWithReason(w, retryAfter, "sending too fast")
+				} else {
+					writeRateLimited(w, retryAfter)
+				}
+				return
+			}
+		} else {
+			redSpecs := [2]rateWindowSpec{
+				{scope: rateScopeAITurnRedUser, limit: aiTurnRedUserAttemptsPerMinute, window: time.Minute},
+				{scope: rateScopeAITurnCeilingUser, limit: ceilingLimit, window: time.Minute},
+			}
+			if allowed, retryAfter, _ := h.rateShards.allowWindowsAtomicAt(now, user.ID, redSpecs[:]); !allowed {
 				writeRateLimited(w, retryAfter)
 				return
 			}
-		} else if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, rateKey{scope: rateScopeAITurnRedUser, key: user.ID}, aiTurnRedUserAttemptsPerMinute, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
-		}
-
-		if allowed, retryAfter := h.rateShards.allowWindowWithRetryAt(now, ceilingKey, ceilingLimit, time.Minute); !allowed {
-			writeRateLimited(w, retryAfter)
-			return
 		}
 
 		if savedNickname := strings.TrimSpace(user.Prefs.AINickname); savedNickname != "" {
@@ -522,7 +573,10 @@ func (wh *WellnessHandler) aiTurn(h *Handler) http.HandlerFunc {
 			}
 		}
 
-		writeJSON(w, http.StatusOK, resp)
+		bufPtr := borrowJSONByteSlice()
+		*bufPtr = append(appendAITurnResponseJSON(*bufPtr, &resp), '\n')
+		writeJSONBytes(w, http.StatusOK, *bufPtr)
+		releaseJSONByteSlice(bufPtr)
 	}
 }
 

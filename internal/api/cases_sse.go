@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -21,6 +20,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"keben/internal/store"
 )
@@ -433,6 +433,9 @@ func (sub CaseSubscription) Drain(dst []*CaseEvent, maxCount int) ([]*CaseEvent,
 		subscriber.count -= uint16(toTake)
 		if subscriber.count == 0 {
 			subscriber.head = 0
+			if len(subscriber.overflow) >= 32 {
+				subscriber.overflow = nil
+			}
 		}
 	}
 	if subscriber.count > 0 && !subscriber.closed {
@@ -616,11 +619,15 @@ func (e caseSubscriberEntry) remove(sub *caseSubscriber) (caseSubscriberEntry, b
 	return e, false
 }
 
-type caseSubscriberShard struct {
+type caseSubscriberShardData struct {
 	mu     sync.RWMutex
 	closed bool
 	slots  map[string]caseSubscriberEntry
-	_      [32]byte
+}
+
+type caseSubscriberShard struct {
+	caseSubscriberShardData
+	_ [(64 - unsafe.Sizeof(caseSubscriberShardData{})%64) % 64]byte
 }
 
 type shardedCaseSubscribers struct {
@@ -630,7 +637,7 @@ type shardedCaseSubscribers struct {
 	tokenShards [caseSubscriberShardCount]caseSubscriberShard
 }
 
-type caseReplayShard struct {
+type caseReplayShardData struct {
 	mu                   sync.Mutex
 	history              map[string]*schoolEventRing
 	evictedRingMaxID     uint64
@@ -643,6 +650,16 @@ type caseReplayShard struct {
 	lruHead              *schoolEventRing
 	lruTail              *schoolEventRing
 }
+
+type caseReplayShard struct {
+	caseReplayShardData
+	_ [(64 - unsafe.Sizeof(caseReplayShardData{})%64) % 64]byte
+}
+
+var (
+	_ [0]byte = [unsafe.Sizeof(caseSubscriberShard{}) % 64]byte{}
+	_ [0]byte = [unsafe.Sizeof(caseReplayShard{}) % 64]byte{}
+)
 
 func (s *caseReplayShard) unlinkLRULocked(ring *schoolEventRing) {
 	if ring == nil || !ring.inLRU {
@@ -1568,9 +1585,9 @@ func (hub *CaseHub) recordReplayLocked(
 	ev CaseEvent,
 	safeEventType string,
 	rawPayload []byte,
+	now time.Time,
+	cutoff time.Time,
 ) (*schoolEventRing, *CaseEvent) {
-	now := hub.currentTime()
-	cutoff := now.Add(-replayEventMaxAge)
 	maxReplayPerShard := hub.maxReplayPerShard
 	if maxReplayPerShard <= 0 {
 		maxReplayPerShard = maxCaseReplaySchoolsShard
@@ -1612,6 +1629,8 @@ func (hub *CaseHub) publishEncoded(trimmedScope string, ev CaseEvent, safeEventT
 		return
 	}
 
+	now := hub.currentTime()
+	cutoff := now.Add(-replayEventMaxAge)
 	shard := &hub.replayShards[caseReplayShardIndex(trimmedScope)]
 	if hub.singleScopePerSubscriber {
 		shard.mu.Lock()
@@ -1619,7 +1638,7 @@ func (hub *CaseHub) publishEncoded(trimmedScope string, ev CaseEvent, safeEventT
 			shard.mu.Unlock()
 			return
 		}
-		ring, publishedEvent := hub.recordReplayLocked(shard, trimmedScope, ev, safeEventType, rawPayload)
+		ring, publishedEvent := hub.recordReplayLocked(shard, trimmedScope, ev, safeEventType, rawPayload, now, cutoff)
 
 		var subs []*caseSubscriber
 		closed := false
@@ -1672,7 +1691,7 @@ func (hub *CaseHub) publishEncoded(trimmedScope string, ev CaseEvent, safeEventT
 		return
 	}
 	shard.mu.Lock()
-	_, publishedEvent := hub.recordReplayLocked(shard, trimmedScope, ev, safeEventType, rawPayload)
+	_, publishedEvent := hub.recordReplayLocked(shard, trimmedScope, ev, safeEventType, rawPayload, now, cutoff)
 	shard.mu.Unlock()
 
 	var subs []*caseSubscriber
@@ -1968,10 +1987,7 @@ func (d *RedAlertDispatcher) Dispatch(ctx context.Context, c store.Case) error {
 		SLADueAt:  c.SLADueAt,
 		CreatedAt: c.CreatedAt,
 	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
+	encoded := appendRedAlertPayloadJSON(make([]byte, 0, 192), &payload)
 
 	d.mu.RLock()
 	client := d.client

@@ -41,12 +41,19 @@ var (
 	headerCORPSameOrigin        = []string{"same-origin"}[:1:1]
 	headerHSTS                  = []string{"max-age=31536000; includeSubDomains"}[:1:1]
 	headerContentTypeJSON       = []string{"application/json"}[:1:1]
+	headerContentTypeSSE        = []string{"text/event-stream"}[:1:1]
+	headerConnectionKeepAlive   = []string{"keep-alive"}[:1:1]
+	headerAccelBufferingNo      = []string{"no"}[:1:1]
 	headerCacheControlNoStore   = []string{"no-store"}[:1:1]
 	headerCacheControlSSE       = []string{"no-cache, no-store, no-transform"}[:1:1]
 	headerContentEncodingGzip   = []string{"gzip"}[:1:1]
 	headerVaryAcceptEncoding    = []string{"Accept-Encoding"}[:1:1]
-	headerRetryAfterBusy        = []string{"5"}[:1:1]
 	headerInternalErrorLen      = []string{strconv.Itoa(len(internalErrorJSONBody))}[:1:1]
+	errUnauthorizedJSONBody     = []byte("{\"error\":\"unauthorized\"}\n")
+	errForbiddenJSONBody        = []byte("{\"error\":\"forbidden\"}\n")
+	errRateLimitedJSONBody      = []byte("{\"error\":\"rate limit exceeded\"}\n")
+	errInvalidJSONBody          = []byte("{\"error\":\"invalid json body\"}\n")
+	errInternalJSONBodyBytes    = []byte(internalErrorJSONBody)
 	contentLengthHeaderCache    = buildContentLengthHeaderCache()
 )
 
@@ -72,6 +79,32 @@ func needsQueryUnescape(raw string) bool {
 		}
 	}
 	return false
+}
+
+func parseQueryKeyVal(seg string) (string, string, bool) {
+	if seg == "" || strings.IndexByte(seg, ';') >= 0 {
+		return "", "", false
+	}
+	rawKey, rawVal, hasEq := strings.Cut(seg, "=")
+	key := rawKey
+	if needsQueryUnescape(rawKey) {
+		var err error
+		key, err = url.QueryUnescape(rawKey)
+		if err != nil {
+			return "", "", false
+		}
+	}
+	if !hasEq || rawVal == "" {
+		return key, "", true
+	}
+	if !needsQueryUnescape(rawVal) {
+		return key, rawVal, true
+	}
+	val, err := url.QueryUnescape(rawVal)
+	if err != nil {
+		return "", "", false
+	}
+	return key, val, true
 }
 
 func queryParam(rawQuery, key string) string {
@@ -208,6 +241,12 @@ type assessmentsListResponse struct {
 	Assessments []store.WHO5Assessment `json:"assessments"`
 }
 
+type pushSubscriptionResponse struct {
+	Status   string `json:"status"`
+	ID       string `json:"id"`
+	Endpoint string `json:"endpoint"`
+}
+
 var defaultTrustedProxies = []netip.Prefix{
 	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("::1/128"),
@@ -217,10 +256,36 @@ func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
 	headers := w.Header()
 	headers["Content-Type"] = headerContentTypeJSON
 	headers["Cache-Control"] = headerCacheControlNoStore
-	if !hasSecurityHeadersSet(w) {
+	var req *http.Request
+	securitySet := false
+	switch typed := w.(type) {
+	case *recoveryResponseWriter:
+		securitySet = typed.securityHeadersSet
+		req = typed.req
+	case *gzipResponseWriter:
+		if rw, ok := typed.w.(*recoveryResponseWriter); ok {
+			securitySet = rw.securityHeadersSet
+		}
+		if !securitySet {
+			headers["X-Content-Type-Options"] = headerNoSniff
+		}
+		if typed.writeBufferedResponse(status, body) {
+			return
+		}
+		headers["Content-Length"] = contentLengthHeader(len(body))
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return
+	default:
+		if rw := recoveryWriterFromResponse(w); rw != nil {
+			securitySet = rw.securityHeadersSet
+			req = rw.req
+		}
+	}
+	if !securitySet {
 		headers["X-Content-Type-Options"] = headerNoSniff
 	}
-	if gzipWriter, ok := w.(*gzipResponseWriter); ok && gzipWriter.writeBufferedResponse(status, body) {
+	if len(body) >= gzipMinBytes && shouldServeGzipped(w, req) && writeDirectGzipResponse(w, status, body) {
 		return
 	}
 	headers["Content-Length"] = contentLengthHeader(len(body))
@@ -261,6 +326,9 @@ func stripWeakETagPrefix(tag string) string {
 func ifNoneMatchMatches(headerValues []string, etag string) bool {
 	if len(headerValues) == 0 || etag == "" {
 		return false
+	}
+	if len(headerValues) == 1 && headerValues[0] == etag {
+		return true
 	}
 	targetOpaque := stripWeakETagPrefix(etag)
 	for _, raw := range headerValues {
@@ -420,6 +488,23 @@ func (h *Handler) writeFriendMessagesResultWithETag(w http.ResponseWriter, req *
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
+	switch message {
+	case "unauthorized":
+		writeJSONBytes(w, status, errUnauthorizedJSONBody)
+		return
+	case "forbidden":
+		writeJSONBytes(w, status, errForbiddenJSONBody)
+		return
+	case "rate limit exceeded":
+		writeJSONBytes(w, status, errRateLimitedJSONBody)
+		return
+	case "invalid json body":
+		writeJSONBytes(w, status, errInvalidJSONBody)
+		return
+	case "internal error":
+		writeJSONBytes(w, status, errInternalJSONBodyBytes)
+		return
+	}
 	bufPtr := borrowJSONByteSlice()
 	*bufPtr = appendErrorJSON(*bufPtr, message)
 	writeJSONBytes(w, status, *bufPtr)
@@ -437,7 +522,7 @@ func writeRateLimitedWithReason(w http.ResponseWriter, retryAfterSeconds int, me
 	if strings.TrimSpace(message) == "" {
 		message = "rate limit exceeded"
 	}
-	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+	w.Header()["Retry-After"] = contentLengthHeader(retryAfterSeconds)
 	writeError(w, http.StatusTooManyRequests, message)
 }
 
@@ -448,11 +533,7 @@ func writeServiceUnavailable(w http.ResponseWriter, retryAfterSeconds int, messa
 	if strings.TrimSpace(message) == "" {
 		message = "service unavailable"
 	}
-	if retryAfterSeconds == 5 {
-		w.Header()["Retry-After"] = headerRetryAfterBusy
-	} else {
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
-	}
+	w.Header()["Retry-After"] = contentLengthHeader(retryAfterSeconds)
 	writeError(w, http.StatusServiceUnavailable, message)
 }
 
@@ -483,6 +564,9 @@ func decodeJSONBody(w http.ResponseWriter, req *http.Request, dst any, maxBytes 
 	req.Body = http.MaxBytesReader(w, req.Body, maxBytes)
 	buf := borrowJSONBuffer()
 	defer releaseJSONBuffer(buf)
+	if req.ContentLength > defaultJSONBufferCap && req.ContentLength <= maxBytes {
+		buf.Grow(int(req.ContentLength))
+	}
 	if _, err := buf.ReadFrom(req.Body); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -543,7 +627,7 @@ func (h *Handler) writeStoreError(w http.ResponseWriter, err error) {
 			writeRateLimited(w, 600)
 		}
 	case errors.Is(err, store.ErrMessageProfanity):
-		writeJSON(w, http.StatusUnprocessableEntity, codeErrorResponse{
+		writeJSON(w, http.StatusUnprocessableEntity, &codeErrorResponse{
 			Error: store.ErrMessageProfanity.Error(),
 			Code:  "profanity_blocked",
 		})
@@ -699,7 +783,7 @@ func clientIPWithTrusted(req *http.Request, trusted []netip.Prefix) string {
 	}
 
 	if peerTrusted {
-		if forwardedValues := req.Header.Values("X-Forwarded-For"); len(forwardedValues) > 0 {
+		if forwardedValues := req.Header["X-Forwarded-For"]; len(forwardedValues) > 0 {
 			sawAnyHop := false
 			for headerIdx := len(forwardedValues) - 1; headerIdx >= 0; headerIdx-- {
 				remaining := forwardedValues[headerIdx]
@@ -736,7 +820,7 @@ func clientIPWithTrusted(req *http.Request, trusted []netip.Prefix) string {
 			}
 			return peerAddr.String()
 		}
-		if realValues := req.Header.Values("X-Real-IP"); len(realValues) > 0 {
+		if realValues := req.Header["X-Real-Ip"]; len(realValues) > 0 {
 			if xReal := strings.TrimSpace(realValues[len(realValues)-1]); xReal != "" {
 				if realAddr, ok := parseForwardedAddr(xReal); ok && !isTrustedProxy(realAddr, trusted) {
 					return realAddr.String()

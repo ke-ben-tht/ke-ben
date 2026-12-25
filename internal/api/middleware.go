@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"slices"
@@ -83,7 +84,29 @@ func userFromRequest(w http.ResponseWriter, req *http.Request) (store.User, bool
 	return userFromContext(req.Context())
 }
 
+func tokenDigestFromRequest(w http.ResponseWriter, req *http.Request) ([sha256.Size]byte, bool) {
+	if rw := recoveryWriterFromResponse(w); rw != nil && rw.hasTokenDigest {
+		return rw.tokenDigest, true
+	}
+	digest, _, ok := digestAndHashBearerToken(bearerToken(req))
+	return digest, ok
+}
+
+func tokenDigestAndHashFromRequest(w http.ResponseWriter, req *http.Request) ([sha256.Size]byte, string, bool) {
+	if rw := recoveryWriterFromResponse(w); rw != nil && rw.hasTokenDigest {
+		var encoded [sha256.Size * 2]byte
+		hex.Encode(encoded[:], rw.tokenDigest[:])
+		return rw.tokenDigest, string(encoded[:]), true
+	}
+	return digestAndHashBearerToken(bearerToken(req))
+}
+
 func (h *Handler) requireAuth(allowedRoles ...string) func(http.HandlerFunc) http.HandlerFunc {
+	roleCount := len(allowedRoles)
+	var singleRole string
+	if roleCount == 1 {
+		singleRole = allowedRoles[0]
+	}
 	return func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, req *http.Request) {
 			token := bearerToken(req)
@@ -106,19 +129,26 @@ func (h *Handler) requireAuth(allowedRoles ...string) func(http.HandlerFunc) htt
 
 			tokenDigest := sha256BearerToken(token)
 			if cachedUser, ok := h.store.AuthenticateTokenDigestCachedOnly(tokenDigest); ok {
-				if !h.isKnownValidTokenDigest(tokenDigest) {
+				if !h.isKnownValidTokenDigestAt(tokenDigest, 0) {
 					preExt, preAuthSeq := h.store.AuthCacheGen()
 					if rechecked, stillOK := h.store.AuthenticateTokenDigestCachedOnly(tokenDigest); stillOK && rechecked.ID == cachedUser.ID {
 						h.rememberValidTokenIfFresh(tokenDigest, rechecked.ID, preExt, preAuthSeq)
 					}
 				}
-				if len(allowedRoles) > 0 && !slices.Contains(allowedRoles, cachedUser.Role) {
+				if roleCount == 1 {
+					if cachedUser.Role != singleRole {
+						writeError(w, http.StatusForbidden, "forbidden")
+						return
+					}
+				} else if roleCount > 1 && !slices.Contains(allowedRoles, cachedUser.Role) {
 					writeError(w, http.StatusForbidden, "forbidden")
 					return
 				}
 				if rw := recoveryWriterFromResponse(w); rw != nil {
 					rw.authedUser = cachedUser
 					rw.hasAuthedUser = true
+					rw.tokenDigest = tokenDigest
+					rw.hasTokenDigest = true
 					next(w, req)
 					return
 				}
@@ -127,8 +157,8 @@ func (h *Handler) requireAuth(allowedRoles ...string) func(http.HandlerFunc) htt
 				next(w, req.WithContext(ctx))
 				return
 			}
-			if limited, retryAfter := h.checkInvalidAuthRateLimit(req); limited {
-				if !h.isKnownValidTokenDigest(tokenDigest) {
+			if limited, retryAfter, nowNano := h.checkInvalidAuthRateLimitAt(req); limited {
+				if !h.isKnownValidTokenDigestAt(tokenDigest, nowNano) {
 					writeRateLimited(w, retryAfter)
 					return
 				}
@@ -172,7 +202,12 @@ func (h *Handler) requireAuth(allowedRoles ...string) func(http.HandlerFunc) htt
 			}
 			h.rememberValidTokenIfFresh(tokenDigest, user.ID, preExt, preAuthSeq)
 
-			if len(allowedRoles) > 0 && !slices.Contains(allowedRoles, user.Role) {
+			if roleCount == 1 {
+				if user.Role != singleRole {
+					writeError(w, http.StatusForbidden, "forbidden")
+					return
+				}
+			} else if roleCount > 1 && !slices.Contains(allowedRoles, user.Role) {
 				writeError(w, http.StatusForbidden, "forbidden")
 				return
 			}
@@ -180,6 +215,8 @@ func (h *Handler) requireAuth(allowedRoles ...string) func(http.HandlerFunc) htt
 			if rw := recoveryWriterFromResponse(w); rw != nil {
 				rw.authedUser = user
 				rw.hasAuthedUser = true
+				rw.tokenDigest = tokenDigest
+				rw.hasTokenDigest = true
 				next(w, req)
 				return
 			}

@@ -8,6 +8,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -32,8 +33,6 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
-
-	"golang.org/x/crypto/hkdf"
 
 	"keben/internal/store"
 )
@@ -61,12 +60,22 @@ const (
 	maxVAPIDTokenCacheEntries     = 128
 )
 
+const (
+	webPushCEKInfoStr   = "Content-Encoding: aes128gcm\x00"
+	webPushNonceInfoStr = "Content-Encoding: nonce\x00"
+)
+
 var (
-	webPushAuthInfoPrefix    = []byte("WebPush: info\x00")
-	webPushCEKInfo           = []byte("Content-Encoding: aes128gcm\x00")
-	webPushNonceInfo         = []byte("Content-Encoding: nonce\x00")
-	jwtHeaderES256B64        = base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ES256"}`))
-	defaultExactWebPushHosts = map[string]struct{}{
+	webPushAuthInfoPrefix     = []byte("WebPush: info\x00")
+	webPushCEKInfo            = []byte(webPushCEKInfoStr)
+	webPushNonceInfo          = []byte(webPushNonceInfoStr)
+	jwtHeaderES256B64         = base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ES256"}`))
+	headerPushContentEncoding = []string{"aes128gcm"}[:1:1]
+	headerPushContentType     = []string{"application/octet-stream"}[:1:1]
+	headerPushUrgencyNormal   = []string{"normal"}[:1:1]
+	headerPushUrgencyHigh     = []string{"high"}[:1:1]
+	headerPushTTLDefault      = []string{"86400"}[:1:1]
+	defaultExactWebPushHosts  = map[string]struct{}{
 		"fcm.googleapis.com":                {},
 		"android.googleapis.com":            {},
 		"updates.push.services.mozilla.com": {},
@@ -127,10 +136,11 @@ func (s *endpointBackoffState) setHeapIndex(idx int) {
 }
 
 type loadedVAPIDKeys struct {
-	publicKeyB64 string
-	publicRaw    []byte
-	privateKey   *ecdsa.PrivateKey
-	subject      string
+	publicKeyB64  string
+	publicKeyJSON []byte
+	publicRaw     []byte
+	privateKey    *ecdsa.PrivateKey
+	subject       string
 }
 
 type vapidTokenCacheKey struct {
@@ -140,8 +150,9 @@ type vapidTokenCacheKey struct {
 }
 
 type cachedVAPIDToken struct {
-	header     string
-	validUntil time.Time
+	header      string
+	headerSlice []string
+	validUntil  time.Time
 }
 
 type webPushDeliveryTask struct {
@@ -150,11 +161,10 @@ type webPushDeliveryTask struct {
 	allowLoopback bool
 	keys          *loadedVAPIDKeys
 	payloadBytes  []byte
-	ttlHeader     string
-	urgency       string
+	ttlHeader     []string
+	urgency       []string
 	topic         string
 	subscription  store.WebPushSubscription
-	wg            *sync.WaitGroup
 }
 
 type WebPushDispatcher struct {
@@ -188,6 +198,7 @@ type WebPushDispatcher struct {
 	cancel                 context.CancelFunc
 	jobWG                  sync.WaitGroup
 	workerWG               sync.WaitGroup
+	inFlightDeliverWG      sync.WaitGroup
 	deliverWG              sync.WaitGroup
 }
 
@@ -295,6 +306,7 @@ func (d *WebPushDispatcher) Close() {
 		if priorityDeliverQueue != nil {
 			close(priorityDeliverQueue)
 		}
+		d.inFlightDeliverWG.Wait()
 		d.deliverWG.Wait()
 		close(done)
 	}()
@@ -392,11 +404,17 @@ func parseVAPIDKeyPair(publicKeyB64, privateKeyB64, subject string) (*loadedVAPI
 		},
 		D: dVal,
 	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pubRaw)
+	pubJSON := make([]byte, 0, len(`{"public_key":""}`)+len(pubB64)+1)
+	pubJSON = append(pubJSON, `{"public_key":"`...)
+	pubJSON = append(pubJSON, pubB64...)
+	pubJSON = append(pubJSON, "\"}\n"...)
 	return &loadedVAPIDKeys{
-		publicKeyB64: base64.RawURLEncoding.EncodeToString(pubRaw),
-		publicRaw:    pubRaw,
-		privateKey:   priv,
-		subject:      cleanSub,
+		publicKeyB64:  pubB64,
+		publicKeyJSON: pubJSON,
+		publicRaw:     pubRaw,
+		privateKey:    priv,
+		subject:       cleanSub,
 	}, nil
 }
 
@@ -535,20 +553,25 @@ func canonicalPushHost(scheme string, parsed *url.URL) string {
 }
 
 func validateAndParsePushEndpoint(raw string, allowLoopback bool) (*url.URL, string, error) {
+	parsed, normalized, _, err := validateAndParsePushEndpointWithOrigin(raw, allowLoopback)
+	return parsed, normalized, err
+}
+
+func validateAndParsePushEndpointWithOrigin(raw string, allowLoopback bool) (*url.URL, string, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxWebPushEndpointLen {
-		return nil, "", errors.New("invalid push endpoint")
+		return nil, "", "", errors.New("invalid push endpoint")
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || !parsed.IsAbs() {
-		return nil, "", errors.New("invalid push endpoint URL")
+		return nil, "", "", errors.New("invalid push endpoint URL")
 	}
 	if parsed.User != nil || parsed.Fragment != "" {
-		return nil, "", errors.New("invalid push endpoint credentials or fragment")
+		return nil, "", "", errors.New("invalid push endpoint credentials or fragment")
 	}
 	host := strings.TrimSpace(parsed.Hostname())
 	if host == "" {
-		return nil, "", errors.New("missing push endpoint host")
+		return nil, "", "", errors.New("missing push endpoint host")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	ip, parseErr := netip.ParseAddr(host)
@@ -557,31 +580,31 @@ func validateAndParsePushEndpoint(raw string, allowLoopback bool) (*url.URL, str
 	isLoopbackName := lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")
 	if allowLoopback && (isLoopbackIP || isLoopbackName) {
 		if scheme != "http" && scheme != "https" {
-			return nil, "", errors.New("unsupported push endpoint scheme")
+			return nil, "", "", errors.New("unsupported push endpoint scheme")
 		}
 		parsed.Scheme = scheme
 		parsed.Host = canonicalPushHost(scheme, parsed)
-		return parsed, parsed.String(), nil
+		return parsed, parsed.String(), scheme + "://" + parsed.Host, nil
 	}
 	if scheme != "https" {
-		return nil, "", errors.New("push endpoint must use https")
+		return nil, "", "", errors.New("push endpoint must use https")
 	}
 	port := parsed.Port()
 	if port != "" && port != "443" {
-		return nil, "", errors.New("push endpoint must use default https port")
+		return nil, "", "", errors.New("push endpoint must use default https port")
 	}
 	if isLoopbackName || isBlockedWebhookHost(host) {
-		return nil, "", errors.New("push endpoint host is not allowed")
+		return nil, "", "", errors.New("push endpoint host is not allowed")
 	}
 	if parseErr == nil {
-		return nil, "", errors.New("push endpoint ip is not allowed")
+		return nil, "", "", errors.New("push endpoint ip is not allowed")
 	}
 	if !isAllowedWebPushHost(lowerHost) {
-		return nil, "", errors.New("push endpoint host is not allowed")
+		return nil, "", "", errors.New("push endpoint host is not allowed")
 	}
 	parsed.Scheme = scheme
 	parsed.Host = lowerHost
-	return parsed, parsed.String(), nil
+	return parsed, parsed.String(), scheme + "://" + lowerHost, nil
 }
 
 func validatePushEndpoint(raw string, allowLoopback bool) (string, error) {
@@ -644,8 +667,16 @@ func signVAPIDAuthHeader(endpoint string, keys *loadedVAPIDKeys, now time.Time) 
 }
 
 func (d *WebPushDispatcher) getVAPIDAuthHeader(origin string, keys *loadedVAPIDKeys, now time.Time) (string, error) {
+	slice, err := d.getVAPIDAuthHeaderSlice(origin, keys, now)
+	if err != nil || len(slice) == 0 {
+		return "", err
+	}
+	return slice[0], nil
+}
+
+func (d *WebPushDispatcher) getVAPIDAuthHeaderSlice(origin string, keys *loadedVAPIDKeys, now time.Time) ([]string, error) {
 	if d == nil || keys == nil {
-		return "", errors.New("vapid keys unavailable")
+		return nil, errors.New("vapid keys unavailable")
 	}
 	key := vapidTokenCacheKey{
 		origin:       origin,
@@ -655,21 +686,22 @@ func (d *WebPushDispatcher) getVAPIDAuthHeader(origin string, keys *loadedVAPIDK
 	d.vapidMu.RLock()
 	if entry, ok := d.vapidCache[key]; ok && now.Before(entry.validUntil) {
 		d.vapidMu.RUnlock()
-		return entry.header, nil
+		return entry.headerSlice, nil
 	}
 	d.vapidMu.RUnlock()
 
 	header, err := signVAPIDAuthHeaderForOrigin(origin, keys, now)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+	headerSlice := []string{header}[:1:1]
 
 	d.vapidMu.Lock()
 	if d.vapidCache == nil {
 		d.vapidCache = make(map[vapidTokenCacheKey]cachedVAPIDToken)
 	} else if entry, ok := d.vapidCache[key]; ok && now.Before(entry.validUntil) {
 		d.vapidMu.Unlock()
-		return entry.header, nil
+		return entry.headerSlice, nil
 	}
 	if len(d.vapidCache) >= maxVAPIDTokenCacheEntries {
 		for k, v := range d.vapidCache {
@@ -682,18 +714,35 @@ func (d *WebPushDispatcher) getVAPIDAuthHeader(origin string, keys *loadedVAPIDK
 		}
 	}
 	d.vapidCache[key] = cachedVAPIDToken{
-		header:     header,
-		validUntil: now.Add(vapidTokenCacheTTL),
+		header:      header,
+		headerSlice: headerSlice,
+		validUntil:  now.Add(vapidTokenCacheTTL),
 	}
 	d.vapidMu.Unlock()
-	return header, nil
+	return headerSlice, nil
+}
+
+func decodeBase64Stack(dst []byte, raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty encoded value")
+	}
+	var srcBuf [128]byte
+	if len(trimmed) <= len(srcBuf) && base64.RawURLEncoding.DecodedLen(len(trimmed)) <= len(dst) {
+		nSrc := copy(srcBuf[:], trimmed)
+		if n, err := base64.RawURLEncoding.Decode(dst, srcBuf[:nSrc]); err == nil {
+			return dst[:n], nil
+		}
+	}
+	return decodeBase64Flexible(trimmed)
 }
 
 func encryptWebPushPayload(p256dhB64, authB64 string, plaintext []byte) ([]byte, error) {
 	if len(plaintext) > maxWebPushPlaintextBytes {
 		return nil, errors.New("push payload exceeds size limit")
 	}
-	uaPubRaw, err := decodeBase64Flexible(p256dhB64)
+	var uaPubStack [65]byte
+	uaPubRaw, err := decodeBase64Stack(uaPubStack[:], p256dhB64)
 	if err != nil || len(uaPubRaw) != 65 || uaPubRaw[0] != 0x04 {
 		return nil, errors.New("invalid subscription p256dh key")
 	}
@@ -701,7 +750,8 @@ func encryptWebPushPayload(p256dhB64, authB64 string, plaintext []byte) ([]byte,
 	if err != nil {
 		return nil, errors.New("invalid subscription public key")
 	}
-	authSecret, err := decodeBase64Flexible(authB64)
+	var authStack [64]byte
+	authSecret, err := decodeBase64Stack(authStack[:], authB64)
 	if err != nil || len(authSecret) < 16 || len(authSecret) > 64 {
 		return nil, errors.New("invalid subscription auth secret")
 	}
@@ -722,9 +772,8 @@ func encryptWebPushPayload(p256dhB64, authB64 string, plaintext []byte) ([]byte,
 	keyInfo = append(keyInfo, uaPubRaw...)
 	keyInfo = append(keyInfo, asPubRaw...)
 
-	ikmReader := hkdf.New(sha256.New, sharedSecret, authSecret, keyInfo)
-	var ikm [32]byte
-	if _, err := io.ReadFull(ikmReader, ikm[:]); err != nil {
+	ikm, err := hkdf.Key(sha256.New, sharedSecret, authSecret, string(keyInfo), 32)
+	if err != nil {
 		return nil, err
 	}
 
@@ -733,19 +782,20 @@ func encryptWebPushPayload(p256dhB64, authB64 string, plaintext []byte) ([]byte,
 		return nil, err
 	}
 
-	cekReader := hkdf.New(sha256.New, ikm[:], salt[:], webPushCEKInfo)
-	var cek [16]byte
-	if _, err := io.ReadFull(cekReader, cek[:]); err != nil {
+	prk, err := hkdf.Extract(sha256.New, ikm, salt[:])
+	if err != nil {
+		return nil, err
+	}
+	cek, err := hkdf.Expand(sha256.New, prk, webPushCEKInfoStr, 16)
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := hkdf.Expand(sha256.New, prk, webPushNonceInfoStr, 12)
+	if err != nil {
 		return nil, err
 	}
 
-	nonceReader := hkdf.New(sha256.New, ikm[:], salt[:], webPushNonceInfo)
-	var nonce [12]byte
-	if _, err := io.ReadFull(nonceReader, nonce[:]); err != nil {
-		return nil, err
-	}
-
-	block, err := aes.NewCipher(cek[:])
+	block, err := aes.NewCipher(cek)
 	if err != nil {
 		return nil, err
 	}
@@ -754,24 +804,17 @@ func encryptWebPushPayload(p256dhB64, authB64 string, plaintext []byte) ([]byte,
 		return nil, err
 	}
 
-	var paddedStack [512]byte
-	var padded []byte
-	if len(plaintext)+1 <= len(paddedStack) {
-		padded = paddedStack[:len(plaintext)+1]
-	} else {
-		padded = make([]byte, len(plaintext)+1)
-	}
-	copy(padded, plaintext)
-	padded[len(plaintext)] = 0x02
-
 	headerLen := 16 + 4 + 1 + len(asPubRaw)
-	out := make([]byte, headerLen, headerLen+len(padded)+gcm.Overhead())
+	plainLen := len(plaintext) + 1
+	out := make([]byte, headerLen+plainLen, headerLen+plainLen+gcm.Overhead())
 	copy(out[:16], salt[:])
 	binary.BigEndian.PutUint32(out[16:20], webPushRecordSize)
 	out[20] = byte(len(asPubRaw))
-	copy(out[21:21+len(asPubRaw)], asPubRaw)
-	out = gcm.Seal(out, nonce[:], padded, nil)
-	return out, nil
+	copy(out[21:headerLen], asPubRaw)
+	copy(out[headerLen:headerLen+len(plaintext)], plaintext)
+	out[headerLen+len(plaintext)] = 0x02
+	sealed := gcm.Seal(out[headerLen:headerLen], nonce, out[headerLen:headerLen+plainLen], nil)
+	return out[:headerLen+len(sealed)], nil
 }
 
 func (d *WebPushDispatcher) enqueue(job webPushJob) {
@@ -866,7 +909,7 @@ func (d *WebPushDispatcher) runDeliverWorker(deliverQueue <-chan webPushDelivery
 	defer d.deliverWG.Done()
 	for task := range deliverQueue {
 		func() {
-			defer task.wg.Done()
+			defer d.inFlightDeliverWG.Done()
 			defer func() {
 				if rec := recover(); rec != nil && d.log != nil {
 					d.log.Error(
@@ -879,7 +922,7 @@ func (d *WebPushDispatcher) runDeliverWorker(deliverQueue <-chan webPushDelivery
 			if task.ctx.Err() != nil {
 				return
 			}
-			d.deliverToSubscription(
+			d.deliverToSubscriptionPrepared(
 				task.ctx,
 				task.client,
 				task.allowLoopback,
@@ -1052,10 +1095,33 @@ func (d *WebPushDispatcher) deliverToSubscription(
 	ttlHeader, urgency, topic string,
 	subscription store.WebPushSubscription,
 ) {
+	ttlSlice := headerPushTTLDefault
+	if ttlHeader != "86400" {
+		ttlSlice = []string{ttlHeader}[:1:1]
+	}
+	urgencySlice := headerPushUrgencyNormal
+	if urgency == "high" {
+		urgencySlice = headerPushUrgencyHigh
+	} else if urgency != "normal" {
+		urgencySlice = []string{urgency}[:1:1]
+	}
+	d.deliverToSubscriptionPrepared(ctx, client, allowLoopback, keys, payloadBytes, ttlSlice, urgencySlice, topic, subscription)
+}
+
+func (d *WebPushDispatcher) deliverToSubscriptionPrepared(
+	ctx context.Context,
+	client *http.Client,
+	allowLoopback bool,
+	keys *loadedVAPIDKeys,
+	payloadBytes []byte,
+	ttlHeaderSlice, urgencyHeaderSlice []string,
+	topic string,
+	subscription store.WebPushSubscription,
+) {
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	parsedEndpoint, cleanEndpoint, endpointErr := validateAndParsePushEndpoint(subscription.Endpoint, allowLoopback)
+	parsedEndpoint, cleanEndpoint, origin, endpointErr := validateAndParsePushEndpointWithOrigin(subscription.Endpoint, allowLoopback)
 	if endpointErr != nil {
 		d.clearEndpointBackoff(subscription.Endpoint)
 		d.deleteExpiredEndpoint(ctx, subscription.Endpoint)
@@ -1065,35 +1131,42 @@ func (d *WebPushDispatcher) deliverToSubscription(
 	if d.isEndpointBackedOff(cleanEndpoint, now) {
 		return
 	}
-	origin, originErr := pushEndpointOrigin(parsedEndpoint)
-	if originErr != nil {
-		return
-	}
 	body, encErr := encryptWebPushPayload(subscription.P256DH, subscription.Auth, payloadBytes)
 	if encErr != nil {
 		d.clearEndpointBackoff(cleanEndpoint)
 		d.deleteExpiredEndpoint(ctx, subscription.Endpoint)
 		return
 	}
-	authHeader, signErr := d.getVAPIDAuthHeader(origin, keys, now)
+	authHeaderSlice, signErr := d.getVAPIDAuthHeaderSlice(origin, keys, now)
 	if signErr != nil {
 		return
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, webPushRequestTimeout)
 	defer cancel()
-	httpReq, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, cleanEndpoint, bytes.NewReader(body))
-	if reqErr != nil {
-		return
-	}
-	httpReq.Header.Set("Authorization", authHeader)
-	httpReq.Header.Set("Content-Encoding", "aes128gcm")
-	httpReq.Header.Set("Content-Type", "application/octet-stream")
-	httpReq.Header.Set("TTL", ttlHeader)
-	httpReq.Header.Set("Urgency", urgency)
+	headers := make(http.Header, 6)
+	headers["Authorization"] = authHeaderSlice
+	headers["Content-Encoding"] = headerPushContentEncoding
+	headers["Content-Type"] = headerPushContentType
+	headers["Ttl"] = ttlHeaderSlice
+	headers["Urgency"] = urgencyHeaderSlice
 	if topic != "" {
-		httpReq.Header.Set("Topic", topic)
+		headers["Topic"] = []string{topic}[:1:1]
 	}
+	httpReq := (&http.Request{
+		Method:        http.MethodPost,
+		URL:           parsedEndpoint,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        headers,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Host:          parsedEndpoint.Host,
+		GetBody: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(body)), nil
+		},
+	}).WithContext(reqCtx)
 
 	resp, doErr := client.Do(httpReq)
 	if doErr != nil {
@@ -1115,7 +1188,7 @@ func (d *WebPushDispatcher) deliverToSubscription(
 		return
 	}
 	finishedAt := time.Now().UTC()
-	retryAfter := parseWebPushRetryAfterAt(resp.Header.Get("Retry-After"), finishedAt, webPushBackoffMax)
+	retryAfter := parseWebPushRetryAfterAt(firstHeaderValue(resp.Header, "Retry-After"), finishedAt, webPushBackoffMax)
 	d.recordEndpointFailure(cleanEndpoint, finishedAt, retryAfter)
 	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < http.StatusInternalServerError && d.log != nil {
 		d.log.Warn("web push endpoint rejected delivery", "host", parsedEndpoint.Host, "status", resp.StatusCode)
@@ -1150,10 +1223,15 @@ func (d *WebPushDispatcher) processJob(ctx context.Context, job webPushJob) {
 	if err != nil {
 		return
 	}
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil || len(payloadBytes) > maxWebPushPlaintextBytes {
+	bp := borrowJSONByteSlice()
+	*bp = appendWebPushPayloadJSON(*bp, &payload)
+	if len(*bp) > maxWebPushPlaintextBytes {
+		releaseJSONByteSlice(bp)
 		return
 	}
+	payloadBytes := make([]byte, len(*bp))
+	copy(payloadBytes, *bp)
+	releaseJSONByteSlice(bp)
 
 	d.clientMu.RLock()
 	client := d.client
@@ -1167,53 +1245,55 @@ func (d *WebPushDispatcher) processJob(ctx context.Context, job webPushJob) {
 	if ttl <= 0 {
 		ttl = 86400
 	}
-	ttlHeader := strconv.Itoa(ttl)
-	urgency := "normal"
+	ttlHeaderSlice := headerPushTTLDefault
+	if ttl != 86400 {
+		ttlHeaderSlice = contentLengthHeader(ttl)
+	}
+	urgencyHeaderSlice := headerPushUrgencyNormal
 	if job.highPriority {
-		urgency = "high"
+		urgencyHeaderSlice = headerPushUrgencyHigh
 	}
 	topic := ""
 	if payload.Tag != "" {
 		topic = sanitizePushTopic(payload.Tag)
 	}
 
-	if len(subs) == 1 {
-		d.deliverToSubscription(ctx, client, allowLoopback, keys, payloadBytes, ttlHeader, urgency, topic, subs[0])
-		return
-	}
-
 	deliverQueue := d.deliverQueue
 	if job.priorityLane {
 		deliverQueue = d.priorityDeliverQueue
 	}
-	var wg sync.WaitGroup
+	if deliverQueue == nil {
+		for i := range subs {
+			if ctx.Err() != nil {
+				break
+			}
+			d.deliverToSubscriptionPrepared(ctx, client, allowLoopback, keys, payloadBytes, ttlHeaderSlice, urgencyHeaderSlice, topic, subs[i])
+		}
+		return
+	}
 	for i := range subs {
 		if ctx.Err() != nil {
 			break
 		}
-		if deliverQueue != nil {
-			wg.Add(1)
-			select {
-			case deliverQueue <- webPushDeliveryTask{
-				ctx:           ctx,
-				client:        client,
-				allowLoopback: allowLoopback,
-				keys:          keys,
-				payloadBytes:  payloadBytes,
-				ttlHeader:     ttlHeader,
-				urgency:       urgency,
-				topic:         topic,
-				subscription:  subs[i],
-				wg:            &wg,
-			}:
-				continue
-			default:
-				wg.Done()
-			}
+		d.inFlightDeliverWG.Add(1)
+		task := webPushDeliveryTask{
+			ctx:           ctx,
+			client:        client,
+			allowLoopback: allowLoopback,
+			keys:          keys,
+			payloadBytes:  payloadBytes,
+			ttlHeader:     ttlHeaderSlice,
+			urgency:       urgencyHeaderSlice,
+			topic:         topic,
+			subscription:  subs[i],
 		}
-		d.deliverToSubscription(ctx, client, allowLoopback, keys, payloadBytes, ttlHeader, urgency, topic, subs[i])
+		select {
+		case deliverQueue <- task:
+		case <-ctx.Done():
+			d.inFlightDeliverWG.Done()
+			return
+		}
 	}
-	wg.Wait()
 }
 
 func sanitizePushTopic(raw string) string {
@@ -1247,7 +1327,7 @@ func (h *Handler) registerPushRoutes(mux *http.ServeMux) {
 }
 
 func (h *Handler) getVAPIDPublicKey(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -1265,13 +1345,11 @@ func (h *Handler) getVAPIDPublicKey(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusInternalServerError, "push key unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"public_key": keys.publicKeyB64,
-	})
+	writeJSONBytes(w, http.StatusOK, keys.publicKeyJSON)
 }
 
 func (h *Handler) upsertPushSubscription(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -1323,6 +1401,7 @@ func (h *Handler) upsertPushSubscription(w http.ResponseWriter, req *http.Reques
 
 	normalizedP256 := base64.RawURLEncoding.EncodeToString(p256Raw)
 	normalizedAuth := base64.RawURLEncoding.EncodeToString(authRaw)
+	_, tokenHash, _ := tokenDigestAndHashFromRequest(w, req)
 	saved, saveErr := h.store.UpsertWebPushSubscriptionWithSession(
 		req.Context(),
 		user.ID,
@@ -1330,21 +1409,21 @@ func (h *Handler) upsertPushSubscription(w http.ResponseWriter, req *http.Reques
 		normalizedP256,
 		normalizedAuth,
 		req.UserAgent(),
-		hashBearerToken(bearerToken(req)),
+		tokenHash,
 	)
 	if saveErr != nil {
 		h.writeStoreError(w, saveErr)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"status":   "subscribed",
-		"id":       saved.ID,
-		"endpoint": saved.Endpoint,
+	writeJSON(w, http.StatusOK, &pushSubscriptionResponse{
+		Status:   "subscribed",
+		ID:       saved.ID,
+		Endpoint: saved.Endpoint,
 	})
 }
 
 func (h *Handler) deletePushSubscription(w http.ResponseWriter, req *http.Request) {
-	user, ok := userFromRequest(w, req)
+	user, ok := userRefFromRequest(w, req)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return

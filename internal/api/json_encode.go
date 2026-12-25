@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"keben/internal/ai"
 	"keben/internal/store"
 )
 
@@ -1019,6 +1020,133 @@ func appendInviteCodeSliceJSON(dst []byte, codes []store.InviteCode) []byte {
 	return append(dst, ']')
 }
 
+func appendAITurnResponseJSON(dst []byte, r *ai.TurnResponse) []byte {
+	dst = append(dst, `{"session_id":`...)
+	dst = appendJSONString(dst, r.SessionID)
+	dst = append(dst, `,"reply":`...)
+	dst = appendJSONString(dst, r.Reply)
+	dst = append(dst, `,"level":`...)
+	dst = appendJSONString(dst, r.Level)
+	dst = append(dst, `,"flow":`...)
+	dst = appendJSONString(dst, r.Flow)
+	dst = append(dst, `,"turn":`...)
+	dst = strconv.AppendInt(dst, int64(r.Turn), 10)
+	dst = append(dst, `,"max_turns":`...)
+	dst = strconv.AppendInt(dst, int64(r.MaxTurns), 10)
+	dst = append(dst, `,"turn_limit_reached":`...)
+	dst = strconv.AppendBool(dst, r.TurnLimitReached)
+	dst = append(dst, `,"suggest_counselor":`...)
+	dst = strconv.AppendBool(dst, r.SuggestCounselor)
+	dst = append(dst, `,"create_red_case":`...)
+	dst = strconv.AppendBool(dst, r.CreateRedCase)
+	if r.Hotline != "" {
+		dst = append(dst, `,"hotline":`...)
+		dst = appendJSONString(dst, r.Hotline)
+	}
+	if r.BlockedBy != "" {
+		dst = append(dst, `,"blocked_by":`...)
+		dst = appendJSONString(dst, r.BlockedBy)
+	}
+	return append(dst, '}')
+}
+
+func appendWHO5AnalysisResultJSON(dst []byte, r *ai.WHO5AnalysisResult) []byte {
+	dst = append(dst, `{"assessment_id":`...)
+	dst = appendJSONString(dst, r.AssessmentID)
+	dst = append(dst, `,"source":`...)
+	dst = appendJSONString(dst, r.Source)
+	dst = append(dst, `,"tone":`...)
+	dst = appendJSONString(dst, r.Tone)
+	dst = append(dst, `,"headline":`...)
+	dst = appendJSONString(dst, r.Headline)
+	dst = append(dst, `,"summary":`...)
+	dst = appendJSONString(dst, r.Summary)
+	dst = append(dst, `,"chat_opener":`...)
+	dst = appendJSONString(dst, r.ChatOpener)
+	dst = append(dst, `,"suggest_counselor":`...)
+	dst = strconv.AppendBool(dst, r.SuggestCounselor)
+	if r.PreviousTotalScore != nil {
+		dst = append(dst, `,"previous_total_score":`...)
+		dst = strconv.AppendInt(dst, int64(*r.PreviousTotalScore), 10)
+	}
+	if r.PreviousCreatedAt != "" {
+		dst = append(dst, `,"previous_created_at":`...)
+		dst = appendJSONString(dst, r.PreviousCreatedAt)
+	}
+	if r.ScoreDelta != nil {
+		dst = append(dst, `,"score_delta":`...)
+		dst = strconv.AppendInt(dst, int64(*r.ScoreDelta), 10)
+	}
+	return append(dst, '}')
+}
+
+func appendCodeErrorResponseJSON(dst []byte, r *codeErrorResponse) []byte {
+	dst = append(dst, `{"error":`...)
+	dst = appendJSONString(dst, r.Error)
+	dst = append(dst, `,"code":`...)
+	dst = appendJSONString(dst, r.Code)
+	return append(dst, '}')
+}
+
+func appendWebPushPayloadJSON(dst []byte, p *WebPushPayload) []byte {
+	dst = append(dst, `{"type":`...)
+	dst = appendJSONString(dst, p.Type)
+	dst = append(dst, `,"title":`...)
+	dst = appendJSONString(dst, p.Title)
+	dst = append(dst, `,"body":`...)
+	dst = appendJSONString(dst, p.Body)
+	if p.Tag != "" {
+		dst = append(dst, `,"tag":`...)
+		dst = appendJSONString(dst, p.Tag)
+	}
+	if p.URL != "" {
+		dst = append(dst, `,"url":`...)
+		dst = appendJSONString(dst, p.URL)
+	}
+	if p.ThreadID != "" {
+		dst = append(dst, `,"thread_id":`...)
+		dst = appendJSONString(dst, p.ThreadID)
+	}
+	if p.CaseID != "" {
+		dst = append(dst, `,"case_id":`...)
+		dst = appendJSONString(dst, p.CaseID)
+	}
+	if p.Urgent {
+		dst = append(dst, `,"urgent":true`...)
+	}
+	if p.CreatedAt != "" {
+		dst = append(dst, `,"created_at":`...)
+		dst = appendJSONString(dst, p.CreatedAt)
+	}
+	return append(dst, '}')
+}
+
+func appendRedAlertPayloadJSON(dst []byte, p *RedAlertPayload) []byte {
+	dst = append(dst, `{"case_code":`...)
+	dst = appendJSONString(dst, p.CaseCode)
+	dst = append(dst, `,"school_id":`...)
+	dst = appendJSONString(dst, p.SchoolID)
+	dst = append(dst, `,"category":`...)
+	dst = appendJSONString(dst, p.Category)
+	dst = append(dst, `,"lane":`...)
+	dst = appendJSONString(dst, p.Lane)
+	dst = append(dst, `,"sla_due_at":`...)
+	dst = appendJSONString(dst, p.SLADueAt)
+	dst = append(dst, `,"created_at":`...)
+	dst = appendJSONString(dst, p.CreatedAt)
+	return append(dst, '}')
+}
+
+func appendPushSubscriptionResponseJSON(dst []byte, r *pushSubscriptionResponse) []byte {
+	dst = append(dst, `{"status":`...)
+	dst = appendJSONString(dst, r.Status)
+	dst = append(dst, `,"id":`...)
+	dst = appendJSONString(dst, r.ID)
+	dst = append(dst, `,"endpoint":`...)
+	dst = appendJSONString(dst, r.Endpoint)
+	return append(dst, '}')
+}
+
 func appendPayloadJSON(dst []byte, payload any) ([]byte, bool) {
 	switch v := payload.(type) {
 	case *store.FriendMessagesResult:
@@ -1219,6 +1347,48 @@ func appendPayloadJSON(dst []byte, payload any) ([]byte, bool) {
 		dst = append(dst, `,"case_code":`...)
 		dst = appendJSONString(dst, v.CaseCode)
 		return append(dst, '}'), true
+	case *ai.TurnResponse:
+		if v == nil {
+			return append(dst, "null"...), true
+		}
+		return appendAITurnResponseJSON(dst, v), true
+	case ai.TurnResponse:
+		return appendAITurnResponseJSON(dst, &v), true
+	case *ai.WHO5AnalysisResult:
+		if v == nil {
+			return append(dst, "null"...), true
+		}
+		return appendWHO5AnalysisResultJSON(dst, v), true
+	case ai.WHO5AnalysisResult:
+		return appendWHO5AnalysisResultJSON(dst, &v), true
+	case *codeErrorResponse:
+		if v == nil {
+			return append(dst, "null"...), true
+		}
+		return appendCodeErrorResponseJSON(dst, v), true
+	case codeErrorResponse:
+		return appendCodeErrorResponseJSON(dst, &v), true
+	case *WebPushPayload:
+		if v == nil {
+			return append(dst, "null"...), true
+		}
+		return appendWebPushPayloadJSON(dst, v), true
+	case WebPushPayload:
+		return appendWebPushPayloadJSON(dst, &v), true
+	case *RedAlertPayload:
+		if v == nil {
+			return append(dst, "null"...), true
+		}
+		return appendRedAlertPayloadJSON(dst, v), true
+	case RedAlertPayload:
+		return appendRedAlertPayloadJSON(dst, &v), true
+	case *pushSubscriptionResponse:
+		if v == nil {
+			return append(dst, "null"...), true
+		}
+		return appendPushSubscriptionResponseJSON(dst, v), true
+	case pushSubscriptionResponse:
+		return appendPushSubscriptionResponseJSON(dst, &v), true
 	default:
 		return nil, false
 	}
@@ -1232,8 +1402,67 @@ func estimateFriendMessageBytes(m *store.FriendMessage) int {
 	return size
 }
 
+func estimateFriendMessagesResultBytes(r *store.FriendMessagesResult) int {
+	total := 448 + len(r.Friendship.DisplayName) + len(r.Friendship.LastMessageBody)
+	for i := range r.Messages {
+		total += estimateFriendMessageBytes(&r.Messages[i])
+	}
+	return total
+}
+
+func estimateFriendEntrySliceBytes(entries []store.FriendEntry) int {
+	total := 32 + len(entries)*384
+	for i := range entries {
+		total += len(entries[i].DisplayName) + len(entries[i].LastMessageBody)
+	}
+	return total
+}
+
 func estimateCaseBytes(c *store.Case) int {
 	return 576 + len(c.Description) + len(c.ResolutionNote) + len(c.IncidentLocation)
+}
+
+func estimateCaseSliceBytes(cases []store.Case) int {
+	total := 32 + len(cases)*576
+	for i := range cases {
+		total += len(cases[i].Description) + len(cases[i].ResolutionNote) + len(cases[i].IncidentLocation)
+	}
+	return total
+}
+
+func estimateCaseDetailBytes(d *store.CaseDetail) int {
+	total := 96 + estimateCaseBytes(&d.Case)
+	for i := range d.Messages {
+		total += 256 + len(d.Messages[i].Body)
+	}
+	for i := range d.Attachments {
+		total += 320 + len(d.Attachments[i].FilePath) + len(d.Attachments[i].MetadataNote)
+	}
+	return total
+}
+
+func estimateCheckinsSliceBytes(items []store.MoodCheckin) int {
+	total := 32 + len(items)*256
+	for i := range items {
+		total += len(items[i].Note) + len(items[i].ContextTag)
+	}
+	return total
+}
+
+func estimateSchoolSliceBytes(schools []store.School) int {
+	total := 32 + len(schools)*224
+	for i := range schools {
+		total += len(schools[i].Name)
+	}
+	return total
+}
+
+func estimateAdminManagedUserSliceBytes(users []store.AdminManagedUser) int {
+	total := 32 + len(users)*288
+	for i := range users {
+		total += len(users[i].Name) + len(users[i].SchoolIDs)*32
+	}
+	return total
 }
 
 func estimatePayloadJSONBytes(payload any) int {
@@ -1242,16 +1471,16 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 448 + len(typed.Friendship.LastMessageBody) + len(typed.Messages)*512
+		return estimateFriendMessagesResultBytes(typed)
 	case store.FriendMessagesResult:
-		return 448 + len(typed.Friendship.LastMessageBody) + len(typed.Messages)*512
+		return estimateFriendMessagesResultBytes(&typed)
 	case *[]store.FriendEntry:
 		if typed == nil {
 			return 8
 		}
-		return 32 + len(*typed)*448
+		return estimateFriendEntrySliceBytes(*typed)
 	case []store.FriendEntry:
-		return 32 + len(typed)*448
+		return estimateFriendEntrySliceBytes(typed)
 	case *store.FriendEntry:
 		if typed == nil {
 			return 8
@@ -1277,9 +1506,9 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 32 + len(*typed)*896
+		return estimateCaseSliceBytes(*typed)
 	case []store.Case:
-		return 32 + len(typed)*896
+		return estimateCaseSliceBytes(typed)
 	case *store.Case:
 		if typed == nil {
 			return 8
@@ -1291,9 +1520,9 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 96 + estimateCaseBytes(&typed.Case) + len(typed.Messages)*384 + len(typed.Attachments)*384
+		return estimateCaseDetailBytes(typed)
 	case store.CaseDetail:
-		return 96 + estimateCaseBytes(&typed.Case) + len(typed.Messages)*384 + len(typed.Attachments)*384
+		return estimateCaseDetailBytes(&typed)
 	case *store.CaseMessage:
 		if typed == nil {
 			return 8
@@ -1319,9 +1548,9 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 32 + len(typed.Friends)*448
+		return 16 + estimateFriendEntrySliceBytes(typed.Friends)
 	case friendsListResponse:
-		return 32 + len(typed.Friends)*448
+		return 16 + estimateFriendEntrySliceBytes(typed.Friends)
 	case *store.User:
 		if typed == nil {
 			return 8
@@ -1333,9 +1562,9 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 32 + len(typed.Checkins)*288
+		return 16 + estimateCheckinsSliceBytes(typed.Checkins)
 	case checkinsListResponse:
-		return 32 + len(typed.Checkins)*288
+		return 16 + estimateCheckinsSliceBytes(typed.Checkins)
 	case *assessmentsListResponse:
 		if typed == nil {
 			return 8
@@ -1375,9 +1604,9 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 32 + len(*typed)*256
+		return estimateSchoolSliceBytes(*typed)
 	case []store.School:
-		return 32 + len(typed)*256
+		return estimateSchoolSliceBytes(typed)
 	case *store.School:
 		if typed == nil {
 			return 8
@@ -1389,9 +1618,9 @@ func estimatePayloadJSONBytes(payload any) int {
 		if typed == nil {
 			return 8
 		}
-		return 32 + len(*typed)*320
+		return estimateAdminManagedUserSliceBytes(*typed)
 	case []store.AdminManagedUser:
-		return 32 + len(typed)*320
+		return estimateAdminManagedUserSliceBytes(typed)
 	case *store.AdminManagedUser:
 		if typed == nil {
 			return 8
@@ -1424,6 +1653,48 @@ func estimatePayloadJSONBytes(payload any) int {
 		return 32
 	case deletedCaseResponse:
 		return 128 + len(typed.Status) + len(typed.CaseID) + len(typed.CaseCode)
+	case *ai.TurnResponse:
+		if typed == nil {
+			return 8
+		}
+		return 256 + len(typed.Reply) + len(typed.Hotline)
+	case ai.TurnResponse:
+		return 256 + len(typed.Reply) + len(typed.Hotline)
+	case *ai.WHO5AnalysisResult:
+		if typed == nil {
+			return 8
+		}
+		return 256 + len(typed.Headline) + len(typed.Summary) + len(typed.ChatOpener)
+	case ai.WHO5AnalysisResult:
+		return 256 + len(typed.Headline) + len(typed.Summary) + len(typed.ChatOpener)
+	case *codeErrorResponse:
+		if typed == nil {
+			return 8
+		}
+		return 48 + len(typed.Error) + len(typed.Code)
+	case codeErrorResponse:
+		return 48 + len(typed.Error) + len(typed.Code)
+	case *WebPushPayload:
+		if typed == nil {
+			return 8
+		}
+		return 192 + len(typed.Title) + len(typed.Body) + len(typed.Tag) + len(typed.URL)
+	case WebPushPayload:
+		return 192 + len(typed.Title) + len(typed.Body) + len(typed.Tag) + len(typed.URL)
+	case *RedAlertPayload:
+		if typed == nil {
+			return 8
+		}
+		return 256
+	case RedAlertPayload:
+		return 256
+	case *pushSubscriptionResponse:
+		if typed == nil {
+			return 8
+		}
+		return 96 + len(typed.ID) + len(typed.Endpoint)
+	case pushSubscriptionResponse:
+		return 96 + len(typed.ID) + len(typed.Endpoint)
 	default:
 		return 0
 	}
