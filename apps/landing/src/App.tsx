@@ -75,8 +75,10 @@ export function App() {
     const { locale, messages, setLocale } = useLocale(route);
     const { isDark, toggleTheme } = useTheme();
     const { scrollToTarget, resizeScroll } = useSmoothScroll();
-    const [isScrolled, setIsScrolled] = useState(false);
     const [introPhase, setIntroPhase] = useState<IntroPhase>(() => readInitialIntroPhase(route));
+    const [shouldMountFooter, setShouldMountFooter] = useState<boolean>(
+        () => route === 'home' && (readInitialIntroPhase(route) === 'done' || hasDeepLinkHash()),
+    );
     const [SectionsComponent, setSectionsComponent] = useState(() => {
         if (route === 'home') {
             prefetchSectionMessages(locale);
@@ -84,7 +86,7 @@ export function App() {
         return lazy(loadLandingSections);
     });
     const [FooterComponent, setFooterComponent] = useState(() => {
-        if (route === 'home') {
+        if (route === 'home' && (introPhase === 'done' || hasDeepLinkHash())) {
             prefetchFooterCopy(locale);
         }
         return lazy(loadLandingFooter);
@@ -112,8 +114,47 @@ export function App() {
             prefetchDevlogsCopy(locale);
             return;
         }
-        prefetchLocaleBundles(locale);
-    }, [locale, route]);
+        if (shouldMountFooter) {
+            prefetchLocaleBundles(locale);
+            return;
+        }
+        prefetchSectionMessages(locale);
+    }, [locale, route, shouldMountFooter]);
+
+    useEffect(() => {
+        if (route !== 'home') {
+            return;
+        }
+        if (introPhase === 'done' || hasDeepLinkHash()) {
+            setShouldMountFooter(true);
+            return;
+        }
+        if (shouldMountFooter) {
+            return;
+        }
+        let cancelled = false;
+        const mountFooter = () => {
+            if (!cancelled) {
+                setShouldMountFooter(true);
+            }
+        };
+        const idleWindow = window as Window & {
+            requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
+            cancelIdleCallback?: (handle: number) => void;
+        };
+        if (typeof idleWindow.requestIdleCallback === 'function') {
+            const handle = idleWindow.requestIdleCallback(mountFooter, { timeout: 2500 });
+            return () => {
+                cancelled = true;
+                idleWindow.cancelIdleCallback?.(handle);
+            };
+        }
+        const timerId = window.setTimeout(mountFooter, 1500);
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timerId);
+        };
+    }, [introPhase, route, shouldMountFooter]);
 
     useEffect(() => {
         if (previousRouteRef.current === route) {
@@ -250,16 +291,17 @@ export function App() {
     }, [flushPendingNavigation]);
 
     useEffect(() => {
-        const updateScrolled = (scrollY: number) => {
+        if (introPhase === 'done') {
+            return;
+        }
+        const updateIntroOnScroll = (scrollY: number) => {
             if (scrollY > 1) {
-                setIntroPhase((previousPhase) => (previousPhase === 'done' ? previousPhase : 'done'));
+                setIntroPhase('done');
             }
-            const hasScrolled = scrollY > 48;
-            setIsScrolled((previousScrolled) => (previousScrolled === hasScrolled ? previousScrolled : hasScrolled));
         };
-        updateScrolled(window.scrollY);
-        return subscribeScroll(updateScrolled);
-    }, []);
+        updateIntroOnScroll(window.scrollY);
+        return subscribeScroll(updateIntroOnScroll);
+    }, [introPhase]);
 
     const commitRouteNavigation = useCallback(
         (nextRoute: LandingRoute) => {
@@ -390,7 +432,6 @@ export function App() {
                             <HeroSection
                                 messages={messages.hero}
                                 isDark={isDark}
-                                isScrolled={isScrolled}
                                 introPhase={introPhase}
                                 onIntroReveal={handleIntroReveal}
                                 onExplore={handleExplore}
@@ -419,24 +460,26 @@ export function App() {
                         </main>
 
                         <div className="landing-bottom" inert={isIntroPlaying || undefined}>
-                            <ChunkErrorBoundary
-                                onRetry={handleRetryFooterChunk}
-                                fallback={(retry) => (
-                                    <ChunkLoadFallback
-                                        message={messages.recovery.footerMessage}
-                                        retryLabel={messages.recovery.retryLabel}
-                                        hotlineLabel={messages.recovery.hotlineLabel}
-                                        onRetry={retry}
-                                    />
-                                )}
-                            >
-                                <Suspense fallback={null}>
-                                    <FooterComponent
-                                        locale={locale}
-                                        onBackToTop={handleBackToTop}
-                                    />
-                                </Suspense>
-                            </ChunkErrorBoundary>
+                            {shouldMountFooter ? (
+                                <ChunkErrorBoundary
+                                    onRetry={handleRetryFooterChunk}
+                                    fallback={(retry) => (
+                                        <ChunkLoadFallback
+                                            message={messages.recovery.footerMessage}
+                                            retryLabel={messages.recovery.retryLabel}
+                                            hotlineLabel={messages.recovery.hotlineLabel}
+                                            onRetry={retry}
+                                        />
+                                    )}
+                                >
+                                    <Suspense fallback={null}>
+                                        <FooterComponent
+                                            locale={locale}
+                                            onBackToTop={handleBackToTop}
+                                        />
+                                    </Suspense>
+                                </ChunkErrorBoundary>
+                            ) : null}
                         </div>
                     </>
                 )}

@@ -30,7 +30,6 @@ const SKIP_INTRO_KEYS = new Set(['Escape', ' ', 'Enter', 'Tab', 'ArrowDown', 'Pa
 interface HeroSectionProps {
     messages: HeroMessages['hero'];
     isDark: boolean;
-    isScrolled: boolean;
     introPhase: IntroPhase;
     onIntroReveal: (immediate?: boolean) => void;
     onExplore: () => void;
@@ -212,7 +211,6 @@ function animateShieldGreeting(
 export const HeroSection = memo(function HeroSection({
     messages,
     isDark,
-    isScrolled,
     introPhase,
     onIntroReveal,
     onExplore,
@@ -222,6 +220,7 @@ export const HeroSection = memo(function HeroSection({
     const backdropRef = useRef<HTMLDivElement | null>(null);
     const contentRef = useRef<HTMLDivElement | null>(null);
     const scrollButtonRef = useRef<HTMLButtonElement | null>(null);
+    const scrollIconRef = useRef<HTMLSpanElement | null>(null);
     const shieldRef = useRef<HTMLDivElement | null>(null);
     const skipIntroRef = useRef<((immediate?: boolean) => void) | null>(null);
     const shouldRunIntroRef = useRef<boolean>(isIntroPlaying);
@@ -574,6 +573,7 @@ export const HeroSection = memo(function HeroSection({
 
         let hasAppliedScrollStyles = false;
         let settledPastHero = false;
+        let lastScrollIconPaused = false;
         let cachedSectionHeight = section.offsetHeight;
         let lastScrollButtonOpacity = '';
         let lastScrollButtonTransform = '';
@@ -622,6 +622,11 @@ export const HeroSection = memo(function HeroSection({
         };
 
         const applyScroll = (scrollY: number) => {
+            const shouldPauseScrollIcon = scrollY > 48;
+            if (shouldPauseScrollIcon !== lastScrollIconPaused) {
+                lastScrollIconPaused = shouldPauseScrollIcon;
+                scrollIconRef.current?.classList.toggle('hero-scroll-icon--paused', shouldPauseScrollIcon);
+            }
             if (scrollY > 1 && isIntroActiveRef.current) {
                 if (skipIntroRef.current) {
                     skipIntroRef.current(true);
@@ -719,6 +724,7 @@ export const HeroSection = memo(function HeroSection({
             resizeObserver?.disconnect();
             unsubscribe();
             unsubscribeReducedMotion();
+            scrollIconRef.current?.classList.remove('hero-scroll-icon--paused');
             clearStyles();
         };
     }, [onIntroReveal]);
@@ -787,7 +793,8 @@ export const HeroSection = memo(function HeroSection({
                 >
                     <span>{messages.scrollPrompt}</span>
                     <span
-                        className={isScrolled ? 'hero-scroll-icon hero-scroll-icon--paused' : 'hero-scroll-icon'}
+                        ref={scrollIconRef}
+                        className="hero-scroll-icon"
                         aria-hidden="true"
                     >
                         <ArrowDownIcon size={14} />

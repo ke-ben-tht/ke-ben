@@ -17,11 +17,18 @@
     visibility: visible;
 }
 
+.route-switch-overlay--active .route-switch-vignette {
+    will-change: opacity, transform;
+}
+
+.route-switch-overlay--active .route-switch-flash {
+    will-change: opacity;
+}
+
 .route-switch-vignette {
     position: absolute;
     inset: -24px;
     opacity: 0;
-    will-change: opacity, transform;
     background: radial-gradient(
         ellipse at 50% 50%,
         rgba(15, 107, 245, 0) 36%,
@@ -49,7 +56,6 @@
     position: absolute;
     inset: 0;
     opacity: 0;
-    will-change: opacity;
     background: radial-gradient(
         circle at 50% 50%,
         rgba(255, 255, 255, 0.99) 0%,
