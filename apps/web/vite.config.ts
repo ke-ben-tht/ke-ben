@@ -1,3 +1,5 @@
+import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
+import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadEnv, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
@@ -6,7 +8,10 @@ import react from '@vitejs/plugin-react';
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const apiOrigin = process.env.VITE_API_ORIGIN || 'http://localhost:8080';
 
-const commonSecurityHeaders: Record<string, string> = {
+const RFC1123_HOSTNAME_PATTERN =
+    /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+export const COMMON_SECURITY_HEADERS: Record<string, string> = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
@@ -15,10 +20,12 @@ const commonSecurityHeaders: Record<string, string> = {
     'Cross-Origin-Resource-Policy': 'same-origin',
 };
 
-const previewContentSecurityPolicy = [
+export const PREVIEW_CONTENT_SECURITY_POLICY = [
     "default-src 'self'",
     "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
+    "style-src 'self'",
+    "style-src-elem 'self'",
+    "style-src-attr 'unsafe-inline'",
     "font-src 'self'",
     "img-src 'self' blob: data:",
     "media-src 'self' blob:",
@@ -31,7 +38,7 @@ const previewContentSecurityPolicy = [
     "frame-ancestors 'none'",
 ].join('; ');
 
-const devContentSecurityPolicy = [
+export const DEV_CONTENT_SECURITY_POLICY = [
     "default-src 'self'",
     "script-src 'self' 'unsafe-inline'",
     "style-src 'self' 'unsafe-inline'",
@@ -47,19 +54,218 @@ const devContentSecurityPolicy = [
     "frame-ancestors 'none'",
 ].join('; ');
 
-function previewCacheHeadersPlugin(): Plugin {
+type HeaderValue = number | string | readonly string[];
+
+type NormalizedRequestPathResult =
+    | { kind: 'valid'; path: string }
+    | { kind: 'traversal' }
+    | { kind: 'invalid' };
+
+export function normalizeRequestPath(rawUrl: string | undefined): NormalizedRequestPathResult {
+    if (!rawUrl) {
+        return { kind: 'invalid' };
+    }
+    const pathOnly = rawUrl.split(/[?#]/, 1)[0] ?? '';
+    if (
+        !pathOnly.startsWith('/') ||
+        pathOnly.startsWith('//') ||
+        pathOnly.includes('\\') ||
+        pathOnly.includes('\0')
+    ) {
+        return { kind: 'invalid' };
+    }
+    let decoded = pathOnly;
+    for (let pass = 0; pass < 2; pass += 1) {
+        let nextDecoded: string;
+        try {
+            nextDecoded = decodeURIComponent(decoded);
+        } catch {
+            return { kind: 'invalid' };
+        }
+        if (nextDecoded.includes('\\') || nextDecoded.includes('\0') || nextDecoded.startsWith('//')) {
+            return { kind: 'invalid' };
+        }
+        if (nextDecoded.split('/').includes('..')) {
+            return { kind: 'traversal' };
+        }
+        if (nextDecoded === decoded) {
+            break;
+        }
+        decoded = nextDecoded;
+    }
+    const normalized = posix.normalize(decoded);
+    if (!normalized.startsWith('/') || normalized.startsWith('//')) {
+        return { kind: 'invalid' };
+    }
+    return { kind: 'valid', path: normalized };
+}
+
+export function validateHostname(rawHost: string | undefined): string | null {
+    if (!rawHost) {
+        return null;
+    }
+    if (/[\r\n\0]/.test(rawHost)) {
+        throw new Error(`Invalid KEBEN_WEB_HOST: ${JSON.stringify(rawHost)}`);
+    }
+    const trimmed = rawHost.trim();
+    if (trimmed.length === 0) {
+        return null;
+    }
+    if (!RFC1123_HOSTNAME_PATTERN.test(trimmed)) {
+        throw new Error(`Invalid KEBEN_WEB_HOST: ${JSON.stringify(rawHost)}`);
+    }
+    return trimmed.toLowerCase();
+}
+
+function isHtmlContentType(contentType: HeaderValue | undefined): boolean {
+    if (contentType === undefined) {
+        return false;
+    }
+    const raw = Array.isArray(contentType) ? String(contentType[0] ?? '') : String(contentType);
+    return raw.trim().toLowerCase().startsWith('text/html');
+}
+
+function extractHeaderCaseInsensitive(
+    headers: OutgoingHttpHeaders | readonly string[] | undefined,
+    targetName: string,
+): HeaderValue | undefined {
+    if (!headers) {
+        return undefined;
+    }
+    const lowerTarget = targetName.toLowerCase();
+    if (Array.isArray(headers)) {
+        for (let index = 0; index + 1 < headers.length; index += 2) {
+            if (String(headers[index]).toLowerCase() === lowerTarget) {
+                return headers[index + 1];
+            }
+        }
+        return undefined;
+    }
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === lowerTarget) {
+            return value as HeaderValue | undefined;
+        }
+    }
+    return undefined;
+}
+
+function stripHeaderCaseInsensitive(
+    headers: OutgoingHttpHeaders | readonly string[] | undefined,
+    targetName: string,
+): OutgoingHttpHeaders | string[] | undefined {
+    if (!headers) {
+        return undefined;
+    }
+    const lowerTarget = targetName.toLowerCase();
+    if (Array.isArray(headers)) {
+        const filtered: string[] = [];
+        for (let index = 0; index + 1 < headers.length; index += 2) {
+            if (String(headers[index]).toLowerCase() !== lowerTarget) {
+                filtered.push(String(headers[index]), String(headers[index + 1]));
+            }
+        }
+        return filtered;
+    }
+    const cloned: OutgoingHttpHeaders = {};
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() !== lowerTarget) {
+            cloned[key] = value;
+        }
+    }
+    return cloned;
+}
+
+export function resolveCacheControlHeader(
+    rawUrl: string | undefined,
+    statusCode = 200,
+    contentType?: HeaderValue,
+): string | null {
+    if (statusCode >= 400) {
+        return 'no-store';
+    }
+    if (isHtmlContentType(contentType)) {
+        return 'no-cache';
+    }
+    const normalized = normalizeRequestPath(rawUrl);
+    if (normalized.kind === 'traversal') {
+        return 'no-cache';
+    }
+    if (normalized.kind !== 'valid') {
+        return null;
+    }
+    const urlPath = normalized.path;
+    if (urlPath.startsWith('/assets/')) {
+        return statusCode === 200 ? 'public, max-age=31536000, immutable' : null;
+    }
+    if (urlPath === '/theme-init.js') {
+        return statusCode === 200 ? 'public, max-age=3600, stale-while-revalidate=86400' : null;
+    }
+    if (urlPath === '/' || urlPath === '/sw.js' || urlPath.endsWith('.html') || !urlPath.includes('.')) {
+        return 'no-cache';
+    }
+    return null;
+}
+
+function applyPreviewSecurityAndCacheHeaders(request: IncomingMessage, response: ServerResponse): void {
+    for (const [headerName, headerValue] of Object.entries(COMMON_SECURITY_HEADERS)) {
+        response.setHeader(headerName, headerValue);
+    }
+    response.setHeader('Content-Security-Policy', PREVIEW_CONTENT_SECURITY_POLICY);
+
+    let cacheControlApplied = false;
+    const originalWriteHead = response.writeHead.bind(response);
+    const originalEnd = response.end.bind(response);
+
+    const applyCacheControl = (
+        statusCode: number,
+        passedHeaders?: OutgoingHttpHeaders | readonly string[],
+    ): OutgoingHttpHeaders | string[] | undefined => {
+        if (cacheControlApplied || response.headersSent) {
+            return passedHeaders as OutgoingHttpHeaders | string[] | undefined;
+        }
+        cacheControlApplied = true;
+        const contentType =
+            extractHeaderCaseInsensitive(passedHeaders, 'content-type') ??
+            response.getHeader('content-type');
+        const cacheControl = resolveCacheControlHeader(request.url, statusCode, contentType);
+        if (cacheControl !== null) {
+            response.setHeader('Cache-Control', cacheControl);
+            return stripHeaderCaseInsensitive(passedHeaders, 'cache-control');
+        }
+        return passedHeaders as OutgoingHttpHeaders | string[] | undefined;
+    };
+
+    response.writeHead = ((
+        statusCode: number,
+        reasonOrHeaders?: string | OutgoingHttpHeaders | readonly string[],
+        maybeHeaders?: OutgoingHttpHeaders | readonly string[],
+    ) => {
+        if (typeof reasonOrHeaders === 'string') {
+            const nextHeaders = applyCacheControl(statusCode, maybeHeaders);
+            if (nextHeaders !== undefined) {
+                return originalWriteHead(statusCode, reasonOrHeaders, nextHeaders);
+            }
+            return originalWriteHead(statusCode, reasonOrHeaders);
+        }
+        const nextHeaders = applyCacheControl(statusCode, reasonOrHeaders);
+        if (nextHeaders !== undefined) {
+            return originalWriteHead(statusCode, nextHeaders);
+        }
+        return originalWriteHead(statusCode);
+    }) as typeof response.writeHead;
+
+    response.end = ((...args: Parameters<typeof response.end>) => {
+        applyCacheControl(response.statusCode);
+        return originalEnd(...args);
+    }) as typeof response.end;
+}
+
+export function previewCacheHeadersPlugin(): Plugin {
     return {
         name: 'keben-preview-cache-headers',
         configurePreviewServer(server) {
             server.middlewares.use((request, response, next) => {
-                const urlPath = request.url?.split('?')[0] ?? '';
-                if (urlPath.startsWith('/assets/')) {
-                    response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-                } else if (urlPath === '/theme-init.js') {
-                    response.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
-                } else if (urlPath === '/' || urlPath === '/sw.js' || urlPath.endsWith('.html') || !urlPath.includes('.')) {
-                    response.setHeader('Cache-Control', 'no-cache');
-                }
+                applyPreviewSecurityAndCacheHeaders(request, response);
                 next();
             });
         },
@@ -115,8 +321,10 @@ function fontPreloadPlugin(): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-    const { KEBEN_WEB_HOST } = loadEnv(mode, repoRoot, 'KEBEN_WEB_HOST');
-    const allowedHosts = KEBEN_WEB_HOST ? [KEBEN_WEB_HOST] : [];
+    const env = loadEnv(mode, repoRoot, 'KEBEN_WEB_');
+    const rawHost = env.KEBEN_WEB_HOST || process.env.KEBEN_WEB_HOST;
+    const validatedHost = validateHostname(rawHost);
+    const allowedHosts = validatedHost ? [validatedHost] : [];
 
     return {
         plugins: [react(), previewCacheHeadersPlugin(), fontPreloadPlugin()],
@@ -157,8 +365,8 @@ export default defineConfig(({ mode }) => {
             port: 5173,
             allowedHosts,
             headers: {
-                ...commonSecurityHeaders,
-                'Content-Security-Policy': devContentSecurityPolicy,
+                ...COMMON_SECURITY_HEADERS,
+                'Content-Security-Policy': DEV_CONTENT_SECURITY_POLICY,
             },
             proxy: {
                 '/api': {
@@ -175,12 +383,30 @@ export default defineConfig(({ mode }) => {
             port: 4173,
             allowedHosts,
             headers: {
-                ...commonSecurityHeaders,
-                'Content-Security-Policy': previewContentSecurityPolicy,
+                ...COMMON_SECURITY_HEADERS,
+                'Content-Security-Policy': PREVIEW_CONTENT_SECURITY_POLICY,
             },
         },
         test: {
-            environment: 'jsdom',
+            projects: [
+                {
+                    extends: true,
+                    test: {
+                        name: 'dom',
+                        environment: 'jsdom',
+                        include: ['src/**/*.test.{ts,tsx}'],
+                        exclude: ['src/viteConfig.test.ts'],
+                    },
+                },
+                {
+                    extends: true,
+                    test: {
+                        name: 'node',
+                        environment: 'node',
+                        include: ['src/viteConfig.test.ts'],
+                    },
+                },
+            ],
         },
     };
 });
