@@ -60,6 +60,46 @@ func TestResolveDataDir(t *testing.T) {
 	})
 }
 
+func TestResolveListenAddr(t *testing.T) {
+	t.Run("unset HOST defaults to loopback 127.0.0.1", func(t *testing.T) {
+		t.Setenv("HOST", "placeholder")
+		t.Setenv("PORT", "placeholder")
+		if err := os.Unsetenv("HOST"); err != nil {
+			t.Fatalf("Unsetenv(HOST) error = %v", err)
+		}
+		if err := os.Unsetenv("PORT"); err != nil {
+			t.Fatalf("Unsetenv(PORT) error = %v", err)
+		}
+		if got := resolveListenAddr(); got != "127.0.0.1:8080" {
+			t.Fatalf("resolveListenAddr() = %q, want %q", got, "127.0.0.1:8080")
+		}
+	})
+
+	t.Run("empty HOST defaults to loopback 127.0.0.1", func(t *testing.T) {
+		t.Setenv("HOST", "   ")
+		t.Setenv("PORT", "9090")
+		if got := resolveListenAddr(); got != "127.0.0.1:9090" {
+			t.Fatalf("resolveListenAddr() = %q, want %q", got, "127.0.0.1:9090")
+		}
+	})
+
+	t.Run("explicit wildcard HOST preserved", func(t *testing.T) {
+		t.Setenv("HOST", "0.0.0.0")
+		t.Setenv("PORT", "8080")
+		if got := resolveListenAddr(); got != "0.0.0.0:8080" {
+			t.Fatalf("resolveListenAddr() = %q, want %q", got, "0.0.0.0:8080")
+		}
+	})
+
+	t.Run("explicit IPv6 wildcard HOST preserved", func(t *testing.T) {
+		t.Setenv("HOST", "::")
+		t.Setenv("PORT", "8443")
+		if got := resolveListenAddr(); got != "[::]:8443" {
+			t.Fatalf("resolveListenAddr() = %q, want %q", got, "[::]:8443")
+		}
+	})
+}
+
 func TestRunAdminCommandDataDir(t *testing.T) {
 	t.Run("help succeeds even when DATA_DIR is empty", func(t *testing.T) {
 		t.Setenv("DATA_DIR", "")

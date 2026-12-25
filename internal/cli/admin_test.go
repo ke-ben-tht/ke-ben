@@ -52,6 +52,9 @@ func TestAdminAddStaffWithSchool(t *testing.T) {
 	if err := run("add-staff", "--username", "staff.local", "--password", "testpass1", "--school", school.School.ID); err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(stderr.String(), "--password-stdin") {
+		t.Fatalf("expected --password warning on stderr, got %q", stderr.String())
+	}
 	var staff counselorAssignOutput
 	if err := json.Unmarshal(stdout.Bytes(), &staff); err != nil {
 		t.Fatal(err)
@@ -572,6 +575,9 @@ func TestAdminGroupHelpValidationAndPasswordStdin(t *testing.T) {
 		&stderr,
 	); err != nil {
 		t.Fatalf("add-staff --password-stdin err = %v", err)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr with --password-stdin, got %q", stderr.String())
 	}
 
 	stdout.Reset()

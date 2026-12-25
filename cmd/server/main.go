@@ -23,6 +23,8 @@ import (
 )
 
 const (
+	defaultListenHost       = "127.0.0.1"
+	defaultListenPort       = "8080"
 	defaultMemoryLimitBytes = 384 << 20
 	defaultMaxConns         = 6000
 	defaultIdleTimeout      = 60 * time.Second
@@ -116,6 +118,18 @@ func resolveMaxConns(log *slog.Logger) int {
 	return parsed
 }
 
+func resolveListenAddr() string {
+	host := strings.TrimSpace(os.Getenv("HOST"))
+	if host == "" {
+		host = defaultListenHost
+	}
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = defaultListenPort
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func resolveDataDir() (string, error) {
 	rawDir, set := os.LookupEnv("DATA_DIR")
 	if !set {
@@ -173,12 +187,7 @@ func main() {
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	host := strings.TrimSpace(os.Getenv("HOST"))
-	port := strings.TrimSpace(os.Getenv("PORT"))
-	if port == "" {
-		port = "8080"
-	}
-	listenAddr := net.JoinHostPort(host, port)
+	listenAddr := resolveListenAddr()
 	maxConns := resolveMaxConns(log)
 
 	st, err := store.New(dataDir)

@@ -280,7 +280,7 @@ func parseUserCreate(args []string, stdin io.Reader, stdout, stderr io.Writer, s
 			}
 		}
 		var err error
-		resolvedPassword, err = resolveCLIPassword(fs, *password, *passwordStdin, stdin)
+		resolvedPassword, err = resolveCLIPassword(fs, *password, *passwordStdin, stdin, stderr)
 		return err
 	}
 
@@ -437,7 +437,7 @@ func parseUserResetPassword(args []string, stdin io.Reader, stdout, stderr io.Wr
 			return fmt.Errorf("%w: --user is required", store.ErrValidation)
 		}
 		var err error
-		resolvedPassword, err = resolveCLIPassword(fs, *password, *passwordStdin, stdin)
+		resolvedPassword, err = resolveCLIPassword(fs, *password, *passwordStdin, stdin, stderr)
 		return err
 	}
 
@@ -454,7 +454,7 @@ func parseUserResetPassword(args []string, stdin io.Reader, stdout, stderr io.Wr
 	return adminCommand{validate: validate, run: run}, nil
 }
 
-func resolveCLIPassword(fs *flag.FlagSet, passwordFlag string, passwordStdin bool, stdin io.Reader) (string, error) {
+func resolveCLIPassword(fs *flag.FlagSet, passwordFlag string, passwordStdin bool, stdin io.Reader, stderr io.Writer) (string, error) {
 	passwordExplicit := false
 	fs.Visit(func(flagItem *flag.Flag) {
 		if flagItem.Name == "password" {
@@ -487,6 +487,9 @@ func resolveCLIPassword(fs *flag.FlagSet, passwordFlag string, passwordStdin boo
 
 	if utf8.RuneCountInString(resolved) < minCLIPasswordRunes || len(resolved) > maxCLIPasswordBytes {
 		return "", fmt.Errorf("%w: password must be at least %d characters and at most %d bytes", store.ErrValidation, minCLIPasswordRunes, maxCLIPasswordBytes)
+	}
+	if passwordExplicit && stderr != nil {
+		_, _ = fmt.Fprintln(stderr, "warning: passing --password exposes secrets in process lists; use --password-stdin instead")
 	}
 	return resolved, nil
 }
