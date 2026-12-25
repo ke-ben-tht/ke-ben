@@ -665,8 +665,8 @@ func TestCaseByIDByteBoundedCacheAndUserPrefsCleanup(t *testing.T) {
 	const caseEpoch uint64 = 1
 	const authGen uint64 = 1
 
-	largeDesc := strings.Repeat("a", 128<<10)
-	for i := range 96 {
+	largeDesc := strings.Repeat("a", 32<<10)
+	for i := range 256 {
 		cid := fmt.Sprintf("cas_big_%03d", i)
 		rc.putCaseByID(cid, extGen, caseEpoch, rc.caseDetailVer.get(cid), authGen, Case{
 			ID:          cid,
@@ -674,8 +674,23 @@ func TestCaseByIDByteBoundedCacheAndUserPrefsCleanup(t *testing.T) {
 			Description: largeDesc,
 		}, nil)
 	}
-	if gotBytes := rc.caseByIDBytes.Load(); gotBytes > maxCaseByIDBytes {
-		t.Fatalf("caseByIDBytes = %d, exceeds cap %d", gotBytes, maxCaseByIDBytes)
+	var totalBytes int
+	for idx := range rc.caseByIDShards {
+		shard := &rc.caseByIDShards[idx]
+		shard.mu.RLock()
+		shardBytes := shard.totalBytes
+		shardCount := len(shard.entries)
+		shard.mu.RUnlock()
+		if shardBytes < 0 || shardBytes > maxCaseByIDBytesPerShard {
+			t.Fatalf("caseByIDShards[%d] totalBytes = %d, want [0, %d]", idx, shardBytes, maxCaseByIDBytesPerShard)
+		}
+		if shardCount > maxCaseByIDPerShard {
+			t.Fatalf("caseByIDShards[%d] count = %d, exceeds cap %d", idx, shardCount, maxCaseByIDPerShard)
+		}
+		totalBytes += shardBytes
+	}
+	if totalBytes > maxCaseByIDBytesPerShard*caseByIDShardCount {
+		t.Fatalf("total caseByID bytes = %d, exceeds cap %d", totalBytes, maxCaseByIDBytesPerShard*caseByIDShardCount)
 	}
 
 	oversized := Case{
@@ -689,25 +704,33 @@ func TestCaseByIDByteBoundedCacheAndUserPrefsCleanup(t *testing.T) {
 	}
 
 	rc2 := newStoreReadCache()
-	for i := range 80 {
-		cid := fmt.Sprintf("cas_stale_%03d", i)
+	sameShardIDs := make([]string, 0, 5)
+	for n := 0; len(sameShardIDs) < 5; n++ {
+		cid := fmt.Sprintf("cas_stale_%04d", n)
+		if stringShardIndex(cid, caseByIDShardMask) == 0 {
+			sameShardIDs = append(sameShardIDs, cid)
+		}
+	}
+	shardDesc := strings.Repeat("c", 40<<10)
+	for i := range 3 {
+		cid := sameShardIDs[i]
 		rc2.putCaseByID(cid, extGen, caseEpoch, rc2.caseDetailVer.get(cid), authGen, Case{
 			ID:          cid,
 			SchoolID:    "sch_1",
-			Description: largeDesc,
+			Description: shardDesc,
 		}, nil)
 	}
-	for i := range 30 {
-		rc2.caseDetailVer.bump(fmt.Sprintf("cas_stale_%03d", i))
-	}
-	hotID := "cas_stale_079"
+	rc2.caseDetailVer.bump(sameShardIDs[0])
+	rc2.caseDetailVer.bump(sameShardIDs[1])
+	hotID := sameShardIDs[2]
 	if _, ok := rc2.getCaseByID(hotID, extGen, caseEpoch, rc2.caseDetailVer.get(hotID), authGen); !ok {
 		t.Fatalf("expected %s cached before stale-first eviction", hotID)
 	}
-	rc2.putCaseByID("cas_trigger", extGen, caseEpoch, 0, authGen, Case{
-		ID:          "cas_trigger",
+	triggerID := sameShardIDs[3]
+	rc2.putCaseByID(triggerID, extGen, caseEpoch, rc2.caseDetailVer.get(triggerID), authGen, Case{
+		ID:          triggerID,
 		SchoolID:    "sch_1",
-		Description: largeDesc,
+		Description: shardDesc,
 	}, nil)
 	if _, ok := rc2.getCaseByID(hotID, extGen, caseEpoch, rc2.caseDetailVer.get(hotID), authGen); !ok {
 		t.Fatalf("live hot case %s evicted instead of purging stale caseDetailVer entries first", hotID)
@@ -726,5 +749,20 @@ func TestCaseByIDByteBoundedCacheAndUserPrefsCleanup(t *testing.T) {
 	}
 	if got := st.readCache.userPrefsCount.Load(); got != 0 {
 		t.Fatalf("userPrefsCount after Close() = %d, want 0", got)
+	}
+}
+
+func TestAuditLogsCacheByteBound(t *testing.T) {
+	t.Parallel()
+	rc := newStoreReadCache()
+	payload := []byte(strings.Repeat("x", 128<<10))
+	for i := range 64 {
+		key := auditLogsCacheKey{targetType: "case", targetID: fmt.Sprintf("cas_%03d", i), limit: 50}
+		logs := []AuditLog{{ID: int64(i + 1), TargetType: "case", TargetID: key.targetID, Detail: payload}}
+		rc.auditLogsCache.putOwnedSized(key, 1, 1, 0, 0, logs, estimateAuditLogsBytes(logs), nil)
+	}
+	gotBytes := rc.auditLogsCache.bytes.Load()
+	if gotBytes <= 0 || gotBytes > maxAuditLogsBytes {
+		t.Fatalf("auditLogsCache.bytes = %d, want (0, %d]", gotBytes, maxAuditLogsBytes)
 	}
 }

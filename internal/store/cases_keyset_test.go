@@ -269,6 +269,27 @@ func TestCaseKeysetQueryPlans(t *testing.T) {
 		assertIndexOnlyRowID(t, q.name, q.query, q.args, q.wantIndex, true)
 	}
 
+	hydratedOffsetQueries := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{"hydrated_single_offset", counselorCasesSingleOffsetQuery, []any{"sch_ks1", 10, 5}, "idx_cases_school_active_triage"},
+		{"hydrated_single_status_offset", counselorCasesSingleStatusOffsetQuery, []any{"sch_ks1", "new", 10, 5}, "idx_cases_school_status_triage"},
+		{"hydrated_single_lane_offset", counselorCasesSingleLaneOffsetQuery, []any{"sch_ks1", 1, 10, 5}, "idx_cases_school_lane_active_triage"},
+		{"hydrated_single_lane_status_offset", counselorCasesSingleLaneStatusOffsetQuery, []any{"sch_ks1", "new", 1, 10, 5}, "idx_cases_school_status_triage"},
+	}
+	for _, q := range hydratedOffsetQueries {
+		plan := explainPlan(t, st.readerDB(), q.query, q.args...)
+		if !strings.Contains(plan, "MATERIALIZE page") || !strings.Contains(plan, q.wantIndex) {
+			t.Fatalf("%s: expected MATERIALIZE page using %s, got: %s", q.name, q.wantIndex, plan)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s: must not use TEMP B-TREE, got: %s", q.name, plan)
+		}
+	}
+
 	streamingKeyQueries := []struct {
 		name      string
 		query     string

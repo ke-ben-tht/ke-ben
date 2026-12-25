@@ -3038,8 +3038,18 @@ func TestCaseByIDCacheLockSymmetryAndPushDomainInFlight(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if gotCount := st.readCache.caseByIDCount.Load(); gotCount < 0 {
-		t.Fatalf("caseByIDCount drifted negative: %d", gotCount)
+	for idx := range st.readCache.caseByIDShards {
+		shard := &st.readCache.caseByIDShards[idx]
+		shard.mu.RLock()
+		totalBytes := shard.totalBytes
+		entryCount := len(shard.entries)
+		shard.mu.RUnlock()
+		if totalBytes < 0 || totalBytes > maxCaseByIDBytesPerShard {
+			t.Fatalf("caseByIDShards[%d] totalBytes = %d, want [0, %d]", idx, totalBytes, maxCaseByIDBytesPerShard)
+		}
+		if entryCount > maxCaseByIDPerShard {
+			t.Fatalf("caseByIDShards[%d] entryCount = %d, exceeds %d", idx, entryCount, maxCaseByIDPerShard)
+		}
 	}
 
 	ctx := context.Background()
@@ -3053,6 +3063,62 @@ func TestCaseByIDCacheLockSymmetryAndPushDomainInFlight(t *testing.T) {
 	}
 	if !st.HasWebPushSubscriptionForUser(ctx, "usr_push_check") {
 		t.Fatal("expected HasWebPushSubscriptionForUser=true while cacheDomainPush write is in flight")
+	}
+}
+
+func TestAuthenticateTokenDigestCachedWithExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	_, inv, err := st.CreateSchool(ctx, "THPT AuthExpiry", SchoolLevelTHPT, 240, 1440, "AEXP01", 20, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	student, _, err := st.RegisterStudent(ctx, RegisterStudentInput{
+		InviteCode: inv.Code,
+		Username:   "authexp_stu",
+		Password:   "secret123",
+		Name:       "Auth Expiry Student",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	loggedUser, token, err := st.Login(ctx, "authexp_stu", "secret123")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if loggedUser.ID != student.ID {
+		t.Fatalf("Login user ID = %q, want %q", loggedUser.ID, student.ID)
+	}
+	digest := sha256.Sum256([]byte(token))
+
+	cachedUser, cachedExpiry, ok := st.AuthenticateTokenDigestCachedWithExpiry(digest)
+	if !ok {
+		t.Fatal("expected Login to warm auth cache for AuthenticateTokenDigestCachedWithExpiry")
+	}
+	if cachedUser.ID != student.ID {
+		t.Fatalf("cached user ID = %q, want %q", cachedUser.ID, student.ID)
+	}
+	nowNano := time.Now().UTC().UnixNano()
+	if cachedExpiry <= nowNano || cachedExpiry > nowNano+int64(sessionTTL+time.Minute) {
+		t.Fatalf("cached expiry = %d, out of expected range around now+%v", cachedExpiry, sessionTTL)
+	}
+
+	if _, _, ok := st.AuthenticateTokenDigestCachedWithExpiry(sha256.Sum256([]byte("unknown-token"))); ok {
+		t.Fatal("expected miss for unknown digest")
+	}
+
+	if err := st.Logout(ctx, token); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if _, _, ok := st.AuthenticateTokenDigestCachedWithExpiry(digest); ok {
+		t.Fatal("expected miss after Logout revocation")
 	}
 }
 
