@@ -73,6 +73,8 @@ export const SENSITIVE_PRIVACY_REMINDER =
     'Không tải ảnh/video nhạy cảm dưới 18 tuổi lên máy chủ. Hệ thống chỉ lưu mô tả và xác thực tệp.';
 export const DROPPED_SENSITIVE_FILE_MESSAGE =
     'Tệp cũ chỉ lưu xác thực, không có tệp gốc. Chọn lại ảnh nếu cần gửi tệp gốc.';
+export const UNSTRIPPABLE_IMAGE_METADATA_MESSAGE =
+    'Không thể xóa dữ liệu ẩn (EXIF/GPS) khỏi ảnh này. Đổi ảnh sang JPG/PNG hoặc chỉ gửi mã xác thực SHA-256.';
 
 const WEBCRYPTO_MAX_DIRECT_BYTES = 8 * 1024 * 1024;
 

@@ -11,12 +11,16 @@ import {
     Lock,
     OctagonAlert,
     RefreshCw,
+    Search,
     ShieldCheck,
     ShieldHalf,
     Users,
+    X,
 } from 'lucide-react';
 import { HoldButton } from '../../../shared/components/HoldButton';
+import { SegmentedControl } from '../../../shared/components/ui/SegmentedControl';
 import { Skeleton } from '../../../shared/components/ui/Skeleton';
+import { normalizeSearchVI } from '../../../shared/ux';
 import type { CaseItem, UserProfile } from '../../../shared/types/api';
 import {
     categoryMeta,
@@ -77,23 +81,6 @@ export const StudentHome = memo(function StudentHome({
     const [showsWitnessGuide, setShowsWitnessGuide] = useState(false);
     const displayName = user.name?.trim() || user.username || '';
 
-    const { openCases, closedCases, orderedCases } = useMemo(() => {
-        const open: CaseItem[] = [];
-        const closed: CaseItem[] = [];
-        for (const item of cases) {
-            if (isCaseOpen(item)) {
-                open.push(item);
-            } else {
-                closed.push(item);
-            }
-        }
-        return {
-            openCases: open,
-            closedCases: closed,
-            orderedCases: [...open, ...closed],
-        };
-    }, [cases]);
-
     const silentMode = user.prefs?.silent_vibrate === true;
 
     return (
@@ -127,25 +114,9 @@ export const StudentHome = memo(function StudentHome({
 
                 <section className="st-home-cases" aria-labelledby="st-cases-title">
                     <div className="st-cases-head">
-                        <div className="st-cases-head-start">
-                            <h2 className="st-section-title" id="st-cases-title">
-                                Hồ sơ
-                            </h2>
-                            {casesUnlocked && cases.length > 0 ? (
-                                <p className="st-case-summary st-mono" aria-label="Tóm tắt hồ sơ">
-                                    {openCases.length > 0 ? (
-                                        <span className="st-case-summary-pill st-case-summary-pill--open">
-                                            <span className="st-case-summary-dot" aria-hidden="true" />
-                                            {openCases.length} mở
-                                        </span>
-                                    ) : null}
-                                    {closedCases.length > 0 ? (
-                                        <span className="st-case-summary-pill">{closedCases.length} đóng</span>
-                                    ) : null}
-                                </p>
-                            ) : null}
-                        </div>
-
+                        <h2 className="st-section-title" id="st-cases-title">
+                            Hồ sơ
+                        </h2>
                         {casesUnlocked ? (
                             <div className="st-cases-head-end">
                                 <button
@@ -206,17 +177,7 @@ export const StudentHome = memo(function StudentHome({
                     ) : null}
 
                     {casesUnlocked && cases.length > 0 ? (
-                        <ul className="st-case-list">
-                            {orderedCases.map((item) => (
-                                <li key={item.id}>
-                                    <CaseSummaryRow
-                                        item={item}
-                                        hasUnreadReply={Boolean(unreadCaseIds?.has(item.id))}
-                                        onOpen={onOpenCase}
-                                    />
-                                </li>
-                            ))}
-                        </ul>
+                        <CaseList cases={cases} unreadCaseIds={unreadCaseIds} onOpenCase={onOpenCase} />
                     ) : null}
                 </section>
             </div>
@@ -404,6 +365,109 @@ function WitnessGuideSheet({ onClose, onStartReport }: { onClose: () => void; on
                 ))}
             </ol>
         </Sheet>
+    );
+}
+
+type CaseFilter = 'all' | 'open' | 'closed' | 'unread';
+
+function CaseList({ cases, unreadCaseIds, onOpenCase }: Pick<StudentHomeProps, 'cases' | 'unreadCaseIds' | 'onOpenCase'>) {
+    const [query, setQuery] = useState('');
+    const [filter, setFilter] = useState<CaseFilter>('all');
+    const searchRef = useRef<HTMLInputElement>(null);
+    const search = normalizeSearchVI(query.trim());
+    const { open, closed, unread, results } = useMemo(() => {
+        const open: CaseItem[] = [];
+        const closed: CaseItem[] = [];
+        for (const item of cases) {
+            if (search) {
+                const text = [item.case_code, categoryMeta(item.category).label, statusMeta(item.status).label];
+                if (!normalizeSearchVI(text.join(' ')).includes(search)) continue;
+            }
+            (isCaseOpen(item) ? open : closed).push(item);
+        }
+        const all = [...open, ...closed];
+        const unread = all.filter((item) => unreadCaseIds?.has(item.id));
+        return { open, closed, unread, results: { all, open, closed, unread }[filter] };
+    }, [cases, unreadCaseIds, filter, search]);
+
+    const showTools = cases.length > 1 || query !== '' || filter !== 'all';
+    const clearSearch = () => {
+        setQuery('');
+        searchRef.current?.focus();
+    };
+
+    return (
+        <>
+            {showTools ? (
+                <div className="st-case-tools">
+                    <div className="st-case-search">
+                        <Search size={16} aria-hidden="true" />
+                        <input
+                            ref={searchRef}
+                            className="st-input"
+                            type="search"
+                            aria-label="Tìm hồ sơ"
+                            placeholder="Mã, loại sự việc, trạng thái"
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={query}
+                            onChange={(event) => setQuery(event.target.value)}
+                        />
+                        {query ? (
+                            <button
+                                type="button"
+                                className="st-icon-btn st-case-clear"
+                                aria-label="Xóa từ khóa"
+                                title="Xóa từ khóa"
+                                onClick={clearSearch}
+                            >
+                                <X size={16} aria-hidden="true" />
+                            </button>
+                        ) : null}
+                    </div>
+                    <SegmentedControl<CaseFilter>
+                        label="Lọc hồ sơ"
+                        value={filter}
+                        onValueChange={setFilter}
+                        fullWidth
+                        options={[
+                            { value: 'all', label: 'Tất cả' },
+                            { value: 'open', label: 'Đang mở', accessory: String(open.length) },
+                            { value: 'closed', label: 'Đã đóng', accessory: String(closed.length) },
+                            { value: 'unread', label: 'Chưa đọc', accessory: String(unread.length) },
+                        ]}
+                    />
+                    <span className="sr-only" role="status">{results.length} hồ sơ</span>
+                </div>
+            ) : null}
+            {results.length === 0 ? (
+                <div className="st-home-empty">
+                    <strong>{filter === 'unread' && !search ? 'Đã đọc hết phản hồi' : 'Không có hồ sơ phù hợp'}</strong>
+                    <button
+                        type="button"
+                        className="st-btn st-btn--ghost"
+                        onClick={() => {
+                            clearSearch();
+                            setFilter('all');
+                        }}
+                    >
+                        Xem tất cả hồ sơ
+                    </button>
+                </div>
+            ) : (
+                <ul className="st-case-list">
+                    {results.map((item) => (
+                        <li key={item.id}>
+                            <CaseSummaryRow
+                                item={item}
+                                hasUnreadReply={Boolean(unreadCaseIds?.has(item.id))}
+                                onOpen={onOpenCase}
+                            />
+                        </li>
+                    ))}
+                </ul>
+            )}
+        </>
     );
 }
 

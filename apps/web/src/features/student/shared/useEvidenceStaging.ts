@@ -6,6 +6,7 @@ import {
     SAFE_IMAGE_MIME_TYPES,
     SAFE_VIDEO_MIME_TYPES,
     SENSITIVE_FILE_TOO_LARGE_MESSAGE,
+    UNSTRIPPABLE_IMAGE_METADATA_MESSAGE,
     resolveSafeMediaMimeType,
     sha256Hex,
 } from './evidenceHash';
@@ -176,6 +177,9 @@ export function useEvidenceStaging({
                         pickToken !== filePickTokenRef.current
                     ) {
                         return;
+                    }
+                    if (!sanitized.stripped) {
+                        throw new Error(UNSTRIPPABLE_IMAGE_METADATA_MESSAGE);
                     }
                     preparedFile = sanitized.file;
                     preparedMime = sanitized.mimeType;

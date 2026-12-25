@@ -770,6 +770,14 @@ html[data-keyboard-open='true'] .st-tabbar {
     font-size: var(--text-sm);
 }
 
+.st-avatar > img,
+.st-topbar-profile > img {
+    display: block;
+    width: 68%;
+    height: 68%;
+    object-fit: contain;
+}
+
 .st-account-name {
     font-weight: 600;
     overflow: hidden;

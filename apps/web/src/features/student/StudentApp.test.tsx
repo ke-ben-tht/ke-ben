@@ -115,6 +115,44 @@ describe('StudentRegisterView', () => {
 });
 
 describe('StudentHome', () => {
+    it('combines accent-insensitive case search and unread filters, then resets on lock', () => {
+        const closed: CaseItem = { ...sampleCase, id: 'cas_2', case_code: 'KB-02', status: 'closed' };
+        const props = {
+            user: sampleStudent,
+            cases: [closed, sampleCase, { ...sampleCase, id: 'cas_3', case_code: 'KB-03', category: 'isolation' }],
+            unreadCaseIds: new Set([closed.id]),
+            loading: false,
+            error: null,
+            onRetry: vi.fn(),
+            onOpenReport: vi.fn(),
+            onOpenCase: vi.fn(),
+            casesUnlocked: true,
+            onUnlockCases: vi.fn(),
+            onLockCases: vi.fn(),
+        };
+        const { rerender } = render(<StudentHome {...props} />);
+        const codes = () => screen.queryAllByText(/^KB-/).map((node) => node.textContent);
+        const search = screen.getByRole('searchbox', { name: 'Tìm hồ sơ' });
+        expect(codes()).toEqual(['KB-01', 'KB-03', 'KB-02']);
+        fireEvent.change(search, { target: { value: ' BAT NAT ' } });
+        expect(codes()).toEqual(['KB-01', 'KB-02']);
+        fireEvent.click(screen.getByRole('button', { name: /Chưa đọc 1/ }));
+        fireEvent.click(screen.getByRole('button', { name: /Hồ sơ KB-02/ }));
+        expect(props.onOpenCase).toHaveBeenCalledWith(closed);
+        expect(codes()).toEqual(['KB-02']);
+        rerender(<StudentHome {...props} unreadCaseIds={new Set()} />);
+        fireEvent.click(screen.getByRole('button', { name: 'Xem tất cả hồ sơ' }));
+        expect(search).toHaveFocus();
+        fireEvent.change(search, { target: { value: 'da dong' } });
+        expect(codes()).toEqual(['KB-02']);
+        rerender(<StudentHome {...props} casesUnlocked={false} />);
+        expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
+        expect(codes()).toEqual([]);
+        rerender(<StudentHome {...props} />);
+        expect(screen.getByRole('searchbox')).toHaveValue('');
+        expect(codes()).toHaveLength(3);
+    });
+
     it('opens standard, urgent, and witness report flows and case details', () => {
         const onOpenReport = vi.fn();
         const onOpenCase = vi.fn();
@@ -543,6 +581,20 @@ describe('PasscodeSheet', () => {
         for (const digit of ['1', '2', '3', '4']) fireEvent.click(screen.getByRole('button', { name: digit }));
         await waitFor(() => expect(onUnlocked).toHaveBeenCalledOnce());
         expect(verify).toHaveBeenCalledWith('1234');
+    });
+
+    it('switches step indicator to setup numbering when change mode gets 404', async () => {
+        vi.spyOn(apiClient, 'verifyPasscode').mockRejectedValue(
+            new ApiError(404, 'not_found', 'Chưa có mã khóa.', 'passcode not found'),
+        );
+        render(<PasscodeSheet mode="change" onClose={vi.fn()} onUnlocked={vi.fn()} />);
+
+        expect(screen.getByText('Bước 1 / 3')).toBeInTheDocument();
+        for (const digit of ['1', '2', '3', '4']) {
+            fireEvent.click(screen.getByRole('button', { name: digit }));
+        }
+        expect(await screen.findByText('Bước 1 / 2')).toBeInTheDocument();
+        expect(screen.queryByText('Bước 2 / 3')).not.toBeInTheDocument();
     });
 });
 
@@ -1180,9 +1232,14 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
             />,
         );
         const discreetSwitch = screen.getByRole('switch', { name: 'Thông báo kín đáo' });
+        const soundSwitch = screen.getByRole('switch', { name: 'Âm thanh tin nhắn' });
         fireEvent.click(discreetSwitch);
         fireEvent.click(discreetSwitch);
         expect(prefSpy).toHaveBeenCalledTimes(1);
+        fireEvent.click(soundSwitch);
+        expect(prefSpy).toHaveBeenCalledTimes(2);
+        expect(prefSpy).toHaveBeenNthCalledWith(1, { discreet_notifications: true });
+        expect(prefSpy).toHaveBeenNthCalledWith(2, { notification_sound_off: true });
         await act(async () => {
             resolvePref({ ...sampleStudent, prefs: { ...sampleStudent.prefs, discreet_notifications: true } });
             await Promise.resolve();
@@ -1280,7 +1337,7 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
         });
     });
 
-    it('preserves active ReportFlow draft on hidden auto-lock while locking private cases, gates SettingsSheet web push on passcodeLocked, and unlocks after creating passcode', async () => {
+    it('closes active ReportFlow on hidden auto-lock while locking private cases, gates SettingsSheet web push on passcodeLocked, and unlocks after creating passcode', async () => {
         const originalNotification = Object.getOwnPropertyDescriptor(window, 'Notification');
         const requestPermissionSpy = vi.fn().mockResolvedValue('granted');
         Object.defineProperty(window, 'Notification', {
@@ -1376,10 +1433,10 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
                 await act(async () => {
                     await vi.advanceTimersByTimeAsync(30_100);
                 });
-                expect(screen.getByRole('dialog')).toBeInTheDocument();
-                fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Đóng' }));
+                expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
                 expect(screen.getByRole('button', { name: 'Mở khóa hồ sơ' })).toBeInTheDocument();
             } finally {
+                vi.useRealTimers();
                 if (originalVisibility) {
                     Object.defineProperty(document, 'visibilityState', originalVisibility);
                 } else {
@@ -1540,6 +1597,123 @@ describe('StudentApp history isolation and passcode cache clearing', () => {
                 Reflect.deleteProperty(document, 'visibilityState');
             }
         }
+    });
+
+    it('closes ReportFlow opened from locked Home on hidden and idle timeouts', async () => {
+        const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+        let currentVisibility: DocumentVisibilityState = 'visible';
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => currentVisibility,
+        });
+
+        try {
+            render(
+                <StudentApp
+                    user={{ ...sampleStudent, has_passcode: true }}
+                    onUserUpdated={vi.fn()}
+                    onLogout={vi.fn()}
+                    loggingOut={false}
+                />,
+            );
+
+            fireEvent.click(screen.getByRole('button', { name: /Cần hỗ trợ/ }));
+            expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+            vi.useFakeTimers();
+            currentVisibility = 'hidden';
+            act(() => {
+                document.dispatchEvent(new Event('visibilitychange'));
+            });
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(30_100);
+            });
+            expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+            vi.useRealTimers();
+            currentVisibility = 'visible';
+            fireEvent.click(screen.getByRole('button', { name: /Cần hỗ trợ/ }));
+            expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+            vi.useFakeTimers();
+            act(() => {
+                window.dispatchEvent(new Event('focus'));
+            });
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(10 * 60_000 + 100);
+            });
+            expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        } finally {
+            vi.useRealTimers();
+            if (originalVisibility) {
+                Object.defineProperty(document, 'visibilityState', originalVisibility);
+            } else {
+                Reflect.deleteProperty(document, 'visibilityState');
+            }
+        }
+    });
+
+    it('replays pending case updates after a failed refresh and marks replies read only after loading', async () => {
+        vi.spyOn(apiClient, 'getToken').mockReturnValue('tok_case');
+        vi.spyOn(apiClient, 'verifyPasscode').mockResolvedValue({ valid: true });
+        const list = vi.spyOn(apiClient, 'listStudentCases').mockResolvedValue([sampleCase]);
+        vi.spyOn(apiClient, 'listFriends').mockResolvedValue([]);
+        const getCase = vi.spyOn(apiClient, 'getStudentCase')
+            .mockRejectedValueOnce(new Error('offline'))
+            .mockResolvedValue({ case: sampleCase, messages: [], attachments: [] });
+        vi.spyOn(sse, 'connectFriendEvents').mockImplementation(() => () => {});
+        let emit!: (event: CaseSSEEvent) => void;
+        vi.spyOn(sse, 'connectStudentCaseEvents').mockImplementation((_token, onEvent) => {
+            emit = onEvent;
+            return () => {};
+        });
+        render(
+            <StudentApp
+                user={{ ...sampleStudent, has_passcode: true }}
+                onUserUpdated={vi.fn()}
+                onLogout={vi.fn()}
+                loggingOut={false}
+            />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Mở khóa hồ sơ' }));
+        const keypad = await screen.findByRole('group', { name: 'Bàn phím số' });
+        for (const digit of ['1', '2', '3', '4']) fireEvent.click(within(keypad).getByRole('button', { name: digit }));
+        await screen.findByRole('button', { name: /Hồ sơ KB-01/ });
+        let failRefresh!: (error: Error) => void;
+        const offline = new ApiError(0, 'network', 'Mạng không ổn định');
+        list.mockImplementationOnce(() => new Promise((_resolve, reject) => { failRefresh = reject; }));
+        fireEvent.click(screen.getByRole('button', { name: 'Làm mới danh sách hồ sơ' }));
+        const reply: CaseSSEEvent = {
+            type: 'case_message',
+            case_id: sampleCase.id,
+            case_code: sampleCase.case_code,
+            school_id: sampleCase.school_id,
+            lane: sampleCase.lane,
+            sender_role: 'counselor',
+            created_at: sampleCase.updated_at,
+        };
+        await act(async () => {
+            emit(reply);
+            emit(reply);
+            failRefresh(offline);
+        });
+        expect(list).toHaveBeenCalledTimes(3);
+        expect(screen.queryByText(offline.message)).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /Hồ sơ KB-01.*Phản hồi mới/ }));
+        const retry = await screen.findByRole('button', { name: 'Thử lại' });
+        expect(document.title).toBe('(1) Kề Bên');
+        fireEvent.click(retry);
+        await waitFor(() => expect(document.title).toBe('Kề Bên'));
+        getCase.mockImplementationOnce(() => new Promise((_resolve, reject) => { failRefresh = reject; }))
+            .mockResolvedValueOnce({
+                case: sampleCase,
+                messages: [{ id: 'msg_1', case_id: sampleCase.id, sender_role: 'counselor', body: 'Tin mới', created_at: sampleCase.updated_at }],
+                attachments: [],
+            });
+        fireEvent.click(screen.getByRole('button', { name: 'Làm mới hồ sơ' }));
+        await act(async () => { emit(reply); });
+        await act(async () => { failRefresh(offline); });
+        expect(screen.getByText('Tin mới')).toBeInTheDocument();
     });
 
     it('defers background case SSE resync during foreground load and replaces history state on passcode lock', async () => {

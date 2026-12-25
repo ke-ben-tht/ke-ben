@@ -66,7 +66,8 @@ export function SettingsSheet({
     const [securityMessage, setSecurityMessage] = useState<string | null>(null);
     const [securityError, setSecurityError] = useState<string | null>(null);
     const [revokingPasskeys, setRevokingPasskeys] = useState(false);
-    const [savingNotificationPreferences, setSavingNotificationPreferences] = useState(false);
+    const [savingSound, setSavingSound] = useState(false);
+    const [savingDiscreet, setSavingDiscreet] = useState(false);
     const [notifyError, setNotifyError] = useState<string | null>(null);
     const notifyHeadingId = useId();
     const securityHeadingId = useId();
@@ -77,16 +78,19 @@ export function SettingsSheet({
     const discreetLabelId = useId();
     const discreetHintId = useId();
     const savingRef = useRef(false);
-    const savingNotificationPreferencesRef = useRef(false);
+    const savingSoundRef = useRef(false);
+    const savingDiscreetRef = useRef(false);
     const revokingPasskeysRef = useRef(false);
-    const notificationPreferencesSequenceRef = useRef(0);
+    const soundSequenceRef = useRef(0);
+    const discreetSequenceRef = useRef(0);
     const isMountedRef = useRef(true);
 
     useEffect(() => {
         isMountedRef.current = true;
         return () => {
             isMountedRef.current = false;
-            notificationPreferencesSequenceRef.current += 1;
+            soundSequenceRef.current += 1;
+            discreetSequenceRef.current += 1;
         };
     }, []);
 
@@ -96,7 +100,7 @@ export function SettingsSheet({
     const hasUnsavedPreferences =
         !passcodeLocked &&
         (quickReportLabel.trim() !== savedQuickLabel || silentVibrate !== savedSilentVibrate);
-    const isBusy = saving || loggingOut || savingNotificationPreferences || pushBusy || revokingPasskeys;
+    const isBusy = saving || loggingOut || savingSound || savingDiscreet || pushBusy || revokingPasskeys;
     const displayName = user.name?.trim() || user.username || '';
     const passkeyHint = !supportsPasskeys()
         ? 'Passkey không khả dụng trên trang này.'
@@ -167,32 +171,32 @@ export function SettingsSheet({
     };
 
     const handleToggleNotificationSound = async (enabled: boolean) => {
-        if (passcodeLocked || savingNotificationPreferencesRef.current) return;
-        const requestSequence = notificationPreferencesSequenceRef.current + 1;
-        notificationPreferencesSequenceRef.current = requestSequence;
-        savingNotificationPreferencesRef.current = true;
+        if (passcodeLocked || savingSoundRef.current) return;
+        const requestSequence = soundSequenceRef.current + 1;
+        soundSequenceRef.current = requestSequence;
+        savingSoundRef.current = true;
         const previous = notificationSoundEnabled;
         setNotificationSoundEnabled(enabled);
         setNotifyError(null);
-        setSavingNotificationPreferences(true);
+        setSavingSound(true);
         syncActiveSoundPreferences(user.id, !enabled);
         if (enabled) {
             playNotificationSound('pop', { force: true });
         }
         try {
             const updated = await apiClient.updatePreferences({ notification_sound_off: !enabled });
-            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
+            if (!isMountedRef.current || soundSequenceRef.current !== requestSequence) return;
             onUserUpdated(updated);
         } catch (error) {
-            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
+            if (!isMountedRef.current || soundSequenceRef.current !== requestSequence) return;
             setNotificationSoundEnabled(previous);
             syncActiveSoundPreferences(user.id, !previous);
             setNotifyError(error instanceof ApiError ? error.message : 'Không cập nhật được âm thanh.');
         } finally {
-            if (notificationPreferencesSequenceRef.current === requestSequence) {
-                savingNotificationPreferencesRef.current = false;
+            if (soundSequenceRef.current === requestSequence) {
+                savingSoundRef.current = false;
                 if (isMountedRef.current) {
-                    setSavingNotificationPreferences(false);
+                    setSavingSound(false);
                 }
             }
         }
@@ -235,27 +239,27 @@ export function SettingsSheet({
     };
 
     const handleToggleDiscreetNotifications = async (discreet: boolean) => {
-        if (passcodeLocked || savingNotificationPreferencesRef.current) return;
-        const requestSequence = notificationPreferencesSequenceRef.current + 1;
-        notificationPreferencesSequenceRef.current = requestSequence;
-        savingNotificationPreferencesRef.current = true;
+        if (passcodeLocked || savingDiscreetRef.current) return;
+        const requestSequence = discreetSequenceRef.current + 1;
+        discreetSequenceRef.current = requestSequence;
+        savingDiscreetRef.current = true;
         const previous = discreetNotifications;
         setDiscreetNotifications(discreet);
         setNotifyError(null);
-        setSavingNotificationPreferences(true);
+        setSavingDiscreet(true);
         try {
             const updated = await apiClient.updatePreferences({ discreet_notifications: discreet });
-            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
+            if (!isMountedRef.current || discreetSequenceRef.current !== requestSequence) return;
             onUserUpdated(updated);
         } catch (error) {
-            if (!isMountedRef.current || notificationPreferencesSequenceRef.current !== requestSequence) return;
+            if (!isMountedRef.current || discreetSequenceRef.current !== requestSequence) return;
             setDiscreetNotifications(previous);
             setNotifyError(error instanceof ApiError ? error.message : 'Không cập nhật được tùy chọn kín đáo.');
         } finally {
-            if (notificationPreferencesSequenceRef.current === requestSequence) {
-                savingNotificationPreferencesRef.current = false;
+            if (discreetSequenceRef.current === requestSequence) {
+                savingDiscreetRef.current = false;
                 if (isMountedRef.current) {
-                    setSavingNotificationPreferences(false);
+                    setSavingDiscreet(false);
                 }
             }
         }
@@ -344,7 +348,7 @@ export function SettingsSheet({
                     <button
                         type="submit"
                         className="st-btn st-btn--primary st-btn--block"
-                        disabled={passcodeLocked || saving || quickTooLong}
+                        disabled={passcodeLocked || saving || quickTooLong || !hasUnsavedPreferences}
                     >
                         {saving ? 'Đang lưu…' : 'Lưu'}
                     </button>
@@ -365,7 +369,7 @@ export function SettingsSheet({
                             </span>
                             <Switch
                                 checked={notificationSoundEnabled}
-                                disabled={passcodeLocked || savingNotificationPreferences}
+                                disabled={passcodeLocked || savingSound}
                                 ariaLabelledBy={soundLabelId}
                                 ariaDescribedBy={soundHintId}
                                 onCheckedChange={(checked) => void handleToggleNotificationSound(checked)}
@@ -383,7 +387,7 @@ export function SettingsSheet({
                             </span>
                             <Switch
                                 checked={discreetNotifications}
-                                disabled={passcodeLocked || savingNotificationPreferences}
+                                disabled={passcodeLocked || savingDiscreet}
                                 ariaLabelledBy={discreetLabelId}
                                 ariaDescribedBy={discreetHintId}
                                 onCheckedChange={(checked) => void handleToggleDiscreetNotifications(checked)}

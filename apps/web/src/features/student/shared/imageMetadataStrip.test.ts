@@ -1,8 +1,9 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sha256Hex } from './evidenceHash';
-import { readBlobBytes } from './sha256Core';
+import { sha256Hex, UNSTRIPPABLE_IMAGE_METADATA_MESSAGE } from './evidenceHash';
+import { readBlobBytes, Sha256Hasher } from './sha256Core';
 import {
+    stripGifMetadataBytes,
     stripImageMetadata,
     stripJpegMetadataBytes,
     stripPngMetadataBytes,
@@ -177,6 +178,7 @@ describe('imageMetadataStrip and SEC-01 client EXIF/GPS sanitization', () => {
             const result = await stripImageMetadata(heicFile, 'image/heic', 5 * 1024 * 1024);
             expect(drawImageSpy).toHaveBeenCalledTimes(1);
             expect(closeSpy).toHaveBeenCalledTimes(1);
+            expect(result.stripped).toBe(true);
             expect(result.mimeType).toBe('image/jpeg');
             expect(result.file.name).toBe('camera.jpg');
             expect(result.file.lastModified).toBe(0);
@@ -224,5 +226,107 @@ describe('imageMetadataStrip and SEC-01 client EXIF/GPS sanitization', () => {
         expect(result.current.staged!.sha256Hash).toBe(expectedCleanHash);
         expect(result.current.staged!.sha256Hash).not.toBe(rawHash);
         expect(result.current.staged!.byteCount).toBe(stagedBytes.length);
+    });
+
+    it('strips GIF Comment and XMP DataXMP extensions while preserving animation looping and image blocks', () => {
+        const xmpMagicTrailer = new Uint8Array(258);
+        xmpMagicTrailer[0] = 0x01;
+        for (let step = 0; step < 255; step += 1) {
+            xmpMagicTrailer[1 + step] = 0xff - step;
+        }
+        xmpMagicTrailer[256] = 0x00;
+        xmpMagicTrailer[257] = 0x00;
+
+        const commentPayload = asciiBytes('GPS_GIF_COMMENT');
+        const xmpPayload = asciiBytes('<x:xmpmeta>STUDENT_DEVICE_ID</x:xmpmeta>');
+        const gif = concatBytes(
+            asciiBytes('GIF89a'),
+            new Uint8Array([1, 0, 1, 0, 0x00, 0, 0]),
+            new Uint8Array([0x21, 0xff, 0x0b]),
+            asciiBytes('NETSCAPE2.0'),
+            new Uint8Array([0x03, 0x01, 0x00, 0x00, 0x00]),
+            new Uint8Array([0x21, 0xfe, commentPayload.length]),
+            commentPayload,
+            new Uint8Array([0x00]),
+            new Uint8Array([0x21, 0xff, 0x0b]),
+            asciiBytes('XMP DataXMP'),
+            xmpPayload,
+            xmpMagicTrailer,
+            new Uint8Array([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00]),
+            new Uint8Array([0x3b]),
+        );
+
+        const stripped = stripGifMetadataBytes(gif);
+        expect(stripped).not.toBeNull();
+        expect(bytesContainAscii(stripped!, 'GIF89a')).toBe(true);
+        expect(bytesContainAscii(stripped!, 'NETSCAPE2.0')).toBe(true);
+        expect(bytesContainAscii(stripped!, 'GPS_GIF_COMMENT')).toBe(false);
+        expect(bytesContainAscii(stripped!, 'STUDENT_DEVICE_ID')).toBe(false);
+        expect(stripped![stripped!.length - 1]).toBe(0x3b);
+    });
+
+    it('fails closed in stripImageMetadata and useEvidenceStaging when HEIC or corrupt images cannot be stripped', async () => {
+        const unstrippableHeic = new File([asciiBytes('RAW_HEIC_WITH_GPS_21.0285')], 'photo.heic', {
+            type: 'image/heic',
+        });
+        const corruptJpeg = new File([new Uint8Array([0xff, 0xd8, 0x00, 0x01])], 'broken.jpg', {
+            type: 'image/jpeg',
+        });
+
+        const heicResult = await stripImageMetadata(unstrippableHeic, 'image/heic', 5 * 1024 * 1024);
+        expect(heicResult.stripped).toBe(false);
+        expect(heicResult.mimeType).toBe('image/heic');
+
+        const corruptResult = await stripImageMetadata(corruptJpeg, 'image/jpeg', 5 * 1024 * 1024);
+        expect(corruptResult.stripped).toBe(false);
+
+        const onPickError = vi.fn();
+        const { result } = renderHook(() =>
+            useEvidenceStaging({
+                effectiveSensitive: false,
+                defaultFilename: 'bang-chung.jpg',
+                fallbackReadError: 'Không đọc được tệp.',
+                onPickError,
+            }),
+        );
+
+        await act(async () => {
+            await result.current.handleFileChange({
+                target: { files: [unstrippableHeic], value: 'photo.heic' },
+            } as unknown as React.ChangeEvent<HTMLInputElement>);
+        });
+
+        expect(result.current.staged).toBeNull();
+        expect(result.current.fileError).toBe(UNSTRIPPABLE_IMAGE_METADATA_MESSAGE);
+        expect(onPickError).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            await result.current.handleFileChange({
+                target: { files: [corruptJpeg], value: 'broken.jpg' },
+            } as unknown as React.ChangeEvent<HTMLInputElement>);
+        });
+
+        expect(result.current.staged).toBeNull();
+        expect(result.current.fileError).toBe(UNSTRIPPABLE_IMAGE_METADATA_MESSAGE);
+        expect(onPickError).toHaveBeenCalledTimes(2);
+    });
+
+    it('computes exact SHA-256 digests in Sha256Hasher across padding and multi-block boundaries', () => {
+        const cases: Array<[string, string]> = [
+            ['', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+            ['abc', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+            [
+                'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq',
+                '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1',
+            ],
+        ];
+        for (const [input, expected] of cases) {
+            const bytes = asciiBytes(input);
+            const hasher = new Sha256Hasher();
+            for (let offset = 0; offset < bytes.length; offset += 17) {
+                hasher.update(bytes.subarray(offset, Math.min(bytes.length, offset + 17)));
+            }
+            expect(hasher.digest()).toBe(expected);
+        }
     });
 });

@@ -284,9 +284,13 @@ export function StudentCaseView({
                 }
                 return !unchanged;
             } catch (error) {
-                if (!isMountedRef.current || controller.signal.aborted) return false;
+                if (!isMountedRef.current || controller.signal.aborted || epochAtStart !== mutationEpochRef.current) {
+                    return false;
+                }
                 if (mode !== 'poll' || !detailRef.current) {
                     setLoadError(errorText(error, 'Không tải được hồ sơ.'));
+                    shouldRunDeferredPoll = deferredPollRef.current &&
+                        detailRef.current !== null && error instanceof ApiError && error.code === 'network';
                 } else {
                     unchangedPollsRef.current += 1;
                 }
@@ -397,7 +401,8 @@ export function StudentCaseView({
                 !abortRef.current &&
                 !sendingRef.current &&
                 !uploadingRef.current &&
-                !closingRef.current
+                !closingRef.current &&
+                !reopeningRef.current
             ) {
                 clearPollTimer();
                 void loadDetail('poll').finally(() => {
@@ -1068,18 +1073,18 @@ export function StudentCaseView({
                                         <span className="st-hint" id={sensitiveHintId}>
                                             Tự bật cho mục này.
                                         </span>
-                                    ) : (
+                                    ) : !effectiveSensitive ? (
                                         <span className="st-hint" id={sensitiveHintId}>
-                                            Không tải tệp gốc lên máy chủ, chỉ lưu mô tả và xác thực tệp.
+                                            Chỉ lưu mô tả và mã xác thực.
                                         </span>
-                                    )}
+                                    ) : null}
                                 </span>
                                 <Switch
                                     tone="red"
                                     checked={effectiveSensitive}
                                     disabled={isSensitiveCategory || uploadingAttachment || !isDetailReady}
                                     ariaLabelledBy={sensitiveLabelId}
-                                    ariaDescribedBy={sensitiveHintId}
+                                    ariaDescribedBy={isSensitiveCategory || !effectiveSensitive ? sensitiveHintId : undefined}
                                     onCheckedChange={handleSensitiveToggle}
                                 />
                             </div>
@@ -1545,7 +1550,7 @@ const DeleteCaseSheet = memo(function DeleteCaseSheet({
                     thể khôi phục.
                 </p>
                 <div className="st-case-delete-code-box">
-                    <span className="st-hint">Mã hồ sơ cần nhập lại</span>
+                    <span className="st-hint">Mã hồ sơ</span>
                     <strong className="st-mono st-case-delete-code">{caseCode}</strong>
                 </div>
                 <label className="st-field">

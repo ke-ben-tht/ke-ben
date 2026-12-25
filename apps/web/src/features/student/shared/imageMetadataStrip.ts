@@ -117,7 +117,7 @@ export function stripJpegMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffe
         }
         offset = segmentEnd;
     }
-    return concatChunks(kept);
+    return null;
 }
 
 export function stripPngMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
@@ -131,6 +131,7 @@ export function stripPngMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer
     }
     const kept: Uint8Array[] = [bytes.subarray(0, PNG_SIGNATURE.length)];
     let offset = PNG_SIGNATURE.length;
+    let sawIend = false;
     while (offset + 12 <= bytes.length) {
         const dataLength = readUint32BE(bytes, offset);
         const chunkType = readAscii(bytes, offset + 4, 4);
@@ -143,10 +144,11 @@ export function stripPngMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer
         }
         offset = chunkEnd;
         if (chunkType === 'IEND') {
+            sawIend = true;
             break;
         }
     }
-    return concatChunks(kept);
+    return sawIend ? concatChunks(kept) : null;
 }
 
 export function stripWebpMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
@@ -169,20 +171,177 @@ export function stripWebpMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffe
             return null;
         }
         if (chunkId !== 'EXIF' && chunkId !== 'XMP ') {
-            const slice = bytes.slice(offset, chunkEnd);
+            let chunkBytes: Uint8Array;
             if (chunkId === 'VP8X' && chunkSize >= 10) {
-                slice[8] &= ~(0x08 | 0x04);
+                const vp8xCopy = bytes.slice(offset, chunkEnd);
+                vp8xCopy[8] &= ~(0x08 | 0x04);
+                chunkBytes = vp8xCopy;
+            } else {
+                chunkBytes = bytes.subarray(offset, chunkEnd);
             }
-            keptChunks.push(slice);
-            payloadSize += slice.length;
+            keptChunks.push(chunkBytes);
+            payloadSize += chunkBytes.length;
         }
         offset = chunkEnd;
+    }
+    if (offset !== bytes.length || keptChunks.length === 0) {
+        return null;
     }
     const header = new Uint8Array(12);
     header.set([0x52, 0x49, 0x46, 0x46], 0);
     writeUint32LE(header, 4, payloadSize);
     header.set([0x57, 0x45, 0x42, 0x50], 8);
     return concatChunks([header, ...keptChunks]);
+}
+
+function skipGifSubBlocks(bytes: Uint8Array, startOffset: number): number {
+    let cursor = startOffset;
+    while (cursor < bytes.length) {
+        const blockSize = bytes[cursor];
+        cursor += 1;
+        if (blockSize === 0) {
+            return cursor;
+        }
+        if (cursor + blockSize > bytes.length) {
+            return -1;
+        }
+        cursor += blockSize;
+    }
+    return -1;
+}
+
+function findGifXmpMagicTrailerEnd(bytes: Uint8Array, startOffset: number): number {
+    const trailerLength = 258;
+    const lastPossibleStart = bytes.length - trailerLength;
+    for (let position = startOffset; position <= lastPossibleStart; position += 1) {
+        if (
+            bytes[position] !== 0x01 ||
+            bytes[position + 1] !== 0xff ||
+            bytes[position + 256] !== 0x00 ||
+            bytes[position + 257] !== 0x00
+        ) {
+            continue;
+        }
+        let matches = true;
+        for (let step = 0; step < 255; step += 1) {
+            if (bytes[position + 1 + step] !== 0xff - step) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) {
+            return position + trailerLength;
+        }
+    }
+    return -1;
+}
+
+export function stripGifMetadataBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
+    if (bytes.length < 13) {
+        return null;
+    }
+    const header = readAscii(bytes, 0, 6);
+    if (header !== 'GIF87a' && header !== 'GIF89a') {
+        return null;
+    }
+    let offset = 13;
+    if ((bytes[10] & 0x80) !== 0) {
+        offset += 3 * (1 << ((bytes[10] & 0x07) + 1));
+    }
+    if (offset > bytes.length) {
+        return null;
+    }
+    const kept: Uint8Array[] = [bytes.subarray(0, offset)];
+    while (offset < bytes.length) {
+        const introducer = bytes[offset];
+        if (introducer === 0x3b) {
+            kept.push(new Uint8Array([0x3b]));
+            return concatChunks(kept);
+        }
+        if (introducer === 0x2c) {
+            if (offset + 10 > bytes.length) {
+                return null;
+            }
+            let cursor = offset + 10;
+            if ((bytes[offset + 9] & 0x80) !== 0) {
+                cursor += 3 * (1 << ((bytes[offset + 9] & 0x07) + 1));
+            }
+            if (cursor + 1 > bytes.length) {
+                return null;
+            }
+            const nextOffset = skipGifSubBlocks(bytes, cursor + 1);
+            if (nextOffset < 0) {
+                return null;
+            }
+            kept.push(bytes.subarray(offset, nextOffset));
+            offset = nextOffset;
+            continue;
+        }
+        if (introducer === 0x21) {
+            if (offset + 2 > bytes.length) {
+                return null;
+            }
+            const label = bytes[offset + 1];
+            if (label === 0xfe) {
+                const nextOffset = skipGifSubBlocks(bytes, offset + 2);
+                if (nextOffset < 0) {
+                    return null;
+                }
+                offset = nextOffset;
+                continue;
+            }
+            if (label === 0xff) {
+                if (offset + 2 >= bytes.length) {
+                    return null;
+                }
+                const idBlockSize = bytes[offset + 2];
+                const appId =
+                    idBlockSize === 11 && offset + 14 <= bytes.length
+                        ? readAscii(bytes, offset + 3, 11)
+                        : '';
+                if (appId === 'XMP DataXMP') {
+                    const magicEnd = findGifXmpMagicTrailerEnd(bytes, offset + 14);
+                    if (magicEnd > 0) {
+                        offset = magicEnd;
+                        continue;
+                    }
+                    const subBlockEnd = skipGifSubBlocks(bytes, offset + 14);
+                    if (
+                        subBlockEnd > 0 &&
+                        subBlockEnd < bytes.length &&
+                        (bytes[subBlockEnd] === 0x21 ||
+                            bytes[subBlockEnd] === 0x2c ||
+                            bytes[subBlockEnd] === 0x3b)
+                    ) {
+                        offset = subBlockEnd;
+                        continue;
+                    }
+                    return null;
+                }
+                const nextOffset = skipGifSubBlocks(bytes, offset + 2);
+                if (nextOffset < 0) {
+                    return null;
+                }
+                if (appId === 'NETSCAPE2.0' || appId === 'ANIMEXTS1.0') {
+                    kept.push(bytes.subarray(offset, nextOffset));
+                }
+                offset = nextOffset;
+                continue;
+            }
+            if (label === 0xf9 || label === 0x01) {
+                const nextOffset = skipGifSubBlocks(bytes, offset + 2);
+                if (nextOffset < 0) {
+                    return null;
+                }
+                kept.push(bytes.subarray(offset, nextOffset));
+                offset = nextOffset;
+                continue;
+            }
+            return null;
+        }
+        return null;
+    }
+    return null;
 }
 
 function replaceExtensionForMime(filename: string, originalMime: string, nextMime: string): string {
@@ -296,6 +455,7 @@ async function decodeImageForCanvas(
                           settled = true;
                           element.onload = null;
                           element.onerror = null;
+                          element.src = '';
                           signal?.removeEventListener('abort', handleAbort);
                           resolve(null);
                       }, 3000)
@@ -311,6 +471,7 @@ async function decodeImageForCanvas(
                 clearDecodeTimeout();
                 element.onload = null;
                 element.onerror = null;
+                element.src = '';
                 reject(createAbortError());
             };
             signal?.addEventListener('abort', handleAbort, { once: true });
@@ -454,16 +615,22 @@ async function reencodeImageViaCanvas(
     }
 }
 
+export interface StripImageMetadataResult {
+    file: File;
+    mimeType: string;
+    stripped: boolean;
+}
+
 export async function stripImageMetadata(
     file: File,
     normalizedMime: string,
     maxBytes: number,
     signal?: AbortSignal,
-): Promise<{ file: File; mimeType: string }> {
+): Promise<StripImageMetadataResult> {
     assertNotAborted(signal);
     const canvasResult = await reencodeImageViaCanvas(file, normalizedMime, maxBytes, signal);
     if (canvasResult) {
-        return canvasResult;
+        return { ...canvasResult, stripped: true };
     }
     assertNotAborted(signal);
     const bytes = await readBlobBytes(file);
@@ -474,6 +641,7 @@ export async function stripImageMetadata(
         return {
             file: new File([strippedJpeg], file.name, { type: 'image/jpeg', lastModified: 0 }),
             mimeType: 'image/jpeg',
+            stripped: true,
         };
     }
     const strippedPng = stripPngMetadataBytes(bytes);
@@ -481,6 +649,7 @@ export async function stripImageMetadata(
         return {
             file: new File([strippedPng], file.name, { type: 'image/png', lastModified: 0 }),
             mimeType: 'image/png',
+            stripped: true,
         };
     }
     const strippedWebp = stripWebpMetadataBytes(bytes);
@@ -488,8 +657,17 @@ export async function stripImageMetadata(
         return {
             file: new File([strippedWebp], file.name, { type: 'image/webp', lastModified: 0 }),
             mimeType: 'image/webp',
+            stripped: true,
+        };
+    }
+    const strippedGif = stripGifMetadataBytes(bytes);
+    if (strippedGif) {
+        return {
+            file: new File([strippedGif], file.name, { type: 'image/gif', lastModified: 0 }),
+            mimeType: 'image/gif',
+            stripped: true,
         };
     }
 
-    return { file, mimeType: normalizedMime };
+    return { file, mimeType: normalizedMime, stripped: false };
 }

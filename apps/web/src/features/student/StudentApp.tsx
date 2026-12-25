@@ -31,6 +31,7 @@ import {
     type SSEConnectionStatus,
 } from '../../shared/api/sse';
 import { useDeviceCapabilities } from '../../shared/device';
+import { getAvatarPreset } from './profile/avatarPresets';
 import {
     NotificationBanner,
     type InAppToastNotification,
@@ -370,6 +371,8 @@ export function StudentApp({
             if (controller.signal.aborted) return false;
             if (mode === 'foreground') {
                 setCasesError(error instanceof ApiError ? error.message : 'Không tải được hồ sơ.');
+                shouldRunDeferredRefresh = casesDeferredRefreshRef.current &&
+                    casesRef.current.length > 0 && error instanceof ApiError && error.code === 'network';
             } else {
                 unchangedPollsRef.current += 1;
             }
@@ -779,13 +782,16 @@ export function StudentApp({
         setProfileOpen(false);
         setProfileInitialShowQR(false);
         setSettingsOpen(false);
+        setReportLaunch(null);
         caseDraftsRef.current.clear();
         companionSessionRef.current = EMPTY_COMPANION_SESSION;
         setToastNotification(null);
     }, [abortCasesLoad]);
 
+    const shouldWatchHiddenIdle = passcodeUnlocked || reportLaunch !== null;
+
     useEffect(() => {
-        if (!passcodeUnlocked) return;
+        if (!shouldWatchHiddenIdle) return;
         let locked = false;
         let hiddenTimer: number | null = null;
         let idleTimer: number | null = null;
@@ -813,7 +819,11 @@ export function StudentApp({
             locked = true;
             clearHiddenTimer();
             clearIdleTimer();
-            handleLockPasscode();
+            if (passcodeUnlockedRef.current) {
+                handleLockPasscode();
+            } else {
+                setReportLaunch(null);
+            }
         };
 
         const checkAutoLockElapsed = (now: number): boolean => {
@@ -950,7 +960,7 @@ export function StudentApp({
             window.removeEventListener('pointerdown', handleUserActivity, { capture: true });
             window.removeEventListener('keydown', handleUserActivity, { capture: true });
         };
-    }, [handleLockPasscode, passcodeUnlocked]);
+    }, [handleLockPasscode, shouldWatchHiddenIdle]);
 
     const casesUnlockSucceededRef = useRef(false);
 
@@ -991,7 +1001,25 @@ export function StudentApp({
         }
     }, [clearCasesPasscodePrompt, user.id]);
 
+    const handleMarkCaseRead = useCallback((caseId: string) => {
+        setUnreadCaseIds((current) => {
+            if (!current.has(caseId)) return current;
+            const next = new Set(current);
+            next.delete(caseId);
+            return next;
+        });
+        setToastNotification((current) =>
+            current?.kind === 'case' && current.targetId === caseId ? null : current,
+        );
+    }, []);
+
     const handleCaseDeleted = useCallback((deletedId: string) => {
+        caseDraftsRef.current.delete(deletedId);
+        handleMarkCaseRead(deletedId);
+        if (pendingCaseRef.current?.id === deletedId) {
+            pendingCaseRef.current = null;
+        }
+        if (!passcodeUnlockedRef.current) return;
         casesMutationEpochRef.current += 1;
         abortCasesLoad();
         setCasesLoading(false);
@@ -1001,16 +1029,10 @@ export function StudentApp({
             return next;
         });
         setOpenCase((current) => (current?.id === deletedId ? null : current));
-    }, [abortCasesLoad]);
+    }, [abortCasesLoad, handleMarkCaseRead]);
 
     const openCaseOrUnlock = useCallback((target: OpenCaseState) => {
         if (passcodeUnlockedRef.current) {
-            setUnreadCaseIds((current) => {
-                if (!current.has(target.id)) return current;
-                const next = new Set(current);
-                next.delete(target.id);
-                return next;
-            });
             openCaseRef.current = target;
             setOpenCase(target);
             scrollWorkspaceToTop();
@@ -1025,15 +1047,6 @@ export function StudentApp({
             if (!current.has(friendshipId)) return current;
             const next = new Set(current);
             next.delete(friendshipId);
-            return next;
-        });
-    }, []);
-
-    const handleMarkCaseRead = useCallback((caseId: string) => {
-        setUnreadCaseIds((current) => {
-            if (!current.has(caseId)) return current;
-            const next = new Set(current);
-            next.delete(caseId);
             return next;
         });
     }, []);
@@ -1393,15 +1406,7 @@ export function StudentApp({
                     return;
                 }
                 if (event.type === 'case_deleted' && event.case_id) {
-                    setUnreadCaseIds((current) => {
-                        if (!current.has(event.case_id)) return current;
-                        const next = new Set(current);
-                        next.delete(event.case_id);
-                        return next;
-                    });
-                    if (passcodeUnlockedRef.current) {
-                        handleCaseDeleted(event.case_id);
-                    }
+                    handleCaseDeleted(event.case_id);
                     return;
                 }
                 if (passcodeUnlockedRef.current) {
@@ -1721,6 +1726,7 @@ export function StudentApp({
 
     const activeTab = TABS.find((item) => item.id === tab) ?? TABS[0];
     const displayName = user.name?.trim() || user.username || 'Bạn';
+    const avatarSrc = getAvatarPreset(user.prefs.avatar_id).src;
     const avatarInitial = Array.from(displayName.trim())[0]?.toUpperCase() || '?';
     const isCaseOpenView = tab === 'home' && openCase !== null;
     const isFriendsLockedView = tab === 'friends' && !passcodeUnlocked;
@@ -1934,7 +1940,7 @@ export function StudentApp({
                     <div className="st-sidebar-footer">
                         <button type="button" className="st-account" onClick={openProfile}>
                             <span className="st-avatar" aria-hidden="true">
-                                {avatarInitial}
+                                {avatarSrc ? <img src={avatarSrc} alt="" /> : avatarInitial}
                             </span>
                             <span className="st-account-meta">
                                 <span className="st-account-name">{displayName}</span>
@@ -1965,7 +1971,9 @@ export function StudentApp({
                         >
                             <Settings size={19} aria-hidden="true" />
                         </button>
-                        <span className="st-topbar-title">{activeTab.label}</span>
+                        <span className="st-topbar-title" aria-hidden={tab === 'home' ? true : undefined}>
+                            {tab === 'home' ? '' : activeTab.label}
+                        </span>
                         <span className="st-topbar-end">
                             <button
                                 type="button"
@@ -1973,13 +1981,13 @@ export function StudentApp({
                                 onClick={openProfile}
                                 aria-label="Hồ sơ của bạn"
                             >
-                                <span aria-hidden="true">{avatarInitial}</span>
+                                {avatarSrc ? <img src={avatarSrc} alt="" /> : <span aria-hidden="true">{avatarInitial}</span>}
                             </button>
                             {themeToggle}
                         </span>
                     </header>
 
-                    {!(tab === 'friends' && passcodeUnlocked) ? (
+                    {tab === 'friends' && !passcodeUnlocked ? (
                         <FriendCodeSearchForm
                             className="st-mobile-friend-bar"
                             inputAriaLabel="Tìm nhanh ID người dùng"
@@ -2132,6 +2140,7 @@ export function StudentApp({
                             canScanQR={supportsQRScanning}
                             onClose={handleCloseProfile}
                             onOpenScanner={openScanner}
+                            onUserUpdated={onUserUpdated}
                         />
                     </Suspense>
                 </SectionErrorBoundary>
@@ -2187,7 +2196,7 @@ export function StudentApp({
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang mở khóa…</div>}>
                         <PasscodeSheet
                             mode={user.has_passcode ? 'unlock' : 'setup'}
-                            reason="Nhập mã 4 số để mở."
+                            reason={user.has_passcode ? 'Nhập mã 4 số để mở.' : undefined}
                             onClose={handleCloseFriendsPasscode}
                             onUnlocked={handleFriendsUnlocked}
                             onUserUpdated={onUserUpdated}
@@ -2206,7 +2215,7 @@ export function StudentApp({
                     <Suspense fallback={<div className="st-suspense-toast" role="status">Đang tải…</div>}>
                         <PasscodeSheet
                             mode={user.has_passcode ? 'unlock' : 'setup'}
-                            reason="Nhập mã 4 số để xem hồ sơ báo cáo."
+                            reason={user.has_passcode ? 'Nhập mã 4 số để xem hồ sơ báo cáo.' : undefined}
                             onClose={handleCloseCasesPasscode}
                             onUnlocked={handleCasesUnlocked}
                             onUserUpdated={onUserUpdated}

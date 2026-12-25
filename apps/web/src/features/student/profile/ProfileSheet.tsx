@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
     Building2,
+    Check,
     ChevronDown,
     ChevronUp,
     Loader2,
@@ -13,10 +14,12 @@ import {
 import { CopyButton } from '../../../shared/components/ui/CopyButton';
 import { Disclosure } from '../../../shared/components/ui/Disclosure';
 import { detectDeviceCapabilities } from '../../../shared/device';
+import { apiClient } from '../../../shared/api/client';
 import type { UserProfile } from '../../../shared/types/api';
 import type { QRCodeSvgData } from '../friends/qrUtils';
 import { Sheet } from '../shared/ui';
 import { useScreenWakeLock } from '../shared/useScreenWakeLock';
+import { AVATAR_PRESETS, getAvatarPreset } from './avatarPresets';
 import './ProfileSheet.css';
 
 const QR_DARK_COLOR = '#111111';
@@ -32,6 +35,7 @@ interface ProfileSheetProps {
     canScanQR?: boolean;
     onClose: () => void;
     onOpenScanner?: () => void;
+    onUserUpdated?: (user: UserProfile) => void;
 }
 
 export function ProfileSheet({
@@ -40,6 +44,7 @@ export function ProfileSheet({
     canScanQR = detectDeviceCapabilities().supportsQRScanning,
     onClose,
     onOpenScanner,
+    onUserUpdated,
 }: ProfileSheetProps) {
     const [copiedAnnouncement, setCopiedAnnouncement] = useState('');
     const [copyError, setCopyError] = useState<string | null>(null);
@@ -57,10 +62,39 @@ export function ProfileSheet({
     const [qrError, setQrError] = useState(false);
     const [qrRetryNonce, setQrRetryNonce] = useState(0);
     const copyTimerRef = useRef<number | null>(null);
+    const avatarToggleRef = useRef<HTMLButtonElement>(null);
+    const [avatarDraft, setAvatarDraft] = useState<string | null>(null);
+    const [avatarSaving, setAvatarSaving] = useState(false);
+    const [avatarError, setAvatarError] = useState(false);
 
     const displayName = user.name?.trim() || user.username || 'Bạn';
     const username = user.username?.trim() || '';
     const schoolName = user.school_name?.trim() || '';
+    const avatarInitial = Array.from(displayName.trim())[0]?.toUpperCase() || '?';
+    const savedAvatar = getAvatarPreset(user.prefs.avatar_id);
+    const previewAvatar = getAvatarPreset(avatarDraft ?? savedAvatar.id);
+
+    const saveAvatar = async () => {
+        if (!onUserUpdated || avatarDraft === null || avatarSaving || avatarDraft === savedAvatar.id) return;
+        const token = apiClient.getToken();
+        setAvatarSaving(true);
+        setAvatarError(false);
+        try {
+            const updated = await apiClient.updatePreferences({ avatar_id: avatarDraft });
+            if (apiClient.getToken() !== token || updated.id !== user.id) return;
+            if ((updated.prefs.avatar_id ?? '') !== avatarDraft) {
+                setAvatarError(true);
+                return;
+            }
+            onUserUpdated(updated);
+            setAvatarDraft(null);
+            window.requestAnimationFrame(() => avatarToggleRef.current?.focus());
+        } catch {
+            setAvatarError(true);
+        } finally {
+            setAvatarSaving(false);
+        }
+    };
 
     useEffect(() => {
         if (!friendCode || !qrVisible) {
@@ -129,7 +163,7 @@ export function ProfileSheet({
             <div className="st-profile">
                 <section className="st-profile-identity" aria-label="Thông tin tài khoản">
                     <span className="st-profile-avatar" aria-hidden="true">
-                        {Array.from(displayName.trim())[0]?.toUpperCase() || '?'}
+                        {previewAvatar.src ? <img src={previewAvatar.src} alt="" /> : avatarInitial}
                     </span>
                     <div className="st-profile-meta">
                         <h3 className="st-profile-name">{displayName}</h3>
@@ -140,8 +174,59 @@ export function ProfileSheet({
                                 <span>{schoolName}</span>
                             </p>
                         ) : null}
+                        {onUserUpdated ? (
+                            <button
+                                type="button"
+                                ref={avatarToggleRef}
+                                className="st-btn st-btn--ghost st-btn--sm st-profile-avatar-toggle"
+                                aria-expanded={avatarDraft !== null}
+                                aria-controls="st-profile-avatar-picker"
+                                disabled={avatarSaving}
+                                onClick={() => {
+                                    setAvatarError(false);
+                                    setAvatarDraft(avatarDraft === null ? savedAvatar.id : null);
+                                }}
+                            >
+                                {avatarDraft === null ? 'Đổi ảnh đại diện' : 'Hủy đổi ảnh'}
+                            </button>
+                        ) : null}
                     </div>
                 </section>
+
+                <Disclosure open={avatarDraft !== null}>
+                    <section id="st-profile-avatar-picker" className="st-profile-avatar-picker" aria-label="Chọn ảnh đại diện">
+                        <div className="st-profile-avatar-grid">
+                            {AVATAR_PRESETS.map((option) => (
+                                <button
+                                    key={option.id}
+                                    type="button"
+                                    className="st-profile-avatar-choice"
+                                    aria-pressed={previewAvatar.id === option.id}
+                                    disabled={avatarSaving}
+                                    onClick={() => {
+                                        setAvatarDraft(option.id);
+                                        setAvatarError(false);
+                                    }}
+                                >
+                                    <span className="st-profile-avatar st-profile-avatar--choice" aria-hidden="true">
+                                        {option.src ? <img src={option.src} alt="" /> : avatarInitial}
+                                        {previewAvatar.id === option.id ? <Check size={14} className="st-profile-avatar-check" /> : null}
+                                    </span>
+                                    <span>{option.label}</span>
+                                </button>
+                            ))}
+                        </div>
+                        <button
+                            type="button"
+                            className="st-btn st-btn--primary st-btn--block"
+                            disabled={avatarSaving || previewAvatar.id === savedAvatar.id}
+                            onClick={() => void saveAvatar()}
+                        >
+                            {avatarSaving ? 'Đang lưu…' : 'Lưu ảnh đại diện'}
+                        </button>
+                        {avatarError ? <p className="st-hint st-hint--error" role="alert">Không lưu được ảnh đại diện. Thử lại nhé.</p> : null}
+                    </section>
+                </Disclosure>
 
                 <section className="st-profile-card" aria-labelledby="st-profile-friend-code-heading">
                     <div className="st-profile-card-head">

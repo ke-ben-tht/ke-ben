@@ -74,6 +74,7 @@ export function PasscodeSheet({
     const [step, setStep] = useState<PasscodeStep>(() => initialStep(mode));
     const [digits, setDigits] = useState('');
     const [currentPasscode, setCurrentPasscode] = useState('');
+    const [fellBackToSetup, setFellBackToSetup] = useState(false);
     const [draftPasscode, setDraftPasscode] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -138,6 +139,7 @@ export function PasscodeSheet({
                     if (!mountedRef.current || closedRef.current) return;
                     if (error instanceof ApiError && error.status === 404) {
                         setCurrentPasscode('');
+                        setFellBackToSetup(true);
                         setStep('create');
                         triggerError('Chưa có mã khóa. Hãy tạo mã 4 chữ số.');
                         return;
@@ -344,12 +346,13 @@ export function PasscodeSheet({
     }, [appendDigit, deleteDigit]);
 
     const copy = stepCopy(step, reason);
+    const effectiveMode = mode === 'change' && fellBackToSetup ? 'setup' : mode;
     const stepIndicator =
-        mode === 'setup'
+        effectiveMode === 'setup'
             ? step === 'create'
                 ? 'Bước 1 / 2'
                 : 'Bước 2 / 2'
-            : mode === 'change'
+            : effectiveMode === 'change'
                 ? step === 'current'
                     ? 'Bước 1 / 3'
                     : step === 'create'

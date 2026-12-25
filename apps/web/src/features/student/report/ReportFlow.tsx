@@ -679,7 +679,7 @@ export function ReportFlow({ launch, onClose, onCaseCreated, onOpenCase, client 
                                         <p>{SENSITIVE_PRIVACY_REMINDER}</p>
                                         {!evidence && !isSensitiveCategory ? (
                                             <p className="st-muted">
-                                                Chọn tệp bên dưới để xác thực (không gửi tệp gốc), hoặc chọn mục Ảnh, clip nhạy cảm ở Bước 1.
+                                                Chọn tệp bên dưới để tạo mã xác thực.
                                             </p>
                                         ) : null}
                                     </Notice>
