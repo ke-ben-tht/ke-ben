@@ -1053,19 +1053,16 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
             if (item.lane === 'red' && item.status !== 'closed') {
                 openRed += 1;
             }
-            const slaDueMs =
-                item.status !== 'closed' && item.sla_due_at && item.sla_due_at.trim() !== ''
-                    ? Date.parse(item.sla_due_at)
-                    : Number.NaN;
-            if (!Number.isNaN(slaDueMs)) {
-                dueTimes.push(slaDueMs);
-            }
             const schoolName = resolveSchoolName(item.school_id, schoolsById, user);
             const cachedBase = baseCaseEntryCache.get(item);
             let entry: BaseCaseEntry;
             if (cachedBase && cachedBase.schoolName === schoolName && cachedBase.userId === user.id) {
                 entry = cachedBase.entry;
             } else {
+                const slaDueMs =
+                    item.status !== 'closed' && item.sla_due_at && item.sla_due_at.trim() !== ''
+                        ? Date.parse(item.sla_due_at)
+                        : Number.NaN;
                 const searchText = normalizeSearchVI(
                     `${item.case_code}\0${item.reporter_anon_code}\0${item.incident_location ?? ''}\0${item.description ?? ''}\0${item.assigned_to_name ?? ''}\0${schoolName ?? ''}\0${item.school_id}\0${getCaseCategoryLabel(item.category)}`,
                 );
@@ -1083,6 +1080,9 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
                     shortCreatedAt: formatRailCreatedAt(item.created_at),
                 };
                 baseCaseEntryCache.set(item, { schoolName, userId: user.id, entry });
+            }
+            if (!Number.isNaN(entry.slaDueMs)) {
+                dueTimes.push(entry.slaDueMs);
             }
             computed.push(entry);
         }
@@ -1336,7 +1336,7 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
     ]);
 
     const effectiveQueueSummary = useMemo<QueueSummary>(() => {
-        const topFilteredId = filteredEntries[0]?.item.id ?? queueSummary.topCaseId;
+        const topFilteredId = filteredEntries[0]?.item.id ?? null;
         if (topFilteredId === queueSummary.topCaseId) {
             return queueSummary;
         }
@@ -1472,15 +1472,18 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
                 if (cancelled || controller.signal.aborted) {
                     return;
                 }
-                const serverMessageIds = new Set(loaded.messages.map((message) => message.id));
                 const recentSent = recentSentMessagesRef.current.get(loaded.case.id) ?? [];
-                const remainingRecent = recentSent.filter(
-                    (message) => !serverMessageIds.has(message.id),
-                );
-                if (remainingRecent.length === 0) {
-                    recentSentMessagesRef.current.delete(loaded.case.id);
-                } else if (remainingRecent.length !== recentSent.length) {
-                    recentSentMessagesRef.current.set(loaded.case.id, remainingRecent);
+                let remainingRecent: CaseMessage[] = recentSent;
+                if (recentSent.length > 0) {
+                    const serverMessageIds = new Set(loaded.messages.map((message) => message.id));
+                    remainingRecent = recentSent.filter(
+                        (message) => !serverMessageIds.has(message.id),
+                    );
+                    if (remainingRecent.length === 0) {
+                        recentSentMessagesRef.current.delete(loaded.case.id);
+                    } else if (remainingRecent.length !== recentSent.length) {
+                        recentSentMessagesRef.current.set(loaded.case.id, remainingRecent);
+                    }
                 }
 
                 const currentMutationEpoch = caseMutationEpochRef.current.get(activeCaseId) ?? 0;
@@ -1667,7 +1670,7 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
             }
 
             if (event.key === '/' && !event.shiftKey) {
-                if (searchInputRef.current) {
+                if (!activeCaseIdRef.current && searchInputRef.current) {
                     event.preventDefault();
                     searchInputRef.current.focus();
                     searchInputRef.current.select();
@@ -1756,6 +1759,44 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
     const focusableRowIndex =
         rovingRowIndex >= 0 ? rovingRowIndex : activeRowIndex >= 0 ? activeRowIndex : 0;
 
+    const showCounselorLoadMore =
+        isCounselor &&
+        ((!extraExhausted && cases.length >= CASE_PAGE_SIZE) ||
+            Boolean(loadMoreError) ||
+            Boolean(loadMoreNotice));
+
+    const loadMoreContent = showCounselorLoadMore ? (
+        <>
+            {loadMoreNotice ? (
+                <p className="case-rail-load-more-notice" role="status">
+                    {loadMoreNotice}
+                </p>
+            ) : null}
+            {loadMoreError ? (
+                <p className="case-rail-load-more-error" role="alert">
+                    {formatCooldownErrorMessage(
+                        loadMoreError,
+                        loadMoreCooldown.remainingSeconds,
+                    )}
+                </p>
+            ) : null}
+            {(!extraExhausted && cases.length >= CASE_PAGE_SIZE) || loadMoreError ? (
+                <button
+                    type="button"
+                    className="btn btn-xs case-rail-load-more-btn"
+                    disabled={loadingMoreCases || loadMoreCooldown.isCoolingDown}
+                    onClick={() => void handleLoadMoreCases()}
+                >
+                    {loadingMoreCases
+                        ? 'Đang tải thêm…'
+                        : loadMoreCooldown.isCoolingDown
+                            ? `Chờ ${loadMoreCooldown.remainingSeconds}s`
+                            : 'Tải thêm vụ việc'}
+                </button>
+            ) : null}
+        </>
+    ) : null;
+
     return (
         <section
             className={`case-workbench-root${activeCaseId ? ' case-workbench-root--detail-open' : ''}`}
@@ -1768,10 +1809,10 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
                     </h1>
                     <p className="workspace-subtitle">
                         {isCounselor
-                            ? 'Xếp theo mức khẩn (Đỏ → Cam → Vàng → Xanh) và hạn phản hồi.'
+                            ? 'Ưu tiên Đỏ → Cam → Vàng → Xanh, theo hạn phản hồi.'
                             : isAdmin
-                                ? 'Vụ việc đã chuyển về trường (chỉ xem).'
-                                : 'Vụ việc chuyển về trường xử lý.'}
+                                ? 'Hồ sơ đã chuyển về trường (chỉ xem).'
+                                : 'Hồ sơ chuyển về trường.'}
                     </p>
                 </div>
 
@@ -2047,39 +2088,9 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
                                     Xóa bộ lọc
                                 </button>
                             ) : null}
-                            {isCounselor &&
-                            ((!extraExhausted && cases.length >= CASE_PAGE_SIZE) ||
-                                loadMoreError ||
-                                loadMoreNotice) ? (
+                            {loadMoreContent ? (
                                 <div className="case-rail-cap-note">
-                                    {loadMoreNotice ? (
-                                        <p className="case-rail-load-more-notice" role="status">
-                                            {loadMoreNotice}
-                                        </p>
-                                    ) : null}
-                                    {loadMoreError ? (
-                                        <p className="case-rail-load-more-error" role="alert">
-                                            {formatCooldownErrorMessage(
-                                                loadMoreError,
-                                                loadMoreCooldown.remainingSeconds,
-                                            )}
-                                        </p>
-                                    ) : null}
-                                    {(!extraExhausted && cases.length >= CASE_PAGE_SIZE) ||
-                                    loadMoreError ? (
-                                        <button
-                                            type="button"
-                                            className="btn btn-xs case-rail-load-more-btn"
-                                            disabled={loadingMoreCases || loadMoreCooldown.isCoolingDown}
-                                            onClick={() => void handleLoadMoreCases()}
-                                        >
-                                            {loadingMoreCases
-                                                ? 'Đang tải thêm…'
-                                                : loadMoreCooldown.isCoolingDown
-                                                    ? `Chờ ${loadMoreCooldown.remainingSeconds}s`
-                                                    : 'Tải thêm vụ việc'}
-                                        </button>
-                                    ) : null}
+                                    {loadMoreContent}
                                 </div>
                             ) : null}
                         </div>
@@ -2103,39 +2114,9 @@ export const CaseWorkbenchView = memo(function CaseWorkbenchView({
                                     onRegisterRef={registerQueueButtonRef}
                                 />
                             ))}
-                            {isCounselor &&
-                            ((!extraExhausted && cases.length >= CASE_PAGE_SIZE) ||
-                                loadMoreError ||
-                                loadMoreNotice) ? (
+                            {loadMoreContent ? (
                                 <li className="case-rail-cap-note">
-                                    {loadMoreNotice ? (
-                                        <p className="case-rail-load-more-notice" role="status">
-                                            {loadMoreNotice}
-                                        </p>
-                                    ) : null}
-                                    {loadMoreError ? (
-                                        <p className="case-rail-load-more-error" role="alert">
-                                            {formatCooldownErrorMessage(
-                                                loadMoreError,
-                                                loadMoreCooldown.remainingSeconds,
-                                            )}
-                                        </p>
-                                    ) : null}
-                                    {(!extraExhausted && cases.length >= CASE_PAGE_SIZE) ||
-                                    loadMoreError ? (
-                                        <button
-                                            type="button"
-                                            className="btn btn-xs case-rail-load-more-btn"
-                                            disabled={loadingMoreCases || loadMoreCooldown.isCoolingDown}
-                                            onClick={() => void handleLoadMoreCases()}
-                                        >
-                                            {loadingMoreCases
-                                                ? 'Đang tải thêm…'
-                                                : loadMoreCooldown.isCoolingDown
-                                                    ? `Chờ ${loadMoreCooldown.remainingSeconds}s`
-                                                    : 'Tải thêm vụ việc'}
-                                        </button>
-                                    ) : null}
+                                    {loadMoreContent}
                                 </li>
                             ) : !isCounselor && mergedCases.length >= SCHOOL_CASE_CAP ? (
                                 <li className="case-rail-cap-note">

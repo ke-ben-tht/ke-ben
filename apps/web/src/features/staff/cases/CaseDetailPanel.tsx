@@ -1582,6 +1582,7 @@ interface CaseDetailContentProps {
     onCaseMutationStart?: (caseId: string) => void;
     onMutationError?: (caseId: string, caseCode: string, message: string) => void;
     onDetailUpdated: (updater: (prev: CaseDetail | null) => CaseDetail | null) => void;
+    softReloadHandlerRef: { current: (() => void) | null };
     client: ApiClient;
 }
 
@@ -1604,6 +1605,7 @@ const CaseDetailContent = memo(function CaseDetailContent({
     onCaseMutationStart,
     onMutationError,
     onDetailUpdated,
+    softReloadHandlerRef,
     client,
 }: CaseDetailContentProps) {
     const isCounselor = user.role === 'counselor';
@@ -1680,6 +1682,15 @@ const CaseDetailContent = memo(function CaseDetailContent({
         onRetry();
     }, [clearAssignFeedback, confirmingTakeover, onRetry]);
 
+    useLayoutEffect(() => {
+        softReloadHandlerRef.current = handleSoftReloadCase;
+        return () => {
+            if (softReloadHandlerRef.current === handleSoftReloadCase) {
+                softReloadHandlerRef.current = null;
+            }
+        };
+    }, [handleSoftReloadCase, softReloadHandlerRef]);
+
     const handleTriageConflictReload = useCallback(() => {
         setTriageResetNonce((prev) => prev + 1);
         takeoverFocusTargetRef.current = confirmingTakeover ? 'heading' : null;
@@ -1754,9 +1765,10 @@ const CaseDetailContent = memo(function CaseDetailContent({
 
     const schoolRecord = schoolsById.get(caseItem.school_id);
     const schoolName = resolveSchoolName(caseItem.school_id, schoolsById, user);
-    const schoolDisplay = schoolName
-        ? `${schoolName} (${caseItem.school_id})`
-        : caseItem.school_id;
+    const schoolDisplay =
+        schoolName && schoolName !== caseItem.school_id
+            ? `${schoolName} (${caseItem.school_id})`
+            : caseItem.school_id;
     const slaDueMs = useMemo(
         () =>
             caseItem.status !== 'closed' &&
@@ -1952,27 +1964,6 @@ const CaseDetailContent = memo(function CaseDetailContent({
                                 ) : null}
                             </div>
                         ) : null}
-                    </div>
-
-                    <div className="case-detail-meta-actions">
-                        <span className="detail-audit-note">
-                            <Lock size={12} aria-hidden="true" />
-                            <span>Lượt xem được ghi lại</span>
-                        </span>
-                        <button
-                            type="button"
-                            className="btn btn-ghost btn-xs detail-refresh-btn"
-                            onClick={handleSoftReloadCase}
-                            disabled={loading}
-                            aria-label="Làm mới hồ sơ"
-                        >
-                            <RefreshCw
-                                size={13}
-                                className={loading ? 'icon-spin' : undefined}
-                                aria-hidden="true"
-                            />
-                            <span>{loading ? 'Đang tải…' : 'Làm mới hồ sơ'}</span>
-                        </button>
                     </div>
                 </div>
 
@@ -2186,10 +2177,10 @@ const CaseDetailContent = memo(function CaseDetailContent({
                             <AlertTriangle size={14} aria-hidden="true" />
                             <span>
                                 {isReadOnlyAdmin
-                                    ? 'Hướng dẫn hỗ trợ phục hồi, không dùng để kỷ luật. Dấu tích tiến độ chỉ lưu tạm trên tab của tư vấn viên/nhà trường nên không hiển thị cho quản trị viên.'
+                                    ? 'Tham khảo quy trình phục hồi. Không lưu tiến độ của tư vấn viên.'
                                     : isRestorativeSessionPersisted
-                                        ? 'Ghi chú tạm trên tab trình duyệt này (không đồng bộ giữa các tab, thiết bị hay tư vấn viên khác và sẽ xóa khi đăng xuất hoặc đóng tab). Với bước theo dõi sau 2 tuần, hãy ghi nhận thêm vào kết quả xử lý.'
-                                        : 'Ghi chú tạm trên phiên hiển thị hiện tại (không lưu trên máy chủ và sẽ mất khi tải lại trang). Với bước theo dõi sau 2 tuần, hãy ghi nhận thêm vào kết quả xử lý.'}
+                                        ? 'Chỉ lưu tạm trong tab này (mất khi đóng tab hoặc đăng xuất). Ghi thêm bước theo dõi 2 tuần vào kết quả xử lý.'
+                                        : 'Chỉ lưu tạm trên trang này (mất khi tải lại). Ghi thêm bước theo dõi 2 tuần vào kết quả xử lý.'}
                             </span>
                         </p>
 
@@ -2285,6 +2276,7 @@ export const CaseDetailPanel = memo(function CaseDetailPanel({
     const caseItem = activeDetail?.case ?? null;
     const backButtonRef = useRef<HTMLButtonElement | null>(null);
     const focusedForCaseIdRef = useRef<string | null>(null);
+    const softReloadHandlerRef = useRef<(() => void) | null>(null);
 
     useEffect(() => {
         if (!selectedCaseId) {
@@ -2315,6 +2307,29 @@ export const CaseDetailPanel = memo(function CaseDetailPanel({
                     <ArrowLeft size={14} aria-hidden="true" />
                     <span>Quay lại</span>
                 </button>
+
+                {caseItem ? (
+                    <div className="case-detail-meta-actions">
+                        <span className="detail-audit-note">
+                            <Lock size={12} aria-hidden="true" />
+                            <span>Lượt xem được ghi lại</span>
+                        </span>
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-xs detail-refresh-btn"
+                            onClick={() => (softReloadHandlerRef.current ?? onRetry)()}
+                            disabled={loading}
+                            aria-label="Làm mới hồ sơ"
+                        >
+                            <RefreshCw
+                                size={13}
+                                className={loading ? 'icon-spin' : undefined}
+                                aria-hidden="true"
+                            />
+                            <span>{loading ? 'Đang tải…' : 'Làm mới hồ sơ'}</span>
+                        </button>
+                    </div>
+                ) : null}
             </div>
 
             {error && !caseItem ? (
@@ -2354,6 +2369,7 @@ export const CaseDetailPanel = memo(function CaseDetailPanel({
                     onCaseMutationStart={onCaseMutationStart}
                     onMutationError={onMutationError}
                     onDetailUpdated={onDetailUpdated}
+                    softReloadHandlerRef={softReloadHandlerRef}
                     client={client}
                 />
             ) : (

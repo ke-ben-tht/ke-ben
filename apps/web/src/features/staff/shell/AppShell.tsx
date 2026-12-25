@@ -426,7 +426,7 @@ export function AppShell({
                                 title={
                                     pushPermission === 'granted'
                                         ? pushSyncFailed
-                                            ? 'Đã cấp quyền nhưng chưa đăng ký được thông báo nền — nhấn để thử lại'
+                                            ? 'Chưa đăng ký thông báo nền — bấm để thử lại'
                                             : 'Thông báo đẩy đang bật'
                                         : pushPermission === 'denied'
                                             ? 'Đã chặn thông báo trong trình duyệt'
@@ -469,8 +469,8 @@ export function AppShell({
                                 title={`Trường phụ trách: ${assignedSchoolLabel}`}
                             >
                                 <Building2 size={13} className="icon-shrink" aria-hidden="true" />
-                                <span className="topbar-school-tag-text">
-                                    Trường: <span className="font-tabular">{assignedSchoolLabel}</span>
+                                <span className="topbar-school-tag-text font-tabular">
+                                    {assignedSchoolLabel}
                                 </span>
                             </span>
                         ) : null}
@@ -667,7 +667,7 @@ export function AppShell({
                             <div className="live-alert-copy">
                                 <AlertCircle size={18} className="icon-shrink" aria-hidden="true" />
                                 <span>
-                                    Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút do không hoạt động.
+                                    Sắp tự đăng xuất sau dưới 1 phút do không thao tác.
                                 </span>
                             </div>
                             {onExtendSession ? (

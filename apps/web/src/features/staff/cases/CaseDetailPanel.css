@@ -734,6 +734,10 @@
             max-height: calc(100dvh - var(--topbar-height) - var(--space-8));
             padding: 0;
             overflow: hidden;
+            border: 1px solid var(--border-hairline);
+            border-radius: var(--radius-md);
+            background-color: var(--bg-surface);
+            box-shadow: var(--shadow-resting);
         }
 
         .chat-panel > .detail-section-head {

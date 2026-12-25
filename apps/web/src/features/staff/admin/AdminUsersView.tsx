@@ -124,26 +124,24 @@ function utf8ByteLength(value: string): number {
     return utf8Encoder.encode(value).length;
 }
 
+const UNSUPPORTED_SECURE_PASSWORD_MESSAGE =
+    'Trình duyệt không hỗ trợ tạo mật khẩu ngẫu nhiên an toàn.';
+
 export function generateSecurePassword(length = 12): string {
     if (length <= 0) {
         return '';
     }
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+        throw new Error(UNSUPPORTED_SECURE_PASSWORD_MESSAGE);
+    }
     const alphabetLength = PASSWORD_GEN_ALPHABET.length;
     const maxValid = 256 - (256 % alphabetLength);
-    const hasCrypto =
-        typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function';
     const chunkSize = Math.min(256, Math.max(16, length * 2));
     const bytes = new Uint8Array(chunkSize);
     let output = '';
 
     while (output.length < length) {
-        if (hasCrypto) {
-            crypto.getRandomValues(bytes);
-        } else {
-            for (let index = 0; index < bytes.length; index += 1) {
-                bytes[index] = Math.floor(Math.random() * 256);
-            }
-        }
+        crypto.getRandomValues(bytes);
         for (let index = 0; index < bytes.length && output.length < length; index += 1) {
             const byte = bytes[index];
             if (byte >= maxValid) {
@@ -684,18 +682,30 @@ const AdminUserRow = memo(function AdminUserRow({
 function CreatedCredentialNotice({
     credential,
     copyErrorMessage,
+    noticeRef,
+    tabIndex,
+    className = '',
     onCopySuccess,
     onCopyError,
     onDismiss,
 }: {
     credential: OneTimeCredential;
     copyErrorMessage: string | null;
+    noticeRef?: { current: HTMLDivElement | null };
+    tabIndex?: number;
+    className?: string;
     onCopySuccess: () => void;
     onCopyError: (reason: CopyErrorReason) => void;
     onDismiss: () => void;
 }) {
     return (
-        <div className="alert alert-info admin-invite-notice" role="status" aria-live="polite">
+        <div
+            ref={noticeRef}
+            tabIndex={tabIndex}
+            className={`alert alert-info admin-invite-notice${className ? ` ${className}` : ''}`}
+            role="status"
+            aria-live="polite"
+        >
             <div className="admin-invite-notice-copy">
                 <CheckCircle2 size={17} className="alert-icon" aria-hidden="true" />
                 <div>
@@ -1174,10 +1184,18 @@ const AdminCreateUserCard = memo(function AdminCreateUserCard({
                                     className="btn btn-ghost btn-xs"
                                     disabled={submitting}
                                     onClick={() => {
-                                        setPassword(generateSecurePassword());
-                                        setShowPassword(true);
-                                        if (formError) setFormError(null);
-                                        if (invalidField === 'password') setInvalidField(null);
+                                        try {
+                                            setPassword(generateSecurePassword());
+                                            setShowPassword(true);
+                                            if (formError) setFormError(null);
+                                            if (invalidField === 'password') setInvalidField(null);
+                                        } catch (error) {
+                                            setFormError(
+                                                error instanceof Error
+                                                    ? error.message
+                                                    : UNSUPPORTED_SECURE_PASSWORD_MESSAGE,
+                                            );
+                                        }
                                     }}
                                 >
                                     <Dices size={13} aria-hidden="true" />
@@ -2298,9 +2316,15 @@ export function AdminUsersView({
     );
 
     const handleGenerateResetPassword = useCallback(() => {
-        setResetPasswordDraft(generateSecurePassword());
-        setShowResetPassword(true);
-        setRowDrawerError(null);
+        try {
+            setResetPasswordDraft(generateSecurePassword());
+            setShowResetPassword(true);
+            setRowDrawerError(null);
+        } catch (error) {
+            setRowDrawerError(
+                error instanceof Error ? error.message : UNSUPPORTED_SECURE_PASSWORD_MESSAGE,
+            );
+        }
     }, []);
 
     const handleResetPasswordDraftChange = useCallback((value: string) => {
@@ -2679,19 +2703,6 @@ export function AdminUsersView({
                                         ))}
                                     </select>
                                 ) : null}
-
-                                <select
-                                    aria-label="Lọc theo trạng thái tài khoản"
-                                    className="select triage-status-select"
-                                    value={statusFilter}
-                                    onChange={(event) =>
-                                        setStatusFilter(event.target.value as StatusFilter)
-                                    }
-                                >
-                                    <option value="">Tất cả trạng thái</option>
-                                    <option value="active">Hoạt động</option>
-                                    <option value="disabled">Đã khóa</option>
-                                </select>
                             </div>
                         </div>
 
@@ -2727,53 +2738,25 @@ export function AdminUsersView({
                         ) : null}
 
                         {resetCredential ? (
-                            <div
-                                ref={resetCredentialRef}
+                            <CreatedCredentialNotice
+                                credential={resetCredential}
+                                copyErrorMessage={
+                                    copyCredentialError?.key === 'reset'
+                                        ? copyCredentialError.message
+                                        : null
+                                }
+                                noticeRef={resetCredentialRef}
                                 tabIndex={-1}
-                                className="alert alert-info admin-invite-notice alert-spacer"
-                                role="status"
-                                aria-live="polite"
-                            >
-                                <div className="admin-invite-notice-copy">
-                                    <CheckCircle2 size={16} className="alert-icon" aria-hidden="true" />
-                                    <div>
-                                        <span>{resetCredential.summary}</span>
-                                        <div className="admin-invite-notice-code">
-                                            <span className="font-tabular">
-                                                {resetCredential.username} / {resetCredential.password}
-                                            </span>
-                                            <CopyButton
-                                                value={`Tên đăng nhập: ${resetCredential.username}\nMật khẩu: ${resetCredential.password}`}
-                                                label="Sao chép thông tin"
-                                                copiedLabel="Đã sao chép"
-                                                variant="outline"
-                                                size="sm"
-                                                onCopied={() => handleCredentialCopySuccess('reset')}
-                                                onCopyError={(reason) =>
-                                                    handleCredentialCopyError('reset', reason)
-                                                }
-                                            />
-                                            <button
-                                                type="button"
-                                                className="btn btn-ghost btn-sm"
-                                                onClick={() => {
-                                                    setResetCredential(null);
-                                                    setCopyCredentialError((prev) =>
-                                                        prev?.key === 'reset' ? null : prev,
-                                                    );
-                                                }}
-                                            >
-                                                Đóng
-                                            </button>
-                                        </div>
-                                        {copyCredentialError?.key === 'reset' ? (
-                                            <p className="field-validation-error" role="status">
-                                                {copyCredentialError.message}
-                                            </p>
-                                        ) : null}
-                                    </div>
-                                </div>
-                            </div>
+                                className="alert-spacer"
+                                onCopySuccess={() => handleCredentialCopySuccess('reset')}
+                                onCopyError={(reason) => handleCredentialCopyError('reset', reason)}
+                                onDismiss={() => {
+                                    setResetCredential(null);
+                                    setCopyCredentialError((prev) =>
+                                        prev?.key === 'reset' ? null : prev,
+                                    );
+                                }}
+                            />
                         ) : null}
 
                         {directoryNotice ? (

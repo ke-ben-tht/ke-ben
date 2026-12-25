@@ -14,15 +14,16 @@ export function getRetryAfterSeconds(error: unknown): number {
     return 0;
 }
 
+const COOLDOWN_SECONDS_PATTERN = /(chờ|thử lại sau) \d+ giây/i;
+
 export function formatCooldownErrorMessage(baseMessage: string, remainingSeconds: number): string {
     if (remainingSeconds <= 0) {
         return baseMessage;
     }
-    if (/Chờ \d+ giây/.test(baseMessage)) {
-        return baseMessage.replace(/Chờ \d+ giây/, `Chờ ${remainingSeconds} giây`);
-    }
-    if (/Thử lại sau \d+ giây/.test(baseMessage)) {
-        return baseMessage.replace(/Thử lại sau \d+ giây/, `Thử lại sau ${remainingSeconds} giây`);
+    if (COOLDOWN_SECONDS_PATTERN.test(baseMessage)) {
+        return baseMessage.replace(COOLDOWN_SECONDS_PATTERN, (match) =>
+            match.replace(/\d+/, String(remainingSeconds)),
+        );
     }
     return `${baseMessage} Thử lại sau ${remainingSeconds} giây.`;
 }

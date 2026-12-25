@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ApiClient, type TokenStorage } from '../../../shared/api/client';
 import { formatDateTimeVI, sortCasesByPriority } from '../../../shared/types/api';
+import { formatCooldownErrorMessage } from '../useRetryCooldown';
 import type {
     CaseDetail,
     CaseItem,
@@ -1883,6 +1884,19 @@ describe('CaseWorkbenchView', () => {
         expect(within(queueList).queryByText('KB-ORG002')).not.toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Đặt lại' }));
         expect(within(queueList).getByText('KB-ORG002')).toBeInTheDocument();
+
+        fireEvent.change(screen.getByLabelText('Tìm kiếm vụ việc'), { target: { value: 'KHONG_KHOP' } });
+        expect(screen.queryByRole('button', { name: 'Mở vụ việc ưu tiên nhất' })).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Xóa bộ lọc' }));
+        const restoredQueueList = screen.getByRole('list', { name: 'Danh sách vụ việc' });
+        expect(within(restoredQueueList).getByText('KB-ORG002')).toBeInTheDocument();
+
+        expect(formatCooldownErrorMessage('Vui lòng thử lại sau 12 giây.', 12)).toBe(
+            'Vui lòng thử lại sau 12 giây.',
+        );
+        expect(formatCooldownErrorMessage('Vui lòng chờ 15 giây.', 8)).toBe(
+            'Vui lòng chờ 8 giây.',
+        );
 
         fireEvent.click(screen.getByRole('button', { name: 'Mở vụ việc ưu tiên nhất' }));
         expect(await screen.findByRole('heading', { name: 'KB-RED001' })).toBeInTheDocument();

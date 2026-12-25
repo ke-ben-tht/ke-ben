@@ -579,6 +579,19 @@ describe('AnalyticsView', () => {
         );
 
         expect(screen.getByText(/Đang xem trường đầu tiên/)).toBeInTheDocument();
+
+        rerender(
+            <AnalyticsView
+                user={adminUser}
+                schools={sampleSchools}
+                selectedSchoolId=""
+                schoolSelectorInHeader
+                client={client}
+            />,
+        );
+
+        expect(screen.queryByText(/Đang xem trường đầu tiên/)).not.toBeInTheDocument();
+        expect(screen.queryByText('THPT Nguyễn Du (THPT)')).not.toBeInTheDocument();
     });
 
     it('collapses > 14 daily mood rows with toggle and supports keyboard point readout', async () => {
@@ -629,6 +642,12 @@ describe('AnalyticsView', () => {
         const firstPoint = screen.getByRole('button', { name: /01\/11\/2026: 1\.0 \/ 5/ });
         fireEvent.focus(firstPoint);
         expect(screen.getByRole('status')).toHaveTextContent('01/11/2026');
+        fireEvent.keyDown(firstPoint, { key: 'ArrowRight' });
+        const secondPoint = screen.getByRole('button', { name: /02\/11\/2026: 1\.4 \/ 5/ });
+        expect(secondPoint).toHaveFocus();
+        expect(screen.getByRole('status')).toHaveTextContent('02/11/2026');
+        fireEvent.keyDown(secondPoint, { key: 'Home' });
+        expect(firstPoint).toHaveFocus();
 
         fireEvent.mouseEnter(firstPoint);
         fireEvent.click(firstPoint);

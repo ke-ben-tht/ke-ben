@@ -705,14 +705,15 @@ describe('AdminSchoolsView', () => {
         expect(within(schoolList).getByText('Chưa có mã hoạt động')).toBeInTheDocument();
         expect(within(schoolList).getByText(/Còn [23] ngày/)).toBeInTheDocument();
 
-        fireEvent.click(within(overview).getByRole('button', { name: /Trường THCS/ }));
+        const levelGroup = screen.getByRole('group', { name: 'Lọc theo cấp học' });
+        fireEvent.click(within(levelGroup).getByRole('button', { name: /THCS/ }));
         expect(within(schoolList).getByText('THCS Lê Quý Đôn')).toBeInTheDocument();
         expect(within(schoolList).queryByText('THPT Nguyễn Du')).not.toBeInTheDocument();
 
-        fireEvent.click(within(overview).getByRole('button', { name: /Tổng trường/ }));
+        fireEvent.click(within(levelGroup).getByRole('button', { name: /Tất cả/ }));
         expect(within(schoolList).getByText('THPT Nguyễn Du')).toBeInTheDocument();
 
-        fireEvent.click(within(overview).getByRole('button', { name: /Mã đang dùng/ }));
+        fireEvent.click(screen.getByRole('button', { name: 'Ẩn mã hết hạn / hết lượt' }));
         expect(screen.getByText('SOON01')).toBeInTheDocument();
         expect(screen.queryByText('OLD01')).not.toBeInTheDocument();
     });

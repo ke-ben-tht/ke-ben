@@ -41,6 +41,8 @@ export interface CaseSlaBadgeProps {
     variant: 'inline' | 'pill';
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+
 export const CaseSlaBadge = memo(function CaseSlaBadge({
     slaClock,
     slaDueMs,
@@ -48,10 +50,15 @@ export const CaseSlaBadge = memo(function CaseSlaBadge({
     status,
     variant,
 }: CaseSlaBadgeProps) {
-    const snapshot = useSyncExternalStore(slaClock.subscribe, () => {
-        const info = formatSLARemainingFromMs(slaDueMs, slaDueAt, status, slaClock.getNow());
-        return `${info.state}|${info.label}`;
-    });
+    const isStatic =
+        status === 'closed' || !slaDueAt || slaDueAt.trim() === '' || Number.isNaN(slaDueMs);
+    const snapshot = useSyncExternalStore(
+        isStatic ? NOOP_SUBSCRIBE : slaClock.subscribe,
+        () => {
+            const info = formatSLARemainingFromMs(slaDueMs, slaDueAt, status, slaClock.getNow());
+            return `${info.state}|${info.label}`;
+        },
+    );
 
     const separatorIndex = snapshot.indexOf('|');
     const state = snapshot.slice(0, separatorIndex) as SLAState;

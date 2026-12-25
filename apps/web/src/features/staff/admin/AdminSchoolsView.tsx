@@ -162,6 +162,11 @@ interface IndexedInvite {
     expiresMs: number;
     formattedExpires: string;
     usagePercent: number;
+    status: {
+        label: string;
+        tone: 'active' | 'exhausted' | 'expired';
+    };
+    expiryWarningDays: number | null;
 }
 
 const EMPTY_INDEXED_INVITES: IndexedInvite[] = [];
@@ -192,7 +197,6 @@ interface AdminSchoolCardProps {
     inlineInviteCode: string;
     inlineMaxUsesInput: string;
     inlineExpiresDaysInput: string;
-    nowMs: number;
     onOpenInviteDrawer: (schoolId: string, trigger: HTMLButtonElement | null) => void;
     onOpenEditDrawer: (school: School, trigger: HTMLButtonElement | null) => void;
     onRegisterDrawerNode: (drawerKey: string, element: HTMLFormElement | null) => void;
@@ -236,7 +240,6 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
     inlineInviteCode,
     inlineMaxUsesInput,
     inlineExpiresDaysInput,
-    nowMs,
     onOpenInviteDrawer,
     onOpenEditDrawer,
     onRegisterDrawerNode,
@@ -661,12 +664,7 @@ const AdminSchoolCard = memo(function AdminSchoolCard({
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {visibleInvites.map(({ invite, expiresMs, formattedExpires, usagePercent }) => {
-                                        const state = getInviteStatus(invite, expiresMs, nowMs);
-                                        const soonDays =
-                                            state.tone === 'active'
-                                                ? getInviteExpiryWarningDays(expiresMs, nowMs)
-                                                : null;
+                                    {visibleInvites.map(({ invite, formattedExpires, usagePercent, status: state, expiryWarningDays: soonDays }) => {
                                         const isNearFull =
                                             state.tone === 'active' && usagePercent >= INVITE_NEAR_FULL_PCT;
                                         const meterClass =
@@ -1801,18 +1799,28 @@ export function AdminSchoolsView({
         };
     }, [active, client, user.id, scopedSchoolId, reloadNonce, refreshNonce, invitesCooldown.startCooldownFromError]);
 
+    const nowMs = useMemo(
+        () => Date.now(),
+        [invites, reloadNonce, refreshNonce],
+    );
+
     const invitesBySchool = useMemo(() => {
         const map = new Map<string, IndexedInvite[]>();
         for (const item of invites) {
+            const expiresMs = Date.parse(item.expires_at);
+            const status = getInviteStatus(item, expiresMs, nowMs);
             const indexed: IndexedInvite = {
                 invite: item,
                 normalizedCode: normalizeSearchVI(item.code),
-                expiresMs: Date.parse(item.expires_at),
+                expiresMs,
                 formattedExpires: formatShortDateVI(item.expires_at),
                 usagePercent:
                     item.max_uses > 0
                         ? Math.min(100, Math.round((item.used_count / item.max_uses) * 100))
                         : 0,
+                status,
+                expiryWarningDays:
+                    status.tone === 'active' ? getInviteExpiryWarningDays(expiresMs, nowMs) : null,
             };
             const existing = map.get(item.school_id);
             if (existing) {
@@ -1822,55 +1830,14 @@ export function AdminSchoolsView({
             }
         }
         return map;
-    }, [invites]);
-
-    const nowMs = useMemo(
-        () => Date.now(),
-        [invites, reloadNonce, refreshNonce],
-    );
+    }, [invites, nowMs]);
 
     const normalizedSearchQuery = useMemo(
         () => normalizeSearchVI(deferredSearchQuery.trim()),
         [deferredSearchQuery],
     );
 
-    const indexedSchools = useMemo(
-        () =>
-            schools.map((school) => {
-                const schoolInvites = invitesBySchool.get(school.id) ?? EMPTY_INDEXED_INVITES;
-                let activeInviteCount = 0;
-                let activeCapacityUsed = 0;
-                let activeCapacityMax = 0;
-                const activeScopedInvites: IndexedInvite[] = [];
-                for (const entry of schoolInvites) {
-                    const isActive =
-                        getInviteStatus(entry.invite, entry.expiresMs, nowMs).tone === 'active';
-                    if (isActive) {
-                        activeInviteCount += 1;
-                        activeCapacityUsed += entry.invite.used_count;
-                        activeCapacityMax += entry.invite.max_uses;
-                    }
-                    if (!hideInactiveInvites || isActive) {
-                        activeScopedInvites.push(entry);
-                    }
-                }
-                const normalizedSchoolText = isGlobalAdmin
-                    ? normalizeSearchVI([school.name, school.id, school.level].join(' '))
-                    : '';
-                return {
-                    school,
-                    hasAnyInvites: schoolInvites.length > 0,
-                    activeInviteCount,
-                    activeCapacityUsed,
-                    activeCapacityMax,
-                    activeScopedInvites,
-                    normalizedSchoolText,
-                };
-            }),
-        [schools, invitesBySchool, hideInactiveInvites, nowMs, isGlobalAdmin],
-    );
-
-    const overviewStats = useMemo(() => {
+    const { indexedSchools, overviewStats } = useMemo(() => {
         let thptCount = 0;
         let thcsCount = 0;
         let schoolsWithoutActiveInvite = 0;
@@ -1881,46 +1848,66 @@ export function AdminSchoolsView({
         let activeCapacityUsed = 0;
         let activeCapacityMax = 0;
 
-        for (const entry of indexedSchools) {
-            if (entry.school.level === 'thpt') {
+        const computedSchools = schools.map((school) => {
+            if (school.level === 'thpt') {
                 thptCount += 1;
-            } else if (entry.school.level === 'thcs') {
+            } else if (school.level === 'thcs') {
                 thcsCount += 1;
             }
-            if (entry.activeInviteCount === 0) {
-                schoolsWithoutActiveInvite += 1;
-            }
-            const schoolInvites = invitesBySchool.get(entry.school.id) ?? EMPTY_INDEXED_INVITES;
-            for (const inviteEntry of schoolInvites) {
-                const status = getInviteStatus(inviteEntry.invite, inviteEntry.expiresMs, nowMs);
-                if (status.tone === 'active') {
+            const schoolInvites = invitesBySchool.get(school.id) ?? EMPTY_INDEXED_INVITES;
+            let activeInviteCount = 0;
+            let schoolCapacityUsed = 0;
+            let schoolCapacityMax = 0;
+            for (const entry of schoolInvites) {
+                if (entry.status.tone === 'active') {
+                    activeInviteCount += 1;
                     activeInvites += 1;
-                    activeCapacityUsed += inviteEntry.invite.used_count;
-                    activeCapacityMax += inviteEntry.invite.max_uses;
-                    if (getInviteExpiryWarningDays(inviteEntry.expiresMs, nowMs) !== null) {
+                    schoolCapacityUsed += entry.invite.used_count;
+                    schoolCapacityMax += entry.invite.max_uses;
+                    if (entry.expiryWarningDays !== null) {
                         expiringSoonInvites += 1;
                     }
-                } else if (status.tone === 'exhausted') {
+                } else if (entry.status.tone === 'exhausted') {
                     exhaustedInvites += 1;
                 } else {
                     expiredInvites += 1;
                 }
             }
-        }
+            if (activeInviteCount === 0) {
+                schoolsWithoutActiveInvite += 1;
+            }
+            activeCapacityUsed += schoolCapacityUsed;
+            activeCapacityMax += schoolCapacityMax;
+            const normalizedSchoolText = isGlobalAdmin
+                ? normalizeSearchVI([school.name, school.id, school.level].join(' '))
+                : '';
+            return {
+                school,
+                hasAnyInvites: schoolInvites.length > 0,
+                activeInviteCount,
+                activeCapacityUsed: schoolCapacityUsed,
+                activeCapacityMax: schoolCapacityMax,
+                schoolInvites,
+                normalizedSchoolText,
+            };
+        });
 
         return {
-            thptCount,
-            thcsCount,
-            schoolsWithoutActiveInvite,
-            activeInvites,
-            exhaustedInvites,
-            expiredInvites,
-            expiringSoonInvites,
-            totalInvites: activeInvites + exhaustedInvites + expiredInvites,
-            activeCapacityUsed,
-            activeCapacityMax,
+            indexedSchools: computedSchools,
+            overviewStats: {
+                thptCount,
+                thcsCount,
+                schoolsWithoutActiveInvite,
+                activeInvites,
+                exhaustedInvites,
+                expiredInvites,
+                expiringSoonInvites,
+                totalInvites: activeInvites + exhaustedInvites + expiredInvites,
+                activeCapacityUsed,
+                activeCapacityMax,
+            },
         };
-    }, [indexedSchools, invitesBySchool, nowMs]);
+    }, [schools, invitesBySchool, isGlobalAdmin]);
 
     const displayedSchools = useMemo(() => {
         const matched: Array<{
@@ -1940,24 +1927,25 @@ export function AdminSchoolsView({
                 !normalizedSearchQuery ||
                 (isGlobalAdmin && entry.normalizedSchoolText.includes(normalizedSearchQuery));
             const matchingInvites =
-                normalizedSearchQuery && !schoolMatchesQuery
-                    ? entry.activeScopedInvites.filter((inviteEntry) =>
-                        inviteEntry.normalizedCode.includes(normalizedSearchQuery),
+                hideInactiveInvites || (normalizedSearchQuery && !schoolMatchesQuery)
+                    ? entry.schoolInvites.filter(
+                        (inviteEntry) =>
+                            (!hideInactiveInvites || inviteEntry.status.tone === 'active') &&
+                            (!normalizedSearchQuery ||
+                                schoolMatchesQuery ||
+                                inviteEntry.normalizedCode.includes(normalizedSearchQuery)),
                     )
-                    : entry.activeScopedInvites;
+                    : entry.schoolInvites;
             if (normalizedSearchQuery && !schoolMatchesQuery && matchingInvites.length === 0) {
                 continue;
             }
             let displayedCapacityUsed = entry.activeCapacityUsed;
             let displayedCapacityMax = entry.activeCapacityMax;
-            if (matchingInvites !== entry.activeScopedInvites) {
+            if (normalizedSearchQuery && !schoolMatchesQuery) {
                 displayedCapacityUsed = 0;
                 displayedCapacityMax = 0;
                 for (const inviteEntry of matchingInvites) {
-                    if (
-                        getInviteStatus(inviteEntry.invite, inviteEntry.expiresMs, nowMs).tone ===
-                        'active'
-                    ) {
+                    if (inviteEntry.status.tone === 'active') {
                         displayedCapacityUsed += inviteEntry.invite.used_count;
                         displayedCapacityMax += inviteEntry.invite.max_uses;
                     }
@@ -1974,7 +1962,7 @@ export function AdminSchoolsView({
             });
         }
         return matched;
-    }, [indexedSchools, levelFilter, normalizedSearchQuery, isGlobalAdmin, nowMs]);
+    }, [indexedSchools, hideInactiveInvites, levelFilter, normalizedSearchQuery, isGlobalAdmin]);
 
     useLayoutEffect(() => {
         if (
@@ -2391,56 +2379,7 @@ export function AdminSchoolsView({
                     >
                         {isGlobalAdmin ? (
                             <div className="admin-summary-row">
-                                <button
-                                    type="button"
-                                    className={`admin-summary-item${levelFilter === '' ? ' admin-summary-item--active' : ''}`}
-                                    aria-pressed={levelFilter === ''}
-                                    onClick={() => setLevelFilter('')}
-                                >
-                                    <span className="admin-summary-label">Tổng trường</span>
-                                    <strong className="admin-summary-value">{schools.length}</strong>
-                                </button>
-
-                                <span className="admin-summary-sep" aria-hidden="true" />
-
-                                <button
-                                    type="button"
-                                    className={`admin-summary-item${levelFilter === 'thpt' ? ' admin-summary-item--active' : ''}`}
-                                    aria-pressed={levelFilter === 'thpt'}
-                                    onClick={() =>
-                                        setLevelFilter((prev) => (prev === 'thpt' ? '' : 'thpt'))
-                                    }
-                                >
-                                    <span className="admin-summary-label">Trường THPT</span>
-                                    <strong className="admin-summary-value">
-                                        {overviewStats.thptCount}
-                                    </strong>
-                                </button>
-
-                                <span className="admin-summary-sep" aria-hidden="true" />
-
-                                <button
-                                    type="button"
-                                    className={`admin-summary-item${levelFilter === 'thcs' ? ' admin-summary-item--active' : ''}`}
-                                    aria-pressed={levelFilter === 'thcs'}
-                                    onClick={() =>
-                                        setLevelFilter((prev) => (prev === 'thcs' ? '' : 'thcs'))
-                                    }
-                                >
-                                    <span className="admin-summary-label">Trường THCS</span>
-                                    <strong className="admin-summary-value">
-                                        {overviewStats.thcsCount}
-                                    </strong>
-                                </button>
-
-                                <span className="admin-summary-sep" aria-hidden="true" />
-
-                                <button
-                                    type="button"
-                                    className={`admin-summary-item${hideInactiveInvites ? ' admin-summary-item--active' : ''}`}
-                                    aria-pressed={hideInactiveInvites}
-                                    onClick={() => setHideInactiveInvites((prev) => !prev)}
-                                >
+                                <div className="admin-summary-item admin-summary-item--static">
                                     <span className="admin-summary-label">Mã đang dùng</span>
                                     <strong className="admin-summary-value">
                                         {invitesLoadingInitial || invitesUnavailable ? (
@@ -2454,7 +2393,7 @@ export function AdminSchoolsView({
                                             </>
                                         )}
                                     </strong>
-                                </button>
+                                </div>
 
                                 <div className="admin-summary-notes">
                                     <span
@@ -2490,19 +2429,14 @@ export function AdminSchoolsView({
                             </div>
                         ) : (
                             <div className="admin-summary-row">
-                                <button
-                                    type="button"
-                                    className={`admin-summary-item${hideInactiveInvites ? ' admin-summary-item--active' : ''}`}
-                                    aria-pressed={hideInactiveInvites}
-                                    onClick={() => setHideInactiveInvites((prev) => !prev)}
-                                >
+                                <div className="admin-summary-item admin-summary-item--static">
                                     <span className="admin-summary-label">Mã đang dùng</span>
                                     <strong className="admin-summary-value">
                                         {invitesLoadingInitial || invitesUnavailable
                                             ? '—'
                                             : `${overviewStats.activeInvites}/${overviewStats.totalInvites}`}
                                     </strong>
-                                </button>
+                                </div>
 
                                 <span className="admin-summary-sep" aria-hidden="true" />
 
@@ -2811,7 +2745,6 @@ export function AdminSchoolsView({
                                                 inlineExpiresDaysInput={
                                                     isIssuingInvite ? inlineExpiresDaysInput : ''
                                                 }
-                                                nowMs={nowMs}
                                                 onOpenInviteDrawer={openInviteDrawer}
                                                 onOpenEditDrawer={openEditDrawer}
                                                 onRegisterDrawerNode={registerDrawerNode}

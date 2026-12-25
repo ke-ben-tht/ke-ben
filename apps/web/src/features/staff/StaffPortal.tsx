@@ -290,14 +290,19 @@ export function StaffPortal({
         };
     }, [abortCasesRequest, abortSchoolsRequest]);
 
-    const urgentCount = useMemo(
-        () => cases.filter((item) => item.lane === 'red' && item.status !== 'closed').length,
-        [cases],
-    );
-    const openQueueCount = useMemo(
-        () => cases.filter((item) => item.status !== 'closed').length,
-        [cases],
-    );
+    const { urgentCount, openQueueCount } = useMemo(() => {
+        let urgent = 0;
+        let open = 0;
+        for (const item of cases) {
+            if (item.status !== 'closed') {
+                open += 1;
+                if (item.lane === 'red') {
+                    urgent += 1;
+                }
+            }
+        }
+        return { urgentCount: urgent, openQueueCount: open };
+    }, [cases]);
 
     useEffect(() => {
         if ((userRole !== 'counselor' && userRole !== 'school_staff') || staffSoundMuted) {
@@ -1326,11 +1331,17 @@ export function StaffPortal({
             if (!message.created_at) {
                 return;
             }
-            setCases((prev) =>
-                prev.map((item) =>
-                    item.id === caseId ? { ...item, updated_at: message.created_at } : item,
-                ),
-            );
+            setCases((prev) => {
+                let changed = false;
+                const next = prev.map((item) => {
+                    if (item.id === caseId && item.updated_at !== message.created_at) {
+                        changed = true;
+                        return { ...item, updated_at: message.created_at };
+                    }
+                    return item;
+                });
+                return changed ? next : prev;
+            });
         },
         [recordLocalMutation, userId],
     );
@@ -1511,6 +1522,10 @@ export function StaffPortal({
                                 user={user}
                                 schools={schools}
                                 selectedSchoolId={selectedSchoolId}
+                                schoolSelectorInHeader={
+                                    user.role === 'counselor' ||
+                                    (user.role === 'admin' && !user.school_id)
+                                }
                                 refreshNonce={analyticsRefreshNonce}
                                 active={resolvedActiveTab === 'analytics'}
                             />

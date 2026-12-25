@@ -9,13 +9,22 @@
     position: relative;
     overflow: hidden;
     min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
     appearance: none;
     border: 1px solid transparent;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     background-color: var(--kpi-bg, var(--bg-surface));
     text-align: left;
-    padding: var(--space-2) var(--space-3);
+    padding: 8px var(--space-3);
     transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+}
+
+.kpi-stat--button .kpi-value {
+    margin: 0;
+    font-size: var(--text-md);
 }
 
 .kpi-stat--button .lane-badge {
@@ -329,6 +338,8 @@
     margin: 0;
     padding: 0;
     overflow-y: auto;
+    border-top: 1px solid var(--border-hairline);
+    border-bottom: 1px solid var(--border-hairline);
 }
 
 .case-rail-entry {
@@ -774,20 +785,6 @@
 }
 
 @media (min-width: 1121px) {
-    .case-workbench-root .kpi-stat--button {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: var(--space-2);
-        padding: 8px var(--space-3);
-        border-radius: var(--radius-sm);
-    }
-
-    .case-workbench-root .kpi-stat--button .kpi-value {
-        margin: 0;
-        font-size: var(--text-md);
-    }
-
     .case-workbench-root .kpi-stat--attention .kpi-value {
         font-size: var(--text-lg);
         font-weight: 700;
@@ -823,15 +820,7 @@
 }
 
 @media (max-width: 640px) {
-    .kpi-stat--button {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: var(--space-2);
-    }
-
     .kpi-stat--button .kpi-value {
-        margin: 0;
         font-size: var(--text-xl);
     }
 

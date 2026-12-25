@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
     AlertCircle,
@@ -143,6 +143,7 @@ export interface AnalyticsViewProps {
     schools?: School[];
     selectedSchoolId?: string;
     onSelectSchool?: (schoolId: string) => void;
+    schoolSelectorInHeader?: boolean;
     refreshNonce?: number;
     active?: boolean;
     client?: ApiClient;
@@ -452,15 +453,7 @@ function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
     pinnedDateRef.current = pinnedDate;
     const pointRefs = useRef<Array<SVGGElement | null>>([]);
     const printRestoreRef = useRef<boolean | null>(null);
-
-    useEffect(() => {
-        setShowAllDays(false);
-        setHoveredDate(null);
-        setFocusedDate(null);
-        pinnedDateRef.current = null;
-        setPinnedDate(null);
-        pointRefs.current = [];
-    }, [daily]);
+    const dailyTableId = useId();
 
     useEffect(() => {
         if (!active) {
@@ -840,7 +833,7 @@ function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
             ) : null}
 
             <div className="mood-daily-table-wrap">
-                <table className="mood-daily-table" aria-label="Chi tiết mức cảm xúc theo ngày">
+                <table id={dailyTableId} className="mood-daily-table" aria-label="Chi tiết mức cảm xúc theo ngày">
                     <thead>
                         <tr>
                             <th scope="col" className="mood-daily-th mood-daily-th--date">Ngày</th>
@@ -873,6 +866,8 @@ function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
                     <button
                         type="button"
                         className="btn btn-sm"
+                        aria-expanded={showAllDays}
+                        aria-controls={dailyTableId}
                         onClick={() => setShowAllDays((prev) => !prev)}
                     >
                         {showAllDays ? 'Thu gọn' : `Xem tất cả (${points.length} ngày)`}
@@ -911,7 +906,7 @@ function HeatmapDimension({
                     <strong>{title}</strong>
                 </div>
                 <span className="font-tabular panel-header-count">
-                    {safeBuckets.length} nhóm ≥ 3 người gửi
+                    {safeBuckets.length} nhóm
                 </span>
             </div>
             <div>
@@ -956,6 +951,7 @@ export function AnalyticsView({
     schools = [],
     selectedSchoolId = '',
     onSelectSchool,
+    schoolSelectorInHeader = false,
     refreshNonce = 0,
     active = true,
     client = apiClient,
@@ -1256,7 +1252,9 @@ export function AnalyticsView({
                         Thống kê
                     </h1>
                     <p className="workspace-subtitle">
-                        Báo cáo tổng hợp ẩn danh theo chu kỳ.
+                        {isCounselor
+                            ? 'Xu hướng cảm xúc ẩn danh theo chu kỳ.'
+                            : 'Báo cáo tổng hợp ẩn danh theo chu kỳ.'}
                     </p>
                 </div>
 
@@ -1303,7 +1301,7 @@ export function AnalyticsView({
                 </div>
             </div>
 
-            {usesSchoolPicker ? (
+            {usesSchoolPicker && (!effectiveSchoolId || !schoolSelectorInHeader) ? (
                 <div className="analytics-school-context" data-page-enter>
                     {!effectiveSchoolId ? (
                         <div className="alert alert-warn" role="status">
@@ -1432,7 +1430,7 @@ export function AnalyticsView({
                                         Đã đủ {moodSummary.min_students || 10} học sinh, nhưng chưa có ngày nào từ 3 học sinh trở lên.
                                     </p>
                                 ) : (
-                                    <MoodTrendChart daily={dailyMood} active={active} />
+                                    <MoodTrendChart key={currentScopeKey} daily={dailyMood} active={active} />
                                 )}
                             </>
                         ) : null}

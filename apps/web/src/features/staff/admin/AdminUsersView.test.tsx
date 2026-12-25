@@ -581,7 +581,7 @@ describe('AdminUsersView', () => {
         expect(postBodies).toHaveLength(0);
     });
 
-    it('uses rejection sampling to eliminate modulo bias in generateSecurePassword and supports Math.random fallback', () => {
+    it('uses rejection sampling to eliminate modulo bias in generateSecurePassword and fails closed without Web Crypto', () => {
         expect(generateSecurePassword(0)).toBe('');
 
         let callCount = 0;
@@ -610,20 +610,14 @@ describe('AdminUsersView', () => {
         getRandomValuesSpy.mockRestore();
 
         const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
-        const randomSamples = [220 / 256, 255 / 256, 0 / 256, 54 / 256, 219 / 256, 1 / 256];
-        let sampleIndex = 0;
-        const randomSpy = vi.spyOn(Math, 'random').mockImplementation(() => {
-            const nextValue = randomSamples[sampleIndex % randomSamples.length];
-            sampleIndex += 1;
-            return nextValue;
-        });
+        const randomSpy = vi.spyOn(Math, 'random');
         Object.defineProperty(globalThis, 'crypto', {
             configurable: true,
             value: undefined,
         });
         try {
-            const fallbackPassword = generateSecurePassword(4);
-            expect(fallbackPassword).toBe('A99B');
+            expect(() => generateSecurePassword(12)).toThrow();
+            expect(randomSpy).not.toHaveBeenCalled();
         } finally {
             randomSpy.mockRestore();
             if (cryptoDescriptor) {
