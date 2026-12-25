@@ -26,6 +26,7 @@ import com.keben.app.features.wellness.WHO5_STEP_THREE_START_MS
 import com.keben.app.features.wellness.WHO5_STEP_TWO_START_MS
 import com.keben.app.features.wellness.Who5AnalysisFallback
 import com.keben.app.features.wellness.Who5DraftViewModel
+import com.keben.app.features.wellness.who5AnalyzingSteps
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -373,6 +374,29 @@ class Who5AnalysisAndHandoffTest {
     }
 
     @Test
+    fun reducedMotionMatchesWebStrandPositionsAndWidthsAcrossSteps() {
+        val phase = floatArrayOf(0.3658220f, 0.3463705f, 0.3301610f)
+        val warmHeight = floatArrayOf(0.4302721f, 0.5822687f, 0.6384427f)
+        val coolSpread = floatArrayOf(0.6788778f, 1.0542629f, 1.2598629f)
+        val simulation = StrandsOrbSimulation(who5AnalyzingSteps.first().orbConfig)
+        val uniforms = FloatArray(24)
+        who5AnalyzingSteps.forEachIndexed { index, step ->
+            simulation.triggerPulse()
+            simulation.advance(0.016f, step.orbConfig, reducedMotion = false)
+            assertTrue(simulation.pulseAmount > 0f)
+            simulation.advance(0.016f, step.orbConfig, reducedMotion = true)
+            simulation.writeUniforms(343f, 343f, step.orbConfig, uniforms)
+            assertEquals(0.4368f, uniforms[0], 0.00001f)
+            assertEquals(0.0066746f, uniforms[1], 0.00001f)
+            assertEquals(phase[index], uniforms[6], 0.00001f)
+            assertEquals(warmHeight[index], uniforms[12], 0.00001f)
+            assertEquals(coolSpread[index], uniforms[13], 0.00001f)
+            assertEquals(0f, simulation.pulseAmount, 0f)
+            assertEquals(0f, simulation.burst, 0f)
+        }
+    }
+
+    @Test
     fun speakingShieldTonesAndStrandsOrbSimulationRespectBoundsAndReducedMotion() {
         val positivePose = ReactionShieldKind.Speak(ReactionShieldTone.POSITIVE, isSpeaking = true).targetPose
         val balancedPose = ReactionShieldKind.Speak(ReactionShieldTone.BALANCED, isSpeaking = false).targetPose
@@ -386,12 +410,9 @@ class Who5AnalysisAndHandoffTest {
         assertEquals(ReactionShieldTone.SUPPORTIVE, ReactionShieldTone.fromRaw("SUPPORTIVE"))
         assertEquals(ReactionShieldTone.BALANCED, ReactionShieldTone.fromRaw("unknown"))
 
-        val darkPalette = precomputeStrandsPalette(isDark = true)
-        val lightPalette = precomputeStrandsPalette(isDark = false)
-        assertEquals(36, darkPalette.size)
-        assertEquals(36, lightPalette.size)
-        assertTrue(darkPalette.all { value -> value.isFinite() && value in 0f..1f })
-        assertTrue(lightPalette.all { value -> value.isFinite() && value in 0f..1f })
+        val palette = precomputeStrandsPalette()
+        assertEquals(36, palette.size)
+        assertTrue(palette.all { value -> value.isFinite() && value in 0f..1f })
 
         val config = StrandsOrbConfig(energy = 0.74f, speed = 1.15f, flowSpeed = 1.5f)
         val simulation = StrandsOrbSimulation(config)
@@ -405,13 +426,12 @@ class Who5AnalysisAndHandoffTest {
             widthPx = 600f,
             heightPx = 600f,
             config = config,
-            isLight = false,
             output = uniforms,
         )
         assertTrue(uniforms.all { value -> value.isFinite() })
         assertTrue(uniforms[0] > 0f)
         assertTrue(uniforms[1] > 0f)
-        assertEquals(0f, uniforms[19], 0.001f)
+        assertEquals(1f, uniforms[2], 0.001f)
 
         val draftViewModel = Who5DraftViewModel()
         val state = draftViewModel.stateFor("student-1")

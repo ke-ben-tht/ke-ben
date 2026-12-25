@@ -53,6 +53,7 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.ConnectionSpec
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -381,6 +382,19 @@ class APIClientTest {
             assertEquals(ApiError.BadUrl, error)
         }
         assertEquals(0, server.requestCount)
+
+        for (loopbackHost in listOf("http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080")) {
+            val loopbackSession = createSession(serverHost = loopbackHost)
+            try {
+                strictClient.profile(auth = loopbackSession)
+                fail("Expected ApiError.BadUrl for $loopbackHost in release mode")
+            } catch (error: ApiError) {
+                assertEquals(ApiError.BadUrl, error)
+            }
+        }
+        assertFalse(ConnectionSpec.CLEARTEXT in strictClient.connectionSpecsForTesting())
+        assertTrue(ConnectionSpec.MODERN_TLS in strictClient.connectionSpecsForTesting())
+        assertTrue(ConnectionSpec.CLEARTEXT in client.connectionSpecsForTesting())
     }
 
     @Test

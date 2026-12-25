@@ -1207,10 +1207,42 @@ class CaseTriageAndFormatTest {
             evidence = smallUnsupportedVideo,
             forReportFlow = true,
         )
-        assertTrue(detailFormatNotice.startsWith("Định dạng video chưa hỗ trợ tải trực tiếp lên máy chủ"))
-        assertTrue(reportFormatNotice.startsWith("Định dạng video chưa hỗ trợ tải trực tiếp lên máy chủ"))
+        assertTrue(detailFormatNotice.startsWith("Định dạng video chưa hỗ trợ tải trực tiếp."))
+        assertTrue(reportFormatNotice.startsWith("Định dạng video chưa hỗ trợ tải trực tiếp."))
         assertFalse(detailFormatNotice.contains("vượt quá 5 MB"))
         assertFalse(reportFormatNotice.contains("vượt quá 5 MB"))
+
+        val failedTranscodeSmallPhoto = StagedCaseEvidence(
+            filename = "broken.jpg",
+            mimeType = "image/jpeg",
+            sha256Hash = "f".repeat(64),
+            byteCount = 128L * 1024L,
+            uploadBytes = null,
+            blurredPreview = null,
+            clearPreview = null,
+            isVideo = false,
+            isFromVault = false,
+            isSensitiveUnder18 = false,
+            strippedForSensitivity = false,
+            metadataOnlyDueToFormat = false,
+        )
+        val transcodeNotice = CaseEvidenceSupport.metadataOnlyNotice(
+            evidence = failedTranscodeSmallPhoto,
+            forReportFlow = false,
+        )
+        assertTrue(transcodeNotice.startsWith("Không xử lý được ảnh để tải lên."))
+        assertFalse(transcodeNotice.contains("vượt quá 5 MB"))
+        assertFalse(transcodeNotice.contains("chưa hỗ trợ"))
+
+        assertEquals(
+            "image/png",
+            CaseEvidenceSupport.resolveEffectiveMime(
+                declaredMime = "image/jpeg",
+                extension = "jpg",
+                sniffedMime = "image/png",
+                isSensitive = false,
+            ),
+        )
 
         val oversizedSupportedVideo = StagedCaseEvidence(
             filename = "large.mp4",
@@ -1672,7 +1704,12 @@ class CaseTriageAndFormatTest {
             viewportHeightDp = heightDp,
             spanDp = spanDp,
             densityPx = densityPx,
-            frame = IntroMotionFrame(progress = 0f),
+            frame = IntroMotionFrame(
+                progress = 0f,
+                offsetYDp = 14f,
+                domeApexOffsetDp = 12f,
+                domeRippleOffsetDp = 8f,
+            ),
             isHighContrast = false,
         )
         val mid = computeParabolicDomeMetrics(
@@ -1683,12 +1720,20 @@ class CaseTriageAndFormatTest {
             frame = IntroMotionFrame(progress = 0.4f),
             isHighContrast = false,
         )
+        val settlingStage2 = computeParabolicDomeMetrics(
+            viewportWidthDp = widthDp,
+            viewportHeightDp = heightDp,
+            spanDp = spanDp,
+            densityPx = densityPx,
+            frame = IntroMotionFrame(progress = 1f, ringsReveal = 0.55f),
+            isHighContrast = false,
+        )
         val stage2 = computeParabolicDomeMetrics(
             viewportWidthDp = widthDp,
             viewportHeightDp = heightDp,
             spanDp = spanDp,
             densityPx = densityPx,
-            frame = IntroMotionFrame(progress = 1f),
+            frame = IntroMotionFrame(progress = 1f, ringsReveal = 1f, offsetYDp = -12f),
             isHighContrast = false,
         )
         val largeStage2 = computeParabolicDomeMetrics(
@@ -1696,13 +1741,14 @@ class CaseTriageAndFormatTest {
             viewportHeightDp = 1024f,
             spanDp = introEmblemSpanDp(768f, 1024f),
             densityPx = densityPx,
-            frame = IntroMotionFrame(progress = 1f),
+            frame = IntroMotionFrame(progress = 1f, ringsReveal = 1f),
             isHighContrast = false,
         )
 
         assertEquals(0f, stage1.morph, 0.0001f)
         assertEquals(1f, stage1.tintWeight, 0.0001f)
         assertEquals(1f, stage1.waveAttenuation, 0.0001f)
+        assertEquals(0f, stage1.aberrationPx, 0.0001f)
         assertTrue(stage1.parabolaHalfWidthPx > 0f)
         assertTrue(stage1.parabolaDomeHeightPx > 0f)
         assertTrue(stage1.bevelPx > 0f)
@@ -1713,7 +1759,9 @@ class CaseTriageAndFormatTest {
         assertTrue(mid.tintWeight in 0.01f..0.99f)
         assertTrue(mid.waveAttenuation in 0.01f..0.99f)
         assertTrue(mid.parabolaApexYPx < stage1.parabolaApexYPx)
-        assertTrue(mid.aberrationPx > stage1.aberrationPx * 2f)
+        assertTrue(mid.aberrationPx >= 120f)
+        assertTrue(settlingStage2.aberrationPx > 0f)
+        assertTrue(settlingStage2.aberrationPx < mid.aberrationPx)
 
         assertEquals(1f, stage2.morph, 0.0001f)
         assertEquals(0f, stage2.tintWeight, 0.0001f)

@@ -1,6 +1,8 @@
 package com.keben.app
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.keben.app.app.FriendRealtimeHub
 import com.keben.app.app.MessageSyncOutcome
 import com.keben.app.core.models.AuthSession
@@ -14,15 +16,19 @@ import com.keben.app.core.models.CaseStatus
 import com.keben.app.core.models.FriendEntry
 import com.keben.app.core.models.FriendMessage
 import com.keben.app.core.models.FriendSseEvent
+import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.networking.APIClient
 import com.keben.app.core.notifications.MESSAGE_NOTIFICATION_ID
 import com.keben.app.core.notifications.MessageNotificationCenter
 import com.keben.app.core.notifications.MessageNotificationPayload
 import com.keben.app.core.notifications.MessageNotificationRoute
+import com.keben.app.core.notifications.MessageNotificationSnapshot
 import com.keben.app.core.notifications.MessageNotificationTracker
 import com.keben.app.core.notifications.MessageThreadKey
 import com.keben.app.core.notifications.NotificationSoundPlayer
+import com.keben.app.core.security.SecureKeyValueStore
+import kotlinx.coroutines.flow.first
 import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
@@ -939,6 +945,80 @@ class MessageNotificationTest {
     }
 
     @Test
+    fun coldStartQuickReplyAllowedWhenAccountHasNoPasscode() = runBlocking {
+        val tempDir = Files.createTempDirectory("keben-notif-nopass-test-").toFile()
+        val server = MockWebServer()
+        val okHttp = OkHttpClient.Builder().build()
+        val centerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val soundPlayer = createSilentTestSoundPlayer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val api = APIClient(baseClient = okHttp)
+            val dataStore = PreferenceDataStoreFactory.create(
+                scope = centerScope,
+                produceFile = { File(tempDir, "notif_nopass.preferences_pb") },
+            )
+            val noPassSession = AuthSession(
+                userId = "usr_nopass",
+                username = "hs_nopass",
+                name = "Học sinh",
+                hasPasscode = false,
+                token = "tok_nopass",
+                serverHost = "http://127.0.0.1:${server.port}",
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(201)
+                    .setBody(
+                        """
+                        {
+                            "id": "fmsg_cold_ok",
+                            "friendship_id": "frd_nopass",
+                            "is_mine": true,
+                            "sender_name": "Học sinh",
+                            "body": "Chào bạn",
+                            "created_at": "2026-12-16T08:10:00Z"
+                        }
+                        """.trimIndent(),
+                    ),
+            )
+            val center = MessageNotificationCenter(
+                dataStore = dataStore,
+                apiProvider = { api },
+                soundPlayer = soundPlayer,
+                scope = centerScope,
+                storedSessionLoader = { noPassSession },
+                permissionChecker = { true },
+                foregroundChecker = { true },
+                notificationDeliverer = { _, _, _, _ -> },
+                notificationTagCanceller = { _ -> },
+                notificationTagAndIdCanceller = { _, _ -> },
+                friendNotificationsCanceller = { },
+            )
+            val route = MessageNotificationRoute(
+                userId = noPassSession.userId,
+                thread = MessageThreadKey.Friend("frd_nopass"),
+            )
+            center.handleQuickReplyAction(
+                route = route,
+                text = "Chào bạn",
+                notificationTag = route.thread.notificationIdentifier,
+                notificationId = MESSAGE_NOTIFICATION_ID,
+            )
+            assertEquals(1, server.requestCount)
+            val sentRequest = server.takeRequest(2, TimeUnit.SECONDS)
+            assertEquals("POST", sentRequest?.method)
+            assertEquals("/api/friends/frd_nopass/messages", sentRequest?.path)
+        } finally {
+            soundPlayer.release()
+            centerScope.cancel()
+            okHttp.connectionPool.evictAll()
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun accountSwitchDuringInFlightSyncAndConcurrentMutationsNeverCorruptTracker() = runBlocking {
         val tempDir = Files.createTempDirectory("keben-notif-race-test-").toFile()
         val server = MockWebServer()
@@ -1602,6 +1682,161 @@ class MessageNotificationTest {
             centerScope.cancel()
             okHttp.connectionPool.evictAll()
             server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedNotificationSnapshotMigratesFromDataStoreAndClearsOnSignOut() = runBlocking {
+        val tempDir = Files.createTempDirectory("keben-notif-encrypted-snapshot-").toFile()
+        val okHttp = OkHttpClient.Builder().build()
+        val centerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val soundPlayer = createSilentTestSoundPlayer()
+        val memorySecureStore = object : SecureKeyValueStore {
+            private val lock = Any()
+            private val items = HashMap<String, ByteArray>()
+
+            override fun loadItem(service: String, account: String): ByteArray? =
+                synchronized(lock) { items["$service|$account"]?.copyOf() }
+
+            override fun saveItem(data: ByteArray, service: String, account: String) {
+                synchronized(lock) { items["$service|$account"] = data.copyOf() }
+            }
+
+            override fun deleteItem(service: String, account: String) {
+                synchronized(lock) { items.remove("$service|$account") }
+            }
+        }
+        try {
+            val api = APIClient(baseClient = okHttp)
+            val dataStore = PreferenceDataStoreFactory.create(
+                scope = centerScope,
+                produceFile = { File(tempDir, "notif_migrate.preferences_pb") },
+            )
+            val userId = "usr_mig_notif"
+            val legacyKey = stringPreferencesKey("keben.msg.snapshot.$userId")
+            val legacySnapshot = MessageNotificationSnapshot(
+                hasFriendsBaseline = true,
+                unreadFriendIds = setOf("frd_migrated_1"),
+                unreadCaseIds = setOf("case_migrated_1"),
+            )
+            dataStore.edit { prefs ->
+                prefs[legacyKey] = KeBenJson.encodeToString(
+                    MessageNotificationSnapshot.serializer(),
+                    legacySnapshot,
+                )
+            }
+
+            val center = MessageNotificationCenter(
+                dataStore = dataStore,
+                apiProvider = { api },
+                soundPlayer = soundPlayer,
+                scope = centerScope,
+                secureStore = memorySecureStore,
+                permissionChecker = { true },
+                foregroundChecker = { true },
+                notificationDeliverer = { _, _, _, _ -> },
+                notificationTagCanceller = {},
+                notificationTagAndIdCanceller = { _, _ -> },
+                allNotificationsCanceller = {},
+            )
+
+            val session = AuthSession(
+                userId = userId,
+                username = "hs_mig",
+                name = "Học sinh",
+                token = "tok_mig",
+                serverHost = "http://127.0.0.1:8080",
+            )
+            center.bindSession(session)
+            center.ensureHydratedForSession(userId)
+
+            assertEquals(setOf("frd_migrated_1"), center.unreadFriendIds.value)
+            assertEquals(setOf("case_migrated_1"), center.unreadCaseIds.value)
+            assertNull(dataStore.data.first()[legacyKey])
+            val encryptedEntry = memorySecureStore.loadItem(
+                MessageNotificationCenter.NOTIFICATION_KEYSTORE_SERVICE,
+                MessageNotificationCenter.snapshotAccount(userId),
+            )
+            assertTrue(encryptedEntry != null && encryptedEntry.isNotEmpty())
+
+            center.clearForSignOut(userId)
+            var cleared = false
+            repeat(40) {
+                if (
+                    memorySecureStore.loadItem(
+                        MessageNotificationCenter.NOTIFICATION_KEYSTORE_SERVICE,
+                        MessageNotificationCenter.snapshotAccount(userId),
+                    ) == null
+                ) {
+                    cleared = true
+                    return@repeat
+                }
+                delay(25L)
+            }
+            assertTrue(cleared)
+        } finally {
+            soundPlayer.release()
+            centerScope.cancel()
+            okHttp.connectionPool.evictAll()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun notificationIntentRequiresValidInstallNonce() = runBlocking {
+        val tempDir = Files.createTempDirectory("keben-notif-nonce-").toFile()
+        val okHttp = OkHttpClient.Builder().build()
+        val centerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val soundPlayer = createSilentTestSoundPlayer()
+        val memorySecureStore = object : SecureKeyValueStore {
+            private val lock = Any()
+            private val items = HashMap<String, ByteArray>()
+
+            override fun loadItem(service: String, account: String): ByteArray? =
+                synchronized(lock) { items["$service|$account"]?.copyOf() }
+
+            override fun saveItem(data: ByteArray, service: String, account: String) {
+                synchronized(lock) { items["$service|$account"] = data.copyOf() }
+            }
+
+            override fun deleteItem(service: String, account: String) {
+                synchronized(lock) { items.remove("$service|$account") }
+            }
+        }
+        try {
+            val api = APIClient(baseClient = okHttp)
+            val dataStore = PreferenceDataStoreFactory.create(
+                scope = centerScope,
+                produceFile = { File(tempDir, "notif_nonce.preferences_pb") },
+            )
+            val center = MessageNotificationCenter(
+                dataStore = dataStore,
+                apiProvider = { api },
+                soundPlayer = soundPlayer,
+                scope = centerScope,
+                secureStore = memorySecureStore,
+            )
+            val route = MessageNotificationRoute(
+                userId = "usr_1",
+                thread = MessageThreadKey.Friend("frd_1"),
+            )
+
+            assertFalse(center.handleNotificationRouteWithNonce(route, nonceCandidate = null))
+            assertFalse(center.handleNotificationRouteWithNonce(route, nonceCandidate = "forged-nonce"))
+            assertNull(center.pendingRoute.value)
+
+            val issuedNonce = requireNotNull(center.getOrCreateIntentNonce())
+            assertTrue(issuedNonce.length >= 32)
+            assertFalse(center.handleNotificationRouteWithNonce(route, nonceCandidate = "${issuedNonce}x"))
+            assertNull(center.pendingRoute.value)
+
+            assertTrue(center.handleNotificationRouteWithNonce(route, nonceCandidate = issuedNonce))
+            assertEquals(route, center.pendingRoute.value)
+        } finally {
+            soundPlayer.release()
+            centerScope.cancel()
+            okHttp.connectionPool.evictAll()
             tempDir.deleteRecursively()
         }
     }

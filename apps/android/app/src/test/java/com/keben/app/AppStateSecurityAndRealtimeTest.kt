@@ -27,6 +27,7 @@ import com.keben.app.core.security.SecureKeyValueStore
 import com.keben.app.core.security.SessionLoadResult
 import com.keben.app.core.security.SessionStore
 import com.keben.app.features.report.CrossTabReportDraft
+import com.keben.app.features.staff.StaffRestorativeProgressStore
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.net.InetAddress
@@ -991,6 +992,37 @@ class AppStateSecurityAndRealtimeTest {
             )
             assertFalse(PrivateClipboard.hasPendingClearForTesting())
             assertEquals("user-copied-something-else", clipText)
+
+            PrivateClipboard.recordPendingCopyForTesting(text = "secret-three", expiresAfterMs = 120_000L)
+            var textReads = 0
+            val foreignClipboard = object : ClipboardAccess {
+                override fun hasGuaranteedClipboardAccess(): Boolean = true
+
+                override fun hasPrimaryClip(): Boolean = true
+
+                override fun readPrimaryClipText(): String? {
+                    textReads += 1
+                    return "foreign-app-clipboard"
+                }
+
+                override fun readPrimaryClipLabel(): String? = "OtherAppLabel"
+
+                override fun clearPrimaryClip(): Boolean {
+                    clearCalls += 1
+                    return true
+                }
+            }
+            nowElapsed = 400_000L
+            assertFalse(
+                PrivateClipboard.clearWithAccess(
+                    access = foreignClipboard,
+                    forceImmediate = false,
+                    nowElapsedMs = nowElapsed,
+                ),
+            )
+            assertEquals(0, textReads)
+            assertEquals(1, clearCalls)
+            assertFalse(PrivateClipboard.hasPendingClearForTesting())
         } finally {
             PrivateClipboard.resetForTesting()
         }
@@ -1024,6 +1056,106 @@ class AppStateSecurityAndRealtimeTest {
             sessionJob.join()
             assertTrue(taskCancelled.get())
             assertTrue(sessionJob.isCancelled)
+        } finally {
+            testScope.cancel()
+            okHttp.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun testStaffRestorativeProgressEncryptsSanitizesLegacyNameAndClearsOnSignOutAndExpiry() = runBlocking {
+        val secureStore = InMemoryKeyValueStore()
+        assertEquals("keben_staff_restorative_usr_staff_1", StaffRestorativeProgressStore.legacyPrefsName("usr_staff_1"))
+        assertNull(StaffRestorativeProgressStore.legacyPrefsName("../escape"))
+        assertNull(StaffRestorativeProgressStore.legacyPrefsName("dir/sub"))
+        assertNull(StaffRestorativeProgressStore.legacyPrefsName("bad\nname"))
+
+        val steps = mapOf("case_1" to setOf("step_listen", "step_plan"))
+        StaffRestorativeProgressStore.save(
+            secureStore = secureStore,
+            userId = "usr_staff_1",
+            stepsByCase = steps,
+        )
+        assertEquals(
+            steps,
+            StaffRestorativeProgressStore.loadAndMigrate(
+                context = null,
+                secureStore = secureStore,
+                userId = "usr_staff_1",
+            ),
+        )
+
+        val clearedLatch = CountDownLatch(1)
+        val okHttp = OkHttpClient.Builder().build()
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sessionStore = SessionStore(secureStore)
+        val staffSession = AuthSession(
+            userId = "usr_staff_1",
+            username = "counselor_1",
+            role = "counselor",
+            name = "Tư vấn viên",
+            token = "tok_staff_1",
+            serverHost = "https://keben.example.com",
+        )
+        sessionStore.save(staffSession)
+        val appState = AppState(
+            sessionStore = sessionStore,
+            apiProvider = { APIClient(baseClient = okHttp) },
+            notifications = ReconcileTrackingNotificationCoordinator(),
+            friendRealtime = FriendRealtimeHub(externalScope = testScope),
+            clearStaffRestorativeProgressAction = { userId ->
+                StaffRestorativeProgressStore.clear(
+                    context = null,
+                    secureStore = secureStore,
+                    userId = userId,
+                )
+                clearedLatch.countDown()
+            },
+            externalScope = testScope,
+        )
+        try {
+            appState.signOut()
+            assertTrue(clearedLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(
+                StaffRestorativeProgressStore.loadAndMigrate(
+                    context = null,
+                    secureStore = secureStore,
+                    userId = "usr_staff_1",
+                ).isEmpty(),
+            )
+
+            StaffRestorativeProgressStore.save(
+                secureStore = secureStore,
+                userId = "usr_staff_2",
+                stepsByCase = steps,
+            )
+            val expiredLatch = CountDownLatch(1)
+            val secondSessionStore = SessionStore(secureStore)
+            secondSessionStore.save(staffSession.copy(userId = "usr_staff_2"))
+            val expiringAppState = AppState(
+                sessionStore = secondSessionStore,
+                apiProvider = { APIClient(baseClient = okHttp) },
+                notifications = ReconcileTrackingNotificationCoordinator(),
+                friendRealtime = FriendRealtimeHub(externalScope = testScope),
+                clearStaffRestorativeProgressAction = { userId ->
+                    StaffRestorativeProgressStore.clear(
+                        context = null,
+                        secureStore = secureStore,
+                        userId = userId,
+                    )
+                    expiredLatch.countDown()
+                },
+                externalScope = testScope,
+            )
+            expiringAppState.expireSession()
+            assertTrue(expiredLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(
+                StaffRestorativeProgressStore.loadAndMigrate(
+                    context = null,
+                    secureStore = secureStore,
+                    userId = "usr_staff_2",
+                ).isEmpty(),
+            )
         } finally {
             testScope.cancel()
             okHttp.connectionPool.evictAll()

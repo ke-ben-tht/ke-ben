@@ -1,12 +1,19 @@
 package com.keben.app
 
+import android.content.ContextWrapper
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import com.keben.app.app.AppContainer
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.security.AesGcmCrypto
 import com.keben.app.core.security.AndroidBiometricAuthenticator
+import com.keben.app.core.security.BiometricGateDomain
+import com.keben.app.core.security.BiometricKeyStoreBackend
 import com.keben.app.core.security.BiometricOutcome
+import com.keben.app.core.security.BiometricPromptExecutionResult
+import com.keben.app.core.security.KeystoreBackedBiometricStrongGate
 import com.keben.app.core.security.KeystoreCorruptionException
 import com.keben.app.core.security.KeystoreLockedException
 import com.keben.app.core.security.Pbkdf2Crypto
@@ -19,6 +26,7 @@ import com.keben.app.features.vault.StoredPinRecord
 import com.keben.app.features.vault.VaultError
 import com.keben.app.features.vault.VaultImageProcessor
 import com.keben.app.features.vault.VaultItem
+import com.keben.app.features.vault.VaultMasterKeyEnvelopeV2
 import com.keben.app.features.vault.VaultPdfExporter
 import com.keben.app.features.vault.VaultUnlockResult
 import com.keben.app.features.vault.ZeroableByteArrayOutputStream
@@ -38,6 +46,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -149,6 +161,56 @@ class EvidenceVaultStoreTest {
     }
 
     @Test
+    fun setPinRollsBackMasterKeyEnvelopeWhenPersistPinFails() = runTest {
+        val backingStore = InMemorySecureKeyValueStore()
+        var failPinSave = false
+        val failingPinStore = object : SecureKeyValueStore {
+            override fun loadItem(service: String, account: String): ByteArray? =
+                backingStore.loadItem(service, account)
+
+            override fun saveItem(data: ByteArray, service: String, account: String) {
+                if (failPinSave && account.startsWith(EvidenceVaultStore.PIN_ACCOUNT_PREFIX)) {
+                    throw IOException("simulated pin write failure")
+                }
+                backingStore.saveItem(data, service, account)
+            }
+
+            override fun deleteItem(service: String, account: String) {
+                backingStore.deleteItem(service, account)
+            }
+        }
+        val testStore = EvidenceVaultStore(
+            rootDir = File(sandboxRoot, "rollback-vault"),
+            tempDir = File(sandboxRoot, "rollback-temp"),
+            secureStore = failingPinStore,
+            biometricsAvailable = { false },
+        )
+
+        testStore.setupPinAndUnlock("2468")
+        val envelopeBefore = backingStore.loadItem(
+            EvidenceVaultStore.KEYSTORE_SERVICE,
+            EvidenceVaultStore.MASTER_KEY_V2_ACCOUNT_PREFIX,
+        )
+        assertNotNull(envelopeBefore)
+
+        failPinSave = true
+        assertThrowsVaultError(VaultError.CorruptedData) {
+            testStore.setPin("5678")
+        }
+        failPinSave = false
+
+        val envelopeAfter = backingStore.loadItem(
+            EvidenceVaultStore.KEYSTORE_SERVICE,
+            EvidenceVaultStore.MASTER_KEY_V2_ACCOUNT_PREFIX,
+        )
+        assertArrayEquals(envelopeBefore, envelopeAfter)
+
+        testStore.lock()
+        assertEquals(VaultUnlockResult.InvalidPin, testStore.unlockWithPin("5678"))
+        assertEquals(VaultUnlockResult.Unlocked, testStore.unlockWithPin("2468"))
+    }
+
+    @Test
     fun pinUsesPbkdf2With210kIterationsAndMigratesLegacyRecord() = runTest {
         store.setPin("1357")
         val storedBytes = secureStore.loadItem(
@@ -243,9 +305,19 @@ class EvidenceVaultStoreTest {
         assertArrayEquals(payload, decrypted)
 
         store.lock()
+        assertNull(
+            secureStore.loadItem(
+                EvidenceVaultStore.KEYSTORE_SERVICE,
+                EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+            ),
+        )
         secureStore.deleteItem(
             EvidenceVaultStore.KEYSTORE_SERVICE,
             EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+        )
+        secureStore.deleteItem(
+            EvidenceVaultStore.KEYSTORE_SERVICE,
+            EvidenceVaultStore.MASTER_KEY_V2_ACCOUNT_PREFIX,
         )
         assertEquals(VaultUnlockResult.CorruptedData, store.unlockWithPin("4321"))
         assertFalse(store.isUnlocked.value)
@@ -1711,14 +1783,15 @@ class EvidenceVaultStoreTest {
             isSensitiveUnder18 = false,
         ) as AddEvidenceResult.Saved).item
 
-        val masterKey = requireNotNull(
-            secureStore.loadItem(
-                EvidenceVaultStore.KEYSTORE_SERVICE,
-                EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+        val masterKey = requireNotNull(isolatedStore.copyMasterKeyForTesting())
+        val thumbFile = isolatedStore.resolvedFile("items/${savedVideo.id}.thumb.enc")
+        thumbFile.writeBytes(
+            AesGcmCrypto.seal(
+                plaintext = jpegPayload,
+                key = masterKey,
+                associatedData = EvidenceVaultStore.itemThumbnailAad(savedVideo.id),
             ),
         )
-        val thumbFile = isolatedStore.resolvedFile("items/${savedVideo.id}.thumb.enc")
-        thumbFile.writeBytes(AesGcmCrypto.seal(jpegPayload, masterKey))
 
         val preparedImage = isolatedStore.prepareSinglePdfImage(savedImage, masterKey)
         assertNotNull(preparedImage)
@@ -2349,6 +2422,474 @@ class EvidenceVaultStoreTest {
 
         vault.close()
         assertFalse(vault.isBackgroundScopeActive)
+    }
+
+    @Test
+    fun biometricOnlyVaultWithExistingDataRefusesSilentRegenerationOnEnrollmentInvalidation() = runTest {
+        val backend = EnrollmentTrackingBiometricBackend()
+        val gate = KeystoreBackedBiometricStrongGate(backend)
+        val authenticator = AndroidBiometricAuthenticator(
+            context = ContextWrapper(null),
+            cryptoGate = gate,
+            ioDispatcher = Dispatchers.IO,
+            precheckStatusProvider = { BiometricManager.BIOMETRIC_SUCCESS },
+        )
+        val bioRoot = File(sandboxRoot, "bio-only-invalidation")
+        val bioStore = InMemorySecureKeyValueStore()
+        val vault = EvidenceVaultStore(
+            rootDirProvider = { bioRoot },
+            tempDirProvider = { tempDir },
+            secureStore = bioStore,
+            biometricsAvailable = { true },
+            ioDispatcher = Dispatchers.IO,
+            biometricGate = gate,
+        )
+
+        val initialUnlock = vault.unlockWithBiometricsCrypto(
+            unwrap = { iv, ciphertext, aad ->
+                authenticator.runUnwrapAuthentication(
+                    title = "Mở khóa",
+                    subtitle = "",
+                    iv = iv,
+                    ciphertext = ciphertext,
+                    associatedData = aad,
+                    domain = BiometricGateDomain.VAULT,
+                    promptRunner = { _, cryptoObject ->
+                        BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                    },
+                )
+            },
+            wrap = { plaintextProvider, aad, requireUnchangedEnrollment ->
+                authenticator.runWrapAuthentication(
+                    title = "Mở khóa",
+                    subtitle = "",
+                    plaintextProvider = plaintextProvider,
+                    associatedData = aad,
+                    requireUnchangedEnrollment = requireUnchangedEnrollment,
+                    domain = BiometricGateDomain.VAULT,
+                    promptRunner = { _, cryptoObject ->
+                        BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                    },
+                )
+            },
+        )
+        assertEquals(VaultUnlockResult.Unlocked, initialUnlock)
+        assertEquals(1, backend.generateCount)
+        assertFalse(vault.hasPin.value)
+
+        val saved = (
+            vault.addEvidence(
+                data = "biometric-only-protected-payload".toByteArray(Charsets.UTF_8),
+                filename = "evidence.jpg",
+                mimeType = "image/jpeg",
+                isSensitiveUnder18 = false,
+            ) as AddEvidenceResult.Saved
+            ).item
+        vault.lock()
+
+        backend.invalidateEnrollment()
+
+        val invalidatedUnlock = vault.unlockWithBiometricsCrypto(
+            unwrap = { iv, ciphertext, aad ->
+                authenticator.runUnwrapAuthentication(
+                    title = "Mở khóa",
+                    subtitle = "",
+                    iv = iv,
+                    ciphertext = ciphertext,
+                    associatedData = aad,
+                    domain = BiometricGateDomain.VAULT,
+                    promptRunner = { _, cryptoObject ->
+                        BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                    },
+                )
+            },
+            wrap = { plaintextProvider, aad, requireUnchangedEnrollment ->
+                authenticator.runWrapAuthentication(
+                    title = "Mở khóa",
+                    subtitle = "",
+                    plaintextProvider = plaintextProvider,
+                    associatedData = aad,
+                    requireUnchangedEnrollment = requireUnchangedEnrollment,
+                    domain = BiometricGateDomain.VAULT,
+                    promptRunner = { _, cryptoObject ->
+                        BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                    },
+                )
+            },
+        )
+        assertEquals(VaultUnlockResult.Failed, invalidatedUnlock)
+        assertFalse(vault.isUnlocked.value)
+        assertEquals(1, backend.generateCount)
+
+        val legacyRoot = File(sandboxRoot, "bio-only-legacy-v1-invalidation")
+        val legacyBioStore = InMemorySecureKeyValueStore()
+        val legacyDek = AesGcmCrypto.generateRandomKey()
+        legacyBioStore.saveItem(
+            data = legacyDek,
+            service = EvidenceVaultStore.KEYSTORE_SERVICE,
+            account = EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+        )
+        legacyRoot.mkdirs()
+        File(legacyRoot, "manifest.enc").writeBytes(
+            AesGcmCrypto.seal(
+                plaintext = "[]".toByteArray(Charsets.UTF_8),
+                key = legacyDek,
+            ),
+        )
+        val legacyVault = EvidenceVaultStore(
+            rootDirProvider = { legacyRoot },
+            tempDirProvider = { tempDir },
+            secureStore = legacyBioStore,
+            biometricsAvailable = { true },
+            ioDispatcher = Dispatchers.IO,
+            biometricGate = gate,
+        )
+        val observedRequireUnchanged = AtomicBoolean(false)
+        val legacyInvalidatedUnlock = legacyVault.unlockWithBiometricsCrypto(
+            unwrap = { iv, ciphertext, aad ->
+                authenticator.runUnwrapAuthentication(
+                    title = "Mở khóa",
+                    subtitle = "",
+                    iv = iv,
+                    ciphertext = ciphertext,
+                    associatedData = aad,
+                    domain = BiometricGateDomain.VAULT,
+                    promptRunner = { _, cryptoObject ->
+                        BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                    },
+                )
+            },
+            wrap = { plaintextProvider, aad, requireUnchangedEnrollment ->
+                observedRequireUnchanged.set(requireUnchangedEnrollment)
+                authenticator.runWrapAuthentication(
+                    title = "Mở khóa",
+                    subtitle = "",
+                    plaintextProvider = plaintextProvider,
+                    associatedData = aad,
+                    requireUnchangedEnrollment = requireUnchangedEnrollment,
+                    domain = BiometricGateDomain.VAULT,
+                    promptRunner = { _, cryptoObject ->
+                        BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                    },
+                )
+            },
+        )
+        assertTrue(observedRequireUnchanged.get())
+        assertEquals(VaultUnlockResult.Failed, legacyInvalidatedUnlock)
+        assertEquals(1, backend.generateCount)
+        assertNotNull(saved.id)
+        vault.close()
+        legacyVault.close()
+    }
+
+    @Test
+    fun dekIsCryptographicallyUnwrappedViaBiometricOrPinSlotAndFailsClosedOnTamper() = runTest {
+        val backend = EnrollmentTrackingBiometricBackend()
+        val gate = KeystoreBackedBiometricStrongGate(backend)
+        val authenticator = AndroidBiometricAuthenticator(
+            context = ContextWrapper(null),
+            cryptoGate = gate,
+            ioDispatcher = Dispatchers.IO,
+            precheckStatusProvider = { BiometricManager.BIOMETRIC_SUCCESS },
+        )
+        val slotRoot = File(sandboxRoot, "dek-slots-root")
+        val slotStore = InMemorySecureKeyValueStore()
+        val vault = EvidenceVaultStore(
+            rootDirProvider = { slotRoot },
+            tempDirProvider = { tempDir },
+            secureStore = slotStore,
+            biometricsAvailable = { true },
+            ioDispatcher = Dispatchers.IO,
+            onPinUnlocked = { authenticator.resetEnrollmentInvalidation(BiometricGateDomain.VAULT) },
+            biometricGate = gate,
+            isBiometricEnrollmentValid = { authenticator.isEnrollmentValid(BiometricGateDomain.VAULT) },
+        )
+
+        suspend fun runBioUnlock(): VaultUnlockResult {
+            return vault.unlockWithBiometricsCrypto(
+                unwrap = { iv, ciphertext, aad ->
+                    authenticator.runUnwrapAuthentication(
+                        title = "Mở khóa",
+                        subtitle = "",
+                        iv = iv,
+                        ciphertext = ciphertext,
+                        associatedData = aad,
+                        domain = BiometricGateDomain.VAULT,
+                        promptRunner = { _, cryptoObject ->
+                            BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                        },
+                    )
+                },
+                wrap = { plaintextProvider, aad, requireUnchangedEnrollment ->
+                    authenticator.runWrapAuthentication(
+                        title = "Mở khóa",
+                        subtitle = "",
+                        plaintextProvider = plaintextProvider,
+                        associatedData = aad,
+                        requireUnchangedEnrollment = requireUnchangedEnrollment,
+                        domain = BiometricGateDomain.VAULT,
+                        promptRunner = { _, cryptoObject ->
+                            BiometricPromptExecutionResult.Succeeded(cryptoObject)
+                        },
+                    )
+                },
+            )
+        }
+
+        assertEquals(VaultUnlockResult.Unlocked, runBioUnlock())
+        vault.setPin("2468")
+        val secretBytes = "cryptographically-wrapped-dek-payload".toByteArray(Charsets.UTF_8)
+        val saved = (
+            vault.addEvidence(
+                data = secretBytes,
+                filename = "proof.mp4",
+                mimeType = "video/mp4",
+                isSensitiveUnder18 = false,
+            ) as AddEvidenceResult.Saved
+            ).item
+        assertNull(
+            slotStore.loadItem(
+                EvidenceVaultStore.KEYSTORE_SERVICE,
+                EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+            ),
+        )
+        val storedEnvelopeBytes = requireNotNull(
+            slotStore.loadItem(
+                EvidenceVaultStore.KEYSTORE_SERVICE,
+                EvidenceVaultStore.MASTER_KEY_V2_ACCOUNT_PREFIX,
+            ),
+        )
+        val storedEnvelope = KeBenJson.decodeFromString(
+            VaultMasterKeyEnvelopeV2.serializer(),
+            storedEnvelopeBytes.toString(Charsets.UTF_8),
+        )
+        assertNotNull(storedEnvelope.biometricSlot)
+        assertNotNull(storedEnvelope.pinSlot)
+        vault.lock()
+
+        assertEquals(VaultUnlockResult.Unlocked, runBioUnlock())
+        assertArrayEquals(secretBytes, vault.decryptedData(saved))
+        vault.lock()
+
+        backend.replaceWithDifferentKey(BiometricGateDomain.VAULT.keyAlias)
+        assertEquals(VaultUnlockResult.Failed, runBioUnlock())
+        assertFalse(vault.isUnlocked.value)
+
+        backend.invalidateEnrollment()
+        assertEquals(VaultUnlockResult.Failed, runBioUnlock())
+
+        assertEquals(VaultUnlockResult.Unlocked, vault.unlockWithPin("2468"))
+        assertArrayEquals(secretBytes, vault.decryptedData(saved))
+        vault.lock()
+
+        assertEquals(VaultUnlockResult.Unlocked, runBioUnlock())
+        assertArrayEquals(secretBytes, vault.decryptedData(saved))
+        vault.lock()
+
+        val validEnvelopeBytes = requireNotNull(
+            slotStore.loadItem(
+                EvidenceVaultStore.KEYSTORE_SERVICE,
+                EvidenceVaultStore.MASTER_KEY_V2_ACCOUNT_PREFIX,
+            ),
+        )
+        val validEnvelope = KeBenJson.decodeFromString(
+            VaultMasterKeyEnvelopeV2.serializer(),
+            validEnvelopeBytes.toString(Charsets.UTF_8),
+        )
+        val corruptedPinSlot = requireNotNull(validEnvelope.pinSlot).copy(
+            ciphertext = Base64.getEncoder().encodeToString(AesGcmCrypto.generateRandomBytes(48)),
+        )
+        slotStore.saveItem(
+            data = KeBenJson.encodeToString(
+                VaultMasterKeyEnvelopeV2.serializer(),
+                validEnvelope.copy(pinSlot = corruptedPinSlot),
+            ).toByteArray(Charsets.UTF_8),
+            service = EvidenceVaultStore.KEYSTORE_SERVICE,
+            account = EvidenceVaultStore.MASTER_KEY_V2_ACCOUNT_PREFIX,
+        )
+        assertEquals(VaultUnlockResult.CorruptedData, vault.unlockWithPin("2468"))
+        assertFalse(vault.isUnlocked.value)
+        vault.close()
+    }
+
+    @Test
+    fun v3VaultMigratesLegacyUnboundFilesAndRejectsLegacyCiphertextSubstitution() = runTest {
+        val migrationRoot = File(sandboxRoot, "v3-migration-root")
+        val itemsDir = File(migrationRoot, "items").apply { mkdirs() }
+        val migrationStore = InMemorySecureKeyValueStore()
+        val legacyMasterKey = AesGcmCrypto.generateRandomKey()
+        migrationStore.saveItem(
+            data = legacyMasterKey,
+            service = EvidenceVaultStore.KEYSTORE_SERVICE,
+            account = EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+        )
+        val pinSalt = AesGcmCrypto.generateRandomBytes(16)
+        val pinDigest = Pbkdf2Crypto.derivePbkdf2Sha256("1357", pinSalt, Pbkdf2Crypto.ITERATIONS)
+        val pinRecord = StoredPinRecord(
+            algorithm = PinHashAlgorithm.PBKDF2_SHA256,
+            salt = Base64.getEncoder().encodeToString(pinSalt),
+            iterations = Pbkdf2Crypto.ITERATIONS,
+            digest = Base64.getEncoder().encodeToString(pinDigest),
+        )
+        migrationStore.saveItem(
+            data = KeBenJson.encodeToString(StoredPinRecord.serializer(), pinRecord)
+                .toByteArray(Charsets.UTF_8),
+            service = EvidenceVaultStore.KEYSTORE_SERVICE,
+            account = EvidenceVaultStore.PIN_ACCOUNT_PREFIX,
+        )
+
+        val itemId = "item-legacy-01"
+        val itemPayload = "legacy-v1-evidence-payload-bytes".toByteArray(Charsets.UTF_8)
+        val thumbPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x01, 0x02)
+        val blurPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x03, 0x04)
+        val legacyItem = VaultItem(
+            id = itemId,
+            createdAtIso = Instant.now().toString(),
+            sha256Hash = EvidenceVaultStore.sha256Hex(itemPayload),
+            mimeType = "video/mp4",
+            filename = "legacy.mp4",
+            encryptedRelPath = "items/$itemId.enc",
+            byteSize = itemPayload.size.toLong(),
+        )
+        val manifestFile = File(migrationRoot, "manifest.enc")
+        val itemFile = File(itemsDir, "$itemId.enc")
+        val thumbFile = File(itemsDir, "$itemId.thumb.enc")
+        val blurFile = File(itemsDir, "$itemId.blur.enc")
+        manifestFile.writeBytes(
+            AesGcmCrypto.seal(
+                plaintext = KeBenJson.encodeToString(
+                    kotlinx.serialization.builtins.ListSerializer(VaultItem.serializer()),
+                    listOf(legacyItem),
+                ).toByteArray(Charsets.UTF_8),
+                key = legacyMasterKey,
+                associatedData = ByteArray(0),
+            ),
+        )
+        itemFile.writeBytes(AesGcmCrypto.seal(itemPayload, legacyMasterKey, associatedData = ByteArray(0)))
+        thumbFile.writeBytes(AesGcmCrypto.seal(thumbPayload, legacyMasterKey, associatedData = ByteArray(0)))
+        blurFile.writeBytes(AesGcmCrypto.seal(blurPayload, legacyMasterKey, associatedData = ByteArray(0)))
+
+        assertFalse(AesGcmCrypto.isV3File(manifestFile))
+        assertFalse(AesGcmCrypto.isV3File(itemFile))
+        assertFalse(AesGcmCrypto.isV3File(thumbFile))
+        assertFalse(AesGcmCrypto.isV3File(blurFile))
+
+        val vault = EvidenceVaultStore(
+            rootDir = migrationRoot,
+            tempDir = tempDir,
+            secureStore = migrationStore,
+            biometricsAvailable = { false },
+        )
+        assertEquals(VaultUnlockResult.Unlocked, vault.unlockWithPin("1357"))
+        assertTrue(AesGcmCrypto.isV3File(manifestFile))
+        assertTrue(AesGcmCrypto.isV3File(itemFile))
+        assertTrue(AesGcmCrypto.isV3File(thumbFile))
+        assertTrue(AesGcmCrypto.isV3File(blurFile))
+        assertNotNull(
+            migrationStore.loadItem(
+                EvidenceVaultStore.KEYSTORE_SERVICE,
+                EvidenceVaultStore.FORMAT_V3_MARKER_ACCOUNT_PREFIX,
+            ),
+        )
+        assertNull(
+            migrationStore.loadItem(
+                EvidenceVaultStore.KEYSTORE_SERVICE,
+                EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
+            ),
+        )
+        assertArrayEquals(itemPayload, vault.decryptedData(legacyItem))
+
+        itemFile.writeBytes(AesGcmCrypto.seal(itemPayload, legacyMasterKey, associatedData = ByteArray(0)))
+        assertThrowsVaultError(VaultError.CorruptedData) {
+            vault.decryptedData(legacyItem)
+        }
+        assertThrowsVaultError(VaultError.CorruptedData) {
+            vault.decryptToTemporaryFile(legacyItem)
+        }
+
+        manifestFile.writeBytes(
+            AesGcmCrypto.seal(
+                plaintext = "[]".toByteArray(Charsets.UTF_8),
+                key = legacyMasterKey,
+                associatedData = ByteArray(0),
+            ),
+        )
+        vault.lock()
+        assertEquals(VaultUnlockResult.CorruptedData, vault.unlockWithPin("1357"))
+        vault.close()
+    }
+
+    @Test
+    fun sanitizedScopePreservesUuidAndDisambiguatesReplacedCharacters() {
+        val uuid = "550e8400-e29b-41d4-a716-446655440000"
+        assertEquals(uuid, EvidenceVaultStore.sanitizedScope(uuid))
+        assertEquals("usr_123-abc", EvidenceVaultStore.sanitizedScope("usr_123-abc"))
+
+        val dotScope = requireNotNull(EvidenceVaultStore.sanitizedScope("user.a"))
+        val colonScope = requireNotNull(EvidenceVaultStore.sanitizedScope("user:a"))
+        val slashScope = requireNotNull(EvidenceVaultStore.sanitizedScope("user/a"))
+        assertTrue(dotScope.startsWith("user_a_"))
+        assertNotEquals(dotScope, colonScope)
+        assertNotEquals(dotScope, slashScope)
+        assertNotEquals(colonScope, slashScope)
+    }
+
+    private class EnrollmentTrackingBiometricBackend : BiometricKeyStoreBackend {
+        private val keys = HashMap<String, SecretKey>()
+        private val invalidatedAliases = HashSet<String>()
+        var generateCount: Int = 0
+            private set
+
+        fun invalidateEnrollment() {
+            invalidatedAliases.addAll(keys.keys)
+        }
+
+        fun replaceWithDifferentKey(alias: String) {
+            val generator = KeyGenerator.getInstance("AES")
+            generator.init(256)
+            keys[alias] = generator.generateKey()
+            invalidatedAliases.remove(alias)
+        }
+
+        override fun loadExistingKey(alias: String): SecretKey? = keys[alias]
+
+        override fun deleteKeyBestEffort(alias: String) {
+            keys.remove(alias)
+            invalidatedAliases.remove(alias)
+        }
+
+        override fun generateStrongBiometricKey(alias: String): SecretKey {
+            val generator = KeyGenerator.getInstance("AES")
+            generator.init(256)
+            val generated = generator.generateKey()
+            keys[alias] = generated
+            invalidatedAliases.remove(alias)
+            generateCount += 1
+            return generated
+        }
+
+        override fun initEncryptCipher(secretKey: SecretKey): Cipher {
+            if (isKeyInvalidated(secretKey)) {
+                throw KeyPermanentlyInvalidatedException()
+            }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val iv = AesGcmCrypto.generateRandomBytes(12)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            return cipher
+        }
+
+        override fun initDecryptCipher(secretKey: SecretKey, iv: ByteArray): Cipher {
+            if (isKeyInvalidated(secretKey)) {
+                throw KeyPermanentlyInvalidatedException()
+            }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            return cipher
+        }
+
+        private fun isKeyInvalidated(secretKey: SecretKey): Boolean {
+            return keys.any { (alias, stored) -> stored === secretKey && alias in invalidatedAliases }
+        }
     }
 
     private suspend fun assertThrowsVaultError(

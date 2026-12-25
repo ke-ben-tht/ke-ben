@@ -8,6 +8,7 @@ import com.keben.app.app.AppContainer
 import com.keben.app.app.AppState
 import com.keben.app.app.StudentSheetHostViewModel
 import com.keben.app.app.shouldRunFriendRealtimeStream
+import com.keben.app.core.media.MediaBitmapSupport
 import com.keben.app.core.models.CaseCategory
 import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.models.StaffPortalHelpers
@@ -24,6 +25,7 @@ import com.keben.app.core.security.BiometricStrongGate
 import com.keben.app.core.security.KeystoreBackedBiometricStrongGate
 import com.keben.app.core.security.Pbkdf2Crypto
 import com.keben.app.core.security.SecureKeyValueStore
+import com.keben.app.features.cases.CaseEvidenceError
 import com.keben.app.features.cases.CaseEvidenceSupport
 import com.keben.app.features.cases.StagedCaseEvidence
 import com.keben.app.features.report.CrossTabReportDraft
@@ -31,6 +33,7 @@ import com.keben.app.features.report.ReportFlowDraftState
 import com.keben.app.features.report.ReportFlowDraftViewModel
 import com.keben.app.features.report.ReportStep
 import com.keben.app.features.vault.AddEvidenceResult
+import com.keben.app.features.vault.DefaultVaultImageProcessor
 import com.keben.app.features.vault.EvidenceVaultStore
 import com.keben.app.features.vault.PinHashAlgorithm
 import com.keben.app.features.vault.StoredPinRecord
@@ -364,12 +367,7 @@ class Wave7SecurityAndRegressionTest {
         assertThrowsCorruptedVault { vault.decryptToTemporaryFile(addedA.item) }
         assertThrowsCorruptedVault { vault.temporaryVideoPlaybackFile(addedA.item) }
 
-        val vaultKey = requireNotNull(
-            secureStore.loadItem(
-                EvidenceVaultStore.KEYSTORE_SERVICE,
-                EvidenceVaultStore.MASTER_KEY_ACCOUNT_PREFIX,
-            ),
-        )
+        val vaultKey = requireNotNull(vault.copyMasterKeyForTesting())
         val wrongPlaintext = "tampered-but-valid-aad".toByteArray(Charsets.UTF_8)
         val validItemAad = "KBNV3:item:${addedA.item.id}".toByteArray(Charsets.UTF_8)
         fileA.writeBytes(AesGcmCrypto.seal(wrongPlaintext, vaultKey, associatedData = validItemAad))
@@ -379,7 +377,7 @@ class Wave7SecurityAndRegressionTest {
 
         val legacyV1Ciphertext = AesGcmCrypto.seal(payloadA, vaultKey, associatedData = ByteArray(0))
         fileA.writeBytes(legacyV1Ciphertext)
-        assertArrayEquals(payloadA, vault.decryptedData(addedA.item))
+        assertThrowsCorruptedVault { vault.decryptedData(addedA.item) }
 
         AesGcmCrypto.sealToFile(
             input = payloadA.inputStream(),
@@ -388,7 +386,7 @@ class Wave7SecurityAndRegressionTest {
             syncToDisk = false,
             associatedData = ByteArray(0),
         )
-        assertArrayEquals(payloadA, vault.decryptedData(addedA.item))
+        assertThrowsCorruptedVault { vault.decryptedData(addedA.item) }
 
         fileA.writeBytes(originalAEnc)
         val playbackFile = vault.temporaryVideoPlaybackFile(addedA.item)
@@ -676,6 +674,63 @@ class Wave7SecurityAndRegressionTest {
         assertEquals("'\u200b=1+2", StaffPortalHelpers.sanitizeCsvCell("\u200b=1+2"))
         assertEquals("'\ufeff+1+2", StaffPortalHelpers.sanitizeCsvCell("\ufeff+1+2"))
         assertEquals("\"a;b\"", StaffPortalHelpers.sanitizeCsvCell("a;b"))
+    }
+
+    @Test
+    fun oversizedPixelBombImageHeaderIsRejectedBeforePixelAllocation() = runBlocking {
+        assertTrue(MediaBitmapSupport.isWithinSafeDecodeBounds(1200, 800))
+        assertTrue(MediaBitmapSupport.isWithinSafeDecodeBounds(16_384, 3_906))
+        assertFalse(MediaBitmapSupport.isWithinSafeDecodeBounds(16_385, 1))
+        assertFalse(MediaBitmapSupport.isWithinSafeDecodeBounds(8_001, 8_001))
+        assertFalse(MediaBitmapSupport.isWithinSafeDecodeBounds(65_535, 65_535))
+        assertFalse(MediaBitmapSupport.isWithinSafeDecodeBounds(0, 100))
+
+        val pixelBombPng = buildSyntheticPngHeader(width = 65_535, height = 65_535)
+        assertEquals(65_535L to 65_535L, MediaBitmapSupport.probeHeaderDimensions(pixelBombPng))
+        assertTrue(MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(pixelBombPng))
+        assertFalse(MediaBitmapSupport.isLikelyEncodedImage(pixelBombPng))
+        assertNull(MediaBitmapSupport.decodeBoundedBitmap(pixelBombPng))
+        assertNull(DefaultVaultImageProcessor().downscaleToJpeg(pixelBombPng, maxDimension = 420))
+
+        val excessivePixelsPng = buildSyntheticPngHeader(width = 10_000, height = 10_000)
+        assertTrue(MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(excessivePixelsPng))
+
+        try {
+            CaseEvidenceSupport.stageImageBytes(
+                rawBytes = pixelBombPng.copyOf(),
+                rawSha256 = AesGcmCrypto.sha256Hex(pixelBombPng),
+                suggestedMime = "image/png",
+            )
+            fail("Expected CaseEvidenceError.Unreadable for pixel-bomb PNG header")
+        } catch (_: CaseEvidenceError.Unreadable) {
+        }
+
+        val validPng = buildSyntheticPngHeader(width = 1_200, height = 800)
+        assertEquals(1_200L to 800L, MediaBitmapSupport.probeHeaderDimensions(validPng))
+        assertFalse(MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(validPng))
+        assertTrue(MediaBitmapSupport.isLikelyEncodedImage(validPng))
+    }
+
+    private fun buildSyntheticPngHeader(width: Int, height: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        out.write(byteArrayOf(0x00, 0x00, 0x00, 0x0D))
+        out.write("IHDR".toByteArray(Charsets.US_ASCII))
+        out.write(
+            byteArrayOf(
+                ((width ushr 24) and 0xFF).toByte(),
+                ((width ushr 16) and 0xFF).toByte(),
+                ((width ushr 8) and 0xFF).toByte(),
+                (width and 0xFF).toByte(),
+                ((height ushr 24) and 0xFF).toByte(),
+                ((height ushr 16) and 0xFF).toByte(),
+                ((height ushr 8) and 0xFF).toByte(),
+                (height and 0xFF).toByte(),
+            ),
+        )
+        out.write(byteArrayOf(8, 6, 0, 0, 0))
+        out.write(byteArrayOf(0, 0, 0, 0))
+        return out.toByteArray()
     }
 
     private suspend fun assertThrowsCorruptedVault(block: suspend () -> Any?) {
