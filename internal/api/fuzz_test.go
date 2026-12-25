@@ -27,6 +27,9 @@ func FuzzStripImageMetadata(f *testing.F) {
 	f.Add([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 't', 'E', 'X', 't'})
 	f.Add(buildTestWebP(0x20|webpVP8XFlagEXIF|webpVP8XFlagXMP, true, true))
 	f.Add([]byte("RIFF\x10\x00\x00\x00WEBPEXIF\xFF\xFF\xFF\xFF"))
+	f.Add([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00\x21\xFE\x04test\x00\x3B"))
+	f.Add(append(makeISOBMFFFtyp("isom", "mp42"), makeISOBMFFBox("udta", []byte("GPS"))...))
+	f.Add(append(makeISOBMFFFtyp("heic", "mif1"), makeISOBMFFFullBox("meta", 0, [3]byte{}, makeISOBMFFFullBox("iinf", 0, [3]byte{}, []byte{0, 0}))...))
 	f.Add([]byte("%PDF-1.7\nhello world\n"))
 
 	f.Fuzz(func(t *testing.T, raw []byte) {

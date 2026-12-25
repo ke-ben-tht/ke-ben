@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdh"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -539,6 +541,109 @@ func TestStreamCaseEventsVerifyAccessErrorAndScopeMismatch(t *testing.T) {
 	)
 	if mismatchRec.Code != http.StatusForbidden || !strings.Contains(mismatchRec.Body.String(), "counselor school assignments changed") {
 		t.Fatalf("scope mismatch response = %d body=%q, want 403 with scope mismatch message", mismatchRec.Code, mismatchRec.Body.String())
+	}
+
+	beforeCaseSeq := env.caseHandler.hub.nextEventID.Load()
+	noTokenCaseReq := httptest.NewRequest(http.MethodGet, "/api/counselor/events?last_event_id=bad", nil)
+	noTokenCaseReq = noTokenCaseReq.WithContext(context.WithValue(noTokenCaseReq.Context(), userContextKey, coun))
+	noTokenCaseRec := httptest.NewRecorder()
+	env.caseHandler.streamCaseEvents(
+		noTokenCaseRec,
+		noTokenCaseReq,
+		env.handler,
+		env.caseHandler.hub,
+		store.RoleCounselor,
+		[]string{"sch_ev_err"},
+		nil,
+		"",
+	)
+	if noTokenCaseRec.Code != http.StatusUnauthorized || env.caseHandler.hub.nextEventID.Load() != beforeCaseSeq {
+		t.Fatalf("missing token case SSE: status=%d seq=%d want 401 and %d", noTokenCaseRec.Code, env.caseHandler.hub.nextEventID.Load(), beforeCaseSeq)
+	}
+
+	beforeFriendSeq := env.handler.friendsHub.nextEventSeq.Load()
+	noTokenFriendReq := httptest.NewRequest(http.MethodGet, "/api/friends/events?last_event_id=bad", nil)
+	noTokenFriendReq = noTokenFriendReq.WithContext(context.WithValue(noTokenFriendReq.Context(), userContextKey, coun))
+	noTokenFriendRec := httptest.NewRecorder()
+	env.handler.streamFriendEvents(noTokenFriendRec, noTokenFriendReq)
+	if noTokenFriendRec.Code != http.StatusUnauthorized || env.handler.friendsHub.nextEventSeq.Load() != beforeFriendSeq {
+		t.Fatalf("missing token friend SSE: status=%d seq=%d want 401 and %d", noTokenFriendRec.Code, env.handler.friendsHub.nextEventSeq.Load(), beforeFriendSeq)
+	}
+}
+
+func TestStreamCaseEventsSkipsRedundantCounselorVerifyAccessOnKeepalive(t *testing.T) {
+	t.Parallel()
+	env := setupCaseRouteTestEnv(t, "")
+	env.caseHandler.keepaliveInterval = 20 * time.Millisecond
+	seedRouteTestSchool(t, env.store, "sch_ev_keep", "THPT EvKeep")
+	seedRouteTestSchool(t, env.store, "sch_ev_keep_2", "THPT EvKeep 2")
+	coun, counToken := seedRouteTestUserAndToken(t, env.store, "coun_ev_keep", "coun.ev.keep", store.RoleCounselor, "", "")
+	seedRouteCounselorSchool(t, env.store, coun.ID, "sch_ev_keep")
+
+	var verifyCalls atomic.Int32
+	var allowAccess atomic.Bool
+	allowAccess.Store(true)
+	streamClosed := make(chan struct{})
+	server := httptest.NewServer(env.handler.withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ctx := context.WithValue(req.Context(), userContextKey, coun)
+		env.caseHandler.streamCaseEvents(
+			w,
+			req.WithContext(ctx),
+			env.handler,
+			env.caseHandler.hub,
+			store.RoleCounselor,
+			[]string{"sch_ev_keep"},
+			func(store.User) (bool, error) {
+				verifyCalls.Add(1)
+				return allowAccess.Load(), nil
+			},
+			"counselor school assignments changed",
+		)
+		close(streamClosed)
+	})))
+	t.Cleanup(server.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/counselor/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+counToken)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	scanner := bufio.NewScanner(resp.Body)
+	pings := 0
+	for scanner.Scan() {
+		if scanner.Text() == ": ping" {
+			pings++
+			if pings == 3 {
+				break
+			}
+		}
+	}
+	if pings != 3 {
+		t.Fatalf("expected 3 keepalive pings, got %d (err=%v)", pings, scanner.Err())
+	}
+	if got := verifyCalls.Load(); got != 1 {
+		t.Fatalf("verifyAccess calls across 3 unchanged keepalives = %d, want 1", got)
+	}
+
+	allowAccess.Store(false)
+	if _, _, err := env.store.AssignCounselorSchools(context.Background(), coun.ID, []string{"sch_ev_keep_2"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-streamClosed:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for counselor SSE stream to close after assignment change")
+	}
+	if got := verifyCalls.Load(); got < 2 {
+		t.Fatalf("verifyAccess calls after assignment change = %d, want >= 2", got)
 	}
 }
 

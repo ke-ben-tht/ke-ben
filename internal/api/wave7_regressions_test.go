@@ -508,6 +508,29 @@ func TestWave7W6API02W6UX01MeSelfGzipAndVaryConsistency(t *testing.T) {
 	if large304Rec.Code != http.StatusNotModified || !strings.Contains(large304Rec.Header().Get("Vary"), "Accept-Encoding") {
 		t.Fatalf("large /api/me 304 failed: status=%d vary=%q", large304Rec.Code, large304Rec.Header().Get("Vary"))
 	}
+
+	smallBody := []byte(`{"ok":true}` + "\n")
+	smallETag := computeWeakETag(smallBody)
+	uncached304Req := httptest.NewRequest(http.MethodGet, "/api/cases", nil)
+	uncached304Req.Header.Set("Accept-Encoding", "gzip")
+	uncached304Req.Header.Set("If-None-Match", smallETag)
+	uncached304Rec := httptest.NewRecorder()
+	writeUncachedJSONBytesWithETag(uncached304Rec, uncached304Req, smallBody, smallETag)
+	if uncached304Rec.Code != http.StatusNotModified || uncached304Rec.Header().Get("Vary") != "" {
+		t.Fatalf("small uncached 304 unexpected: status=%d vary=%q", uncached304Rec.Code, uncached304Rec.Header().Get("Vary"))
+	}
+
+	cachedEntry := &cachedHTTPResponse{
+		rawJSON:      smallBody,
+		rawLenHeader: contentLengthHeader(len(smallBody)),
+		etag:         smallETag,
+		etagHeader:   []string{smallETag},
+	}
+	cached304Rec := httptest.NewRecorder()
+	h.writeCachedHTTPResponse(cached304Rec, uncached304Req, 0, responseCacheKey{}, cachedEntry, true, false, nil)
+	if cached304Rec.Code != http.StatusNotModified || cached304Rec.Header().Get("Vary") != "" {
+		t.Fatalf("small cached 304 unexpected: status=%d vary=%q", cached304Rec.Code, cached304Rec.Header().Get("Vary"))
+	}
 }
 
 func TestWave7W6SEC01KnownValidTokenTTLReadAndRefreshSweep(t *testing.T) {

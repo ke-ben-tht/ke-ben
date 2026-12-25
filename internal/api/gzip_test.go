@@ -354,6 +354,51 @@ func TestGzipMiddlewareBehavior(t *testing.T) {
 			t.Fatalf("304 Vary=%q, want Accept-Encoding", notModRec.Header().Get("Vary"))
 		}
 	})
+
+	t.Run("bypasses gzip on auth and admin invite routes", func(t *testing.T) {
+		sensitiveMux := http.NewServeMux()
+		sensitiveMux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, largePayload)
+		})
+		sensitiveMux.HandleFunc("POST /api/auth/register-student", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusCreated, largePayload)
+		})
+		sensitiveMux.HandleFunc("GET /api/admin/invites", func(w http.ResponseWriter, req *http.Request) {
+			h.writeAndCacheJSON(
+				w,
+				req,
+				responseCacheKey{route: cachedRouteAdminInvites, role: store.RoleAdmin},
+				responseCacheVersion{v0: 1},
+				responseCacheVersion{v0: 1},
+				true,
+				&largePayload,
+			)
+		})
+		sensitiveWrapped := h.withSecurityHeaders(h.withGzip(sensitiveMux))
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/auth/login"},
+			{http.MethodPost, "/api/auth/register-student"},
+			{http.MethodGet, "/api/admin/invites"},
+		} {
+			if !shouldBypassGzipPath(tc.path) {
+				t.Fatalf("shouldBypassGzipPath(%q) = false, want true", tc.path)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			sensitiveWrapped.ServeHTTP(rec, req)
+			if got := rec.Header().Get("Content-Encoding"); got != "" {
+				t.Fatalf("%s %s must not be gzip-encoded, got %q", tc.method, tc.path, got)
+			}
+			if rec.Body.Len() < gzipMinBytes {
+				t.Fatalf("%s %s test payload too small (%d bytes)", tc.method, tc.path, rec.Body.Len())
+			}
+		}
+	})
 }
 
 func seedHTTPBenchHandler(b *testing.B) (http.Handler, string, string) {
