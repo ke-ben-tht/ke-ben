@@ -665,8 +665,9 @@ struct SettingsSheet: View {
             silentVibrate = prefs?.isSilentVibrateEnabled ?? false
             notificationSoundEnabled = prefs?.isNotificationSoundEnabled ?? true
             discreetNotifications = prefs?.isDiscreetNotificationsEnabled ?? false
-            await app.notifications.refreshAuthorizationState(for: app.session?.userID)
-            await syncReminderFromPendingNotifications()
+            async let notificationAuth: Void = app.notifications.refreshAuthorizationState(for: app.session?.userID)
+            async let reminderSync: Void = syncReminderFromPendingNotifications()
+            _ = await (notificationAuth, reminderSync)
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
@@ -674,12 +675,13 @@ struct SettingsSheet: View {
             }
             guard isStudentAccount else { return }
             scheduleReminderUpdate {
-                await app.notifications.refreshAuthorizationState(for: app.session?.userID)
+                async let notificationAuth: Void = app.notifications.refreshAuthorizationState(for: app.session?.userID)
+                async let reminderSync: Void = syncReminderFromPendingNotifications()
+                _ = await (notificationAuth, reminderSync)
                 guard !Task.isCancelled else { return }
                 if !app.notifications.isPermissionDenied {
                     messageNotificationStatusMessage = nil
                 }
-                await syncReminderFromPendingNotifications()
             }
         }
         .onDisappear {
@@ -1057,8 +1059,9 @@ struct SettingsSheet: View {
     }
 
     private func syncReminderFromPendingNotifications() async {
-        let state = await Self.readScheduledReminderState(identifier: Self.reminderIdentifier)
-        let authorized = await Self.isNotificationAuthorized()
+        async let stateTask = Self.readScheduledReminderState(identifier: Self.reminderIdentifier)
+        async let authorizedTask = Self.isNotificationAuthorized()
+        let (state, authorized) = await (stateTask, authorizedTask)
         guard !Task.isCancelled else { return }
         if state.enabled && !authorized {
             await Self.cancelReminder(identifier: Self.reminderIdentifier)

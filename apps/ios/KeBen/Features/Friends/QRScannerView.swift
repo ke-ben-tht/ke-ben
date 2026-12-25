@@ -20,7 +20,22 @@ enum QRCodeImageRenderer {
         return cache
     }()
 
+    private nonisolated(unsafe) static let memoryWarningObserver: NSObjectProtocol = {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            QRCodeImageRenderer.clearCache()
+        }
+    }()
+
+    nonisolated static func clearCache() {
+        imageCache.removeAllObjects()
+    }
+
     nonisolated static func generate(from payload: String, scale: CGFloat = 10) -> UIImage? {
+        _ = memoryWarningObserver
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
         let clampedScale = max(1, scale)
@@ -85,33 +100,32 @@ enum QRCodeImageRenderer {
 private final class SharedQRCodeDetector: @unchecked Sendable {
     static let shared = SharedQRCodeDetector()
 
-    private let lock = NSLock()
-    private lazy var detector: CIDetector? = CIDetector(
-        ofType: CIDetectorTypeQRCode,
-        context: QRCodeImageRenderer.sharedCIContext,
-        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
-    )
-
     func detectPayload(in ciImage: CIImage) -> (validCode: String?, firstPayload: String?) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let detector else { return (nil, nil) }
-        let features = detector.features(in: ciImage)
-        var firstNonEmptyPayload: String?
-        for feature in features {
-            guard let qrFeature = feature as? CIQRCodeFeature,
-                  let message = qrFeature.messageString?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !message.isEmpty else {
-                continue
+        autoreleasepool {
+            guard let detector = CIDetector(
+                ofType: CIDetectorTypeQRCode,
+                context: QRCodeImageRenderer.sharedCIContext,
+                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+            ) else {
+                return (nil, nil)
             }
-            if FriendCodeParser.parseQRPayload(message) != nil {
-                return (message, message)
+            let features = detector.features(in: ciImage)
+            var firstNonEmptyPayload: String?
+            for feature in features {
+                guard let qrFeature = feature as? CIQRCodeFeature,
+                      let message = qrFeature.messageString?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !message.isEmpty else {
+                    continue
+                }
+                if FriendCodeParser.parseQRPayload(message) != nil {
+                    return (message, message)
+                }
+                if firstNonEmptyPayload == nil {
+                    firstNonEmptyPayload = message
+                }
             }
-            if firstNonEmptyPayload == nil {
-                firstNonEmptyPayload = message
-            }
+            return (nil, firstNonEmptyPayload)
         }
-        return (nil, firstNonEmptyPayload)
     }
 }
 
@@ -120,139 +134,39 @@ enum QRCodeImageDecoder {
     private nonisolated static let mediumDecodeDimension = 1600
     private nonisolated static let highDecodeDimension = 2400
 
+    nonisolated static func extractPayload(fromFileAt fileURL: URL) -> String? {
+        guard !Task.isCancelled else { return nil }
+        if let imageSource = CGImageSourceCreateWithURL(fileURL as CFURL, nil) {
+            return extractPayload(from: imageSource)
+        }
+        guard !Task.isCancelled else { return nil }
+        let directVisionResult: (validCode: String?, firstPayload: String?) = autoreleasepool {
+            detectWithVision(
+                handler: VNImageRequestHandler(url: fileURL, options: [:])
+            )
+        }
+        guard !Task.isCancelled else { return nil }
+        if let validCode = directVisionResult.validCode {
+            return validCode
+        }
+        let fallbackInvalidPayload = directVisionResult.firstPayload
+        let detectorResult: (validCode: String?, firstPayload: String?) = autoreleasepool {
+            guard let fullCIImage = CIImage(contentsOf: fileURL, options: [.applyOrientationProperty: true]) else {
+                return (nil, nil)
+            }
+            return SharedQRCodeDetector.shared.detectPayload(in: fullCIImage)
+        }
+        guard !Task.isCancelled else { return nil }
+        return detectorResult.validCode ?? fallbackInvalidPayload ?? detectorResult.firstPayload
+    }
+
     nonisolated static func extractPayload(from imageData: Data) -> String? {
         guard !Task.isCancelled else { return nil }
-        var fallbackInvalidPayload: String?
-
         if let imageSource = CGImageSourceCreateWithData(imageData as CFData, nil) {
-            let primaryIndex = CGImageSourceGetPrimaryImageIndex(imageSource)
-            let imageMetadata = readImageMetadata(from: imageSource, index: primaryIndex)
-            let exifOrientation = imageMetadata.orientation
-            let maxOriginalDimension = imageMetadata.maxPixelDimension
-            let isSmallImage = maxOriginalDimension > 0 && maxOriginalDimension <= fastDecodeDimension
-            var didRunDetector = false
-
-            guard !Task.isCancelled else { return nil }
-            let fastOutcome: (validCode: String?, firstPayload: String?) = autoreleasepool {
-                guard let fastThumbnail = makeThumbnailCGImage(
-                    from: imageSource,
-                    index: primaryIndex,
-                    maxDimension: fastDecodeDimension
-                ) else {
-                    return (nil, nil)
-                }
-                let visionResult = detectWithVision(
-                    handler: VNImageRequestHandler(
-                        cgImage: fastThumbnail,
-                        orientation: exifOrientation,
-                        options: [:]
-                    )
-                )
-                if visionResult.validCode != nil {
-                    return visionResult
-                }
-                if isSmallImage {
-                    guard !Task.isCancelled else { return (nil, nil) }
-                    didRunDetector = true
-                    let orientedCIImage = CIImage(cgImage: fastThumbnail).oriented(exifOrientation)
-                    let detectorResult = SharedQRCodeDetector.shared.detectPayload(in: orientedCIImage)
-                    return (
-                        detectorResult.validCode,
-                        visionResult.firstPayload ?? detectorResult.firstPayload
-                    )
-                }
-                return visionResult
-            }
-            guard !Task.isCancelled else { return nil }
-            if let validCode = fastOutcome.validCode {
-                return validCode
-            }
-            if fallbackInvalidPayload == nil {
-                fallbackInvalidPayload = fastOutcome.firstPayload
-            }
-
-            if !isSmallImage {
-                guard !Task.isCancelled else { return nil }
-                let mediumOutcome: (validCode: String?, firstPayload: String?) = autoreleasepool {
-                    guard let mediumThumbnail = makeThumbnailCGImage(
-                        from: imageSource,
-                        index: primaryIndex,
-                        maxDimension: mediumDecodeDimension
-                    ) else {
-                        return (nil, nil)
-                    }
-                    let visionResult = detectWithVision(
-                        handler: VNImageRequestHandler(
-                            cgImage: mediumThumbnail,
-                            orientation: exifOrientation,
-                            options: [:]
-                        )
-                    )
-                    if visionResult.validCode != nil {
-                        return visionResult
-                    }
-                    guard !Task.isCancelled else { return (nil, nil) }
-                    didRunDetector = true
-                    let orientedCIImage = CIImage(cgImage: mediumThumbnail).oriented(exifOrientation)
-                    let detectorResult = SharedQRCodeDetector.shared.detectPayload(in: orientedCIImage)
-                    return (
-                        detectorResult.validCode,
-                        visionResult.firstPayload ?? detectorResult.firstPayload
-                    )
-                }
-                guard !Task.isCancelled else { return nil }
-                if let validCode = mediumOutcome.validCode {
-                    return validCode
-                }
-                if fallbackInvalidPayload == nil {
-                    fallbackInvalidPayload = mediumOutcome.firstPayload
-                }
-            }
-
-            if maxOriginalDimension == 0 || maxOriginalDimension > mediumDecodeDimension {
-                guard !Task.isCancelled else { return nil }
-                let highOutcome: (validCode: String?, firstPayload: String?) = autoreleasepool {
-                    guard let highThumbnail = makeThumbnailCGImage(
-                        from: imageSource,
-                        index: primaryIndex,
-                        maxDimension: highDecodeDimension
-                    ) else {
-                        return (nil, nil)
-                    }
-                    let visionResult = detectWithVision(
-                        handler: VNImageRequestHandler(
-                            cgImage: highThumbnail,
-                            orientation: exifOrientation,
-                            options: [:]
-                        )
-                    )
-                    if visionResult.validCode != nil {
-                        return visionResult
-                    }
-                    if !didRunDetector {
-                        guard !Task.isCancelled else { return (nil, nil) }
-                        didRunDetector = true
-                        let orientedCIImage = CIImage(cgImage: highThumbnail).oriented(exifOrientation)
-                        let detectorResult = SharedQRCodeDetector.shared.detectPayload(in: orientedCIImage)
-                        return (
-                            detectorResult.validCode,
-                            visionResult.firstPayload ?? detectorResult.firstPayload
-                        )
-                    }
-                    return visionResult
-                }
-                guard !Task.isCancelled else { return nil }
-                if let validCode = highOutcome.validCode {
-                    return validCode
-                }
-                if fallbackInvalidPayload == nil {
-                    fallbackInvalidPayload = highOutcome.firstPayload
-                }
-            }
-
-            return fallbackInvalidPayload
+            return extractPayload(from: imageSource)
         }
 
+        var fallbackInvalidPayload: String?
         guard !Task.isCancelled else { return nil }
         let directVisionResult: (validCode: String?, firstPayload: String?) = autoreleasepool {
             detectWithVision(
@@ -280,6 +194,136 @@ enum QRCodeImageDecoder {
         }
         if fallbackInvalidPayload == nil {
             fallbackInvalidPayload = detectorResult.firstPayload
+        }
+
+        return fallbackInvalidPayload
+    }
+
+    nonisolated private static func extractPayload(from imageSource: CGImageSource) -> String? {
+        var fallbackInvalidPayload: String?
+        let primaryIndex = CGImageSourceGetPrimaryImageIndex(imageSource)
+        let imageMetadata = readImageMetadata(from: imageSource, index: primaryIndex)
+        let exifOrientation = imageMetadata.orientation
+        let maxOriginalDimension = imageMetadata.maxPixelDimension
+        let isSmallImage = maxOriginalDimension > 0 && maxOriginalDimension <= fastDecodeDimension
+        var didRunDetector = false
+
+        guard !Task.isCancelled else { return nil }
+        let fastOutcome: (validCode: String?, firstPayload: String?) = autoreleasepool {
+            guard let fastThumbnail = makeThumbnailCGImage(
+                from: imageSource,
+                index: primaryIndex,
+                maxDimension: fastDecodeDimension
+            ) else {
+                return (nil, nil)
+            }
+            let visionResult = detectWithVision(
+                handler: VNImageRequestHandler(
+                    cgImage: fastThumbnail,
+                    orientation: exifOrientation,
+                    options: [:]
+                )
+            )
+            if visionResult.validCode != nil {
+                return visionResult
+            }
+            if isSmallImage {
+                guard !Task.isCancelled else { return (nil, nil) }
+                didRunDetector = true
+                let orientedCIImage = CIImage(cgImage: fastThumbnail).oriented(exifOrientation)
+                let detectorResult = SharedQRCodeDetector.shared.detectPayload(in: orientedCIImage)
+                return (
+                    detectorResult.validCode,
+                    visionResult.firstPayload ?? detectorResult.firstPayload
+                )
+            }
+            return visionResult
+        }
+        guard !Task.isCancelled else { return nil }
+        if let validCode = fastOutcome.validCode {
+            return validCode
+        }
+        if fallbackInvalidPayload == nil {
+            fallbackInvalidPayload = fastOutcome.firstPayload
+        }
+
+        if !isSmallImage {
+            guard !Task.isCancelled else { return nil }
+            let mediumOutcome: (validCode: String?, firstPayload: String?) = autoreleasepool {
+                guard let mediumThumbnail = makeThumbnailCGImage(
+                    from: imageSource,
+                    index: primaryIndex,
+                    maxDimension: mediumDecodeDimension
+                ) else {
+                    return (nil, nil)
+                }
+                let visionResult = detectWithVision(
+                    handler: VNImageRequestHandler(
+                        cgImage: mediumThumbnail,
+                        orientation: exifOrientation,
+                        options: [:]
+                    )
+                )
+                if visionResult.validCode != nil {
+                    return visionResult
+                }
+                guard !Task.isCancelled else { return (nil, nil) }
+                didRunDetector = true
+                let orientedCIImage = CIImage(cgImage: mediumThumbnail).oriented(exifOrientation)
+                let detectorResult = SharedQRCodeDetector.shared.detectPayload(in: orientedCIImage)
+                return (
+                    detectorResult.validCode,
+                    visionResult.firstPayload ?? detectorResult.firstPayload
+                )
+            }
+            guard !Task.isCancelled else { return nil }
+            if let validCode = mediumOutcome.validCode {
+                return validCode
+            }
+            if fallbackInvalidPayload == nil {
+                fallbackInvalidPayload = mediumOutcome.firstPayload
+            }
+        }
+
+        if maxOriginalDimension == 0 || maxOriginalDimension > mediumDecodeDimension {
+            guard !Task.isCancelled else { return nil }
+            let highOutcome: (validCode: String?, firstPayload: String?) = autoreleasepool {
+                guard let highThumbnail = makeThumbnailCGImage(
+                    from: imageSource,
+                    index: primaryIndex,
+                    maxDimension: highDecodeDimension
+                ) else {
+                    return (nil, nil)
+                }
+                let visionResult = detectWithVision(
+                    handler: VNImageRequestHandler(
+                        cgImage: highThumbnail,
+                        orientation: exifOrientation,
+                        options: [:]
+                    )
+                )
+                if visionResult.validCode != nil {
+                    return visionResult
+                }
+                if !didRunDetector {
+                    guard !Task.isCancelled else { return (nil, nil) }
+                    didRunDetector = true
+                    let orientedCIImage = CIImage(cgImage: highThumbnail).oriented(exifOrientation)
+                    let detectorResult = SharedQRCodeDetector.shared.detectPayload(in: orientedCIImage)
+                    return (
+                        detectorResult.validCode,
+                        visionResult.firstPayload ?? detectorResult.firstPayload
+                    )
+                }
+                return visionResult
+            }
+            guard !Task.isCancelled else { return nil }
+            if let validCode = highOutcome.validCode {
+                return validCode
+            }
+            if fallbackInvalidPayload == nil {
+                fallbackInvalidPayload = highOutcome.firstPayload
+            }
         }
 
         return fallbackInvalidPayload
@@ -881,14 +925,14 @@ struct QRScannerView: View {
         }
 
         do {
-            let loadedData = try await item.loadTransferable(type: Data.self)
+            let transferred = try await item.loadTransferable(type: PickedImageFileTransfer.self)
             guard !Task.isCancelled else { return }
-            guard let data = loadedData, !data.isEmpty else {
+            guard let transferred, transferred.byteCount > 0 else {
                 showScanFeedback("Không thể đọc ảnh đã chọn.")
                 return
             }
             let decodeTask = Task.detached(priority: .userInitiated) {
-                QRCodeImageDecoder.extractPayload(from: data)
+                QRCodeImageDecoder.extractPayload(fromFileAt: transferred.fileURL)
             }
             let payload = await withTaskCancellationHandler {
                 await decodeTask.value

@@ -170,6 +170,7 @@ struct WHO5AnalyzingStageView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var isViewVisible = true
 
     private var orbDimension: CGFloat {
         dynamicTypeSize.isAccessibilitySize ? 160 : 196
@@ -181,7 +182,8 @@ struct WHO5AnalyzingStageView: View {
                 parameters: phase.orbParameters,
                 pulseTrigger: pulseTrigger,
                 pulseStrength: pulseStrength,
-                enableIntro: true
+                enableIntro: true,
+                isVisible: isViewVisible
             )
             .frame(width: orbDimension, height: orbDimension)
 
@@ -225,6 +227,8 @@ struct WHO5AnalyzingStageView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
+        .onAppear { isViewVisible = true }
+        .onDisappear { isViewVisible = false }
     }
 }
 
@@ -238,6 +242,7 @@ struct WHO5ResultStageView: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     @State private var isSpeaking = false
+    @State private var isViewVisible = true
     @State private var showsBreakdown = false
     @State private var revealSkipNonce = 0
     @AccessibilityFocusState(for: .voiceOver) private var headlineFocused: Bool
@@ -307,6 +312,7 @@ struct WHO5ResultStageView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
+            isViewVisible = true
             if !reduceMotion && SystemPerformanceMonitor.shared.thermalState != .critical {
                 isSpeaking = true
             } else {
@@ -317,6 +323,10 @@ struct WHO5ResultStageView: View {
                 guard !Task.isCancelled else { return }
                 headlineFocused = true
             }
+        }
+        .onDisappear {
+            isViewVisible = false
+            isSpeaking = false
         }
         .onChange(of: reduceMotion) { _, reduced in
             if reduced {
@@ -362,7 +372,8 @@ struct WHO5ResultStageView: View {
 
             ReactionShield(
                 reaction: .speak(tone: tone, isSpeaking: isSpeaking),
-                size: shieldSize
+                size: shieldSize,
+                isVisible: isViewVisible
             )
         }
         .frame(width: shieldSize, height: shieldSize)
@@ -431,7 +442,8 @@ struct WHO5ResultStageView: View {
             WHO5ProgressiveSummaryText(
                 fullText: analysis.summary,
                 skipNonce: revealSkipNonce,
-                isSpeaking: $isSpeaking
+                isSpeaking: $isSpeaking,
+                isVisible: isViewVisible
             )
             .font(AppTheme.font(.subheadline, weight: .regular))
             .lineSpacing(3.5)
@@ -775,20 +787,20 @@ private struct WHO5ProgressiveSummaryText: View {
     let fullText: String
     let skipNonce: Int
     @Binding var isSpeaking: Bool
+    var isVisible: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var revealStartDate: Date?
-    @State private var cache: WHO5WordRevealCache
+    @State private var cache = WHO5WordRevealCache()
+    @State private var isCachePrepared = false
     @State private var didComplete = false
 
-    init(fullText: String, skipNonce: Int, isSpeaking: Binding<Bool>) {
+    init(fullText: String, skipNonce: Int, isSpeaking: Binding<Bool>, isVisible: Bool = true) {
         self.fullText = fullText
         self.skipNonce = skipNonce
         self._isSpeaking = isSpeaking
-        let built = WHO5WordRevealCache()
-        built.prepare(for: fullText)
-        _cache = State(initialValue: built)
+        self.isVisible = isVisible
     }
 
     private var targetDuration: TimeInterval {
@@ -801,7 +813,7 @@ private struct WHO5ProgressiveSummaryText: View {
     }
 
     private var showFullImmediately: Bool {
-        didComplete || reduceMotion || isCriticallyThrottled || cache.tokenEndIndices.count <= 1
+        didComplete || reduceMotion || isCriticallyThrottled || (isCachePrepared && cache.tokenEndIndices.count <= 1)
     }
 
     private var revealInterval: TimeInterval {
@@ -812,8 +824,11 @@ private struct WHO5ProgressiveSummaryText: View {
         Group {
             if showFullImmediately {
                 Text(fullText)
+            } else if !isCachePrepared {
+                Text(fullText)
+                    .hidden()
             } else {
-                TimelineView(.animation(minimumInterval: revealInterval, paused: scenePhase != .active)) { context in
+                TimelineView(.animation(minimumInterval: revealInterval, paused: !isVisible || scenePhase != .active)) { context in
                     Text(renderedText(at: context.date))
                 }
             }
@@ -821,6 +836,7 @@ private struct WHO5ProgressiveSummaryText: View {
         .accessibilityLabel(fullText)
         .task(id: fullText) {
             cache.prepare(for: fullText)
+            isCachePrepared = true
             if reduceMotion || isCriticallyThrottled || cache.tokenEndIndices.count <= 1 {
                 finishReveal()
                 return

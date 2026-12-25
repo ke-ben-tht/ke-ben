@@ -634,6 +634,7 @@ struct CompanionView: View {
                                     showsAvatar: item.showsAvatar,
                                     increasedContrast: contrast == .increased,
                                     animateReveal: shouldAnimateText,
+                                    isVisible: isTabVisible && isViewVisible,
                                     canUseInReport: message.role == .assistant && !isRedCrisisActive,
                                     onCopy: {
                                         PrivateClipboard.copy(message.text)
@@ -682,29 +683,38 @@ struct CompanionView: View {
                         Color.clear.frame(height: 1)
                             .id(TranscriptAnchor.latest)
                             .accessibilityHidden(true)
-                            .onGeometryChange(for: CGPoint.self) { geometry in
+                            .onGeometryChange(for: ScrollBottomMetrics.self) { geometry in
                                 guard let bounds = geometry.bounds(of: .scrollView), bounds.height > 0 else {
-                                    return CGPoint(x: 0, y: 0)
+                                    return ScrollBottomMetrics(isNearLatest: true, boundsHeight: 0)
                                 }
-                                return CGPoint(
-                                    x: geometry.frame(in: .scrollView).maxY - bounds.height,
-                                    y: bounds.height
+                                let distance = geometry.frame(in: .scrollView).maxY - bounds.height
+                                return ScrollBottomMetrics(
+                                    isNearLatest: distance <= 64,
+                                    boundsHeight: bounds.height
                                 )
                             } action: { metrics in
-                                let boundsHeight = metrics.y
+                                let boundsHeight = metrics.boundsHeight
                                 guard boundsHeight > 0 else {
-                                    isNearLatest = true
-                                    lastStableNearLatest = true
+                                    if !isNearLatest {
+                                        isNearLatest = true
+                                    }
+                                    if !lastStableNearLatest {
+                                        lastStableNearLatest = true
+                                    }
                                     return
                                 }
-                                let nearLatest = metrics.x <= 64
+                                let nearLatest = metrics.isNearLatest
                                 let didShrink = lastAnchorBoundsHeight > 0 && boundsHeight < lastAnchorBoundsHeight - 1
-                                lastAnchorBoundsHeight = boundsHeight
-                                isNearLatest = nearLatest
-                                if !didShrink {
+                                if lastAnchorBoundsHeight != boundsHeight {
+                                    lastAnchorBoundsHeight = boundsHeight
+                                }
+                                if isNearLatest != nearLatest {
+                                    isNearLatest = nearLatest
+                                }
+                                if !didShrink && lastStableNearLatest != nearLatest {
                                     lastStableNearLatest = nearLatest
                                 }
-                                if nearLatest {
+                                if nearLatest && hasUnseenReply {
                                     hasUnseenReply = false
                                 }
                             }
@@ -1585,6 +1595,7 @@ private struct CompanionBubble: View, Equatable {
     let showsAvatar: Bool
     let increasedContrast: Bool
     var animateReveal: Bool = false
+    var isVisible: Bool = true
     let canUseInReport: Bool
     var onCopy: () -> Void = {}
     var onUseInReport: () -> Void = {}
@@ -1600,6 +1611,7 @@ private struct CompanionBubble: View, Equatable {
             && lhs.showsAvatar == rhs.showsAvatar
             && lhs.increasedContrast == rhs.increasedContrast
             && lhs.animateReveal == rhs.animateReveal
+            && lhs.isVisible == rhs.isVisible
             && lhs.canUseInReport == rhs.canUseInReport
     }
 
@@ -1631,6 +1643,7 @@ private struct CompanionBubble: View, Equatable {
                 CompanionMessageText(
                     fullText: text,
                     animateReveal: animateReveal,
+                    isVisible: isVisible,
                     onRevealComplete: onRevealComplete
                 )
                 .font(AppTheme.body)
@@ -1764,28 +1777,27 @@ private final class CompanionRevealCache {
 private struct CompanionMessageText: View {
     let fullText: String
     let animateReveal: Bool
+    var isVisible: Bool = true
     let onRevealComplete: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var revealStartDate: Date?
-    @State private var revealCache: CompanionRevealCache
+    @State private var revealCache = CompanionRevealCache()
+    @State private var isRevealPrepared = false
     @State private var didComplete: Bool
 
     init(
         fullText: String,
         animateReveal: Bool,
+        isVisible: Bool = true,
         onRevealComplete: @escaping () -> Void
     ) {
         self.fullText = fullText
         self.animateReveal = animateReveal
+        self.isVisible = isVisible
         self.onRevealComplete = onRevealComplete
-        let cache = CompanionRevealCache()
-        if animateReveal {
-            cache.prepare(for: fullText)
-        }
-        _revealCache = State(initialValue: cache)
-        _didComplete = State(initialValue: !animateReveal || cache.tokenEndIndices.count <= 1)
+        _didComplete = State(initialValue: !animateReveal)
     }
 
     private var targetDuration: TimeInterval {
@@ -1805,7 +1817,7 @@ private struct CompanionMessageText: View {
     }
 
     private var isActivelyRevealing: Bool {
-        !shouldShowFullTextImmediately && scenePhase == .active
+        !shouldShowFullTextImmediately && isVisible && scenePhase == .active
     }
 
     private func completeRevealImmediatelyIfNeeded() {
@@ -1839,6 +1851,9 @@ private struct CompanionMessageText: View {
         Group {
             if shouldShowFullTextImmediately {
                 Text(fullText)
+            } else if !isRevealPrepared {
+                Text(fullText)
+                    .hidden()
             } else {
                 TimelineView(.animation(minimumInterval: revealInterval, paused: !isActivelyRevealing)) { context in
                     Text(attributedText(at: context.date))
@@ -1852,6 +1867,7 @@ private struct CompanionMessageText: View {
                 return
             }
             revealCache.prepare(for: fullText)
+            isRevealPrepared = true
             guard revealCache.tokenEndIndices.count > 1 else {
                 completeRevealImmediatelyIfNeeded()
                 return
@@ -1866,6 +1882,7 @@ private struct CompanionMessageText: View {
         .onChange(of: fullText) { _, nextText in
             if animateReveal && !didComplete {
                 revealCache.prepare(for: nextText)
+                isRevealPrepared = true
             }
         }
         .onChange(of: animateReveal) { _, shouldAnimate in

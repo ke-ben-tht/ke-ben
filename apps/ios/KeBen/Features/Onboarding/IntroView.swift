@@ -919,6 +919,11 @@ struct IntroView: View {
                 bindMetalDomeCallback()
             }
         }
+        .onChange(of: usesMetalParabolicDome) { _, _ in
+            if isVisible {
+                bindMetalDomeCallback()
+            }
+        }
         .onDisappear {
             isVisible = false
             motionController.onFrameCommitted = nil

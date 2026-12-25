@@ -1,5 +1,10 @@
 import SwiftUI
 
+struct ScrollBottomMetrics: Equatable {
+    let isNearLatest: Bool
+    let boundsHeight: CGFloat
+}
+
 enum FriendDestination: Hashable, Sendable {
     case companion
     case friend(String)
@@ -2456,6 +2461,7 @@ struct FriendChatView: View {
     @State private var liveAnimatedIDs: Set<String> = []
     @State private var messageDates: [String: Date] = [:]
     @State private var messageDateOrder: [String] = []
+    @State private var cachedTimestampsByMessageID: [String: CachedMessageTimestamp] = [:]
     @State private var inFlightFullLoadIDs: Set<UUID> = []
     @State private var lastRealtimeSequence = 0
     @State private var hasInitializedRealtimeSequence = false
@@ -2488,6 +2494,12 @@ struct FriendChatView: View {
     @State private var pendingEditFailedAttempt: FailedFriendSend?
     @State private var pendingDiscardFailedAttempt: FailedFriendSend?
     @State private var isViewVisible = false
+
+    private struct CachedMessageTimestamp {
+        let rawCreatedAt: String
+        let date: Date?
+        let shortLabel: String
+    }
 
     private enum TranscriptAnchor: Hashable {
         case latest
@@ -2984,6 +2996,7 @@ struct FriendChatView: View {
         liveAnimatedIDs.removeAll()
         messageDates.removeAll()
         messageDateOrder.removeAll()
+        cachedTimestampsByMessageID.removeAll()
         inFlightFullLoadIDs.removeAll()
         spamGuard = ChatSpamGuard()
         statusToast = nil
@@ -3108,6 +3121,12 @@ struct FriendChatView: View {
             }
             .onDisappear {
                 handleViewDisappear()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+                cachedTimestampsByMessageID.removeAll(keepingCapacity: true)
+                if !messages.isEmpty {
+                    rebuildDisplayItems()
+                }
             }
     }
 
@@ -3428,29 +3447,38 @@ struct FriendChatView: View {
                     Color.clear.frame(height: 1)
                         .id(TranscriptAnchor.latest)
                         .accessibilityHidden(true)
-                        .onGeometryChange(for: CGPoint.self) { geometry in
+                        .onGeometryChange(for: ScrollBottomMetrics.self) { geometry in
                             guard let bounds = geometry.bounds(of: .scrollView), bounds.height > 0 else {
-                                return CGPoint(x: 0, y: 0)
+                                return ScrollBottomMetrics(isNearLatest: true, boundsHeight: 0)
                             }
-                            return CGPoint(
-                                x: geometry.frame(in: .scrollView).maxY - bounds.height,
-                                y: bounds.height
+                            let distance = geometry.frame(in: .scrollView).maxY - bounds.height
+                            return ScrollBottomMetrics(
+                                isNearLatest: distance <= 64,
+                                boundsHeight: bounds.height
                             )
                         } action: { metrics in
-                            let boundsHeight = metrics.y
+                            let boundsHeight = metrics.boundsHeight
                             guard boundsHeight > 0 else {
-                                isNearLatest = true
-                                lastStableNearLatest = true
+                                if !isNearLatest {
+                                    isNearLatest = true
+                                }
+                                if !lastStableNearLatest {
+                                    lastStableNearLatest = true
+                                }
                                 return
                             }
-                            let nearLatest = metrics.x <= 64
+                            let nearLatest = metrics.isNearLatest
                             let didShrink = lastAnchorBoundsHeight > 0 && boundsHeight < lastAnchorBoundsHeight - 1
-                            lastAnchorBoundsHeight = boundsHeight
-                            isNearLatest = nearLatest
-                            if !didShrink {
+                            if lastAnchorBoundsHeight != boundsHeight {
+                                lastAnchorBoundsHeight = boundsHeight
+                            }
+                            if isNearLatest != nearLatest {
+                                isNearLatest = nearLatest
+                            }
+                            if !didShrink && lastStableNearLatest != nearLatest {
                                 lastStableNearLatest = nearLatest
                             }
-                            if nearLatest {
+                            if nearLatest && hasUnseenReply {
                                 hasUnseenReply = false
                             }
                         }
@@ -3739,6 +3767,21 @@ struct FriendChatView: View {
         return date
     }
 
+    private func cachedMessageTimestamp(for message: FriendMessage) -> (date: Date?, shortLabel: String) {
+        if let cached = cachedTimestampsByMessageID[message.id],
+           cached.rawCreatedAt == message.created_at {
+            return (cached.date, cached.shortLabel)
+        }
+        let date = cachedMessageDate(for: message.created_at)
+        let shortLabel = date != nil ? CaseTextFormat.shortTimestamp(message.created_at) : ""
+        cachedTimestampsByMessageID[message.id] = CachedMessageTimestamp(
+            rawCreatedAt: message.created_at,
+            date: date,
+            shortLabel: shortLabel
+        )
+        return (date, shortLabel)
+    }
+
     private func rebuildDisplayItems() {
         let currentPeerName = peerName
         let calendar = Calendar.current
@@ -3753,8 +3796,9 @@ struct FriendChatView: View {
             let orderedReactions = message.recalled || message.reactions.isEmpty
                 ? []
                 : FriendReactionPalette.ordered(message.reactions)
-            let createdDate = cachedMessageDate(for: message.created_at)
-            let timestampLabel = createdDate != nil ? CaseTextFormat.shortTimestamp(message.created_at) : ""
+            let cachedTimestamp = cachedMessageTimestamp(for: message)
+            let createdDate = cachedTimestamp.date
+            let timestampLabel = cachedTimestamp.shortLabel
             let canRecall: Bool
             if message.is_mine, !message.recalled, let createdDate {
                 canRecall = recallClockDate.timeIntervalSince(createdDate) <= FriendMessage.recallWindowSeconds
@@ -3871,6 +3915,10 @@ struct FriendChatView: View {
         if stableIDByServerMessageID.count > 256 {
             let activeServerIDs = Set(messages.map(\.id))
             stableIDByServerMessageID = stableIDByServerMessageID.filter { activeServerIDs.contains($0.key) }
+        }
+        if cachedTimestampsByMessageID.count > 256 {
+            let activeServerIDs = Set(messages.map(\.id))
+            cachedTimestampsByMessageID = cachedTimestampsByMessageID.filter { activeServerIDs.contains($0.key) }
         }
         if confirmedReactionsByMessageID.count > 256 {
             let activeServerIDs = Set(messages.map(\.id))
@@ -4629,16 +4677,16 @@ struct FriendChatView: View {
             let olderRetained: [FriendMessage]
             let newerRetained: [FriendMessage]
             if let firstSnapshot = snapshotMessages.first {
-                let firstSnapshotDate = CaseTextFormat.parseTimestamp(firstSnapshot.created_at) ?? .distantPast
+                let firstSnapshotDate = cachedMessageDate(for: firstSnapshot.created_at) ?? .distantPast
                 olderRetained = messages.filter {
                     guard !responseIDs.contains($0.id) else { return false }
-                    let date = CaseTextFormat.parseTimestamp($0.created_at) ?? .distantPast
+                    let date = cachedMessageDate(for: $0.created_at) ?? .distantPast
                     return Self.isOrderedBefore(lhs: $0, lhsDate: date, rhs: firstSnapshot, rhsDate: firstSnapshotDate)
                 }
                 if epochAtStart != mutationEpoch {
                     newerRetained = messages.filter {
                         guard !responseIDs.contains($0.id) else { return false }
-                        let date = CaseTextFormat.parseTimestamp($0.created_at) ?? .distantPast
+                        let date = cachedMessageDate(for: $0.created_at) ?? .distantPast
                         return !Self.isOrderedBefore(lhs: $0, lhsDate: date, rhs: firstSnapshot, rhsDate: firstSnapshotDate)
                     }
                 } else {
@@ -4653,7 +4701,9 @@ struct FriendChatView: View {
             if newerRetained.isEmpty {
                 mergedMessages = olderRetained + snapshotMessages
             } else {
-                let sortedTail = Self.sortMessages(snapshotMessages + newerRetained)
+                let sortedTail = Self.sortMessages(snapshotMessages + newerRetained) { raw in
+                    cachedMessageDate(for: raw)
+                }
                 mergedMessages = olderRetained + sortedTail
             }
 
@@ -4681,7 +4731,8 @@ struct FriendChatView: View {
             if messagesChanged {
                 if hadLoadedMessages && !isInitialLoad {
                     for message in snapshotMessages where !previousIDs.contains(message.id) {
-                        if let previousLast, Self.isMessage(previousLast, orderedBefore: message) {
+                        if let previousLast,
+                           Self.isMessage(previousLast, orderedBefore: message, dateForTimestamp: { cachedMessageDate(for: $0) }) {
                             liveAnimatedIDs.insert(stableIDByServerMessageID[message.id] ?? message.id)
                         }
                     }
@@ -4771,8 +4822,8 @@ struct FriendChatView: View {
         guard let latestMessage else { return snapshot }
         let shouldPreferLatestMessage: Bool
         if let snapshotLastMessageAt = snapshot.last_message_at,
-           let latestDate = CaseTextFormat.parseTimestamp(latestMessage.created_at),
-           let snapshotDate = CaseTextFormat.parseTimestamp(snapshotLastMessageAt) {
+           let latestDate = cachedMessageDate(for: latestMessage.created_at),
+           let snapshotDate = cachedMessageDate(for: snapshotLastMessageAt) {
             shouldPreferLatestMessage =
                 latestDate > snapshotDate ||
                 (latestDate == snapshotDate && latestMessage.recalled != (snapshot.last_message_recalled == true))
@@ -4826,10 +4877,13 @@ struct FriendChatView: View {
         return low
     }
 
-    nonisolated static func sortMessages(_ items: [FriendMessage]) -> [FriendMessage] {
+    nonisolated static func sortMessages(
+        _ items: [FriendMessage],
+        dateForTimestamp: (String) -> Date? = { CaseTextFormat.parseTimestamp($0) }
+    ) -> [FriendMessage] {
         guard items.count > 1 else { return items }
         let keyed = items.map { item in
-            (message: item, date: CaseTextFormat.parseTimestamp(item.created_at) ?? .distantPast)
+            (message: item, date: dateForTimestamp(item.created_at) ?? .distantPast)
         }
         return keyed.sorted { lhs, rhs in
             isOrderedBefore(lhs: lhs.message, lhsDate: lhs.date, rhs: rhs.message, rhsDate: rhs.date)
@@ -4851,9 +4905,13 @@ struct FriendChatView: View {
         return lhs.id < rhs.id
     }
 
-    nonisolated private static func isMessage(_ lhs: FriendMessage, orderedBefore rhs: FriendMessage) -> Bool {
-        let leftDate = CaseTextFormat.parseTimestamp(lhs.created_at) ?? .distantPast
-        let rightDate = CaseTextFormat.parseTimestamp(rhs.created_at) ?? .distantPast
+    nonisolated private static func isMessage(
+        _ lhs: FriendMessage,
+        orderedBefore rhs: FriendMessage,
+        dateForTimestamp: (String) -> Date? = { CaseTextFormat.parseTimestamp($0) }
+    ) -> Bool {
+        let leftDate = dateForTimestamp(lhs.created_at) ?? .distantPast
+        let rightDate = dateForTimestamp(rhs.created_at) ?? .distantPast
         return isOrderedBefore(lhs: lhs, lhsDate: leftDate, rhs: rhs, rhsDate: rightDate)
     }
 

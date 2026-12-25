@@ -38,6 +38,10 @@ struct WellnessView: View {
     @State private var isAuthenticatingHistory = false
     @State private var checkins: [MoodCheckin] = []
     @State private var assessments: [WHO5Assessment] = []
+    @State private var moodBuckets: [MoodDayBucket] = []
+    @State private var moodBucketsDayStart = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+    @State private var moodBucketsTimeZoneID = Calendar.autoupdatingCurrent.timeZone.identifier
+    @State private var who5ChartPoints: [WHO5ChartPoint] = []
     @State private var isLoadingHistory = false
     @State private var hasLoadedHistory = false
     @State private var historyError: String?
@@ -105,6 +109,7 @@ struct WellnessView: View {
                             WellnessCheckinCard(
                                 isSubmitting: isSubmittingCheckin,
                                 resetToken: checkinResetToken,
+                                isVisible: isTabVisible,
                                 onClearError: {
                                     if checkinError != nil {
                                         checkinError = nil
@@ -208,6 +213,8 @@ struct WellnessView: View {
             isAuthenticatingHistory = false
             checkins = []
             assessments = []
+            moodBuckets = []
+            who5ChartPoints = []
             lastCheckinResult = nil
             lastWHO5Result = nil
             lastWHO5Analysis = nil
@@ -245,6 +252,26 @@ struct WellnessView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
             handleSignificantTimeOrTimeZoneChange()
+        }
+        .onChange(of: checkins) { _, _ in
+            rebuildMoodBuckets()
+        }
+        .onChange(of: assessments) { _, _ in
+            rebuildWHO5ChartPoints()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .active else { return }
+            let calendar = Calendar.autoupdatingCurrent
+            let todayStart = calendar.startOfDay(for: Date())
+            let currentTimeZoneID = calendar.timeZone.identifier
+            if todayStart != moodBucketsDayStart || currentTimeZoneID != moodBucketsTimeZoneID {
+                if currentTimeZoneID != moodBucketsTimeZoneID {
+                    WellnessDates.clearCache()
+                    calendarTimeVersion += 1
+                    rebuildWHO5ChartPoints()
+                }
+                rebuildMoodBuckets()
+            }
         }
         .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
             switch sheet {
@@ -292,6 +319,43 @@ struct WellnessView: View {
     private func handleSignificantTimeOrTimeZoneChange() {
         WellnessDates.clearCache()
         calendarTimeVersion += 1
+        rebuildMoodBuckets()
+        rebuildWHO5ChartPoints()
+    }
+
+    private func rebuildMoodBuckets() {
+        let now = Date()
+        let calendar = Calendar.autoupdatingCurrent
+        moodBucketsDayStart = calendar.startOfDay(for: now)
+        moodBucketsTimeZoneID = calendar.timeZone.identifier
+        guard !checkins.isEmpty else {
+            if !moodBuckets.isEmpty {
+                moodBuckets = []
+            }
+            return
+        }
+        let next = MoodTrendCalendar.buildBuckets(
+            from: checkins,
+            days: 7,
+            referenceDate: now,
+            calendar: calendar
+        )
+        if moodBuckets != next {
+            moodBuckets = next
+        }
+    }
+
+    private func rebuildWHO5ChartPoints() {
+        guard !assessments.isEmpty else {
+            if !who5ChartPoints.isEmpty {
+                who5ChartPoints = []
+            }
+            return
+        }
+        let next = WHO5HistoryChartSection.buildPoints(from: assessments)
+        if who5ChartPoints != next {
+            who5ChartPoints = next
+        }
     }
 
     private func handleSheetDismiss() {
@@ -589,6 +653,8 @@ struct WellnessView: View {
         pendingWHO5Action = nil
         checkins = []
         assessments = []
+        moodBuckets = []
+        who5ChartPoints = []
         lastCheckinResult = nil
         lastWHO5Result = nil
         lastWHO5Analysis = nil
@@ -673,7 +739,8 @@ struct WellnessView: View {
             }
 
             if !checkins.isEmpty {
-                MoodTrendStrip(checkins: checkins, timeVersion: calendarTimeVersion)
+                MoodTrendStrip(buckets: moodBuckets)
+                    .equatable()
             }
 
             if !checkins.isEmpty {
@@ -686,83 +753,29 @@ struct WellnessView: View {
 
                     LazyVStack(spacing: 0) {
                         ForEach(checkins) { item in
-                            let moodTint = AppTheme.moodColor(item.mood_level)
-                            let hasNote = !(item.note?.isEmpty ?? true)
-                            let formattedDate = WellnessDates.format(item.created_at)
-
-                            HStack(alignment: hasNote ? .top : .center, spacing: 12) {
-                                Image(systemName: AppTheme.moodSymbol(item.mood_level))
-                                    .font(.callout.weight(.semibold))
-                                    .symbolRenderingMode(.hierarchical)
-                                    .foregroundStyle(moodTint)
-                                    .frame(width: checkinBadgeSize, height: checkinBadgeSize)
-                                    .background(
-                                        moodTint.opacity(colorScheme == .dark ? 0.18 : 0.11),
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    )
-                                    .padding(.top, hasNote ? 1 : 0)
-                                    .accessibilityHidden(true)
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    if dynamicTypeSize.isAccessibilitySize {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                                Text(AppTheme.moodLabel(item.mood_level))
-                                                    .font(AppTheme.bodyMedium)
-                                                if let tag = item.context_tag, !tag.isEmpty {
-                                                    Text("· \(tag)")
-                                                        .font(AppTheme.detail)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            Text(formattedDate)
-                                                .font(AppTheme.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    } else {
-                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                            Text(AppTheme.moodLabel(item.mood_level))
-                                                .font(AppTheme.bodyMedium)
-                                            if let tag = item.context_tag, !tag.isEmpty {
-                                                Text("· \(tag)")
-                                                    .font(AppTheme.detail)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer(minLength: 4)
-                                            Text(formattedDate)
-                                                .font(AppTheme.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-
-                                    if let itemNote = item.note, !itemNote.isEmpty {
-                                        Text(itemNote)
-                                            .font(AppTheme.detail)
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 11)
-                            .accessibilityElement(children: .combine)
-
-                            if item.id != lastCheckinID {
-                                Divider().padding(.leading, checkinBadgeSize + 12)
-                            }
+                            MoodCheckinHistoryRow(
+                                item: item,
+                                formattedDate: WellnessDates.format(item.created_at),
+                                isDark: colorScheme == .dark,
+                                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                                badgeSize: checkinBadgeSize,
+                                showsDivider: item.id != lastCheckinID
+                            )
+                            .equatable()
                         }
                     }
                 }
                 .padding(.top, 2)
             }
 
-            if !assessments.isEmpty {
+            if !who5ChartPoints.isEmpty {
                 WHO5HistoryChartSection(
-                    assessments: assessments,
+                    points: who5ChartPoints,
                     suggestedCounselorAssessmentID: lastWHO5Result?.suggest_counselor == true
                         ? lastWHO5Result?.assessment.id
-                        : nil,
-                    timeVersion: calendarTimeVersion
+                        : nil
                 )
+                .equatable()
             }
         }
         .padding(.top, 4)
@@ -1415,43 +1428,115 @@ private struct MoodSpectrumThumb: View, Animatable {
     }
 }
 
-private struct WellnessCheckinCard: View {
+private struct MoodCheckinHistoryRow: View, Equatable {
+    let item: MoodCheckin
+    let formattedDate: String
+    let isDark: Bool
+    let isAccessibilitySize: Bool
+    let badgeSize: CGFloat
+    let showsDivider: Bool
+
+    var body: some View {
+        let moodTint = AppTheme.moodColor(item.mood_level)
+        let hasNote = !(item.note?.isEmpty ?? true)
+
+        VStack(spacing: 0) {
+            HStack(alignment: hasNote ? .top : .center, spacing: 12) {
+                Image(systemName: AppTheme.moodSymbol(item.mood_level))
+                    .font(.callout.weight(.semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(moodTint)
+                    .frame(width: badgeSize, height: badgeSize)
+                    .background(
+                        moodTint.opacity(isDark ? 0.18 : 0.11),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .padding(.top, hasNote ? 1 : 0)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(AppTheme.moodLabel(item.mood_level))
+                                    .font(AppTheme.bodyMedium)
+                                if let tag = item.context_tag, !tag.isEmpty {
+                                    Text("· \(tag)")
+                                        .font(AppTheme.detail)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(formattedDate)
+                                .font(AppTheme.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(AppTheme.moodLabel(item.mood_level))
+                                .font(AppTheme.bodyMedium)
+                            if let tag = item.context_tag, !tag.isEmpty {
+                                Text("· \(tag)")
+                                    .font(AppTheme.detail)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Text(formattedDate)
+                                .font(AppTheme.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let itemNote = item.note, !itemNote.isEmpty {
+                        Text(itemNote)
+                            .font(AppTheme.detail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.vertical, 11)
+            .accessibilityElement(children: .combine)
+
+            if showsDivider {
+                Divider().padding(.leading, badgeSize + 12)
+            }
+        }
+    }
+}
+
+private struct MoodSpectrumStaticStopGlyph: View, Equatable {
+    let level: Int
+    let palette: [Color.Resolved]
+    let isDark: Bool
+
+    var body: some View {
+        MoodWeatherMorphGlyph(
+            level: Double(level),
+            palette: palette,
+            monochromeTint: nil,
+            isDark: isDark
+        )
+        .frame(width: 22, height: 22)
+    }
+}
+
+private struct MoodSpectrumStage: View {
+    @Binding var selectedMood: Int?
+    @Binding var draggingMood: Int?
     let isSubmitting: Bool
     let resetToken: Int
+    let resolvedPalette: [Color.Resolved]
     let onClearError: () -> Void
-    let onSubmitCheckin: (_ mood: Int, _ tag: String?, _ note: String) async -> Bool
+    let onDismissNoteFocus: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.layoutDirection) private var layoutDirection
-    @FocusState private var noteFocused: Bool
 
-    @State private var selectedMood: Int?
-    @State private var draggingMood: Int?
     @State private var dragProgress: CGFloat?
     @State private var moodTransitionDirection: CGFloat = 1
-    @State private var selectedTag: String?
-    @State private var note = ""
-
-    private let contextTags: [(label: String, symbol: String)] = [
-        ("Ở lớp", "book.closed.fill"),
-        ("Trên mạng", "wifi"),
-        ("Ở nhà", "house.fill"),
-        ("Với bạn bè", "person.2.fill")
-    ]
-
-    private var contextColumns: [GridItem] {
-        if dynamicTypeSize.isAccessibilitySize {
-            return [GridItem(.flexible(), spacing: 8)]
-        }
-        return [
-            GridItem(.flexible(), spacing: 8),
-            GridItem(.flexible(), spacing: 8)
-        ]
-    }
 
     private var displayedMood: Int? {
         draggingMood ?? selectedMood
@@ -1488,147 +1573,11 @@ private struct WellnessCheckinCard: View {
     }
 
     var body: some View {
-        let resolvedPalette = MoodSpectrumColor.palette(for: colorScheme, contrast: contrast)
-
-        VStack(alignment: .leading, spacing: 14) {
-            headerRow
-
-            moodSpectrumStage(resolvedPalette: resolvedPalette)
-
-            if selectedMood != nil {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Bối cảnh")
-                        .font(AppTheme.detailSemibold)
-                        .foregroundStyle(.secondary)
-                    LazyVGrid(columns: contextColumns, spacing: 8) {
-                        ForEach(contextTags, id: \.label) { tag in
-                            let isSelected = selectedTag == tag.label
-                            Button {
-                                withAnimation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion)) {
-                                    selectedTag = isSelected ? nil : tag.label
-                                }
-                                onClearError()
-                            } label: {
-                                Label(tag.label, systemImage: tag.symbol)
-                                    .font(AppTheme.detailMedium)
-                                    .symbolRenderingMode(.hierarchical)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        isSelected ? AppTheme.accent.opacity(0.14) : AppTheme.pillTrackBackground,
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(isSelected ? AppTheme.accentText : .primary)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(CardPressButtonStyle(pressedScale: 0.96))
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        }
-                    }
-
-                    HStack {
-                        Text("Ghi chú")
-                        Spacer()
-                        if note.unicodeScalars.count >= 350 {
-                            Text("\(note.unicodeScalars.count)/500")
-                                .monospacedDigit()
-                        }
-                    }
-                    .font(AppTheme.detailSemibold)
-                    .foregroundStyle(.secondary)
-
-                    TextField("Ghi chú (tùy chọn)", text: $note, axis: .vertical)
-                        .lineLimit(2...5)
-                        .focused($noteFocused)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .appInputField(isFocused: noteFocused, cornerRadius: 14)
-                        .onChange(of: note) { _, newValue in
-                            onClearError()
-                            let capped = EvidenceVaultStore.cappedUnicodeScalars(newValue, maxCount: 500)
-                            if capped != newValue {
-                                note = capped
-                            }
-                        }
-
-                    Button {
-                        noteFocused = false
-                        guard let mood = selectedMood else { return }
-                        let currentTag = selectedTag
-                        let currentNote = note
-                        Task {
-                            if await onSubmitCheckin(mood, currentTag, currentNote) {
-                                note = ""
-                                selectedTag = nil
-                                selectedMood = nil
-                                draggingMood = nil
-                                dragProgress = nil
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if isSubmitting {
-                                ProgressView()
-                                    .tint(.white)
-                                    .accessibilityHidden(true)
-                            }
-                            Text(isSubmitting ? "Đang lưu…" : "Lưu cảm xúc")
-                        }
-                        .font(AppTheme.action)
-                        .frame(maxWidth: .infinity, minHeight: AppLayout.primaryButtonMinHeight)
-                        .appButtonContentPadding()
-                    }
-                    .appProminentCapsuleButton(
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: contrast == .increased
-                    )
-                    .disabled(selectedMood == nil || isSubmitting)
-                }
-                .disabled(isSubmitting)
-                .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
-            }
-        }
-        .animation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion), value: selectedMood)
-        .sensoryFeedback(.selection, trigger: displayedMood) { _, newValue in
-            newValue != nil
-        }
-        .onChange(of: isSubmitting) { _, submitting in
-            if submitting {
-                dragProgress = nil
-                draggingMood = nil
-            }
-        }
-        .onChange(of: resetToken) { _, _ in
-            noteFocused = false
-            selectedMood = nil
-            draggingMood = nil
-            dragProgress = nil
-            selectedTag = nil
-            note = ""
-        }
-    }
-
-    private var headerRow: some View {
-        HStack(spacing: 10) {
-            ReactionShield(
-                reaction: .mood(displayedMood),
-                size: dynamicTypeSize.isAccessibilitySize ? 44 : 50
-            )
-            Text("Hôm nay bạn thế nào?")
-                .font(AppTheme.title3)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-        }
-    }
-
-    private func moodSpectrumStage(resolvedPalette: [Color.Resolved]) -> some View {
         VStack(spacing: 16) {
-            selectedMoodDisplay(resolvedPalette: resolvedPalette)
+            selectedMoodDisplay
 
             VStack(spacing: 8) {
-                spectrumTrack(resolvedPalette: resolvedPalette)
+                spectrumTrack
                 endpointLabels
             }
         }
@@ -1636,7 +1585,7 @@ private struct WellnessCheckinCard: View {
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity)
         .background {
-            stageBackground(resolvedPalette: resolvedPalette)
+            stageBackground
                 .padding(.horizontal, -AppLayout.pageHorizontal)
                 .padding(.top, -20)
                 .padding(.bottom, -16)
@@ -1649,7 +1598,7 @@ private struct WellnessCheckinCard: View {
                     onClearError()
                     withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
                         selectedMood = nil
-                        noteFocused = false
+                        onDismissNoteFocus()
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -1665,10 +1614,19 @@ private struct WellnessCheckinCard: View {
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.85)))
             }
         }
+        .onChange(of: isSubmitting) { _, submitting in
+            if submitting {
+                dragProgress = nil
+                draggingMood = nil
+            }
+        }
+        .onChange(of: resetToken) { _, _ in
+            dragProgress = nil
+        }
     }
 
     @ViewBuilder
-    private func stageBackground(resolvedPalette: [Color.Resolved]) -> some View {
+    private var stageBackground: some View {
         if let morphLevel = activeMorphLevel, contrast != .increased {
             MoodBackdropGradient(
                 level: morphLevel,
@@ -1679,7 +1637,7 @@ private struct WellnessCheckinCard: View {
         }
     }
 
-    private func selectedMoodDisplay(resolvedPalette: [Color.Resolved]) -> some View {
+    private var selectedMoodDisplay: some View {
         let titleTransition: AnyTransition = reduceMotion
             ? .identity
             : .asymmetric(
@@ -1750,7 +1708,7 @@ private struct WellnessCheckinCard: View {
         .accessibilityHidden(true)
     }
 
-    private func spectrumTrack(resolvedPalette: [Color.Resolved]) -> some View {
+    private var spectrumTrack: some View {
         let trackHeight: CGFloat = 52
         let thumbDiameter: CGFloat = 44
         let horizontalInset = (trackHeight - thumbDiameter) * 0.5 + thumbDiameter * 0.5
@@ -1796,13 +1754,12 @@ private struct WellnessCheckinCard: View {
                     )
                     let stopOpacity = stopIconOpacity(stopProgress: stopProgress)
 
-                    MoodWeatherMorphGlyph(
-                        level: Double(level),
+                    MoodSpectrumStaticStopGlyph(
+                        level: level,
                         palette: resolvedPalette,
-                        monochromeTint: nil,
                         isDark: colorScheme == .dark
                     )
-                    .frame(width: 22, height: 22)
+                    .equatable()
                     .opacity(stopOpacity)
                     .position(x: stopX, y: trackHeight * 0.5)
                 }
@@ -1941,6 +1898,191 @@ private struct WellnessCheckinCard: View {
             dragProgress = nil
             draggingMood = nil
             selectedMood = level
+        }
+    }
+}
+
+private struct WellnessCheckinCard: View {
+    let isSubmitting: Bool
+    let resetToken: Int
+    var isVisible: Bool = true
+    let onClearError: () -> Void
+    let onSubmitCheckin: (_ mood: Int, _ tag: String?, _ note: String) async -> Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @FocusState private var noteFocused: Bool
+
+    @State private var selectedMood: Int?
+    @State private var draggingMood: Int?
+    @State private var stageResetToken = 0
+    @State private var selectedTag: String?
+    @State private var note = ""
+
+    private let contextTags: [(label: String, symbol: String)] = [
+        ("Ở lớp", "book.closed.fill"),
+        ("Trên mạng", "wifi"),
+        ("Ở nhà", "house.fill"),
+        ("Với bạn bè", "person.2.fill")
+    ]
+
+    private var contextColumns: [GridItem] {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), spacing: 8)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 8),
+            GridItem(.flexible(), spacing: 8)
+        ]
+    }
+
+    private var displayedMood: Int? {
+        draggingMood ?? selectedMood
+    }
+
+    var body: some View {
+        let resolvedPalette = MoodSpectrumColor.palette(for: colorScheme, contrast: contrast)
+
+        VStack(alignment: .leading, spacing: 14) {
+            headerRow
+
+            MoodSpectrumStage(
+                selectedMood: $selectedMood,
+                draggingMood: $draggingMood,
+                isSubmitting: isSubmitting,
+                resetToken: resetToken + stageResetToken,
+                resolvedPalette: resolvedPalette,
+                onClearError: onClearError,
+                onDismissNoteFocus: { noteFocused = false }
+            )
+
+            if selectedMood != nil {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Bối cảnh")
+                        .font(AppTheme.detailSemibold)
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: contextColumns, spacing: 8) {
+                        ForEach(contextTags, id: \.label) { tag in
+                            let isSelected = selectedTag == tag.label
+                            Button {
+                                withAnimation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion)) {
+                                    selectedTag = isSelected ? nil : tag.label
+                                }
+                                onClearError()
+                            } label: {
+                                Label(tag.label, systemImage: tag.symbol)
+                                    .font(AppTheme.detailMedium)
+                                    .symbolRenderingMode(.hierarchical)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isSelected ? AppTheme.accent.opacity(0.14) : AppTheme.pillTrackBackground,
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(isSelected ? AppTheme.accentText : .primary)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(CardPressButtonStyle(pressedScale: 0.96))
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+
+                    HStack {
+                        Text("Ghi chú")
+                        Spacer()
+                        if note.unicodeScalars.count >= 350 {
+                            Text("\(note.unicodeScalars.count)/500")
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(AppTheme.detailSemibold)
+                    .foregroundStyle(.secondary)
+
+                    TextField("Ghi chú (tùy chọn)", text: $note, axis: .vertical)
+                        .lineLimit(2...5)
+                        .focused($noteFocused)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .appInputField(isFocused: noteFocused, cornerRadius: 14)
+                        .onChange(of: note) { _, newValue in
+                            onClearError()
+                            let capped = EvidenceVaultStore.cappedUnicodeScalars(newValue, maxCount: 500)
+                            if capped != newValue {
+                                note = capped
+                            }
+                        }
+
+                    Button {
+                        noteFocused = false
+                        guard let mood = selectedMood else { return }
+                        let currentTag = selectedTag
+                        let currentNote = note
+                        Task {
+                            if await onSubmitCheckin(mood, currentTag, currentNote) {
+                                note = ""
+                                selectedTag = nil
+                                selectedMood = nil
+                                draggingMood = nil
+                                stageResetToken &+= 1
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isSubmitting {
+                                ProgressView()
+                                    .tint(.white)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(isSubmitting ? "Đang lưu…" : "Lưu cảm xúc")
+                        }
+                        .font(AppTheme.action)
+                        .frame(maxWidth: .infinity, minHeight: AppLayout.primaryButtonMinHeight)
+                        .appButtonContentPadding()
+                    }
+                    .appProminentCapsuleButton(
+                        reduceTransparency: reduceTransparency,
+                        increasedContrast: contrast == .increased
+                    )
+                    .disabled(selectedMood == nil || isSubmitting)
+                }
+                .disabled(isSubmitting)
+                .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion), value: selectedMood)
+        .sensoryFeedback(.selection, trigger: displayedMood) { _, newValue in
+            newValue != nil
+        }
+        .onChange(of: isSubmitting) { _, submitting in
+            if submitting {
+                draggingMood = nil
+            }
+        }
+        .onChange(of: resetToken) { _, _ in
+            noteFocused = false
+            selectedMood = nil
+            draggingMood = nil
+            selectedTag = nil
+            note = ""
+        }
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 10) {
+            ReactionShield(
+                reaction: .mood(displayedMood),
+                size: dynamicTypeSize.isAccessibilitySize ? 44 : 50,
+                isVisible: isVisible
+            )
+            Text("Hôm nay bạn thế nào?")
+                .font(AppTheme.title3)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 }
@@ -2816,10 +2958,9 @@ private struct WHO5PillarItem: Identifiable {
     let score: Int
 }
 
-private struct WHO5HistoryChartSection: View {
-    let assessments: [WHO5Assessment]
+private struct WHO5HistoryChartSection: View, Equatable {
+    let points: [WHO5ChartPoint]
     var suggestedCounselorAssessmentID: String? = nil
-    var timeVersion: Int = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -2827,7 +2968,11 @@ private struct WHO5HistoryChartSection: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedID: String?
     @State private var showsBreakdown = false
-    @State private var cachedPoints: [WHO5ChartPoint]
+
+    nonisolated static func == (lhs: WHO5HistoryChartSection, rhs: WHO5HistoryChartSection) -> Bool {
+        lhs.points == rhs.points
+            && lhs.suggestedCounselorAssessmentID == rhs.suggestedCounselorAssessmentID
+    }
 
     private var containerBackground: Color {
         colorScheme == .dark ? AppTheme.cardBackground : AppTheme.surfaceBackground
@@ -2837,18 +2982,8 @@ private struct WHO5HistoryChartSection: View {
         contrast == .increased ? 1.5 : 1
     }
 
-    init(
-        assessments: [WHO5Assessment],
-        suggestedCounselorAssessmentID: String? = nil,
-        timeVersion: Int = 0
-    ) {
-        self.assessments = assessments
-        self.suggestedCounselorAssessmentID = suggestedCounselorAssessmentID
-        self.timeVersion = timeVersion
-        _cachedPoints = State(initialValue: Self.buildPoints(from: assessments))
-    }
-
-    private static func buildPoints(from assessments: [WHO5Assessment]) -> [WHO5ChartPoint] {
+    @MainActor
+    static func buildPoints(from assessments: [WHO5Assessment]) -> [WHO5ChartPoint] {
         let recent = Array(assessments.prefix(8).reversed())
         return recent.enumerated().map { index, item in
             let formatted = WellnessDates.formatPair(item.created_at)
@@ -2908,7 +3043,6 @@ private struct WHO5HistoryChartSection: View {
     }
 
     var body: some View {
-        let points = cachedPoints
         Group {
             if let active = activePoint(in: points) {
                 let activeSuggestsCounselor = suggestsCounselor(for: active)
@@ -3026,18 +3160,14 @@ private struct WHO5HistoryChartSection: View {
                 )
             }
         }
-        .onChange(of: assessments) { _, nextAssessments in
-            cachedPoints = Self.buildPoints(from: nextAssessments)
+        .onChange(of: points) { _, nextPoints in
             if let currentSelected = selectedID,
-               !cachedPoints.contains(where: { $0.id == currentSelected }) {
+               !nextPoints.contains(where: { $0.id == currentSelected }) {
                 selectedID = nil
             }
         }
-        .onChange(of: assessments.first?.id) { _, _ in
+        .onChange(of: points.last?.id) { _, _ in
             selectedID = nil
-        }
-        .onChange(of: timeVersion) { _, _ in
-            cachedPoints = Self.buildPoints(from: assessments)
         }
     }
 
@@ -3340,19 +3470,18 @@ enum MoodTrendCalendar {
     }
 }
 
-private struct MoodTrendStrip: View {
-    let checkins: [MoodCheckin]
-    let timeVersion: Int
+private struct MoodTrendStrip: View, Equatable {
+    let buckets: [MoodDayBucket]
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedBucketID: String?
-    @State private var cachedBuckets: [MoodDayBucket]
-    @State private var cachedDayStart: Date
-    @State private var cachedTimeZoneID: String
+
+    nonisolated static func == (lhs: MoodTrendStrip, rhs: MoodTrendStrip) -> Bool {
+        lhs.buckets == rhs.buckets
+    }
 
     private var containerBackground: Color {
         colorScheme == .dark ? AppTheme.cardBackground : AppTheme.surfaceBackground
@@ -3362,38 +3491,7 @@ private struct MoodTrendStrip: View {
         contrast == .increased ? 1.5 : 1
     }
 
-    private static let dayCount = 7
     private let maxBarHeight: CGFloat = 68
-
-    init(checkins: [MoodCheckin], timeVersion: Int) {
-        self.checkins = checkins
-        self.timeVersion = timeVersion
-        let now = Date()
-        let calendar = Calendar.autoupdatingCurrent
-        _cachedBuckets = State(
-            initialValue: MoodTrendCalendar.buildBuckets(
-                from: checkins,
-                days: Self.dayCount,
-                referenceDate: now,
-                calendar: calendar
-            )
-        )
-        _cachedDayStart = State(initialValue: calendar.startOfDay(for: now))
-        _cachedTimeZoneID = State(initialValue: calendar.timeZone.identifier)
-    }
-
-    private func rebuildBuckets(for items: [MoodCheckin]) {
-        let now = Date()
-        let calendar = Calendar.autoupdatingCurrent
-        cachedDayStart = calendar.startOfDay(for: now)
-        cachedTimeZoneID = calendar.timeZone.identifier
-        cachedBuckets = MoodTrendCalendar.buildBuckets(
-            from: items,
-            days: Self.dayCount,
-            referenceDate: now,
-            calendar: calendar
-        )
-    }
 
     private func accessibilitySummary(for buckets: [MoodDayBucket]) -> String {
         let recorded = buckets.compactMap(\.checkin)
@@ -3422,7 +3520,7 @@ private struct MoodTrendStrip: View {
     }
 
     var body: some View {
-        let activeBuckets = cachedBuckets
+        let activeBuckets = buckets
         let barWidth: CGFloat = 20
         let selectedBucket = selectedBucketID.flatMap { id in activeBuckets.first(where: { $0.id == id }) }
         let recordedBuckets = activeBuckets.filter { $0.checkin != nil }
@@ -3538,23 +3636,10 @@ private struct MoodTrendStrip: View {
             }
             selectedBucketID = recordedBuckets[nextIndex].id
         }
-        .onChange(of: checkins) { _, nextCheckins in
-            rebuildBuckets(for: nextCheckins)
-        }
-        .onChange(of: timeVersion) { _, _ in
-            rebuildBuckets(for: checkins)
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                let calendar = Calendar.autoupdatingCurrent
-                let todayStart = calendar.startOfDay(for: Date())
-                let currentTimeZoneID = calendar.timeZone.identifier
-                if todayStart != cachedDayStart || currentTimeZoneID != cachedTimeZoneID {
-                    if currentTimeZoneID != cachedTimeZoneID {
-                        WellnessDates.clearCache()
-                    }
-                    rebuildBuckets(for: checkins)
-                }
+        .onChange(of: buckets) { _, nextBuckets in
+            if let currentSelected = selectedBucketID,
+               !nextBuckets.contains(where: { $0.id == currentSelected && $0.checkin != nil }) {
+                selectedBucketID = nil
             }
         }
     }
