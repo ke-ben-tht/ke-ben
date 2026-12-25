@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -643,5 +644,50 @@ func TestSTW609PeriodicOptimizeAndWALCheckpointMaintenance(t *testing.T) {
 	}
 	if extAfter := st.externalGen.Load(); extAfter != extBefore {
 		t.Fatalf("local WAL maintenance falsely bumped externalGen: %d -> %d", extBefore, extAfter)
+	}
+}
+
+func TestEnsureRootDirNoSymlinkDoesNotWrapOpenRootOSError(t *testing.T) {
+	t.Parallel()
+	baseDir := t.TempDir()
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+
+	targetDir := filepath.Join(baseDir, "realdir")
+	if err := os.Mkdir(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetDir, filepath.Join(baseDir, "symdir")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureRootDirNoSymlink(root, "symdir"); !errors.Is(err, ErrValidation) {
+		t.Fatalf("symlink err = %v, want ErrValidation", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(baseDir, "plainfile"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureRootDirNoSymlink(root, "plainfile"); !errors.Is(err, ErrValidation) {
+		t.Fatalf("non-dir err = %v, want ErrValidation", err)
+	}
+
+	if os.Geteuid() != 0 {
+		lockedDir := filepath.Join(baseDir, "lockeddir")
+		if err := os.Mkdir(lockedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+		if _, err := ensureRootDirNoSymlink(root, "lockeddir"); err == nil {
+			t.Fatal("expected OpenRoot failure on chmod 000 directory")
+		} else if errors.Is(err, ErrValidation) {
+			t.Fatalf("OpenRoot OS failure must not wrap ErrValidation: %v", err)
+		}
 	}
 }

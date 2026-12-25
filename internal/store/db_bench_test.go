@@ -726,3 +726,37 @@ func BenchmarkDBGetCounselorCaseDetailViewWarm(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkDBSendFriendMessageShort(b *testing.B) {
+	st, actor, peer, friendshipID, _ := seedFriendsBenchStore(b)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := range 60 {
+			senderID := peer.ID
+			body := "ừ nhé"
+			if i%3 == 0 {
+				senderID = actor.ID
+				body = "chào bạn"
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO friend_messages (id, friendship_id, sender_id, body, created_at)
+				 VALUES (?, ?, ?, ?, ?)`,
+				fmt.Sprintf("fmsg_hist_%03d", i), friendshipID, senderID, body, FormatTime(now.Add(-time.Duration(60-i)*time.Second)),
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := st.SendFriendMessageWithMeta(ctx, actor, friendshipID, "hôm nay", ""); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

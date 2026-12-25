@@ -147,8 +147,8 @@ func TestInitEmptyDirAndPragmas(t *testing.T) {
 	if err := reopened.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 20 {
-		t.Fatalf("schema_migrations count = %d, want 20", migCount)
+	if migCount != 22 {
+		t.Fatalf("schema_migrations count = %d, want 22", migCount)
 	}
 }
 
@@ -852,6 +852,62 @@ func TestMigration004QueryPlansAndSessionPruning(t *testing.T) {
 			wantContains:   []string{"idx_users_school_role_created_id"},
 			forbidContains: []string{"TEMP B-TREE"},
 		},
+		{
+			name:           "web_push_subs_multi_json_each_driven",
+			query:          listWebPushSubsMultiSQL,
+			args:           []any{`["usr_1","usr_2"]`, UserStatusActive, "2026-01-01T00:00:00.000000Z"},
+			wantContains:   []string{"SCAN j VIRTUAL TABLE", "SEARCH u USING INDEX sqlite_autoindex_users_1", "SEARCH sub"},
+			forbidContains: []string{"SCAN u", "LIST SUBQUERY", "BLOOM FILTER"},
+		},
+		{
+			name:           "list_friends_friendship_driven",
+			query:          listFriendsSQL,
+			args:           []any{FriendshipStatusAccepted, FriendshipStatusAccepted, FriendshipStatusAccepted, "usr_1", UserStatusActive, RoleStudent, FriendshipStatusAccepted, FriendshipStatusAccepted, FriendshipStatusAccepted, "usr_1", UserStatusActive, RoleStudent},
+			wantContains:   []string{"SEARCH f USING INDEX idx_friendships_low_status_req_high", "SEARCH f USING INDEX idx_friendships_high_status_req_low", "SEARCH u USING INDEX idx_users_active_student_uid (id=?)"},
+			forbidContains: []string{"SEARCH u USING INDEX idx_users_role_created_id", "SCAN u"},
+		},
+		{
+			name:           "count_active_accepted_pair_friendship_driven",
+			query:          sqlCountActiveAcceptedPair,
+			args:           []any{"usr_1", "usr_1", "usr_2", "usr_2"},
+			wantContains:   []string{"SEARCH f USING COVERING INDEX idx_friendships_low_status_req_high", "SEARCH f USING COVERING INDEX idx_friendships_high_status_req_low", "SEARCH u USING COVERING INDEX idx_users_active_student_uid (id=?)"},
+			forbidContains: []string{"SCAN u"},
+		},
+		{
+			name:           "count_friend_pair_limits_friendship_driven",
+			query:          sqlCountFriendPairLimits,
+			args:           []any{"usr_1", "usr_1", "usr_1", "usr_1", "usr_1", "usr_1", "usr_2", "usr_2", "usr_2", "usr_2"},
+			wantContains:   []string{"SEARCH f USING COVERING INDEX idx_friendships_low_status_req_high", "SEARCH f USING COVERING INDEX idx_friendships_high_status_req_low", "SEARCH u USING COVERING INDEX idx_users_active_student_uid (id=?)"},
+			forbidContains: []string{"SCAN u"},
+		},
+		{
+			name:           "raw_lookup_active_student_and_pair_friendship_driven",
+			query:          rawLookupActiveStudentAndPairSQL,
+			args:           []any{"usr_1", "FRIEND123"},
+			wantContains:   []string{"idx_users_friend_code", "SEARCH fl USING COVERING INDEX idx_friendships_low_status_req_high", "SEARCH fh USING COVERING INDEX idx_friendships_high_status_req_low", "SEARCH tl USING COVERING INDEX idx_friendships_low_status_req_high", "SEARCH th USING COVERING INDEX idx_friendships_high_status_req_low", "SEARCH ul USING COVERING INDEX idx_users_active_student_uid (id=?)", "SEARCH uh USING COVERING INDEX idx_users_active_student_uid (id=?)"},
+			forbidContains: []string{"SCAN ul", "SCAN uh"},
+		},
+		{
+			name:           "raw_count_active_accepted_pair_friendship_driven",
+			query:          rawCountActiveAcceptedPairSQL,
+			args:           []any{"usr_1", "usr_2"},
+			wantContains:   []string{"SEARCH f USING COVERING INDEX idx_friendships_low_status_req_high", "SEARCH f USING COVERING INDEX idx_friendships_high_status_req_low", "SEARCH u USING COVERING INDEX idx_users_active_student_uid (id=?)"},
+			forbidContains: []string{"SCAN u"},
+		},
+		{
+			name:           "reconcile_files_pk_lookup",
+			query:          reconcileFilesSQL,
+			args:           []any{`["att_1","att_2"]`},
+			wantContains:   []string{"SCAN j VIRTUAL TABLE", "SEARCH ca USING INDEX sqlite_autoindex_case_attachments_1"},
+			forbidContains: []string{"SCAN ca", "LIST SUBQUERY", "BLOOM FILTER"},
+		},
+		{
+			name:           "reconcile_dirs_exists_no_distinct_sort",
+			query:          reconcileDirsSQL,
+			args:           []any{`["cas_1","cas_2"]`},
+			wantContains:   []string{"SCAN j VIRTUAL TABLE", "idx_case_attachments_stored_case_id"},
+			forbidContains: []string{"TEMP B-TREE", "DISTINCT"},
+		},
 	}
 
 	for _, tc := range planChecks {
@@ -1121,18 +1177,60 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 			forbidContains: []string{"SCAN"},
 		},
 		{
-			name:           "recent student case messages uses case_created_id index without temp sort",
+			name:           "recent student case messages uses partial student index without temp sort",
 			query:          `SELECT body FROM case_messages WHERE case_id = ? AND sender_role = 'student' ORDER BY created_at DESC, id DESC LIMIT 3`,
 			args:           []any{"cas_1"},
-			wantContains:   []string{"idx_case_messages_case_created_id"},
+			wantContains:   []string{"idx_case_messages_student_case_created_id"},
 			forbidContains: []string{"TEMP B-TREE", "SCAN"},
 		},
 		{
-			name:           "student case message snapshot uses covering student_case index",
+			name:           "student case message snapshot uses covering student_case_created_id index",
 			query:          `SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM case_messages WHERE case_id = ? AND sender_role = 'student'`,
 			args:           []any{"cas_1"},
-			wantContains:   []string{"COVERING INDEX idx_case_messages_student_case"},
+			wantContains:   []string{"COVERING INDEX idx_case_messages_student_case_created_id"},
 			forbidContains: []string{"SCAN"},
+		},
+		{
+			name: "student case message snapshot and recent combined uses partial index without temp sort",
+			query: `SELECT 0, COUNT(*), COALESCE(MAX(rowid), 0), ''
+				FROM case_messages
+				WHERE case_id = ? AND sender_role = 'student'
+				UNION ALL
+				SELECT 1, 0, 0, body
+				FROM (
+					SELECT body
+					FROM case_messages
+					WHERE case_id = ? AND sender_role = 'student'
+					ORDER BY created_at DESC, id DESC
+					LIMIT ?
+				)`,
+			args:           []any{"cas_1", "cas_1", 3},
+			wantContains:   []string{"COVERING INDEX idx_case_messages_student_case_created_id", "SEARCH case_messages USING INDEX idx_case_messages_student_case_created_id"},
+			forbidContains: []string{"TEMP B-TREE"},
+		},
+		{
+			name: "who5 with previous uses pk and user_created index without temp sort",
+			query: `WITH current_row AS (
+					SELECT id, user_id, q1, q2, q3, q4, q5, total_score, created_at
+					FROM who5_assessments
+					WHERE id = ? AND user_id = ?
+					LIMIT 1
+				)
+				SELECT 0, id, user_id, q1, q2, q3, q4, q5, total_score, created_at
+				FROM current_row
+				UNION ALL
+				SELECT 1, w.id, w.user_id, w.q1, w.q2, w.q3, w.q4, w.q5, w.total_score, w.created_at
+				FROM current_row c
+				JOIN who5_assessments w ON w.rowid = (
+					SELECT p.rowid
+					FROM who5_assessments p
+					WHERE p.user_id = c.user_id AND p.created_at < c.created_at AND p.id != c.id
+					ORDER BY p.created_at DESC, p.rowid DESC
+					LIMIT 1
+				)`,
+			args:           []any{"who5_1", "usr_1"},
+			wantContains:   []string{"sqlite_autoindex_who5_assessments_1", "idx_who5_user_created", "INTEGER PRIMARY KEY"},
+			forbidContains: []string{"TEMP B-TREE", "SCAN who5_assessments"},
 		},
 		{
 			name:           "stored attachments reconcile list uses covering partial index",
@@ -1388,6 +1486,37 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 			wantContains:   []string{"COVERING INDEX idx_web_push_subscriptions_user_sess_desc"},
 			forbidContains: []string{"SCAN web_push_subscriptions"},
 		},
+		{
+			name: "recent sender friend messages uses partial sender active index",
+			query: `SELECT body
+				FROM friend_messages
+				WHERE friendship_id = ? AND sender_id = ? AND recalled_at = '' AND created_at >= ?
+				ORDER BY created_at DESC, id DESC
+				LIMIT ?`,
+			args:           []any{"fr_1", "usr_1", "2026-01-01T00:00:00.000000Z", 23},
+			wantContains:   []string{"idx_friend_messages_sender_active_created"},
+			forbidContains: []string{"SCAN friend_messages", "TEMP B-TREE"},
+		},
+		{
+			name: "reconcile orphaned files batch uses primary key index",
+			query: `SELECT ca.case_id, ca.id
+				FROM case_attachments ca
+				WHERE ca.id IN (SELECT value FROM json_each(?))
+				  AND ca.file_path IS NOT NULL AND ca.file_path != ''`,
+			args:           []any{`["att_1","att_2"]`},
+			wantContains:   []string{"sqlite_autoindex_case_attachments_1"},
+			forbidContains: []string{"SCAN ca"},
+		},
+		{
+			name: "reconcile orphaned dirs batch uses stored covering index",
+			query: `SELECT DISTINCT ca.case_id
+				FROM json_each(?) j
+				CROSS JOIN case_attachments ca ON ca.case_id = j.value
+				WHERE ca.file_path IS NOT NULL AND ca.file_path != ''`,
+			args:           []any{`["cas_1","cas_2"]`},
+			wantContains:   []string{"COVERING INDEX idx_case_attachments_stored_case_id"},
+			forbidContains: []string{"SCAN ca"},
+		},
 	}
 
 	for _, tc := range planChecks {
@@ -1411,14 +1540,14 @@ func TestRuntimePerformanceIndexesAndReadPool(t *testing.T) {
 	if err := st.readerDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 20 {
-		t.Fatalf("schema_migrations count = %d, want 20", migCount)
+	if migCount != 22 {
+		t.Fatalf("schema_migrations count = %d, want 22", migCount)
 	}
 
 	var obsoleteCount int
 	if err := st.readerDB().QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_cases_school_lane_status_sla', 'idx_cases_school_created', 'idx_users_created_id', 'idx_users_school_created_id', 'idx_friendships_low_status_updated', 'idx_friendships_high_status_updated', 'idx_users_active_student_id', 'idx_web_push_subscriptions_user_desc', 'idx_audit_logs_target', 'idx_case_messages_student_recent', 'idx_web_push_subs_session_token_hash')",
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_cases_school_lane_status_sla', 'idx_cases_school_created', 'idx_users_created_id', 'idx_users_school_created_id', 'idx_friendships_low_status_updated', 'idx_friendships_high_status_updated', 'idx_users_active_student_id', 'idx_web_push_subscriptions_user_desc', 'idx_audit_logs_target', 'idx_case_messages_student_recent', 'idx_case_messages_student_case', 'idx_web_push_subs_session_token_hash')",
 	).Scan(&obsoleteCount); err != nil {
 		t.Fatal(err)
 	}

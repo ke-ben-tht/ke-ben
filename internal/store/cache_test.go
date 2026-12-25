@@ -463,10 +463,60 @@ func TestStalePruningAndSyncMapMetadataCaches(t *testing.T) {
 		rc.putCounselorAssigned(counselorSchoolKey{
 			counselorID: fmt.Sprintf("cns_%d", i),
 			schoolID:    "sch_1",
-		}, cachedBoolEntry{extGen: 1, domGen: 0, value: true}, nil)
+		}, cachedCounselorAssignedEntry{extGen: 1, assignEpoch: 0, assignScoped: 0, value: true}, nil)
 	}
 	if got := rc.counselorAssignedCount.Load(); got < maxCounselorAssignEntries/2 || got > maxCounselorAssignEntries {
 		t.Fatalf("counselorAssigned sync.Map count = %d, expected bounded partial eviction without full wipe", got)
+	}
+
+	// Verify stale entries with older assignEpoch or bumped assignScoped are evicted independently without evicting live entries that share a version stripe.
+	staleEpochKey := counselorSchoolKey{counselorID: "cns_stale_epoch", schoolID: "sch_1"}
+	staleScopedKey := counselorSchoolKey{counselorID: "cns_stale_scoped", schoolID: "sch_1"}
+	rc.counselorAssignedMap.Clear()
+	rc.counselorAssignedCount.Store(0)
+	rc.putCounselorAssigned(staleEpochKey, cachedCounselorAssignedEntry{
+		extGen:       1,
+		assignEpoch:  4,
+		assignScoped: rc.counselorAssign.get(staleEpochKey.counselorID),
+		value:        true,
+	}, nil)
+	rc.putCounselorAssigned(staleScopedKey, cachedCounselorAssignedEntry{
+		extGen:       1,
+		assignEpoch:  5,
+		assignScoped: rc.counselorAssign.get(staleScopedKey.counselorID),
+		value:        true,
+	}, nil)
+	rc.counselorAssign.bump(staleScopedKey.counselorID)
+	for i := 0; i < maxCounselorAssignEntries-2; i++ {
+		liveID := fmt.Sprintf("cns_live_%d", i)
+		rc.putCounselorAssigned(counselorSchoolKey{
+			counselorID: liveID,
+			schoolID:    "sch_1",
+		}, cachedCounselorAssignedEntry{
+			extGen:       1,
+			assignEpoch:  5,
+			assignScoped: rc.counselorAssign.get(liveID),
+			value:        true,
+		}, nil)
+	}
+	triggerID := "cns_trigger_evict"
+	rc.putCounselorAssigned(counselorSchoolKey{
+		counselorID: triggerID,
+		schoolID:    "sch_1",
+	}, cachedCounselorAssignedEntry{
+		extGen:       1,
+		assignEpoch:  5,
+		assignScoped: rc.counselorAssign.get(triggerID),
+		value:        true,
+	}, nil)
+	if _, ok := rc.counselorAssignedMap.Load(staleEpochKey); ok {
+		t.Fatal("expected stale counselorAssigned entry with older assignEpoch to be evicted")
+	}
+	if _, ok := rc.counselorAssignedMap.Load(staleScopedKey); ok {
+		t.Fatal("expected stale counselorAssigned entry with older assignScoped to be evicted")
+	}
+	if got := rc.counselorAssignedCount.Load(); got != maxCounselorAssignEntries-1 {
+		t.Fatalf("counselorAssigned count = %d, want %d after evicting only the 2 stale entries", got, maxCounselorAssignEntries-1)
 	}
 }
 

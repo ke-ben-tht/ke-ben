@@ -2787,6 +2787,13 @@ func TestEvidenceOrphanReconciliationAndDeleteCleanup(t *testing.T) {
 	if err := os.Chtimes(orphanInCase, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
+	orphanInCaseSecond := filepath.Join(caseEvDir, "att_crash_orphan_2")
+	if err := os.WriteFile(orphanInCaseSecond, []byte("orphan-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(orphanInCaseSecond, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 
 	ghostDir := filepath.Join(dir, "evidence", "cas_ghost")
 	if err := os.MkdirAll(ghostDir, 0o700); err != nil {
@@ -2800,6 +2807,20 @@ func TestEvidenceOrphanReconciliationAndDeleteCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(ghostDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	ghostDirSecond := filepath.Join(dir, "evidence", "cas_ghost_2")
+	if err := os.MkdirAll(ghostDirSecond, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ghostFileSecond := filepath.Join(ghostDirSecond, "att_ghost_2")
+	if err := os.WriteFile(ghostFileSecond, []byte("ghost-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ghostFileSecond, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ghostDirSecond, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2827,8 +2848,14 @@ func TestEvidenceOrphanReconciliationAndDeleteCleanup(t *testing.T) {
 	if _, err := os.Stat(orphanInCase); !os.IsNotExist(err) {
 		t.Fatalf("orphan file in case dir still exists: %v", err)
 	}
+	if _, err := os.Stat(orphanInCaseSecond); !os.IsNotExist(err) {
+		t.Fatalf("second orphan file in case dir still exists: %v", err)
+	}
 	if _, err := os.Stat(ghostDir); !os.IsNotExist(err) {
 		t.Fatalf("ghost evidence dir still exists: %v", err)
+	}
+	if _, err := os.Stat(ghostDirSecond); !os.IsNotExist(err) {
+		t.Fatalf("second ghost evidence dir still exists: %v", err)
 	}
 	if _, err := os.Stat(oldStage); !os.IsNotExist(err) {
 		t.Fatalf("stale stage file still exists: %v", err)

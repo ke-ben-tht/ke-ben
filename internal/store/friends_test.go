@@ -1333,6 +1333,70 @@ func TestSendFriendMessageCrossMessageProfanityAndRecallIsolation(t *testing.T) 
 	}
 }
 
+func TestSendFriendMessageCrossMessageProfanityPeerFlood(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	_, inv, err := st.CreateSchool(ctx, "THPT PeerFlood", SchoolLevelTHPT, 0, 0, "PFLD01", 20, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, _, err := st.RegisterStudent(ctx, RegisterStudentInput{InviteCode: inv.Code, Username: "alice.pf", Password: "password123", Name: "Alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, _, err := st.RegisterStudent(ctx, RegisterStudentInput{InviteCode: inv.Code, Username: "bob.pf", Password: "password123", Name: "Bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := st.SendFriendRequest(ctx, alice, bob.FriendCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	friendship, err := st.AcceptFriendRequest(ctx, bob, req.FriendshipID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.SendFriendMessage(ctx, alice, friendship.FriendshipID, "c"); err != nil {
+		t.Fatalf("send first fragment: %v", err)
+	}
+	if _, err := st.SendFriendMessage(ctx, alice, friendship.FriendshipID, "b"); err != nil {
+		t.Fatalf("send second fragment: %v", err)
+	}
+
+	baseTime := time.Now().UTC()
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for messageIndex := range 70 {
+			createdAt := FormatTime(baseTime.Add(time.Duration(messageIndex+1) * time.Millisecond))
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO friend_messages (id, friendship_id, sender_id, body, created_at)
+				 VALUES (?, ?, ?, ?, ?)`,
+				fmt.Sprintf("fmsg_flood_%03d", messageIndex),
+				friendship.FriendshipID,
+				bob.ID,
+				"ừ nhé",
+				createdAt,
+			); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.SendFriendMessage(ctx, alice, friendship.FriendshipID, "m"); !errors.Is(err, ErrMessageProfanity) {
+		t.Fatalf("expected split c-b-m after 70 peer messages to fail with ErrMessageProfanity, got %v", err)
+	}
+}
+
 func TestFriendsListBytesAndScopedVersionOverflow(t *testing.T) {
 	t.Parallel()
 	rc := newStoreReadCache()
