@@ -619,7 +619,7 @@ private fun CaseActionModalScaffold(
                 color = elevatedColors.textTertiary.copy(alpha = 0.4f),
             )
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = !isSubmitting,
@@ -639,8 +639,7 @@ private fun CaseActionModalScaffold(
                         WindowInsets.safeDrawing.only(
                             WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
                         ),
-                    )
-                    .imePadding(),
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Row(

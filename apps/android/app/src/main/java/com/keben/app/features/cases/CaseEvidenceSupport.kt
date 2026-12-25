@@ -546,21 +546,26 @@ object CaseEvidenceSupport {
         evidence: StagedCaseEvidence,
         forReportFlow: Boolean,
     ): String {
-        val isFormatLimitation = evidence.metadataOnlyDueToFormat ||
-            evidence.byteCount <= MAX_UPLOAD_BYTES.toLong()
-        if (isFormatLimitation) {
+        if (evidence.metadataOnlyDueToFormat) {
             val subject = if (evidence.isVideo) "Định dạng video" else "Định dạng tệp"
             return if (forReportFlow) {
-                "$subject chưa hỗ trợ tải trực tiếp lên máy chủ; khi gửi báo cáo sẽ chỉ đính kèm ghi chú và mã đối chiếu SHA-256."
+                "$subject chưa hỗ trợ tải trực tiếp. Khi gửi sẽ chỉ kèm ghi chú và mã SHA-256."
             } else {
-                "$subject chưa hỗ trợ tải trực tiếp lên máy chủ; chỉ có thể gửi mã đối chiếu hoặc chọn tệp khác."
+                "$subject chưa hỗ trợ tải trực tiếp. Bạn có thể gửi mã SHA-256 hoặc chọn tệp khác."
+            }
+        }
+        if (evidence.byteCount <= MAX_UPLOAD_BYTES.toLong()) {
+            return if (forReportFlow) {
+                "Không xử lý được ảnh để tải lên. Khi gửi sẽ chỉ kèm ghi chú và mã SHA-256."
+            } else {
+                "Không xử lý được ảnh để tải lên. Bạn có thể gửi mã SHA-256 hoặc chọn tệp khác."
             }
         }
         val sourceLabel = if (evidence.isFromVault) "Tệp trong Két" else "Tệp"
         return if (forReportFlow) {
-            "$sourceLabel vượt quá 5 MB; khi gửi báo cáo sẽ chỉ đính kèm ghi chú và mã đối chiếu SHA-256."
+            "$sourceLabel vượt quá 5 MB. Khi gửi sẽ chỉ kèm ghi chú và mã SHA-256."
         } else {
-            "$sourceLabel vượt quá 5 MB; chỉ có thể gửi mã đối chiếu hoặc chọn tệp khác nhẹ hơn."
+            "$sourceLabel vượt quá 5 MB. Bạn có thể gửi mã SHA-256 hoặc chọn tệp nhẹ hơn."
         }
     }
 
@@ -821,6 +826,9 @@ object CaseEvidenceSupport {
         suggestedMime: String,
     ): StagedCaseEvidence {
         val magicMime = detectMimeFromMagicBytes(rawBytes, minOf(rawBytes.size, HEADER_SNIFF_BYTES))
+        if (MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(rawBytes)) {
+            throw CaseEvidenceError.Unreadable
+        }
         val bounds = probeImageBounds(rawBytes)
         if (Build.VERSION.SDK_INT != 0) {
             if (bounds.longestSide <= 0) {
@@ -843,24 +851,34 @@ object CaseEvidenceSupport {
         if (isAnimatedGif && rawBytes.size <= MAX_UPLOAD_BYTES) {
             val strippedGif = MediaBitmapSupport.stripGifMetadata(rawBytes)
             if (strippedGif != null && strippedGif.size <= MAX_UPLOAD_BYTES) {
-                val clearBitmap = decodeScaledBitmap(strippedGif, PREVIEW_MAX_DIMENSION)
-                currentCoroutineContext().ensureActive()
-                val blurredBitmap = clearBitmap?.let { preview -> createBlurredBitmap(preview) }
-                currentCoroutineContext().ensureActive()
-                val sanitizedSha256 = AesGcmCrypto.sha256Hex(strippedGif)
-                Arrays.fill(rawBytes, 0.toByte())
-                return StagedCaseEvidence(
-                    filename = defaultFilename("image/gif"),
-                    mimeType = "image/gif",
-                    sha256Hash = sanitizedSha256,
-                    byteCount = strippedGif.size.toLong(),
-                    uploadBytes = strippedGif,
-                    blurredPreview = blurredBitmap?.asImageBitmap(),
-                    clearPreview = clearBitmap?.asImageBitmap(),
-                    isVideo = false,
-                    isFromVault = false,
-                    isSensitiveUnder18 = false,
-                )
+                var clearBitmap: Bitmap? = null
+                var blurredBitmap: Bitmap? = null
+                try {
+                    clearBitmap = decodeScaledBitmap(strippedGif, PREVIEW_MAX_DIMENSION)
+                    currentCoroutineContext().ensureActive()
+                    blurredBitmap = clearBitmap?.let { preview -> createBlurredBitmap(preview) }
+                    currentCoroutineContext().ensureActive()
+                    val sanitizedSha256 = AesGcmCrypto.sha256Hex(strippedGif)
+                    Arrays.fill(rawBytes, 0.toByte())
+                    return StagedCaseEvidence(
+                        filename = defaultFilename("image/gif"),
+                        mimeType = "image/gif",
+                        sha256Hash = sanitizedSha256,
+                        byteCount = strippedGif.size.toLong(),
+                        uploadBytes = strippedGif,
+                        blurredPreview = blurredBitmap?.asImageBitmap(),
+                        clearPreview = clearBitmap?.asImageBitmap(),
+                        isVideo = false,
+                        isFromVault = false,
+                        isSensitiveUnder18 = false,
+                    )
+                } catch (error: Throwable) {
+                    blurredBitmap?.recycle()
+                    clearBitmap?.recycle()
+                    Arrays.fill(strippedGif, 0.toByte())
+                    Arrays.fill(rawBytes, 0.toByte())
+                    throw error
+                }
             }
         }
 
@@ -874,41 +892,66 @@ object CaseEvidenceSupport {
                 requireOrientationOneForJpeg = true,
             )
             if (stripped != null && stripped.size <= MAX_UPLOAD_BYTES) {
-                val clearBitmap = decodeScaledBitmap(stripped, PREVIEW_MAX_DIMENSION)
-                currentCoroutineContext().ensureActive()
-                val blurredBitmap = clearBitmap?.let { preview -> createBlurredBitmap(preview) }
-                currentCoroutineContext().ensureActive()
-                val sanitizedSha256 = AesGcmCrypto.sha256Hex(stripped)
-                Arrays.fill(rawBytes, 0.toByte())
-                return StagedCaseEvidence(
-                    filename = defaultFilename(detectedMime),
-                    mimeType = detectedMime,
-                    sha256Hash = sanitizedSha256,
-                    byteCount = stripped.size.toLong(),
-                    uploadBytes = stripped,
-                    blurredPreview = blurredBitmap?.asImageBitmap(),
-                    clearPreview = clearBitmap?.asImageBitmap(),
-                    isVideo = false,
-                    isFromVault = false,
-                    isSensitiveUnder18 = false,
-                )
+                var clearBitmap: Bitmap? = null
+                var blurredBitmap: Bitmap? = null
+                try {
+                    clearBitmap = decodeScaledBitmap(stripped, PREVIEW_MAX_DIMENSION)
+                    currentCoroutineContext().ensureActive()
+                    blurredBitmap = clearBitmap?.let { preview -> createBlurredBitmap(preview) }
+                    currentCoroutineContext().ensureActive()
+                    val sanitizedSha256 = AesGcmCrypto.sha256Hex(stripped)
+                    Arrays.fill(rawBytes, 0.toByte())
+                    return StagedCaseEvidence(
+                        filename = defaultFilename(detectedMime),
+                        mimeType = detectedMime,
+                        sha256Hash = sanitizedSha256,
+                        byteCount = stripped.size.toLong(),
+                        uploadBytes = stripped,
+                        blurredPreview = blurredBitmap?.asImageBitmap(),
+                        clearPreview = clearBitmap?.asImageBitmap(),
+                        isVideo = false,
+                        isFromVault = false,
+                        isSensitiveUnder18 = false,
+                    )
+                } catch (error: Throwable) {
+                    blurredBitmap?.recycle()
+                    clearBitmap?.recycle()
+                    Arrays.fill(stripped, 0.toByte())
+                    Arrays.fill(rawBytes, 0.toByte())
+                    throw error
+                }
             }
         }
 
-        val compressionResult = compressImageToJpeg(
-            imageData = rawBytes,
-            preferredMaxBytes = PREFERRED_MAX_UPLOAD_BYTES,
-            hardMaxBytes = MAX_UPLOAD_BYTES,
-            extractPreview = true,
-        )
-        currentCoroutineContext().ensureActive()
-
-        val clearBitmap = compressionResult.previewBitmap
-            ?: decodeScaledBitmap(rawBytes, PREVIEW_MAX_DIMENSION)
-        currentCoroutineContext().ensureActive()
-        val blurredBitmap = clearBitmap?.let { preview -> createBlurredBitmap(preview) }
-        currentCoroutineContext().ensureActive()
+        val compressionResult = try {
+            compressImageToJpeg(
+                imageData = rawBytes,
+                preferredMaxBytes = PREFERRED_MAX_UPLOAD_BYTES,
+                hardMaxBytes = MAX_UPLOAD_BYTES,
+                extractPreview = true,
+            )
+        } catch (error: Throwable) {
+            Arrays.fill(rawBytes, 0.toByte())
+            throw error
+        }
+        var clearBitmap: Bitmap? = compressionResult.previewBitmap
+        var blurredBitmap: Bitmap? = null
         val compressed = compressionResult.jpegBytes
+        try {
+            currentCoroutineContext().ensureActive()
+            if (clearBitmap == null) {
+                clearBitmap = decodeScaledBitmap(rawBytes, PREVIEW_MAX_DIMENSION)
+            }
+            currentCoroutineContext().ensureActive()
+            blurredBitmap = clearBitmap?.let { preview -> createBlurredBitmap(preview) }
+            currentCoroutineContext().ensureActive()
+        } catch (error: Throwable) {
+            blurredBitmap?.recycle()
+            clearBitmap?.recycle()
+            compressed?.let { bytes -> Arrays.fill(bytes, 0.toByte()) }
+            Arrays.fill(rawBytes, 0.toByte())
+            throw error
+        }
 
         if (compressed != null && compressed.size <= MAX_UPLOAD_BYTES) {
             val compressedSha256 = AesGcmCrypto.sha256Hex(compressed)
@@ -1076,8 +1119,8 @@ object CaseEvidenceSupport {
             ?.takeIf { mime -> mime.isNotEmpty() }
         val extensionMime = extensionToMimeType(extension)
         val candidate = when {
-            cleanDeclared != null && cleanDeclared != "application/octet-stream" -> cleanDeclared
             sniffedMime != null -> sniffedMime
+            cleanDeclared != null && cleanDeclared != "application/octet-stream" -> cleanDeclared
             extensionMime != null -> extensionMime
             else -> null
         }
@@ -1202,6 +1245,9 @@ object CaseEvidenceSupport {
         if (Build.VERSION.SDK_INT == 0 || imageData.isEmpty()) {
             return ImageBounds(width = 0, height = 0, outMimeType = null)
         }
+        if (MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(imageData)) {
+            return ImageBounds(width = 0, height = 0, outMimeType = null)
+        }
         val options = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
@@ -1209,6 +1255,9 @@ object CaseEvidenceSupport {
         val mime = options.outMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() }
         if (options.outWidth > 0 && options.outHeight > 0) {
+            if (!MediaBitmapSupport.isWithinSafeDecodeBounds(options.outWidth, options.outHeight)) {
+                return ImageBounds(width = 0, height = 0, outMimeType = mime)
+            }
             return ImageBounds(
                 width = options.outWidth,
                 height = options.outHeight,
@@ -1219,13 +1268,20 @@ object CaseEvidenceSupport {
             var measuredWidth = 0
             var measuredHeight = 0
             var measuredMime: String? = mime
+            var boundsAccepted = false
             val decoded = try {
                 val source = ImageDecoder.createSource(ByteBuffer.wrap(imageData))
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    measuredWidth = info.size.width
-                    measuredHeight = info.size.height
+                    val width = info.size.width
+                    val height = info.size.height
                     measuredMime = info.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
                         .takeIf { it.isNotEmpty() } ?: measuredMime
+                    if (!MediaBitmapSupport.isWithinSafeDecodeBounds(width, height)) {
+                        throw IllegalArgumentException("Image dimensions exceed safe decode bounds")
+                    }
+                    measuredWidth = width
+                    measuredHeight = height
+                    boundsAccepted = true
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.setTargetSize(1, 1)
                 }
@@ -1233,7 +1289,7 @@ object CaseEvidenceSupport {
                 null
             }
             decoded?.recycle()
-            if (measuredWidth > 0 && measuredHeight > 0) {
+            if (boundsAccepted && measuredWidth > 0 && measuredHeight > 0) {
                 return ImageBounds(
                     width = measuredWidth,
                     height = measuredHeight,

@@ -126,7 +126,6 @@ import com.keben.app.core.design.ShieldPoseKind
 import com.keben.app.core.design.horizontalShake
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.security.BiometricAuthenticator
-import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -338,17 +337,13 @@ fun EvidenceVaultScreen(
         coroutineScope.launch {
             try {
                 var biometricOutcome: BiometricOutcome? = null
-                val result = vault.unlockWithBiometrics {
-                    val outcome = biometrics.authenticate(
-                        activity = hostActivity,
-                        title = "Mở khóa Két bằng chứng",
-                        subtitle = "Xác thực sinh trắc học để mở Két bằng chứng.",
-                        requireUnchangedEnrollment = hasPin,
-                        domain = BiometricGateDomain.VAULT,
-                    )
-                    biometricOutcome = outcome
-                    outcome
-                }
+                val result = vault.unlockWithBiometrics(
+                    activity = hostActivity,
+                    biometrics = biometrics,
+                    title = "Mở khóa Két bằng chứng",
+                    subtitle = "Xác thực sinh trắc học để mở Két bằng chứng.",
+                    onOutcome = { outcome -> biometricOutcome = outcome },
+                )
                 when {
                     result is VaultUnlockResult.Unlocked -> {
                         pinInput = ""
@@ -411,6 +406,16 @@ fun EvidenceVaultScreen(
                         unlockError = null
                         pinLockoutTotalSeconds = 0
                         AppHaptics.success(view)
+                        if (vault.needsBiometricSlotRewrap.value && vault.canUseBiometrics.value) {
+                            context.findVaultHostFragmentActivity()?.let { hostActivity ->
+                                vault.rewrapBiometricSlotWithBiometrics(
+                                    activity = hostActivity,
+                                    biometrics = biometrics,
+                                    title = "Cập nhật sinh trắc học",
+                                    subtitle = "Xác thực để tiếp tục mở khóa Két bằng sinh trắc học.",
+                                )
+                            }
+                        }
                     }
                     VaultUnlockResult.InvalidPin -> {
                         AppHaptics.error(view)

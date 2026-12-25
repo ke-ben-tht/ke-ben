@@ -172,7 +172,6 @@ import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.security.AesGcmCrypto
 import com.keben.app.core.security.BiometricAuthenticator
-import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.core.security.PrivateClipboard
 import com.keben.app.features.cases.CaseEvidenceSupport
@@ -577,11 +576,13 @@ internal suspend fun shareVaultPdfFile(
         throw IllegalStateException("Không có quyền chia sẻ tệp PDF trên thiết bị này.", error)
     } catch (error: IllegalArgumentException) {
         withContext(NonCancellable + Dispatchers.IO) {
+            vault?.unregisterActiveTempFile(shareFile)
             deleteVaultTemporaryFileAsync(shareFile)
         }
         throw IllegalStateException("Không thể tạo liên kết chia sẻ tệp PDF.", error)
     } catch (error: Throwable) {
         withContext(NonCancellable + Dispatchers.IO) {
+            vault?.unregisterActiveTempFile(shareFile)
             deleteVaultTemporaryFileAsync(shareFile)
         }
         throw error
@@ -1325,7 +1326,7 @@ fun AddEvidenceSheet(
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = !isBusy,
@@ -1345,8 +1346,7 @@ fun AddEvidenceSheet(
                         WindowInsets.safeDrawing.only(
                             WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
                         ),
-                    )
-                    .imePadding(),
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Row(
@@ -2118,17 +2118,14 @@ private fun VaultMetadataFieldsBlock(
 
                     Surface(
                         modifier = Modifier
-                            .defaultMinSize(minHeight = 40.dp)
+                            .defaultMinSize(minHeight = AppLayout.minTouchTarget)
                             .clip(CircleShape)
                             .selectable(
                                 selected = isSelected,
                                 enabled = enabled,
                                 role = Role.RadioButton,
                                 onClick = { onPlatformSelectionChange(choice) },
-                            )
-                            .semantics {
-                                selected = isSelected
-                            },
+                            ),
                         shape = CircleShape,
                         color = chipBackground,
                         contentColor = chipTextColor,
@@ -2319,20 +2316,32 @@ fun VaultItemDetailSheet(
                 tempVideoFile = playbackFile
 
                 val player = ExoPlayer.Builder(context.applicationContext).build()
-                player.volume = 0f
-                isVideoMuted = true
-                player.addListener(
-                    object : Player.Listener {
-                        override fun onPlayerError(error: PlaybackException) {
-                            stopAndCleanVideo(cancelPrepJob = false)
-                            videoError = "Không thể phát video bằng chứng này."
+                var playerAttached = false
+                try {
+                    player.volume = 0f
+                    isVideoMuted = true
+                    player.addListener(
+                        object : Player.Listener {
+                            override fun onPlayerError(error: PlaybackException) {
+                                stopAndCleanVideo(cancelPrepJob = false)
+                                videoError = "Không thể phát video bằng chứng này."
+                            }
+                        },
+                    )
+                    player.setMediaItem(MediaItem.fromUri(Uri.fromFile(playbackFile)))
+                    player.prepare()
+                    player.playWhenReady = true
+                    activePlayer = player
+                    playerAttached = true
+                } finally {
+                    if (!playerAttached) {
+                        runCatching { player.release() }
+                        if (tempVideoFile == playbackFile) {
+                            tempVideoFile = null
                         }
-                    },
-                )
-                player.setMediaItem(MediaItem.fromUri(Uri.fromFile(playbackFile)))
-                player.prepare()
-                player.playWhenReady = true
-                activePlayer = player
+                        vault.deleteTemporaryFileAsync(playbackFile)
+                    }
+                }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -2493,7 +2502,7 @@ fun VaultItemDetailSheet(
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = true,
@@ -3442,7 +3451,7 @@ fun EditVaultItemMetadataSheet(
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = !isSaving,
@@ -4052,7 +4061,7 @@ fun SendVaultItemToCaseSheet(
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = !isUploading,
@@ -4674,7 +4683,7 @@ fun SendVaultPdfPackToCaseSheet(
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = !isUploading,
@@ -5073,17 +5082,13 @@ fun VaultEvidencePickerSheet(
         coroutineScope.launch {
             try {
                 var biometricOutcome: BiometricOutcome? = null
-                val result = vault.unlockWithBiometrics {
-                    val outcome = biometrics.authenticate(
-                        activity = hostActivity,
-                        title = "Mở khóa Két bằng chứng",
-                        subtitle = "Xác thực sinh trắc học để chọn bằng chứng từ Két.",
-                        requireUnchangedEnrollment = hasPin,
-                        domain = BiometricGateDomain.VAULT,
-                    )
-                    biometricOutcome = outcome
-                    outcome
-                }
+                val result = vault.unlockWithBiometrics(
+                    activity = hostActivity,
+                    biometrics = biometrics,
+                    title = "Mở khóa Két bằng chứng",
+                    subtitle = "Xác thực sinh trắc học để chọn bằng chứng từ Két.",
+                    onOutcome = { outcome -> biometricOutcome = outcome },
+                )
                 when {
                     result is VaultUnlockResult.Unlocked -> {
                         pinInput = ""
@@ -5147,6 +5152,16 @@ fun VaultEvidencePickerSheet(
                         unlockError = null
                         pinLockoutTotalSeconds = 0
                         AppHaptics.success(view)
+                        if (vault.needsBiometricSlotRewrap.value && vault.canUseBiometrics.value) {
+                            context.findVaultHostFragmentActivity()?.let { hostActivity ->
+                                vault.rewrapBiometricSlotWithBiometrics(
+                                    activity = hostActivity,
+                                    biometrics = biometrics,
+                                    title = "Cập nhật sinh trắc học",
+                                    subtitle = "Xác thực để tiếp tục mở khóa Két bằng sinh trắc học.",
+                                )
+                            }
+                        }
                     }
                     VaultUnlockResult.InvalidPin -> {
                         AppHaptics.error(view)
@@ -5257,7 +5272,7 @@ fun VaultEvidencePickerSheet(
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = elevatedColors.textTertiary.copy(alpha = 0.4f))
         },
-        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
         properties = ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn,
             shouldDismissOnBackPress = true,
@@ -5277,8 +5292,7 @@ fun VaultEvidencePickerSheet(
                         WindowInsets.safeDrawing.only(
                             WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
                         ),
-                    )
-                    .imePadding(),
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Row(
@@ -5717,22 +5731,30 @@ private suspend fun stageVaultPickedUri(
                 maxDimension = EvidenceVaultStore.PERSISTED_VIDEO_POSTER_DIMENSION,
             )
         }
-        currentCoroutineContext().ensureActive()
-        val posterJpegBytes = if (posterBitmap != null) {
-            withContext(Dispatchers.Default) {
-                MediaBitmapSupport.compressBitmapToJpeg(posterBitmap, 82)
+        var blurredBitmap: Bitmap? = null
+        val posterJpegBytes: ByteArray?
+        try {
+            currentCoroutineContext().ensureActive()
+            posterJpegBytes = if (posterBitmap != null) {
+                withContext(Dispatchers.Default) {
+                    MediaBitmapSupport.compressBitmapToJpeg(posterBitmap, 82)
+                }
+            } else {
+                null
             }
-        } else {
-            null
-        }
-        val blurredBitmap = if (posterBitmap != null) {
-            withContext(Dispatchers.Default) {
-                createBlurredPreviewBitmap(posterBitmap)
+            blurredBitmap = if (posterBitmap != null) {
+                withContext(Dispatchers.Default) {
+                    createBlurredPreviewBitmap(posterBitmap)
+                }
+            } else {
+                null
             }
-        } else {
-            null
+            currentCoroutineContext().ensureActive()
+        } catch (error: Throwable) {
+            blurredBitmap?.recycle()
+            posterBitmap?.recycle()
+            throw error
         }
-        currentCoroutineContext().ensureActive()
         return StagedVaultPickedMedia(
             bytes = null,
             sourceUri = uri,
@@ -5777,60 +5799,67 @@ private suspend fun prepareVaultImageFromUri(
         throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
     }
 
-    val resolvedDecodedMime = decodedPreview.mimeType
-    val detectedMime = when {
-        resolvedDecodedMime != null && resolvedDecodedMime.startsWith("image/") -> resolvedDecodedMime
-        suggestedMime.startsWith("image/") -> suggestedMime
-        else -> "image/jpeg"
-    }
-
     val clearBitmap = decodedPreview.bitmap
-    val blurredBitmap = withContext(Dispatchers.Default) {
-        createBlurredPreviewBitmap(clearBitmap)
-    }
-    currentCoroutineContext().ensureActive()
-
-    if (detectedMime in EvidenceVaultStore.ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
-        val thumbnailJpeg = withContext(Dispatchers.Default) {
-            val scaledThumb = MediaBitmapSupport.scaleBitmapDownIfNeeded(
-                clearBitmap,
-                EvidenceVaultStore.PERSISTED_THUMBNAIL_DIMENSION,
-            )
-            try {
-                MediaBitmapSupport.compressBitmapToJpeg(scaledThumb, 78)
-            } finally {
-                if (scaledThumb !== clearBitmap) {
-                    scaledThumb.recycle()
+    var blurredBitmap: Bitmap? = null
+    val detectedMime: String
+    val thumbnailJpeg: ByteArray?
+    var transcodedBitmap: Bitmap? = null
+    try {
+        currentCoroutineContext().ensureActive()
+        val resolvedDecodedMime = decodedPreview.mimeType
+        detectedMime = when {
+            resolvedDecodedMime != null && resolvedDecodedMime.startsWith("image/") -> resolvedDecodedMime
+            suggestedMime.startsWith("image/") -> suggestedMime
+            else -> "image/jpeg"
+        }
+        blurredBitmap = withContext(Dispatchers.Default) {
+            createBlurredPreviewBitmap(clearBitmap)
+        }
+        currentCoroutineContext().ensureActive()
+        if (detectedMime in EvidenceVaultStore.ALLOWED_ORIGINAL_IMAGE_MIME_TYPES) {
+            thumbnailJpeg = withContext(Dispatchers.Default) {
+                val scaledThumb = MediaBitmapSupport.scaleBitmapDownIfNeeded(
+                    clearBitmap,
+                    EvidenceVaultStore.PERSISTED_THUMBNAIL_DIMENSION,
+                )
+                try {
+                    MediaBitmapSupport.compressBitmapToJpeg(scaledThumb, 78)
+                } finally {
+                    if (scaledThumb !== clearBitmap) {
+                        scaledThumb.recycle()
+                    }
                 }
             }
+            return StagedVaultPickedMedia(
+                bytes = null,
+                sourceUri = uri,
+                posterJpegBytes = thumbnailJpeg,
+                sha256Hex = rawSha256,
+                byteCount = rawByteCount,
+                mimeType = detectedMime,
+                filename = defaultPickedFilename(detectedMime),
+                isVideo = false,
+                clearPreview = clearBitmap.asImageBitmap(),
+                blurredPreview = blurredBitmap?.asImageBitmap(),
+                exceedsServerLimit = rawByteCount > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong(),
+            )
         }
-        return StagedVaultPickedMedia(
-            bytes = null,
-            sourceUri = uri,
-            posterJpegBytes = thumbnailJpeg,
-            sha256Hex = rawSha256,
-            byteCount = rawByteCount,
-            mimeType = detectedMime,
-            filename = defaultPickedFilename(detectedMime),
-            isVideo = false,
-            clearPreview = clearBitmap.asImageBitmap(),
-            blurredPreview = blurredBitmap?.asImageBitmap(),
-            exceedsServerLimit = rawByteCount > EvidenceVaultStore.MAX_SERVER_UPLOAD_BYTES.toLong(),
-        )
-    }
-
-    val transcodedBitmap = withContext(Dispatchers.IO) {
-        MediaBitmapSupport.decodeScaledBitmap(
-            context = context,
-            uri = uri,
-            maxDimension = MediaBitmapSupport.DEFAULT_MAX_TRANSCODE_DIMENSION,
-        )?.bitmap
-    }
-    currentCoroutineContext().ensureActive()
-    if (transcodedBitmap == null) {
-        clearBitmap.recycle()
+        transcodedBitmap = withContext(Dispatchers.IO) {
+            MediaBitmapSupport.decodeScaledBitmap(
+                context = context,
+                uri = uri,
+                maxDimension = MediaBitmapSupport.DEFAULT_MAX_TRANSCODE_DIMENSION,
+            )?.bitmap
+        }
+        currentCoroutineContext().ensureActive()
+        if (transcodedBitmap == null) {
+            throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
+        }
+    } catch (error: Throwable) {
+        transcodedBitmap?.recycle()
         blurredBitmap?.recycle()
-        throw IllegalArgumentException("Tệp đã chọn không phải là ảnh hợp lệ.")
+        clearBitmap.recycle()
+        throw error
     }
 
     val transcoded = withContext(Dispatchers.Default) {

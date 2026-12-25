@@ -700,6 +700,8 @@ fun ReportFlowSheet(
         selectedCategory = nextCategory
         if (nextCategory == CaseCategory.WITNESS) {
             isWitness = true
+        } else if (oldCategory == CaseCategory.WITNESS) {
+            isWitness = false
         }
         if (nextCategory == CaseCategory.SENSITIVE_MEDIA) {
             sensitiveUnder18 = true
@@ -967,11 +969,18 @@ fun ReportFlowSheet(
             rawDescription.isEmpty() -> "Thời điểm ghi chú: $cleanContextNote"
             else -> "$rawDescription\nThời điểm ghi chú: $cleanContextNote"
         }
-        val cleanDescription = CaseTextFormat.truncateUnicodeScalars(
-            combinedDescription,
-            MAX_DESCRIPTION_SCALARS,
-        )
         val cleanLocation = incidentLocation.trim()
+
+        if (CaseTextFormat.unicodeScalarCount(combinedDescription) > MAX_DESCRIPTION_SCALARS) {
+            submitErrorMessage = "Mô tả tối đa 8.000 ký tự."
+            return
+        }
+        if (CaseTextFormat.unicodeScalarCount(cleanLocation) > MAX_LOCATION_SCALARS) {
+            submitErrorMessage = "Địa điểm tối đa 500 ký tự."
+            return
+        }
+
+        val cleanDescription = combinedDescription
 
         val cleanOccurredAt = when (val mode = occurredAtMode) {
             OccurredAtMode.Unspecified -> ""
@@ -998,15 +1007,6 @@ fun ReportFlowSheet(
                     zone = ZoneId.systemDefault(),
                 )
             }
-        }
-
-        if (CaseTextFormat.unicodeScalarCount(cleanDescription) > MAX_DESCRIPTION_SCALARS) {
-            submitErrorMessage = "Mô tả tối đa 8.000 ký tự."
-            return
-        }
-        if (CaseTextFormat.unicodeScalarCount(cleanLocation) > MAX_LOCATION_SCALARS) {
-            submitErrorMessage = "Địa điểm tối đa 500 ký tự."
-            return
         }
 
         isSubmitting = true

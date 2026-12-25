@@ -522,12 +522,16 @@ fun HomeReportScreen(
         }
     }
 
-    LaunchedEffect(caseEventNonce) {
-        if (caseEventNonce != lastObservedCaseEventNonce) {
+    LaunchedEffect(caseEventNonce, canViewCases, isTabVisible, isForeground, isLoadingCases, isRefreshingCases) {
+        if (caseEventNonce != lastObservedCaseEventNonce &&
+            canViewCases &&
+            isTabVisible &&
+            isForeground &&
+            !isLoadingCases &&
+            !isRefreshingCases
+        ) {
             lastObservedCaseEventNonce = caseEventNonce
-            if (canViewCases && isTabVisible && isForeground && !isLoadingCases && !isRefreshingCases) {
-                loadCases(showSpinner = false, isBackgroundPoll = true, maxAgeMillis = 0L)
-            }
+            loadCases(showSpinner = false, isBackgroundPoll = true, maxAgeMillis = 0L)
         }
     }
 

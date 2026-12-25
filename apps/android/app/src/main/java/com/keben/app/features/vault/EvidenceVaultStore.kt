@@ -6,12 +6,18 @@ import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.Stable
+import androidx.fragment.app.FragmentActivity
 import com.keben.app.core.media.MediaBitmapSupport
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.security.AesGcmCrypto
 import com.keben.app.core.security.AndroidKeystoreKeyValueStore
+import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricCryptoPrepareResult
+import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
+import com.keben.app.core.security.BiometricSecretResult
+import com.keben.app.core.security.BiometricStrongGate
 import com.keben.app.core.security.KeystoreCorruptionException
 import com.keben.app.core.security.KeystoreLockedException
 import com.keben.app.core.security.Pbkdf2Crypto
@@ -20,6 +26,7 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
@@ -35,11 +42,16 @@ import java.util.Arrays
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
 import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.max
 import kotlin.math.min
@@ -190,6 +202,27 @@ data class StoredPinThrottleRecord(
     val lockedUntilMonotonicMs: Long? = null,
     @JsonNames("boot_time_wall_ms")
     val bootTimeWallMs: Long? = null,
+)
+
+@Serializable
+data class VaultWrappedKeySlot(
+    val iv: String,
+    val ciphertext: String,
+)
+
+@Serializable
+data class VaultPinKeySlot(
+    val salt: String,
+    val iterations: Int,
+    val iv: String,
+    val ciphertext: String,
+)
+
+@Serializable
+data class VaultMasterKeyEnvelopeV2(
+    val version: Int = 2,
+    val biometricSlot: VaultWrappedKeySlot? = null,
+    val pinSlot: VaultPinKeySlot? = null,
 )
 
 class VerifiedPinRemovalToken internal constructor(
@@ -579,14 +612,27 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             return if (MediaBitmapSupport.isLikelyEncodedImage(imageData)) imageData.copyOf() else null
         }
         val normalizedMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+        if (MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(imageData)) {
+            return null
+        }
         if (normalizedMime == "image/jpeg" && imageData.size <= PDF_PASSTHROUGH_MAX_BYTES) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(imageData, 0, imageData.size, bounds)
             val width = bounds.outWidth
             val height = bounds.outHeight
             val orientation = MediaBitmapSupport.readJpegExifOrientation(imageData)
-            if (orientation == 1 && width > 0 && height > 0 && max(width, height) <= maxDimension) {
-                return imageData.copyOf()
+            if (
+                orientation == 1 &&
+                MediaBitmapSupport.isWithinSafeDecodeBounds(width, height) &&
+                max(width, height) <= maxDimension
+            ) {
+                val stripped = MediaBitmapSupport.stripJpegMetadata(
+                    bytes = imageData,
+                    requireOrientationOne = true,
+                )
+                if (stripped != null) {
+                    return stripped
+                }
             }
         }
         return downscaleToJpeg(imageData, maxDimension, quality)
@@ -604,6 +650,9 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
         if (Build.VERSION.SDK_INT == 0) {
             return super.preparePdfJpegFromFile(imageFile, mimeType, maxDimension, quality)
         }
+        if (MediaBitmapSupport.hasRejectedOversizedHeaderDimensions(imageFile)) {
+            return null
+        }
         val normalizedMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
         if (normalizedMime == "image/jpeg" && imageFile.length() in 1L..PDF_PASSTHROUGH_MAX_BYTES.toLong()) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -611,8 +660,19 @@ class DefaultVaultImageProcessor : VaultImageProcessor {
             val width = bounds.outWidth
             val height = bounds.outHeight
             val orientation = MediaBitmapSupport.readJpegExifOrientation(imageFile)
-            if (orientation == 1 && width > 0 && height > 0 && max(width, height) <= maxDimension) {
-                return imageFile.readBytes()
+            if (
+                orientation == 1 &&
+                MediaBitmapSupport.isWithinSafeDecodeBounds(width, height) &&
+                max(width, height) <= maxDimension
+            ) {
+                val rawBytes = imageFile.readBytes()
+                val stripped = MediaBitmapSupport.stripJpegMetadata(
+                    bytes = rawBytes,
+                    requireOrientationOne = true,
+                )
+                if (stripped != null) {
+                    return stripped
+                }
             }
         }
         return downscaleFileToJpeg(imageFile, maxDimension, quality)
@@ -865,6 +925,10 @@ class EvidenceVaultStore internal constructor(
     deferInitialProbe: Boolean = false,
     private val shareDirProvider: () -> File? = { null },
     private val onPinUnlocked: suspend () -> Unit = {},
+    private val biometricGate: BiometricStrongGate? = null,
+    private val isBiometricEnrollmentValid: suspend () -> Boolean = {
+        biometricGate?.isGateKeyValid(BiometricGateDomain.VAULT) ?: true
+    },
 ) {
     constructor(
         rootDir: File,
@@ -912,6 +976,12 @@ class EvidenceVaultStore internal constructor(
         Build.VERSION.SDK_INT == 0 && secureStore !is AndroidKeystoreKeyValueStore
 
     private val masterKeyAccount: String = scopedAccount(MASTER_KEY_ACCOUNT_PREFIX, cleanUserScope)
+    private val masterKeyV2Account: String = scopedAccount(MASTER_KEY_V2_ACCOUNT_PREFIX, cleanUserScope)
+    private val formatV3MarkerAccount: String = scopedAccount(FORMAT_V3_MARKER_ACCOUNT_PREFIX, cleanUserScope)
+    private val biometricKeySlotAad: ByteArray =
+        "KBNV2:dek:biometric:${cleanUserScope ?: "default"}".toByteArray(Charsets.UTF_8)
+    private val pinKeySlotAad: ByteArray =
+        "KBNV2:dek:pin:${cleanUserScope ?: "default"}".toByteArray(Charsets.UTF_8)
     private val pinAccount: String = scopedAccount(PIN_ACCOUNT_PREFIX, cleanUserScope)
     private val pinThrottleAccount: String = scopedAccount(PIN_THROTTLE_ACCOUNT_PREFIX, cleanUserScope)
     private val sharedPasscodeAccount: String = scopedAccount(SHARED_PASSCODE_ACCOUNT_PREFIX, cleanUserScope)
@@ -937,9 +1007,13 @@ class EvidenceVaultStore internal constructor(
 
     private var cachedMasterKey: ByteArray? = null
     private var pendingPinRemovalTokenId: String? = null
+    private var pendingPinRemovalMasterKey: ByteArray? = null
     private val sessionPasscodeHmacKey: ByteArray by lazy { AesGcmCrypto.generateRandomKey() }
     private var syncedSharedPasscodeSessionMac: ByteArray? = null
     private var cleanupJob: Job? = null
+
+    @Volatile
+    private var enforceStrictV3Aad: Boolean = false
 
     @Volatile
     private var cachedPinThrottle: CachedThrottleRecord? = null
@@ -979,6 +1053,9 @@ class EvidenceVaultStore internal constructor(
 
     private val _hasExistingVaultData = MutableStateFlow(false)
     val hasExistingVaultData: StateFlow<Boolean> = _hasExistingVaultData.asStateFlow()
+
+    private val _needsBiometricSlotRewrap = MutableStateFlow(false)
+    val needsBiometricSlotRewrap: StateFlow<Boolean> = _needsBiometricSlotRewrap.asStateFlow()
 
     private val _items = MutableStateFlow<List<VaultItem>>(emptyList())
     val items: StateFlow<List<VaultItem>> = _items.asStateFlow()
@@ -1151,6 +1228,11 @@ class EvidenceVaultStore internal constructor(
             }
             cachedMasterKey = null
             pendingPinRemovalTokenId = null
+            pendingPinRemovalMasterKey?.let { keyBytes ->
+                Arrays.fill(keyBytes, 0.toByte())
+            }
+            pendingPinRemovalMasterKey = null
+            _needsBiometricSlotRewrap.value = false
         }
         val jobsToCancel = mutableListOf<Job>()
         synchronized(inFlightLock) {
@@ -1286,6 +1368,15 @@ class EvidenceVaultStore internal constructor(
         return candidate
     }
 
+    fun hasBiometricKeySlot(): Boolean {
+        val envelope = try {
+            loadMasterKeyEnvelopeV2Strict()
+        } catch (_: Exception) {
+            null
+        }
+        return envelope?.biometricSlot != null
+    }
+
     suspend fun authenticateBiometrics(
         authenticate: suspend () -> BiometricOutcome,
     ): BiometricOutcome {
@@ -1293,17 +1384,199 @@ class EvidenceVaultStore internal constructor(
     }
 
     suspend fun unlockWithBiometrics(
-        authenticate: suspend () -> BiometricOutcome,
+        activity: FragmentActivity,
+        biometrics: BiometricAuthenticator,
+        title: String,
+        subtitle: String,
+        onOutcome: (BiometricOutcome) -> Unit = {},
+    ): VaultUnlockResult {
+        return unlockWithBiometricsCrypto(
+            unwrap = { iv, ciphertext, aad ->
+                biometrics.authenticateAndUnwrap(
+                    activity = activity,
+                    title = title,
+                    subtitle = subtitle,
+                    iv = iv,
+                    ciphertext = ciphertext,
+                    associatedData = aad,
+                    domain = BiometricGateDomain.VAULT,
+                )
+            },
+            wrap = { plaintextProvider, aad, requireUnchangedEnrollment ->
+                biometrics.authenticateAndWrap(
+                    activity = activity,
+                    title = title,
+                    subtitle = subtitle,
+                    plaintextProvider = plaintextProvider,
+                    associatedData = aad,
+                    requireUnchangedEnrollment = requireUnchangedEnrollment,
+                    domain = BiometricGateDomain.VAULT,
+                )
+            },
+            onOutcome = onOutcome,
+        )
+    }
+
+    internal suspend fun unlockWithBiometricsCrypto(
+        unwrap: suspend (
+            iv: ByteArray,
+            ciphertext: ByteArray,
+            associatedData: ByteArray,
+        ) -> BiometricSecretResult,
+        wrap: suspend (
+            plaintextProvider: () -> ByteArray?,
+            associatedData: ByteArray,
+            requireUnchangedEnrollment: Boolean,
+        ) -> BiometricSecretResult,
+        onOutcome: (BiometricOutcome) -> Unit = {},
     ): VaultUnlockResult {
         val epochAtStart = unlockEpoch.get()
-        val outcome = authenticate()
-        if (unlockEpoch.get() != epochAtStart) {
+        val keyState = try {
+            withContext(ioDispatcher) {
+                val envelope = loadMasterKeyEnvelopeV2Strict()
+                val hasLegacyV1 = hasLegacyMasterKeyV1()
+                val existingVaultData = hasExistingProtectedVaultData(vaultRootDir)
+                val pinPresent = _hasPin.value || loadPinRecordStrict(pinAccount) != null
+                BiometricUnlockKeyState(
+                    envelope = envelope,
+                    hasLegacyV1 = hasLegacyV1,
+                    hasExistingVaultData = existingVaultData,
+                    hasPin = pinPresent,
+                )
+            }
+        } catch (_: VaultError.Locked) {
+            onOutcome(BiometricOutcome.FAILED)
+            return VaultUnlockResult.Failed
+        } catch (_: VaultError.CorruptedData) {
+            onOutcome(BiometricOutcome.FAILED)
+            return VaultUnlockResult.CorruptedData
+        } catch (_: KeystoreCorruptionException) {
+            onOutcome(BiometricOutcome.FAILED)
+            return VaultUnlockResult.CorruptedData
+        } catch (_: Exception) {
+            onOutcome(BiometricOutcome.FAILED)
             return VaultUnlockResult.Failed
         }
-        return when (outcome) {
-            BiometricOutcome.SUCCESS -> {
+
+        if (keyState.hasPin && !_hasPin.value) {
+            _hasPin.value = true
+        }
+        if (_hasExistingVaultData.value != keyState.hasExistingVaultData) {
+            _hasExistingVaultData.value = keyState.hasExistingVaultData
+        }
+
+        val biometricSlot = keyState.envelope?.biometricSlot
+        if (biometricSlot != null) {
+            val iv = decodeBase64OrNull(biometricSlot.iv)
+            val ciphertext = decodeBase64OrNull(biometricSlot.ciphertext)
+            if (
+                iv == null ||
+                iv.size != AesGcmCrypto.IV_SIZE_BYTES ||
+                ciphertext == null ||
+                ciphertext.size < AesGcmCrypto.TAG_SIZE_BYTES
+            ) {
+                onOutcome(BiometricOutcome.FAILED)
+                return VaultUnlockResult.CorruptedData
+            }
+            val unwrapResult = unwrap(iv, ciphertext, biometricKeySlotAad)
+            if (unlockEpoch.get() != epochAtStart) {
+                if (unwrapResult is BiometricSecretResult.Unwrapped) {
+                    Arrays.fill(unwrapResult.plaintext, 0.toByte())
+                }
+                return VaultUnlockResult.Failed
+            }
+            return when (unwrapResult) {
+                is BiometricSecretResult.Unwrapped -> {
+                    onOutcome(BiometricOutcome.SUCCESS)
+                    val dek = unwrapResult.plaintext
+                    try {
+                        if (dek.size != AesGcmCrypto.KEY_SIZE_BYTES) {
+                            return VaultUnlockResult.CorruptedData
+                        }
+                        completeUnlockWithMasterKey(
+                            expectedEpoch = epochAtStart,
+                            masterKey = dek,
+                        )
+                        _needsBiometricSlotRewrap.value = false
+                        VaultUnlockResult.Unlocked
+                    } catch (_: VaultError.Locked) {
+                        VaultUnlockResult.Failed
+                    } catch (_: VaultError.CorruptedData) {
+                        VaultUnlockResult.CorruptedData
+                    } catch (_: KeystoreCorruptionException) {
+                        VaultUnlockResult.CorruptedData
+                    } catch (_: Exception) {
+                        VaultUnlockResult.Failed
+                    } finally {
+                        Arrays.fill(dek, 0.toByte())
+                    }
+                }
+                is BiometricSecretResult.Failure -> {
+                    onOutcome(unwrapResult.outcome)
+                    VaultUnlockResult.Failed
+                }
+                is BiometricSecretResult.Wrapped -> {
+                    Arrays.fill(unwrapResult.plaintext, 0.toByte())
+                    onOutcome(BiometricOutcome.FAILED)
+                    VaultUnlockResult.Failed
+                }
+            }
+        }
+
+        if (keyState.envelope?.pinSlot != null && !keyState.hasLegacyV1) {
+            onOutcome(BiometricOutcome.FAILED)
+            return VaultUnlockResult.Failed
+        }
+
+        if (!keyState.hasLegacyV1 && keyState.hasExistingVaultData) {
+            onOutcome(BiometricOutcome.FAILED)
+            return VaultUnlockResult.CorruptedData
+        }
+
+        val requireUnchangedEnrollment = keyState.hasPin ||
+            keyState.hasExistingVaultData ||
+            keyState.hasLegacyV1
+        val wrapResult = wrap(
+            {
+                if (keyState.hasLegacyV1) {
+                    loadLegacyMasterKeyV1Strict()
+                } else {
+                    AesGcmCrypto.generateRandomKey()
+                }
+            },
+            biometricKeySlotAad,
+            requireUnchangedEnrollment,
+        )
+        if (unlockEpoch.get() != epochAtStart) {
+            if (wrapResult is BiometricSecretResult.Wrapped) {
+                Arrays.fill(wrapResult.plaintext, 0.toByte())
+            }
+            return VaultUnlockResult.Failed
+        }
+        return when (wrapResult) {
+            is BiometricSecretResult.Wrapped -> {
+                onOutcome(BiometricOutcome.SUCCESS)
+                val dek = wrapResult.plaintext
                 try {
-                    completeUnlock(expectedEpoch = epochAtStart)
+                    if (dek.size != AesGcmCrypto.KEY_SIZE_BYTES) {
+                        return VaultUnlockResult.CorruptedData
+                    }
+                    val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                        version = MASTER_KEY_ENVELOPE_VERSION,
+                        biometricSlot = VaultWrappedKeySlot(
+                            iv = Base64.getEncoder().encodeToString(wrapResult.iv),
+                            ciphertext = Base64.getEncoder().encodeToString(wrapResult.ciphertext),
+                        ),
+                        pinSlot = keyState.envelope?.pinSlot,
+                    )
+                    withContext(ioDispatcher) {
+                        saveMasterKeyEnvelopeV2(updatedEnvelope)
+                    }
+                    completeUnlockWithMasterKey(
+                        expectedEpoch = epochAtStart,
+                        masterKey = dek,
+                    )
+                    _needsBiometricSlotRewrap.value = false
                     VaultUnlockResult.Unlocked
                 } catch (_: VaultError.Locked) {
                     VaultUnlockResult.Failed
@@ -1313,27 +1586,231 @@ class EvidenceVaultStore internal constructor(
                     VaultUnlockResult.CorruptedData
                 } catch (_: Exception) {
                     VaultUnlockResult.Failed
+                } finally {
+                    Arrays.fill(dek, 0.toByte())
                 }
             }
-            BiometricOutcome.CANCELLED,
-            BiometricOutcome.UNAVAILABLE,
-            BiometricOutcome.FAILED -> VaultUnlockResult.Failed
+            is BiometricSecretResult.Failure -> {
+                onOutcome(wrapResult.outcome)
+                VaultUnlockResult.Failed
+            }
+            is BiometricSecretResult.Unwrapped -> {
+                Arrays.fill(wrapResult.plaintext, 0.toByte())
+                onOutcome(BiometricOutcome.FAILED)
+                VaultUnlockResult.Failed
+            }
         }
+    }
+
+    suspend fun rewrapBiometricSlotWithBiometrics(
+        activity: FragmentActivity,
+        biometrics: BiometricAuthenticator,
+        title: String,
+        subtitle: String,
+    ): Boolean {
+        val epochAtStart = synchronized(stateLock) {
+            if (!_isUnlocked.value) {
+                return false
+            }
+            unlockEpoch.get()
+        }
+        val keyCopy = synchronized(stateLock) {
+            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                null
+            } else {
+                cachedMasterKey?.copyOf()
+            }
+        } ?: return false
+        try {
+            val wrapResult = biometrics.authenticateAndWrap(
+                activity = activity,
+                title = title,
+                subtitle = subtitle,
+                plaintextProvider = { keyCopy.copyOf() },
+                associatedData = biometricKeySlotAad,
+                requireUnchangedEnrollment = false,
+                domain = BiometricGateDomain.VAULT,
+            )
+            return when (wrapResult) {
+                is BiometricSecretResult.Wrapped -> {
+                    try {
+                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                            return false
+                        }
+                        withContext(ioDispatcher) {
+                            val currentEnvelope = loadMasterKeyEnvelopeV2Strict()
+                            val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                                version = MASTER_KEY_ENVELOPE_VERSION,
+                                biometricSlot = VaultWrappedKeySlot(
+                                    iv = Base64.getEncoder().encodeToString(wrapResult.iv),
+                                    ciphertext = Base64.getEncoder().encodeToString(wrapResult.ciphertext),
+                                ),
+                                pinSlot = currentEnvelope?.pinSlot,
+                            )
+                            saveMasterKeyEnvelopeV2(updatedEnvelope)
+                        }
+                        _needsBiometricSlotRewrap.value = false
+                        true
+                    } catch (_: Exception) {
+                        false
+                    } finally {
+                        Arrays.fill(wrapResult.plaintext, 0.toByte())
+                    }
+                }
+                is BiometricSecretResult.Unwrapped -> {
+                    Arrays.fill(wrapResult.plaintext, 0.toByte())
+                    false
+                }
+                is BiometricSecretResult.Failure -> false
+            }
+        } finally {
+            Arrays.fill(keyCopy, 0.toByte())
+        }
+    }
+
+    suspend fun bindBiometricKeySlotForPinRemoval(
+        activity: FragmentActivity,
+        biometrics: BiometricAuthenticator,
+        token: VerifiedPinRemovalToken,
+        title: String,
+        subtitle: String,
+    ): Boolean {
+        val keyCopy = synchronized(stateLock) {
+            if (pendingPinRemovalTokenId != token.id) {
+                null
+            } else {
+                pendingPinRemovalMasterKey?.copyOf() ?: cachedMasterKey?.copyOf()
+            }
+        } ?: return false
+        try {
+            val wrapResult = biometrics.authenticateAndWrap(
+                activity = activity,
+                title = title,
+                subtitle = subtitle,
+                plaintextProvider = { keyCopy.copyOf() },
+                associatedData = biometricKeySlotAad,
+                requireUnchangedEnrollment = false,
+                domain = BiometricGateDomain.VAULT,
+            )
+            return when (wrapResult) {
+                is BiometricSecretResult.Wrapped -> {
+                    try {
+                        val stillValid = synchronized(stateLock) {
+                            pendingPinRemovalTokenId == token.id
+                        }
+                        if (!stillValid) {
+                            return false
+                        }
+                        withContext(ioDispatcher) {
+                            val currentEnvelope = loadMasterKeyEnvelopeV2Strict()
+                            val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                                version = MASTER_KEY_ENVELOPE_VERSION,
+                                biometricSlot = VaultWrappedKeySlot(
+                                    iv = Base64.getEncoder().encodeToString(wrapResult.iv),
+                                    ciphertext = Base64.getEncoder().encodeToString(wrapResult.ciphertext),
+                                ),
+                                pinSlot = currentEnvelope?.pinSlot,
+                            )
+                            saveMasterKeyEnvelopeV2(updatedEnvelope)
+                        }
+                        _needsBiometricSlotRewrap.value = false
+                        true
+                    } catch (_: Exception) {
+                        false
+                    } finally {
+                        Arrays.fill(wrapResult.plaintext, 0.toByte())
+                    }
+                }
+                is BiometricSecretResult.Unwrapped -> {
+                    Arrays.fill(wrapResult.plaintext, 0.toByte())
+                    false
+                }
+                is BiometricSecretResult.Failure -> false
+            }
+        } finally {
+            Arrays.fill(keyCopy, 0.toByte())
+        }
+    }
+
+    internal suspend fun unlockWithBiometrics(
+        authenticate: suspend () -> BiometricOutcome,
+    ): VaultUnlockResult {
+        return unlockWithBiometricsCrypto(
+            unwrap = { iv, ciphertext, aad ->
+                val outcome = authenticate()
+                if (outcome != BiometricOutcome.SUCCESS) {
+                    BiometricSecretResult.Failure(outcome)
+                } else {
+                    val unwrapped = unwrapWithTestOrGateBiometricKey(iv, ciphertext, aad)
+                    if (unwrapped != null) {
+                        BiometricSecretResult.Unwrapped(unwrapped)
+                    } else {
+                        BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                    }
+                }
+            },
+            wrap = { plaintextProvider, aad, requireUnchangedEnrollment ->
+                val outcome = authenticate()
+                if (outcome != BiometricOutcome.SUCCESS) {
+                    BiometricSecretResult.Failure(outcome)
+                } else {
+                    val plaintext = plaintextProvider()
+                    if (plaintext == null) {
+                        BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                    } else {
+                        val wrapped = wrapWithTestOrGateBiometricKey(
+                            plaintext = plaintext,
+                            associatedData = aad,
+                            allowRegenerateOnInvalidation = !requireUnchangedEnrollment,
+                        )
+                        if (wrapped != null) {
+                            BiometricSecretResult.Wrapped(
+                                iv = wrapped.first,
+                                ciphertext = wrapped.second,
+                                plaintext = plaintext,
+                            )
+                        } else {
+                            Arrays.fill(plaintext, 0.toByte())
+                            BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                        }
+                    }
+                }
+            },
+        )
     }
 
     suspend fun unlockWithPin(pin: String): VaultUnlockResult {
         val epochAtStart = unlockEpoch.get()
-        val verification = verifyPinOutcome(pin)
+        val cleanPin = pin.trim()
+        val verification = verifyPinOutcome(cleanPin)
         if (unlockEpoch.get() != epochAtStart) {
             return VaultUnlockResult.Failed
         }
         return when (verification) {
             PinVerificationOutcome.Matched -> {
+                val dekCopy = try {
+                    resolveOrMigrateMasterKeyForPinUnlock(
+                        cleanPin = cleanPin,
+                        expectedEpoch = epochAtStart,
+                    )
+                } catch (_: VaultError.Locked) {
+                    return VaultUnlockResult.Failed
+                } catch (_: VaultError.CorruptedData) {
+                    return VaultUnlockResult.CorruptedData
+                } catch (_: KeystoreCorruptionException) {
+                    return VaultUnlockResult.CorruptedData
+                } catch (_: Exception) {
+                    return VaultUnlockResult.Failed
+                }
                 try {
-                    completeUnlock(expectedEpoch = epochAtStart)
-                    withContext(ioDispatcher) {
-                        onPinUnlocked()
-                    }
+                    completeUnlockWithMasterKey(
+                        expectedEpoch = epochAtStart,
+                        masterKey = dekCopy,
+                    )
+                    reconcileBiometricSlotAfterPinUnlock(
+                        expectedEpoch = epochAtStart,
+                        masterKey = dekCopy,
+                    )
                     VaultUnlockResult.Unlocked
                 } catch (_: VaultError.Locked) {
                     VaultUnlockResult.Failed
@@ -1343,6 +1820,8 @@ class EvidenceVaultStore internal constructor(
                     VaultUnlockResult.CorruptedData
                 } catch (_: Exception) {
                     VaultUnlockResult.Failed
+                } finally {
+                    Arrays.fill(dekCopy, 0.toByte())
                 }
             }
             PinVerificationOutcome.Mismatch -> VaultUnlockResult.InvalidPin
@@ -1383,23 +1862,75 @@ class EvidenceVaultStore internal constructor(
         if (!_isUnlocked.value && existingVaultData) {
             throw VaultError.ExistingDataRequiresAuth
         }
-        persistPinRecord(
-            pin = pin,
-            account = pinAccount,
-            throttleAccount = pinThrottleAccount,
-            requireExactFourDigits = false,
-        )
-        synchronized(stateLock) {
-            pendingPinRemovalTokenId = null
+        val cleanPin = validatePinDigits(pin, requireExactFourDigits = false)
+        var previousEnvelopeForRollback: VaultMasterKeyEnvelopeV2? = null
+        var didReplaceEnvelope = false
+        val dekCopy = withContext(ioDispatcher) {
+            val existingEnvelope = loadMasterKeyEnvelopeV2Strict()
+            previousEnvelopeForRollback = existingEnvelope
+            val legacyKey = loadLegacyMasterKeyV1Strict()
+            val resolvedDek = synchronized(stateLock) { cachedMasterKey?.copyOf() }
+                ?: legacyKey
+                ?: if (!existingVaultData) {
+                    AesGcmCrypto.generateRandomKey()
+                } else {
+                    throw VaultError.CorruptedData
+                }
+            val preservedBiometricSlot = if (existingVaultData || legacyKey != null) {
+                existingEnvelope?.biometricSlot
+            } else {
+                null
+            }
+            try {
+                val pinSlot = wrapDekWithPin(resolvedDek, cleanPin)
+                val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                    version = MASTER_KEY_ENVELOPE_VERSION,
+                    biometricSlot = preservedBiometricSlot,
+                    pinSlot = pinSlot,
+                )
+                saveMasterKeyEnvelopeV2(updatedEnvelope, deleteLegacy = false)
+                didReplaceEnvelope = true
+                resolvedDek.copyOf()
+            } finally {
+                Arrays.fill(resolvedDek, 0.toByte())
+            }
         }
-        _hasPin.value = true
-        refreshLockoutState()
-        if (unlockEpoch.get() != epochAtStart) {
-            throw VaultError.Locked
-        }
-        completeUnlock(expectedEpoch = epochAtStart)
-        withContext(ioDispatcher) {
-            onPinUnlocked()
+        try {
+            try {
+                persistPinRecord(
+                    pin = cleanPin,
+                    account = pinAccount,
+                    throttleAccount = pinThrottleAccount,
+                    requireExactFourDigits = false,
+                )
+            } catch (error: Throwable) {
+                if (didReplaceEnvelope) {
+                    rollbackMasterKeyEnvelopeV2(previousEnvelopeForRollback)
+                }
+                throw error
+            }
+            withContext(ioDispatcher) {
+                runCatching { secureStore.deleteItem(KEYSTORE_SERVICE, masterKeyAccount) }
+            }
+            synchronized(stateLock) {
+                pendingPinRemovalTokenId = null
+                clearPendingPinRemovalMasterKeyLocked()
+            }
+            _hasPin.value = true
+            refreshLockoutState()
+            if (unlockEpoch.get() != epochAtStart) {
+                throw VaultError.Locked
+            }
+            completeUnlockWithMasterKey(
+                expectedEpoch = epochAtStart,
+                masterKey = dekCopy,
+            )
+            reconcileBiometricSlotAfterPinUnlock(
+                expectedEpoch = epochAtStart,
+                masterKey = dekCopy,
+            )
+        } finally {
+            Arrays.fill(dekCopy, 0.toByte())
         }
     }
 
@@ -1428,19 +1959,62 @@ class EvidenceVaultStore internal constructor(
                 throw VaultError.ExistingDataRequiresAuth
             }
         }
-        persistPinRecord(
-            pin = pin,
-            account = pinAccount,
-            throttleAccount = pinThrottleAccount,
-            requireExactFourDigits = false,
-        )
+        val cleanPin = validatePinDigits(pin, requireExactFourDigits = false)
+        val unlockedKeyCopy = synchronized(stateLock) { cachedMasterKey?.copyOf() }
+        var previousEnvelopeForRollback: VaultMasterKeyEnvelopeV2? = null
+        var didReplaceEnvelope = false
+        if (unlockedKeyCopy != null) {
+            try {
+                val pinSlot = wrapDekWithPin(unlockedKeyCopy, cleanPin)
+                withContext(ioDispatcher) {
+                    val existingEnvelope = loadMasterKeyEnvelopeV2Strict()
+                    previousEnvelopeForRollback = existingEnvelope
+                    val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                        version = MASTER_KEY_ENVELOPE_VERSION,
+                        biometricSlot = existingEnvelope?.biometricSlot,
+                        pinSlot = pinSlot,
+                    )
+                    saveMasterKeyEnvelopeV2(updatedEnvelope, deleteLegacy = false)
+                    didReplaceEnvelope = true
+                }
+            } finally {
+                Arrays.fill(unlockedKeyCopy, 0.toByte())
+            }
+        }
+        try {
+            persistPinRecord(
+                pin = cleanPin,
+                account = pinAccount,
+                throttleAccount = pinThrottleAccount,
+                requireExactFourDigits = false,
+            )
+        } catch (error: Throwable) {
+            if (didReplaceEnvelope) {
+                rollbackMasterKeyEnvelopeV2(previousEnvelopeForRollback)
+            }
+            throw error
+        }
+        if (didReplaceEnvelope) {
+            withContext(ioDispatcher) {
+                runCatching { secureStore.deleteItem(KEYSTORE_SERVICE, masterKeyAccount) }
+            }
+        }
         synchronized(stateLock) {
             pendingPinRemovalTokenId = null
+            clearPendingPinRemovalMasterKeyLocked()
         }
         _hasPin.value = true
         refreshLockoutState()
-        withContext(ioDispatcher) {
-            onPinUnlocked()
+        val activeKeyCopy = synchronized(stateLock) { cachedMasterKey?.copyOf() }
+        if (activeKeyCopy != null) {
+            try {
+                reconcileBiometricSlotAfterPinUnlock(
+                    expectedEpoch = unlockEpoch.get(),
+                    masterKey = activeKeyCopy,
+                )
+            } finally {
+                Arrays.fill(activeKeyCopy, 0.toByte())
+            }
         }
     }
 
@@ -1454,6 +2028,7 @@ class EvidenceVaultStore internal constructor(
                 _hasPin.value = true
             }
         }
+        var verifiedCurrentPin: String? = null
         if (_hasPin.value) {
             withContext(ioDispatcher) {
                 ensureThrottleLoaded(pinThrottleAccount)
@@ -1465,8 +2040,11 @@ class EvidenceVaultStore internal constructor(
             if (currentPin == null) {
                 throw VaultError.InvalidCurrentPin
             }
-            when (val outcome = verifyPinOutcome(currentPin)) {
-                PinVerificationOutcome.Matched -> Unit
+            val cleanCurrent = currentPin.trim()
+            when (val outcome = verifyPinOutcome(cleanCurrent)) {
+                PinVerificationOutcome.Matched -> {
+                    verifiedCurrentPin = cleanCurrent
+                }
                 is PinVerificationOutcome.LockedOut -> throw VaultError.LockoutActive(outcome.remainingSeconds)
                 PinVerificationOutcome.Mismatch -> throw VaultError.InvalidCurrentPin
                 PinVerificationOutcome.Corrupted -> throw VaultError.CorruptedData
@@ -1484,19 +2062,62 @@ class EvidenceVaultStore internal constructor(
                 throw VaultError.ExistingDataRequiresAuth
             }
         }
-        persistPinRecord(
-            pin = newPin,
-            account = pinAccount,
-            throttleAccount = pinThrottleAccount,
-            requireExactFourDigits = false,
-        )
+        val cleanNewPin = validatePinDigits(newPin, requireExactFourDigits = false)
+        val dekCopy = resolveMasterKeyForPinRewrap(verifiedCurrentPin = verifiedCurrentPin)
+        var previousEnvelopeForRollback: VaultMasterKeyEnvelopeV2? = null
+        var didReplaceEnvelope = false
+        if (dekCopy != null) {
+            try {
+                val pinSlot = wrapDekWithPin(dekCopy, cleanNewPin)
+                withContext(ioDispatcher) {
+                    val existingEnvelope = loadMasterKeyEnvelopeV2Strict()
+                    previousEnvelopeForRollback = existingEnvelope
+                    val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                        version = MASTER_KEY_ENVELOPE_VERSION,
+                        biometricSlot = existingEnvelope?.biometricSlot,
+                        pinSlot = pinSlot,
+                    )
+                    saveMasterKeyEnvelopeV2(updatedEnvelope, deleteLegacy = false)
+                    didReplaceEnvelope = true
+                }
+            } finally {
+                Arrays.fill(dekCopy, 0.toByte())
+            }
+        }
+        try {
+            persistPinRecord(
+                pin = cleanNewPin,
+                account = pinAccount,
+                throttleAccount = pinThrottleAccount,
+                requireExactFourDigits = false,
+            )
+        } catch (error: Throwable) {
+            if (didReplaceEnvelope) {
+                rollbackMasterKeyEnvelopeV2(previousEnvelopeForRollback)
+            }
+            throw error
+        }
+        if (didReplaceEnvelope) {
+            withContext(ioDispatcher) {
+                runCatching { secureStore.deleteItem(KEYSTORE_SERVICE, masterKeyAccount) }
+            }
+        }
         synchronized(stateLock) {
             pendingPinRemovalTokenId = null
+            clearPendingPinRemovalMasterKeyLocked()
         }
         _hasPin.value = true
         refreshLockoutState()
-        withContext(ioDispatcher) {
-            onPinUnlocked()
+        val activeKeyCopy = synchronized(stateLock) { cachedMasterKey?.copyOf() }
+        if (activeKeyCopy != null) {
+            try {
+                reconcileBiometricSlotAfterPinUnlock(
+                    expectedEpoch = unlockEpoch.get(),
+                    masterKey = activeKeyCopy,
+                )
+            } finally {
+                Arrays.fill(activeKeyCopy, 0.toByte())
+            }
         }
     }
 
@@ -1521,7 +2142,8 @@ class EvidenceVaultStore internal constructor(
             throw VaultError.LockoutActive(remaining)
         }
         val epochAtStart = unlockEpoch.get()
-        when (val outcome = verifyPinOutcome(currentPin)) {
+        val cleanCurrent = currentPin.trim()
+        when (val outcome = verifyPinOutcome(cleanCurrent)) {
             PinVerificationOutcome.Matched -> Unit
             is PinVerificationOutcome.LockedOut -> throw VaultError.LockoutActive(outcome.remainingSeconds)
             PinVerificationOutcome.Mismatch -> throw VaultError.InvalidCurrentPin
@@ -1531,16 +2153,20 @@ class EvidenceVaultStore internal constructor(
         if (unlockEpoch.get() != epochAtStart) {
             throw VaultError.Locked
         }
+        val unwrappedForRemoval = resolveMasterKeyForPinRewrap(verifiedCurrentPin = cleanCurrent)
         val biometricsAvailableAfter = withContext(ioDispatcher) {
             safeBiometricsAvailable()
         }
         _canUseBiometrics.value = biometricsAvailableAfter
         if (!biometricsAvailableAfter) {
+            unwrappedForRemoval?.let { Arrays.fill(it, 0.toByte()) }
             throw VaultError.BiometricsRequiredToRemovePin
         }
         val token = VerifiedPinRemovalToken(UUID.randomUUID().toString())
         synchronized(stateLock) {
+            clearPendingPinRemovalMasterKeyLocked()
             pendingPinRemovalTokenId = token.id
+            pendingPinRemovalMasterKey = unwrappedForRemoval
         }
         return token
     }
@@ -1551,6 +2177,7 @@ class EvidenceVaultStore internal constructor(
         if (!biometricsAvailable) {
             synchronized(stateLock) {
                 pendingPinRemovalTokenId = null
+                clearPendingPinRemovalMasterKeyLocked()
             }
             throw VaultError.BiometricsRequiredToRemovePin
         }
@@ -1558,6 +2185,7 @@ class EvidenceVaultStore internal constructor(
             val matches = pendingPinRemovalTokenId == token.id
             if (matches) {
                 pendingPinRemovalTokenId = null
+                clearPendingPinRemovalMasterKeyLocked()
             }
             matches
         }
@@ -1565,7 +2193,19 @@ class EvidenceVaultStore internal constructor(
             throw VaultError.InvalidCurrentPin
         }
         try {
+            val envelope = loadMasterKeyEnvelopeV2Strict()
+            if (envelope != null) {
+                if (envelope.biometricSlot != null) {
+                    saveMasterKeyEnvelopeV2(envelope.copy(pinSlot = null))
+                } else if (!hasExistingProtectedVaultData(vaultRootDir)) {
+                    secureStore.deleteItem(KEYSTORE_SERVICE, masterKeyV2Account)
+                } else {
+                    throw VaultError.BiometricsRequiredToRemovePin
+                }
+            }
             secureStore.deleteItem(KEYSTORE_SERVICE, pinAccount)
+        } catch (vaultError: VaultError) {
+            throw vaultError
         } catch (_: KeystoreLockedException) {
             throw VaultError.Locked
         } catch (_: Exception) {
@@ -1579,6 +2219,7 @@ class EvidenceVaultStore internal constructor(
     fun invalidatePendingPinRemoval() {
         synchronized(stateLock) {
             pendingPinRemovalTokenId = null
+            clearPendingPinRemovalMasterKeyLocked()
         }
     }
 
@@ -2350,6 +2991,7 @@ class EvidenceVaultStore internal constructor(
                                 destination = targetTempFile,
                                 syncToDisk = false,
                                 associatedData = itemPayloadAad(item.id),
+                                allowLegacyUnboundAad = !enforceStrictV3Aad,
                                 expectedSha256Hex = expectedHash,
                                 onStagingFileCreated = { staging ->
                                     activeTempFilePaths.add(staging.absolutePath)
@@ -2421,6 +3063,7 @@ class EvidenceVaultStore internal constructor(
                             source = targetFile,
                             key = keyCopy,
                             associatedData = itemPayloadAad(item.id),
+                            allowLegacyUnboundAad = !enforceStrictV3Aad,
                             checkCancellation = { activeContext.ensureActive() },
                         )
                     } catch (_: KeystoreCorruptionException) {
@@ -2572,6 +3215,7 @@ class EvidenceVaultStore internal constructor(
                                 destination = playbackFile,
                                 syncToDisk = false,
                                 associatedData = itemPayloadAad(item.id),
+                                allowLegacyUnboundAad = !enforceStrictV3Aad,
                                 expectedSha256Hex = expectedHash,
                                 onStagingFileCreated = { staging ->
                                     activeTempFilePaths.add(staging.absolutePath)
@@ -3040,24 +3684,30 @@ class EvidenceVaultStore internal constructor(
                                 bufferBytes = PDF_STREAM_BUFFER_BYTES,
                             )
                             DigestOutputStream(boundedSink, digest).use { digestStream ->
-                                pdfExporter.exportPdfToStream(
-                                    items = items,
-                                    exportInstant = exportInstant,
-                                    imageProvider = { item ->
-                                        if (!activeContext.isActive) {
-                                            throw CancellationException()
-                                        }
-                                        if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
-                                            throw VaultError.Locked
-                                        }
-                                        prepareSinglePdfImage(
-                                            item = item,
-                                            masterKey = keyCopy,
-                                            checkCancellation = { activeContext.ensureActive() },
-                                        )
-                                    },
-                                    outputStream = digestStream,
-                                )
+                                try {
+                                    pdfExporter.exportPdfToStream(
+                                        items = items,
+                                        exportInstant = exportInstant,
+                                        imageProvider = { item ->
+                                            if (!activeContext.isActive) {
+                                                throw CancellationException()
+                                            }
+                                            if (!_isUnlocked.value || unlockEpoch.get() != epochAtStart) {
+                                                throw VaultError.Locked
+                                            }
+                                            if (boundedSink.exceededLimit) {
+                                                throw PdfExportSizeLimitExceededException()
+                                            }
+                                            prepareSinglePdfImage(
+                                                item = item,
+                                                masterKey = keyCopy,
+                                                checkCancellation = { activeContext.ensureActive() },
+                                            )
+                                        },
+                                        outputStream = digestStream,
+                                    )
+                                } catch (_: PdfExportSizeLimitExceededException) {
+                                }
                                 digestStream.flush()
                             }
                             if (!activeContext.isActive) {
@@ -3334,6 +3984,7 @@ class EvidenceVaultStore internal constructor(
                 destination = tempImageFile,
                 syncToDisk = false,
                 associatedData = itemPayloadAad(item.id),
+                allowLegacyUnboundAad = !enforceStrictV3Aad,
                 expectedSha256Hex = expectedHash,
                 onStagingFileCreated = { staging ->
                     activeTempFilePaths.add(staging.absolutePath)
@@ -3378,6 +4029,7 @@ class EvidenceVaultStore internal constructor(
                     destination = tempImageFile,
                     syncToDisk = false,
                     associatedData = itemPayloadAad(itemId),
+                    allowLegacyUnboundAad = !enforceStrictV3Aad,
                     onStagingFileCreated = { staging ->
                         activeTempFilePaths.add(staging.absolutePath)
                     },
@@ -3414,6 +4066,7 @@ class EvidenceVaultStore internal constructor(
                 destination = tempImageFile,
                 syncToDisk = false,
                 associatedData = itemPayloadAad(itemId),
+                allowLegacyUnboundAad = !enforceStrictV3Aad,
                 onStagingFileCreated = { staging ->
                     activeTempFilePaths.add(staging.absolutePath)
                 },
@@ -3485,6 +4138,7 @@ class EvidenceVaultStore internal constructor(
                 destination = tempVideoFile,
                 syncToDisk = false,
                 associatedData = itemPayloadAad(itemId),
+                allowLegacyUnboundAad = !enforceStrictV3Aad,
                 onStagingFileCreated = { staging ->
                     activeTempFilePaths.add(staging.absolutePath)
                 },
@@ -3582,30 +4236,45 @@ class EvidenceVaultStore internal constructor(
         mediaCache.evictItem(itemId)
     }
 
-    private suspend fun completeUnlock(expectedEpoch: Long) {
+    private suspend fun completeUnlockWithMasterKey(
+        expectedEpoch: Long,
+        masterKey: ByteArray,
+    ) {
         manifestMutationMutex.withLock {
             if (unlockEpoch.get() != expectedEpoch) {
                 throw VaultError.Locked
             }
             val outcome = withContext(ioDispatcher) {
                 ensureVaultDirectories(vaultRootDir)
-                val keyCopy = acquireMasterKeyCopy(
-                    allowCreate = true,
-                    expectedEpoch = expectedEpoch,
-                    requireUnlocked = false,
-                )
-                try {
-                    val loadedItems = loadManifest(vaultRootDir, keyCopy)
-                    val sorted = sortVaultItemsDescending(loadedItems)
-                    val existingData = hasExistingProtectedVaultData(vaultRootDir)
-                    UnlockOutcome(
-                        masterKeyCopy = keyCopy.copyOf(),
-                        items = sorted,
-                        hasExistingVaultData = existingData,
+                val v3MarkerPresent = hasFormatV3MarkerStrict()
+                val loadedItems = if (v3MarkerPresent) {
+                    enforceStrictV3Aad = true
+                    loadManifest(
+                        directory = vaultRootDir,
+                        masterKey = masterKey,
+                        allowLegacyUnboundAad = false,
                     )
-                } finally {
-                    Arrays.fill(keyCopy, 0.toByte())
+                } else {
+                    val existingDataBeforeMigration = hasExistingProtectedVaultData(vaultRootDir)
+                    val migratedItems = if (existingDataBeforeMigration) {
+                        migrateLegacyVaultFilesToV3(
+                            directory = vaultRootDir,
+                            masterKey = masterKey,
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    persistFormatV3Marker()
+                    enforceStrictV3Aad = true
+                    migratedItems
                 }
+                val sorted = sortVaultItemsDescending(loadedItems)
+                val existingData = hasExistingProtectedVaultData(vaultRootDir)
+                UnlockOutcome(
+                    masterKeyCopy = masterKey.copyOf(),
+                    items = sorted,
+                    hasExistingVaultData = existingData,
+                )
             }
             try {
                 if (unlockEpoch.get() != expectedEpoch) {
@@ -3624,6 +4293,593 @@ class EvidenceVaultStore internal constructor(
             } finally {
                 Arrays.fill(outcome.masterKeyCopy, 0.toByte())
             }
+        }
+    }
+
+    private fun hasFormatV3MarkerStrict(): Boolean {
+        val raw = try {
+            secureStore.loadItem(KEYSTORE_SERVICE, formatV3MarkerAccount)
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: KeystoreCorruptionException) {
+            throw VaultError.CorruptedData
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        }
+        return raw != null && raw.isNotEmpty()
+    }
+
+    private fun persistFormatV3Marker() {
+        try {
+            secureStore.saveItem(
+                FORMAT_V3_MARKER_VALUE,
+                KEYSTORE_SERVICE,
+                formatV3MarkerAccount,
+            )
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        }
+    }
+
+    private fun migrateLegacyVaultFilesToV3(
+        directory: File,
+        masterKey: ByteArray,
+    ): List<VaultItem> {
+        val manifestFile = File(directory, MANIFEST_FILENAME)
+        val loadedItems = loadManifest(
+            directory = directory,
+            masterKey = masterKey,
+            allowLegacyUnboundAad = true,
+        )
+        for (item in loadedItems) {
+            val itemFile = runCatching { resolvedFile(item.encryptedRelPath) }.getOrNull()
+            if (itemFile != null && itemFile.exists() && !AesGcmCrypto.isV3File(itemFile)) {
+                resealLegacyFileToV3(
+                    sourceAndTarget = itemFile,
+                    masterKey = masterKey,
+                    associatedData = itemPayloadAad(item.id),
+                )
+            }
+            val thumbFile = runCatching { resolvedFile(thumbnailRelativePath(item.id)) }.getOrNull()
+            if (thumbFile != null && thumbFile.exists() && !AesGcmCrypto.isV3File(thumbFile)) {
+                resealLegacySmallPayloadToV3OrDelete(
+                    targetFile = thumbFile,
+                    masterKey = masterKey,
+                    associatedData = itemThumbnailAad(item.id),
+                )
+            }
+            val blurFile = runCatching { resolvedFile(blurredThumbnailRelativePath(item.id)) }.getOrNull()
+            if (blurFile != null && blurFile.exists() && !AesGcmCrypto.isV3File(blurFile)) {
+                resealLegacySmallPayloadToV3OrDelete(
+                    targetFile = blurFile,
+                    masterKey = masterKey,
+                    associatedData = itemBlurredAad(item.id),
+                )
+            }
+        }
+        if (manifestFile.exists() && !AesGcmCrypto.isV3File(manifestFile)) {
+            saveManifest(
+                manifestItems = loadedItems,
+                directory = directory,
+                masterKey = masterKey,
+            )
+        }
+        return loadedItems
+    }
+
+    private fun resealLegacyFileToV3(
+        sourceAndTarget: File,
+        masterKey: ByteArray,
+        associatedData: ByteArray,
+    ) {
+        if (!tempDir.exists()) {
+            tempDir.mkdirs()
+        }
+        val plainStaging = File(tempDir, "keben-v3mig-${UUID.randomUUID()}.tmp")
+        activeTempFilePaths.add(plainStaging.absolutePath)
+        try {
+            try {
+                AesGcmCrypto.openToFile(
+                    source = sourceAndTarget,
+                    key = masterKey,
+                    destination = plainStaging,
+                    syncToDisk = false,
+                    associatedData = associatedData,
+                    allowLegacyUnboundAad = true,
+                    onStagingFileCreated = { staging ->
+                        activeTempFilePaths.add(staging.absolutePath)
+                    },
+                    onStagingFileFinished = { staging ->
+                        activeTempFilePaths.remove(staging.absolutePath)
+                    },
+                )
+            } catch (_: KeystoreCorruptionException) {
+                throw VaultError.CorruptedData
+            }
+            FileInputStream(plainStaging).use { input ->
+                AesGcmCrypto.sealToFile(
+                    input = input,
+                    key = masterKey,
+                    destination = sourceAndTarget,
+                    syncToDisk = true,
+                    associatedData = associatedData,
+                )
+            }
+        } catch (vaultError: VaultError) {
+            throw vaultError
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        } finally {
+            activeTempFilePaths.remove(plainStaging.absolutePath)
+            deleteFilesBestEffort(plainStaging)
+        }
+    }
+
+    private fun resealLegacySmallPayloadToV3OrDelete(
+        targetFile: File,
+        masterKey: ByteArray,
+        associatedData: ByteArray,
+    ) {
+        val decrypted = try {
+            decryptPayload(
+                encrypted = targetFile.readBytes(),
+                masterKey = masterKey,
+                associatedData = associatedData,
+                allowLegacyUnboundAad = true,
+            )
+        } catch (_: Exception) {
+            deleteFilesBestEffort(targetFile)
+            return
+        }
+        try {
+            val sealed = AesGcmCrypto.seal(
+                plaintext = decrypted,
+                key = masterKey,
+                associatedData = associatedData,
+            )
+            writeFileAtomically(targetFile = targetFile, bytes = sealed, syncToDisk = true)
+        } catch (_: Exception) {
+            deleteFilesBestEffort(targetFile)
+        } finally {
+            Arrays.fill(decrypted, 0.toByte())
+        }
+    }
+
+    private fun clearPendingPinRemovalMasterKeyLocked() {
+        pendingPinRemovalMasterKey?.let { keyBytes ->
+            Arrays.fill(keyBytes, 0.toByte())
+        }
+        pendingPinRemovalMasterKey = null
+    }
+
+    private fun loadMasterKeyEnvelopeV2Strict(): VaultMasterKeyEnvelopeV2? {
+        val raw = try {
+            secureStore.loadItem(KEYSTORE_SERVICE, masterKeyV2Account)
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: KeystoreCorruptionException) {
+            throw VaultError.CorruptedData
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        } ?: return null
+        return try {
+            val decoded = KeBenJson.decodeFromString(
+                VaultMasterKeyEnvelopeV2.serializer(),
+                raw.toString(Charsets.UTF_8),
+            )
+            if (decoded.version != MASTER_KEY_ENVELOPE_VERSION) {
+                throw VaultError.CorruptedData
+            }
+            decoded
+        } catch (vaultError: VaultError) {
+            throw vaultError
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        } finally {
+            Arrays.fill(raw, 0.toByte())
+        }
+    }
+
+    private fun saveMasterKeyEnvelopeV2(
+        envelope: VaultMasterKeyEnvelopeV2,
+        deleteLegacy: Boolean = true,
+    ) {
+        val encoded = KeBenJson.encodeToString(
+            VaultMasterKeyEnvelopeV2.serializer(),
+            envelope,
+        ).toByteArray(Charsets.UTF_8)
+        try {
+            secureStore.saveItem(encoded, KEYSTORE_SERVICE, masterKeyV2Account)
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        } finally {
+            Arrays.fill(encoded, 0.toByte())
+        }
+        if (deleteLegacy) {
+            try {
+                secureStore.deleteItem(KEYSTORE_SERVICE, masterKeyAccount)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private suspend fun rollbackMasterKeyEnvelopeV2(previousEnvelope: VaultMasterKeyEnvelopeV2?) {
+        withContext(NonCancellable + ioDispatcher) {
+            runCatching {
+                if (previousEnvelope != null) {
+                    saveMasterKeyEnvelopeV2(previousEnvelope, deleteLegacy = false)
+                } else {
+                    secureStore.deleteItem(KEYSTORE_SERVICE, masterKeyV2Account)
+                }
+            }
+        }
+    }
+
+    private fun hasLegacyMasterKeyV1(): Boolean {
+        val raw = try {
+            secureStore.loadItem(KEYSTORE_SERVICE, masterKeyAccount)
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: KeystoreCorruptionException) {
+            throw VaultError.CorruptedData
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        }
+        if (raw == null) {
+            return false
+        }
+        val valid = raw.size == AesGcmCrypto.KEY_SIZE_BYTES
+        Arrays.fill(raw, 0.toByte())
+        if (!valid) {
+            throw VaultError.CorruptedData
+        }
+        return true
+    }
+
+    private fun loadLegacyMasterKeyV1Strict(): ByteArray? {
+        val raw = try {
+            secureStore.loadItem(KEYSTORE_SERVICE, masterKeyAccount)
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: KeystoreCorruptionException) {
+            throw VaultError.CorruptedData
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        } ?: return null
+        if (raw.size != AesGcmCrypto.KEY_SIZE_BYTES) {
+            Arrays.fill(raw, 0.toByte())
+            throw VaultError.CorruptedData
+        }
+        return raw
+    }
+
+    private suspend fun wrapDekWithPin(
+        dek: ByteArray,
+        cleanPin: String,
+    ): VaultPinKeySlot {
+        val salt = AesGcmCrypto.generateRandomBytes(PIN_SALT_BYTES)
+        val iv = AesGcmCrypto.generateRandomBytes(AesGcmCrypto.IV_SIZE_BYTES)
+        return withContext(defaultDispatcher) {
+            val domainSalt = buildPinWrapSalt(salt)
+            val kek = Pbkdf2Crypto.derivePbkdf2Sha256(
+                pin = cleanPin,
+                salt = domainSalt,
+                iterations = PIN_HASH_ITERATIONS,
+            )
+            try {
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(
+                    Cipher.ENCRYPT_MODE,
+                    SecretKeySpec(kek, AES_ALGORITHM),
+                    GCMParameterSpec(AesGcmCrypto.TAG_SIZE_BITS, iv),
+                )
+                cipher.updateAAD(pinKeySlotAad)
+                val ciphertext = cipher.doFinal(dek)
+                VaultPinKeySlot(
+                    salt = Base64.getEncoder().encodeToString(salt),
+                    iterations = PIN_HASH_ITERATIONS,
+                    iv = Base64.getEncoder().encodeToString(iv),
+                    ciphertext = Base64.getEncoder().encodeToString(ciphertext),
+                )
+            } finally {
+                Arrays.fill(kek, 0.toByte())
+                Arrays.fill(domainSalt, 0.toByte())
+            }
+        }
+    }
+
+    private suspend fun unwrapDekWithPin(
+        slot: VaultPinKeySlot,
+        cleanPin: String,
+    ): ByteArray {
+        val salt = decodeBase64OrNull(slot.salt) ?: throw VaultError.CorruptedData
+        val iv = decodeBase64OrNull(slot.iv) ?: throw VaultError.CorruptedData
+        val ciphertext = decodeBase64OrNull(slot.ciphertext) ?: throw VaultError.CorruptedData
+        if (
+            salt.isEmpty() ||
+            iv.size != AesGcmCrypto.IV_SIZE_BYTES ||
+            ciphertext.size < AesGcmCrypto.TAG_SIZE_BYTES ||
+            slot.iterations !in Pbkdf2Crypto.MIN_ITERATIONS..Pbkdf2Crypto.MAX_ITERATIONS
+        ) {
+            throw VaultError.CorruptedData
+        }
+        return withContext(defaultDispatcher) {
+            val domainSalt = buildPinWrapSalt(salt)
+            val kek = Pbkdf2Crypto.derivePbkdf2Sha256(
+                pin = cleanPin,
+                salt = domainSalt,
+                iterations = slot.iterations,
+            )
+            try {
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    SecretKeySpec(kek, AES_ALGORITHM),
+                    GCMParameterSpec(AesGcmCrypto.TAG_SIZE_BITS, iv),
+                )
+                cipher.updateAAD(pinKeySlotAad)
+                val dek = cipher.doFinal(ciphertext)
+                if (dek.size != AesGcmCrypto.KEY_SIZE_BYTES) {
+                    Arrays.fill(dek, 0.toByte())
+                    throw VaultError.CorruptedData
+                }
+                dek
+            } catch (vaultError: VaultError) {
+                throw vaultError
+            } catch (_: Exception) {
+                throw VaultError.CorruptedData
+            } finally {
+                Arrays.fill(kek, 0.toByte())
+                Arrays.fill(domainSalt, 0.toByte())
+            }
+        }
+    }
+
+    private suspend fun resolveOrMigrateMasterKeyForPinUnlock(
+        cleanPin: String,
+        expectedEpoch: Long,
+    ): ByteArray {
+        val envelope = withContext(ioDispatcher) { loadMasterKeyEnvelopeV2Strict() }
+        val pinSlot = envelope?.pinSlot
+        if (pinSlot != null) {
+            val unwrapped = unwrapDekWithPin(pinSlot, cleanPin)
+            if (unlockEpoch.get() != expectedEpoch) {
+                Arrays.fill(unwrapped, 0.toByte())
+                throw VaultError.Locked
+            }
+            if (pinSlot.iterations < PIN_HASH_ITERATIONS) {
+                try {
+                    val upgradedSlot = wrapDekWithPin(unwrapped, cleanPin)
+                    withContext(ioDispatcher) {
+                        saveMasterKeyEnvelopeV2(envelope.copy(pinSlot = upgradedSlot))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return unwrapped
+        }
+
+        val legacyKey = withContext(ioDispatcher) { loadLegacyMasterKeyV1Strict() }
+        if (legacyKey != null) {
+            try {
+                if (unlockEpoch.get() != expectedEpoch) {
+                    throw VaultError.Locked
+                }
+                val newPinSlot = wrapDekWithPin(legacyKey, cleanPin)
+                val updatedEnvelope = VaultMasterKeyEnvelopeV2(
+                    version = MASTER_KEY_ENVELOPE_VERSION,
+                    biometricSlot = envelope?.biometricSlot,
+                    pinSlot = newPinSlot,
+                )
+                withContext(ioDispatcher) {
+                    saveMasterKeyEnvelopeV2(updatedEnvelope)
+                }
+                return legacyKey.copyOf()
+            } finally {
+                Arrays.fill(legacyKey, 0.toByte())
+            }
+        }
+
+        val hasExistingData = withContext(ioDispatcher) {
+            hasExistingProtectedVaultData(vaultRootDir)
+        }
+        if (hasExistingData) {
+            throw VaultError.CorruptedData
+        }
+
+        val freshKey = AesGcmCrypto.generateRandomKey()
+        try {
+            if (unlockEpoch.get() != expectedEpoch) {
+                throw VaultError.Locked
+            }
+            val newPinSlot = wrapDekWithPin(freshKey, cleanPin)
+            val createdEnvelope = VaultMasterKeyEnvelopeV2(
+                version = MASTER_KEY_ENVELOPE_VERSION,
+                biometricSlot = null,
+                pinSlot = newPinSlot,
+            )
+            withContext(ioDispatcher) {
+                saveMasterKeyEnvelopeV2(createdEnvelope)
+            }
+            return freshKey.copyOf()
+        } finally {
+            Arrays.fill(freshKey, 0.toByte())
+        }
+    }
+
+    private suspend fun resolveMasterKeyForPinRewrap(verifiedCurrentPin: String?): ByteArray? {
+        synchronized(stateLock) {
+            cachedMasterKey?.let { existing ->
+                return existing.copyOf()
+            }
+        }
+        val envelope = withContext(ioDispatcher) { loadMasterKeyEnvelopeV2Strict() }
+        val pinSlot = envelope?.pinSlot
+        if (pinSlot != null && verifiedCurrentPin != null) {
+            return unwrapDekWithPin(pinSlot, verifiedCurrentPin)
+        }
+        return withContext(ioDispatcher) { loadLegacyMasterKeyV1Strict() }
+    }
+
+    private suspend fun reconcileBiometricSlotAfterPinUnlock(
+        expectedEpoch: Long,
+        masterKey: ByteArray,
+    ) {
+        if (unlockEpoch.get() != expectedEpoch || !_isUnlocked.value) {
+            return
+        }
+        val biometricsReady = withContext(ioDispatcher) { safeBiometricsAvailable() }
+        if (!biometricsReady) {
+            _needsBiometricSlotRewrap.value = false
+            return
+        }
+        val enrollmentValid = try {
+            isBiometricEnrollmentValid()
+        } catch (_: Exception) {
+            false
+        }
+        val currentEnvelope = try {
+            withContext(ioDispatcher) { loadMasterKeyEnvelopeV2Strict() }
+        } catch (_: Exception) {
+            return
+        } ?: return
+
+        if (!enrollmentValid) {
+            withContext(ioDispatcher) {
+                onPinUnlocked()
+            }
+            val directWrapped = withContext(ioDispatcher) {
+                biometricGate?.wrapSecretDirectIfSupported(
+                    domain = BiometricGateDomain.VAULT,
+                    plaintext = masterKey,
+                    associatedData = biometricKeySlotAad,
+                )
+            }
+            if (directWrapped != null) {
+                val updated = currentEnvelope.copy(
+                    biometricSlot = VaultWrappedKeySlot(
+                        iv = Base64.getEncoder().encodeToString(directWrapped.first),
+                        ciphertext = Base64.getEncoder().encodeToString(directWrapped.second),
+                    ),
+                )
+                withContext(ioDispatcher) {
+                    saveMasterKeyEnvelopeV2(updated)
+                }
+                _needsBiometricSlotRewrap.value = false
+            } else {
+                if (currentEnvelope.biometricSlot != null) {
+                    withContext(ioDispatcher) {
+                        saveMasterKeyEnvelopeV2(currentEnvelope.copy(biometricSlot = null))
+                    }
+                }
+                _needsBiometricSlotRewrap.value = true
+            }
+        } else if (currentEnvelope.biometricSlot == null) {
+            val directWrapped = withContext(ioDispatcher) {
+                biometricGate?.wrapSecretDirectIfSupported(
+                    domain = BiometricGateDomain.VAULT,
+                    plaintext = masterKey,
+                    associatedData = biometricKeySlotAad,
+                )
+            }
+            if (directWrapped != null) {
+                val updated = currentEnvelope.copy(
+                    biometricSlot = VaultWrappedKeySlot(
+                        iv = Base64.getEncoder().encodeToString(directWrapped.first),
+                        ciphertext = Base64.getEncoder().encodeToString(directWrapped.second),
+                    ),
+                )
+                withContext(ioDispatcher) {
+                    saveMasterKeyEnvelopeV2(updated)
+                }
+                _needsBiometricSlotRewrap.value = false
+            } else {
+                _needsBiometricSlotRewrap.value = true
+            }
+        } else {
+            _needsBiometricSlotRewrap.value = false
+        }
+    }
+
+    private fun wrapWithTestOrGateBiometricKey(
+        plaintext: ByteArray,
+        associatedData: ByteArray,
+        allowRegenerateOnInvalidation: Boolean,
+    ): Pair<ByteArray, ByteArray>? {
+        val gate = biometricGate
+        if (gate != null) {
+            val prepared = gate.prepareCryptoObject(
+                domain = BiometricGateDomain.VAULT,
+                allowRegenerateOnInvalidation = allowRegenerateOnInvalidation,
+            )
+            if (prepared !is BiometricCryptoPrepareResult.Ready) {
+                return null
+            }
+            return gate.wrapSecretWithAuthenticatedCipher(
+                cryptoObject = prepared.cryptoObject,
+                plaintext = plaintext,
+                associatedData = associatedData,
+            )
+        }
+        if (!usesInMemoryExternalStore) {
+            return null
+        }
+        val testKey = getOrCreateInMemoryBiometricSlotKey(secureStore, cleanUserScope)
+        val iv = AesGcmCrypto.generateRandomBytes(AesGcmCrypto.IV_SIZE_BYTES)
+        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            testKey,
+            GCMParameterSpec(AesGcmCrypto.TAG_SIZE_BITS, iv),
+        )
+        if (associatedData.isNotEmpty()) {
+            cipher.updateAAD(associatedData)
+        }
+        val ciphertext = cipher.doFinal(plaintext)
+        return iv to ciphertext
+    }
+
+    private fun unwrapWithTestOrGateBiometricKey(
+        iv: ByteArray,
+        ciphertext: ByteArray,
+        associatedData: ByteArray,
+    ): ByteArray? {
+        val gate = biometricGate
+        if (gate != null) {
+            val prepared = gate.prepareDecryptCryptoObject(
+                domain = BiometricGateDomain.VAULT,
+                iv = iv,
+            )
+            if (prepared !is BiometricCryptoPrepareResult.Ready) {
+                return null
+            }
+            return gate.unwrapSecretWithAuthenticatedCipher(
+                cryptoObject = prepared.cryptoObject,
+                ciphertext = ciphertext,
+                associatedData = associatedData,
+            )
+        }
+        if (!usesInMemoryExternalStore) {
+            return null
+        }
+        val testKey = getOrCreateInMemoryBiometricSlotKey(secureStore, cleanUserScope)
+        return try {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                testKey,
+                GCMParameterSpec(AesGcmCrypto.TAG_SIZE_BITS, iv),
+            )
+            if (associatedData.isNotEmpty()) {
+                cipher.updateAAD(associatedData)
+            }
+            cipher.doFinal(ciphertext)
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -4009,6 +5265,12 @@ class EvidenceVaultStore internal constructor(
         }
     }
 
+    internal fun copyMasterKeyForTesting(): ByteArray? {
+        return synchronized(stateLock) {
+            cachedMasterKey?.copyOf()
+        }
+    }
+
     internal fun evictCachedMasterKeyForTesting() {
         synchronized(stateLock) {
             cachedMasterKey?.let { keyBytes ->
@@ -4070,6 +5332,19 @@ class EvidenceVaultStore internal constructor(
                 return existing.copyOf()
             }
         }
+        val existingV2 = try {
+            secureStore.loadItem(KEYSTORE_SERVICE, masterKeyV2Account)
+        } catch (_: KeystoreLockedException) {
+            throw VaultError.Locked
+        } catch (_: KeystoreCorruptionException) {
+            throw VaultError.CorruptedData
+        } catch (_: Exception) {
+            throw VaultError.CorruptedData
+        }
+        if (existingV2 != null) {
+            Arrays.fill(existingV2, 0.toByte())
+            throw VaultError.Locked
+        }
         val existingRaw = try {
             secureStore.loadItem(KEYSTORE_SERVICE, masterKeyAccount)
         } catch (_: KeystoreLockedException) {
@@ -4099,34 +5374,7 @@ class EvidenceVaultStore internal constructor(
             throw VaultError.CorruptedData
         }
 
-        val stillValidBeforeCreate = synchronized(stateLock) {
-            unlockEpoch.get() == expectedEpoch && (!requireUnlocked || _isUnlocked.value)
-        }
-        if (!stillValidBeforeCreate) {
-            throw VaultError.Locked
-        }
-
-        val freshKey = AesGcmCrypto.generateRandomKey()
-        try {
-            secureStore.saveItem(freshKey, KEYSTORE_SERVICE, masterKeyAccount)
-            val stillValidAfterCreate = synchronized(stateLock) {
-                unlockEpoch.get() == expectedEpoch && (!requireUnlocked || _isUnlocked.value)
-            }
-            if (!stillValidAfterCreate) {
-                Arrays.fill(freshKey, 0.toByte())
-                throw VaultError.Locked
-            }
-            return freshKey
-        } catch (_: KeystoreLockedException) {
-            Arrays.fill(freshKey, 0.toByte())
-            throw VaultError.Locked
-        } catch (locked: VaultError.Locked) {
-            Arrays.fill(freshKey, 0.toByte())
-            throw locked
-        } catch (_: Exception) {
-            Arrays.fill(freshKey, 0.toByte())
-            throw VaultError.CorruptedData
-        }
+        throw VaultError.Locked
     }
 
     private fun cacheMasterKeyIfUnlocked(keyCopy: ByteArray, expectedEpoch: Long) {
@@ -4137,7 +5385,11 @@ class EvidenceVaultStore internal constructor(
         }
     }
 
-    private fun loadManifest(directory: File, masterKey: ByteArray): List<VaultItem> {
+    private fun loadManifest(
+        directory: File,
+        masterKey: ByteArray,
+        allowLegacyUnboundAad: Boolean = !enforceStrictV3Aad,
+    ): List<VaultItem> {
         val manifestFile = File(directory, MANIFEST_FILENAME)
         if (!manifestFile.exists()) {
             return emptyList()
@@ -4151,6 +5403,7 @@ class EvidenceVaultStore internal constructor(
             encrypted = encrypted,
             masterKey = masterKey,
             associatedData = MANIFEST_AAD_BYTES,
+            allowLegacyUnboundAad = allowLegacyUnboundAad,
         )
         return try {
             KeBenJson.decodeFromString(
@@ -4190,12 +5443,14 @@ class EvidenceVaultStore internal constructor(
         encrypted: ByteArray,
         masterKey: ByteArray,
         associatedData: ByteArray = ByteArray(0),
+        allowLegacyUnboundAad: Boolean = !enforceStrictV3Aad,
     ): ByteArray {
         return try {
             AesGcmCrypto.open(
                 combined = encrypted,
                 key = masterKey,
                 associatedData = associatedData,
+                allowLegacyUnboundAad = allowLegacyUnboundAad,
             )
         } catch (_: KeystoreCorruptionException) {
             throw VaultError.CorruptedData
@@ -4297,15 +5552,15 @@ class EvidenceVaultStore internal constructor(
     }
 
     private fun decodeBitmapOnAndroid(bytes: ByteArray): Bitmap? {
-        if (Build.VERSION.SDK_INT == 0 || bytes.isEmpty()) {
-            return null
-        }
-        return try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } catch (_: Throwable) {
-            null
-        }
+        return MediaBitmapSupport.decodeBoundedBitmap(bytes)
     }
+
+    private data class BiometricUnlockKeyState(
+        val envelope: VaultMasterKeyEnvelopeV2?,
+        val hasLegacyV1: Boolean,
+        val hasExistingVaultData: Boolean,
+        val hasPin: Boolean,
+    )
 
     private data class CachedThrottleRecord(
         val record: StoredPinThrottleRecord,
@@ -4326,6 +5581,8 @@ class EvidenceVaultStore internal constructor(
         val pinThrottleProbe: StoreReadResult<StoredPinThrottleRecord>,
         val sharedPasscodeThrottleProbe: StoreReadResult<StoredPinThrottleRecord>,
     )
+
+    private class PdfExportSizeLimitExceededException : RuntimeException()
 
     private class SizeCappedFileOutputStream(
         private val targetFile: File,
@@ -4504,10 +5761,43 @@ class EvidenceVaultStore internal constructor(
 
         const val KEYSTORE_SERVICE = "com.keben.vault"
         const val MASTER_KEY_ACCOUNT_PREFIX = "vault.masterkey.v1"
+        const val MASTER_KEY_V2_ACCOUNT_PREFIX = "vault.masterkey.v2"
+        const val FORMAT_V3_MARKER_ACCOUNT_PREFIX = "vault.format.v3"
         const val PIN_ACCOUNT_PREFIX = "vault.pin.v1"
         const val PIN_THROTTLE_ACCOUNT_PREFIX = "vault.pin.throttle.v1"
         const val SHARED_PASSCODE_ACCOUNT_PREFIX = "vault.sharedpasscode.v1"
         const val SHARED_PASSCODE_THROTTLE_ACCOUNT_PREFIX = "vault.sharedpasscode.throttle.v1"
+
+        private const val MASTER_KEY_ENVELOPE_VERSION = 2
+        private const val AES_ALGORITHM = "AES"
+        private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val SCOPE_HASH_SUFFIX_LENGTH = 12
+        private val FORMAT_V3_MARKER_VALUE: ByteArray = "v3".toByteArray(Charsets.UTF_8)
+        private val PIN_WRAP_SALT_DOMAIN_PREFIX: ByteArray = "KBNV2:pin-kek-salt:".toByteArray(Charsets.UTF_8)
+        private val inMemoryTestBiometricSlotKeysLock = Any()
+        private val inMemoryTestBiometricSlotKeys = WeakHashMap<SecureKeyValueStore, MutableMap<String, SecretKey>>()
+
+        private fun buildPinWrapSalt(randomSalt: ByteArray): ByteArray {
+            val combined = ByteArray(PIN_WRAP_SALT_DOMAIN_PREFIX.size + randomSalt.size)
+            System.arraycopy(PIN_WRAP_SALT_DOMAIN_PREFIX, 0, combined, 0, PIN_WRAP_SALT_DOMAIN_PREFIX.size)
+            System.arraycopy(randomSalt, 0, combined, PIN_WRAP_SALT_DOMAIN_PREFIX.size, randomSalt.size)
+            return combined
+        }
+
+        private fun getOrCreateInMemoryBiometricSlotKey(
+            store: SecureKeyValueStore,
+            scope: String?,
+        ): SecretKey {
+            val scopeKey = scope ?: "default"
+            synchronized(inMemoryTestBiometricSlotKeysLock) {
+                val perScope = inMemoryTestBiometricSlotKeys.getOrPut(store) { HashMap() }
+                return perScope.getOrPut(scopeKey) {
+                    val generator = KeyGenerator.getInstance(AES_ALGORITHM)
+                    generator.init(AesGcmCrypto.KEY_SIZE_BITS)
+                    generator.generateKey()
+                }
+            }
+        }
 
         private const val MANIFEST_FILENAME = "manifest.enc"
         private const val ITEMS_SUBDIRECTORY = "items"
@@ -4586,6 +5876,7 @@ class EvidenceVaultStore internal constructor(
             if (trimmed.isEmpty()) {
                 return null
             }
+            var replacedAny = false
             val safe = buildString(trimmed.length) {
                 for (character in trimmed) {
                     val isSafe = character in 'a'..'z' ||
@@ -4593,10 +5884,23 @@ class EvidenceVaultStore internal constructor(
                         character in '0'..'9' ||
                         character == '_' ||
                         character == '-'
-                    append(if (isSafe) character else '_')
+                    if (isSafe) {
+                        append(character)
+                    } else {
+                        replacedAny = true
+                        append('_')
+                    }
                 }
             }
-            return safe.ifEmpty { null }
+            if (safe.isEmpty()) {
+                return null
+            }
+            if (!replacedAny) {
+                return safe
+            }
+            val disambiguator = AesGcmCrypto.sha256Hex(trimmed.toByteArray(Charsets.UTF_8))
+                .take(SCOPE_HASH_SUFFIX_LENGTH)
+            return "${safe}_$disambiguator"
         }
 
         fun sanitizedVideoExtension(raw: String): String {
@@ -4938,7 +6242,8 @@ class EvidenceVaultStore internal constructor(
                         name.startsWith("keben-ithumb-") ||
                         name.startsWith("keben-pdfimg-") ||
                         name.startsWith("keben-upload-") ||
-                        name.startsWith("keben-picked-")
+                        name.startsWith("keben-picked-") ||
+                        name.startsWith("keben-v3mig-")
                 )
                 if (!isExportedPdf && !isVideoPlaybackTemp && !isMediaTemp) {
                     continue

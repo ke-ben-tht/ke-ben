@@ -568,7 +568,7 @@ fun CaseDetailScreen(
             currentIsForeground() &&
             latestIsTabVisible &&
             selectedTab == CaseDetailTab.CHAT &&
-            detail != null &&
+            detail?.caseItem?.id == currentCaseId &&
             appState.currentSession != null
         ) {
             notifications.setActiveThread(MessageThreadKey.CaseThread(currentCaseId))
@@ -1018,7 +1018,7 @@ fun CaseDetailScreen(
                     apiError.statusCode == 400 &&
                     apiError.serverMessage.contains("transition", ignoreCase = true)
                 ) {
-                    launch {
+                    coroutineScope.launch {
                         loadDetail(showSpinner = false, isBackgroundPoll = true)
                     }
                 }
@@ -4164,15 +4164,19 @@ private fun CaseMetadataRow(
         Row(
             modifier = modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = label,
                 style = typography.detail,
                 color = colors.textSecondary,
+                modifier = Modifier
+                    .weight(0.42f, fill = false)
+                    .padding(end = 12.dp),
             )
-            Spacer(modifier = Modifier.weight(1f))
-            SelectionContainer {
+            SelectionContainer(
+                modifier = Modifier.weight(0.58f, fill = false),
+            ) {
                 Text(
                     text = value,
                     style = typography.detailMedium,

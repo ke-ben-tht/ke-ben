@@ -1,6 +1,7 @@
 package com.keben.app.features.vault
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -160,14 +161,35 @@ class VaultPdfExporter internal constructor(
 
         var currentPage: PdfDocument.Page? = null
         var currentCanvas: Canvas? = null
+        val activePageBitmaps = ArrayList<Bitmap>()
         var pageNumber = 0
         var cursorY = MARGIN_PT
         val validatingStream = HeaderValidatingOutputStream(outputStream)
 
-        fun startNewPage(): Boolean {
-            currentPage?.let { activePage ->
-                document.finishPage(activePage)
+        fun recycleActivePageBitmaps() {
+            for (bitmap in activePageBitmaps) {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
             }
+            activePageBitmaps.clear()
+        }
+
+        fun finishActivePage() {
+            val activePage = currentPage
+            currentPage = null
+            currentCanvas = null
+            try {
+                if (activePage != null) {
+                    document.finishPage(activePage)
+                }
+            } finally {
+                recycleActivePageBitmaps()
+            }
+        }
+
+        fun startNewPage(): Boolean {
+            finishActivePage()
             pageNumber += 1
             val pageInfo = PdfDocument.PageInfo.Builder(
                 PAGE_WIDTH_PT,
@@ -175,9 +197,9 @@ class VaultPdfExporter internal constructor(
                 pageNumber,
             ).create()
             val nextPage = document.startPage(pageInfo) ?: return false
+            currentPage = nextPage
             val nextCanvas = nextPage.canvas ?: return false
             nextCanvas.drawColor(Color.WHITE)
-            currentPage = nextPage
             currentCanvas = nextCanvas
             cursorY = MARGIN_PT
             return true
@@ -202,14 +224,57 @@ class VaultPdfExporter internal constructor(
                 .setIncludePad(false)
                 .build()
             val heightPt = layout.height.toFloat()
-            if (!ensureSpace(heightPt + spacingAfterPt)) {
-                return false
+            val maxPageContentHeightPt = BOTTOM_LIMIT_PT - MARGIN_PT
+            if (heightPt <= maxPageContentHeightPt) {
+                if (!ensureSpace(heightPt + spacingAfterPt)) {
+                    return false
+                }
+                val canvas = currentCanvas ?: return false
+                canvas.withTranslation(MARGIN_PT, cursorY) {
+                    layout.draw(this)
+                }
+                cursorY += heightPt + spacingAfterPt
+                return true
             }
-            val canvas = currentCanvas ?: return false
-            canvas.withTranslation(MARGIN_PT, cursorY) {
-                layout.draw(this)
+            val lineCount = layout.lineCount
+            var startLine = 0
+            while (startLine < lineCount) {
+                val availableHeight = BOTTOM_LIMIT_PT - cursorY
+                if (availableHeight < layout.getLineBottom(startLine) - layout.getLineTop(startLine)) {
+                    if (cursorY > MARGIN_PT) {
+                        if (!startNewPage()) {
+                            return false
+                        }
+                        continue
+                    }
+                }
+                val startTop = layout.getLineTop(startLine)
+                var endLine = startLine
+                while (endLine < lineCount) {
+                    val sliceHeight = (layout.getLineBottom(endLine) - startTop).toFloat()
+                    if (endLine > startLine && cursorY + sliceHeight > BOTTOM_LIMIT_PT) {
+                        break
+                    }
+                    endLine += 1
+                }
+                val sliceEndY = layout.getLineBottom(endLine - 1).toFloat()
+                val sliceHeightPt = sliceEndY - startTop.toFloat()
+                val canvas = currentCanvas ?: return false
+                canvas.save()
+                try {
+                    canvas.translate(MARGIN_PT, cursorY - startTop.toFloat())
+                    canvas.clipRect(0f, startTop.toFloat(), CONTENT_WIDTH_PT, sliceEndY)
+                    layout.draw(canvas)
+                } finally {
+                    canvas.restore()
+                }
+                cursorY += sliceHeightPt
+                startLine = endLine
+                if (startLine < lineCount && !startNewPage()) {
+                    return false
+                }
             }
-            cursorY += heightPt + spacingAfterPt
+            cursorY += spacingAfterPt
             return true
         }
 
@@ -243,6 +308,7 @@ class VaultPdfExporter internal constructor(
                 targetHeightPx = targetHeightPx,
                 preferRgb565ForJpeg = true,
             ) ?: return true
+            var handedOffToPage = false
             try {
                 val bitmapWidth = decodedBitmap.width
                 val bitmapHeight = decodedBitmap.height
@@ -266,10 +332,14 @@ class VaultPdfExporter internal constructor(
                     cursorY + fitted.second,
                 )
                 canvas.drawBitmap(decodedBitmap, null, targetRect, bitmapPaint)
+                activePageBitmaps.add(decodedBitmap)
+                handedOffToPage = true
                 cursorY += fitted.second + IMAGE_SPACING_AFTER_PT
                 return true
             } finally {
-                decodedBitmap.recycle()
+                if (!handedOffToPage) {
+                    decodedBitmap.recycle()
+                }
             }
         }
 
@@ -392,12 +462,11 @@ class VaultPdfExporter internal constructor(
             }
             return false
         } finally {
-            currentPage?.let { activePage ->
-                try {
-                    document.finishPage(activePage)
-                } catch (_: Throwable) {
-                }
+            try {
+                finishActivePage()
+            } catch (_: Throwable) {
             }
+            recycleActivePageBitmaps()
             try {
                 document.close()
             } catch (_: Throwable) {
