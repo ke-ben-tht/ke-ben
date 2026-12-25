@@ -17,9 +17,12 @@ import com.keben.app.core.models.FriendMessageReply
 import com.keben.app.core.models.FriendReactionPalette
 import com.keben.app.core.models.FriendSseEvent
 import com.keben.app.core.models.KeBenJson
+import com.keben.app.core.models.MoodCheckinRequest
 import com.keben.app.core.models.SchoolLevel
 import com.keben.app.core.models.UpdateSchoolRequest
+import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.models.UserProfile
+import com.keben.app.core.models.Who5Request
 import com.keben.app.core.networking.APIClient
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.networking.CaseSseParser
@@ -2264,5 +2267,74 @@ class APIClientTest {
         } finally {
             tempFile.delete()
         }
+    }
+
+    @Test
+    fun testConditionalEtagCachingAndInvalidationForProfileCheckinsAndWho5() = runTest {
+        val session = createSession()
+        val profileJson = """{"id":"usr_etag","username":"hs_etag","name":"Học sinh","role":"student"}"""
+        val checkinJson = """
+            {"checkins":[{"id":"chk_1","user_id":"usr_etag","mood_level":4,"created_at":"2026-12-20T08:00:00Z"}]}
+        """.trimIndent()
+        val who5Json = """
+            {"assessments":[{"id":"who_1","user_id":"usr_etag","q1":4,"q2":4,"q3":3,"q4":4,"q5":4,"total_score":19,"created_at":"2026-12-20T08:00:00Z"}]}
+        """.trimIndent()
+
+        server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"me-1\"").setBody(profileJson))
+        server.enqueue(MockResponse().setResponseCode(304).addHeader("ETag", "\"me-1\""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(profileJson))
+        server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"me-2\"").setBody(profileJson))
+
+        assertEquals("usr_etag", client.profile(auth = session).id)
+        assertEquals("usr_etag", client.profile(auth = session).id)
+        client.updatePreferences(preferences = UserPreferences(aiNickname = "Mây"), auth = session)
+        assertEquals("usr_etag", client.profile(auth = session).id)
+
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("\"me-1\"", server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("PATCH", server.takeRequest().method)
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+
+        server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"chk-1\"").setBody(checkinJson))
+        server.enqueue(MockResponse().setResponseCode(304).addHeader("ETag", "\"chk-1\""))
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody(
+                """{"checkin":{"id":"chk_2","user_id":"usr_etag","mood_level":5,"created_at":"2026-12-21T08:00:00Z"},"suggest_support":false}""",
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"chk-2\"").setBody(checkinJson))
+
+        assertEquals(1, client.listMoodCheckins(auth = session).size)
+        assertEquals(1, client.listMoodCheckins(auth = session).size)
+        client.createMoodCheckin(input = MoodCheckinRequest(moodLevel = 5), auth = session)
+        assertEquals(1, client.listMoodCheckins(auth = session).size)
+
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("\"chk-1\"", server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("POST", server.takeRequest().method)
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+
+        server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"who-1\"").setBody(who5Json))
+        server.enqueue(MockResponse().setResponseCode(304).addHeader("ETag", "\"who-1\""))
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody(
+                """{"assessment":{"id":"who_2","user_id":"usr_etag","q1":5,"q2":5,"q3":5,"q4":5,"q5":5,"total_score":25,"created_at":"2026-12-21T08:00:00Z"},"suggest_counselor":false,"guidance_note":"Ổn"}""",
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"who-2\"").setBody(who5Json))
+
+        assertEquals(1, client.listWho5(auth = session).size)
+        assertEquals(1, client.listWho5(auth = session).size)
+        client.createWho5(input = Who5Request(q1 = 5, q2 = 5, q3 = 5, q4 = 5, q5 = 5), auth = session)
+        assertEquals(1, client.listWho5(auth = session).size)
+
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("\"who-1\"", server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("POST", server.takeRequest().method)
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+
+        assertTrue(client.trackedMutationBucketCount() >= 3)
+        client.trimMemoryCaches()
+        assertEquals(0, client.trackedMutationBucketCount())
     }
 }

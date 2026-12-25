@@ -153,6 +153,7 @@ private class ReconcileTrackingNotificationCoordinator(
         session: AuthSession,
         force: Boolean,
         skipFriendsFetch: Boolean,
+        skipCasesFetch: Boolean,
         casesProvider: (suspend () -> List<CaseItem>)?,
         onAuthError: ((ApiError) -> Unit)?,
     ): MessageSyncOutcome {
@@ -1157,6 +1158,147 @@ class AppStateSecurityAndRealtimeTest {
                 ).isEmpty(),
             )
         } finally {
+            testScope.cancel()
+            okHttp.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun caseRealtimeTracksConnectionStateAndSkipsCasesSyncWhenReconciled() = runBlocking {
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val streamOpened = CountDownLatch(1)
+        val streamWriter = PipedOutputStream()
+        val streamReader = PipedInputStream(streamWriter)
+        val observedSkipCasesFlags = CopyOnWriteArrayList<Boolean>()
+
+        val sseInterceptor = Interceptor { chain ->
+            val request = chain.request()
+            if (request.url.encodedPath == "/api/cases/events") {
+                streamOpened.countDown()
+                val responseBody = streamReader.source().buffer().asResponseBody(
+                    contentType = "text/event-stream".toMediaType(),
+                    contentLength = -1L,
+                )
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "text/event-stream")
+                    .body(responseBody)
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        }
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor(sseInterceptor)
+            .build()
+
+        val skipRecordingCoordinator = object : AppNotificationCoordinator {
+            override val isEnabled: Boolean = true
+            override val isInAppTrackingEnabled: Boolean = true
+            override val hasFriendsBaseline: Boolean = true
+            override val hasCasesBaseline: Boolean = true
+            override val isSyncInProgress: Boolean = false
+            override val requiresFriendsReconcile: Boolean = false
+            override var requiresCasesReconcile: Boolean = false
+
+            override fun bindSession(session: AuthSession?) = Unit
+            override fun syncUserPreferences(prefs: UserPreferences) = Unit
+            override fun clearForSignOut(userId: String?) = Unit
+            override fun requestFriendsReconcile() = Unit
+            override fun requestCasesReconcile() {
+                requiresCasesReconcile = true
+            }
+
+            override suspend fun awaitInFlightSync(): MessageSyncOutcome? = null
+            override suspend fun handleRealtimeFriendMessage(
+                message: FriendMessage,
+                friendshipId: String,
+                userId: String,
+            ) = Unit
+
+            override suspend fun handleRealtimeFriendMessageRecalled(
+                friendshipId: String,
+                messageId: String?,
+                isLatestMessage: Boolean,
+                userId: String,
+            ) = Unit
+
+            override suspend fun handleRealtimeFriendshipRemoved(
+                friendshipId: String,
+                userId: String,
+            ) = Unit
+
+            override suspend fun handleRealtimeCaseEvent(
+                event: CaseSseEvent,
+                session: AuthSession,
+                api: APIClient,
+            ) = Unit
+
+            override suspend fun syncNow(
+                api: APIClient,
+                session: AuthSession,
+                force: Boolean,
+                skipFriendsFetch: Boolean,
+                skipCasesFetch: Boolean,
+                casesProvider: (suspend () -> List<CaseItem>)?,
+                onAuthError: ((ApiError) -> Unit)?,
+            ): MessageSyncOutcome {
+                observedSkipCasesFlags.add(skipCasesFetch)
+                return MessageSyncOutcome.Skipped
+            }
+        }
+
+        val session = AuthSession(
+            userId = "usr_case_conn_1",
+            username = "hs_case_conn",
+            name = "Học sinh",
+            hasPasscode = false,
+            token = "tok_case_conn",
+            serverHost = "https://case-conn.invalid",
+        )
+        val sessionStore = SessionStore(InMemoryKeyValueStore())
+        sessionStore.save(session)
+        val appState = AppState(
+            sessionStore = sessionStore,
+            api = APIClient(baseClient = okHttp),
+            notifications = skipRecordingCoordinator,
+            friendRealtime = FriendRealtimeHub(externalScope = testScope),
+            externalScope = testScope,
+        )
+
+        try {
+            assertFalse(appState.isCaseRealtimeConnected.value)
+            appState.syncMessageNotificationsWithOutcome(force = false)
+            assertEquals(listOf(false), observedSkipCasesFlags.toList())
+
+            val streamJob = launch(Dispatchers.Default) {
+                appState.runCaseRealtime(auth = session)
+            }
+            assertTrue(streamOpened.await(3, TimeUnit.SECONDS))
+            waitUntilTrue { appState.isCaseRealtimeConnected.value }
+
+            appState.syncMessageNotificationsWithOutcome(force = false)
+            assertEquals(listOf(false, true), observedSkipCasesFlags.toList())
+
+            appState.syncMessageNotificationsWithOutcome(force = true)
+            assertEquals(listOf(false, true, false), observedSkipCasesFlags.toList())
+
+            appState.signOut()
+            assertFalse(appState.isCaseRealtimeConnected.value)
+            streamWriter.close()
+            streamJob.join()
+        } finally {
+            runCatching { streamWriter.close() }
+            runCatching { streamReader.close() }
             testScope.cancel()
             okHttp.connectionPool.evictAll()
         }

@@ -29,7 +29,7 @@ import com.keben.app.features.vault.VaultItem
 import com.keben.app.features.vault.VaultMasterKeyEnvelopeV2
 import com.keben.app.features.vault.VaultPdfExporter
 import com.keben.app.features.vault.VaultUnlockResult
-import com.keben.app.features.vault.ZeroableByteArrayOutputStream
+import com.keben.app.core.security.ZeroableByteArrayOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -2069,7 +2069,11 @@ class EvidenceVaultStoreTest {
         assertTrue(handedOffResult === exactBacking)
         assertArrayEquals(exactPayload, handedOffResult)
 
-        val overflowStream = ZeroableByteArrayOutputStream(initialCapacity = 16, maxBytes = 32)
+        val overflowStream = ZeroableByteArrayOutputStream(
+            initialCapacity = 16,
+            maxBytes = 32,
+            onOverflow = { VaultError.FileTooLarge },
+        )
         val secretChunk = ByteArray(32) { index -> ((index % 200) + 1).toByte() }
         overflowStream.write(secretChunk)
         val overflowBacking = overflowStream.backingBuffer
