@@ -127,6 +127,7 @@ dependencies {
 
     implementation(libs.core.ktx)
     implementation(libs.core.splashscreen)
+    implementation(libs.profileinstaller)
 
     implementation(libs.okhttp)
     implementation(libs.serialization.json)

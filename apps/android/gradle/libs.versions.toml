@@ -7,6 +7,7 @@ activityCompose = "1.13.0"
 lifecycle = "2.11.1"
 coreKtx = "1.19.1"
 coreSplashscreen = "1.2.0"
+profileinstaller = "1.4.0"
 okhttp = "5.5.1"
 serializationJson = "1.10.0"
 coroutines = "1.10.2"
@@ -43,6 +44,7 @@ lifecycle-process = { group = "androidx.lifecycle", name = "lifecycle-process", 
 
 core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }
+profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 okhttp-mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "okhttp" }
