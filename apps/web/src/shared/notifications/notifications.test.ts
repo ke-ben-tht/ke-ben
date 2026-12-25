@@ -197,6 +197,96 @@ describe('web notifications audio and push', () => {
         }
     });
 
+    it('caches decoded Web Audio buffers for overlapping playback without Audio cloning and falls back cleanly on decode error', async () => {
+        vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
+        const audioCtorSpy = vi.fn();
+        class FallbackAudio {
+            preload = '';
+            volume = 1;
+            currentTime = 0;
+            paused = true;
+            ended = false;
+            muted = false;
+            play = vi.fn(() => Promise.resolve());
+            constructor(public readonly url: string) {
+                audioCtorSpy(url);
+            }
+        }
+        vi.stubGlobal('Audio', FallbackAudio);
+
+        const startedSources: Array<{
+            buffer: unknown;
+            gainValue: number;
+            start: ReturnType<typeof vi.fn>;
+            stop: ReturnType<typeof vi.fn>;
+            disconnect: ReturnType<typeof vi.fn>;
+            onended: (() => void) | null;
+        }> = [];
+        const decodeAudioDataSpy = vi.fn(async (buf: ArrayBuffer) => ({ byteLength: buf.byteLength }) as unknown as AudioBuffer);
+        class FakeAudioContext {
+            state: AudioContextState = 'running';
+            destination = {};
+            resume = vi.fn(async () => {
+                this.state = 'running';
+            });
+            close = vi.fn(async () => {
+                this.state = 'closed';
+            });
+            decodeAudioData = decodeAudioDataSpy;
+            createGain = vi.fn(() => ({
+                gain: { value: 1 },
+                connect: vi.fn(),
+                disconnect: vi.fn(),
+            }));
+            createBufferSource = vi.fn(() => {
+                let connectedGain: { gain: { value: number } } | null = null;
+                const source = {
+                    buffer: null as unknown,
+                    get gainValue() {
+                        return connectedGain?.gain.value ?? 1;
+                    },
+                    connect: vi.fn((node: { gain: { value: number } }) => {
+                        connectedGain = node;
+                    }),
+                    disconnect: vi.fn(),
+                    start: vi.fn(),
+                    stop: vi.fn(),
+                    onended: null as (() => void) | null,
+                };
+                startedSources.push(source);
+                return source;
+            });
+        }
+        vi.stubGlobal('AudioContext', FakeAudioContext);
+
+        const fetchSpy = vi.fn(async (url: string) => ({
+            ok: url !== '/sounds/urgent.mp3',
+            arrayBuffer: async () => new ArrayBuffer(16),
+        }));
+        vi.stubGlobal('fetch', fetchSpy);
+
+        playNotificationSound('pop', { force: true });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        playNotificationSound('pop', { force: true });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).toHaveBeenCalledWith('/sounds/pop.mp3');
+        expect(decodeAudioDataSpy).toHaveBeenCalledTimes(1);
+        expect(startedSources).toHaveLength(2);
+        expect(startedSources[0].start).toHaveBeenCalledWith(0);
+        expect(startedSources[1].start).toHaveBeenCalledWith(0);
+        expect(startedSources[0].gainValue).toBeCloseTo(0.72);
+        expect(audioCtorSpy).not.toHaveBeenCalled();
+
+        setActiveSoundMutedState('stu_1', true);
+        expect(startedSources[0].stop).toHaveBeenCalledTimes(1);
+        expect(startedSources[1].stop).toHaveBeenCalledTimes(1);
+
+        playNotificationSound('urgent', { force: true });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(audioCtorSpy).toHaveBeenCalledWith('/sounds/urgent.mp3');
+    });
+
     it('decodes base64url VAPID key and manages Web Push subscription lifecycle', async () => {
         const bytes = urlBase64ToUint8Array('AQAB');
         expect(Array.from(bytes)).toEqual([1, 0, 1]);
@@ -371,6 +461,7 @@ describe('web notifications audio and push', () => {
         const firstAsset = dispatchFetch('https://app.test/assets/app-123.js');
         expect(firstAsset.responded).not.toBeNull();
         await firstAsset.responded;
+        await Promise.all(firstAsset.pending);
         expect(fetchSpy).toHaveBeenCalledTimes(1);
 
         const secondAsset = dispatchFetch('https://app.test/assets/app-123.js');
@@ -380,6 +471,11 @@ describe('web notifications audio and push', () => {
         const soundFetch = dispatchFetch('https://app.test/sounds/notify.mp3');
         await soundFetch.responded;
         await Promise.all(soundFetch.pending);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+        const cachedSoundFetch = dispatchFetch('https://app.test/sounds/notify.mp3');
+        await cachedSoundFetch.responded;
+        await Promise.all(cachedSoundFetch.pending);
         expect(fetchSpy).toHaveBeenCalledTimes(2);
 
         const themeInitFetch = dispatchFetch('https://app.test/theme-init.js');
@@ -509,8 +605,9 @@ describe('web notifications audio and push', () => {
         await safeClickPromise;
         expect(openWindowSpy).toHaveBeenLastCalledWith('/?case=cas_1#top');
 
-        for (let assetIndex = 0; assetIndex < 85; assetIndex += 1) {
+        for (let assetIndex = 0; assetIndex < 165; assetIndex += 1) {
             let assetResponse: Promise<unknown> = Promise.resolve();
+            const pendingTasks: Promise<unknown>[] = [];
             listeners.get('fetch')?.({
                 request: {
                     url: `https://app.test/assets/chunk-${assetIndex}.js`,
@@ -521,13 +618,16 @@ describe('web notifications audio and push', () => {
                 respondWith: (pending: Promise<unknown>) => {
                     assetResponse = pending;
                 },
-                waitUntil: () => {},
+                waitUntil: (pending: Promise<unknown>) => {
+                    pendingTasks.push(pending);
+                },
             });
             await assetResponse;
+            await Promise.all(pendingTasks);
         }
 
         const staticCache = cacheStores.get('keben-static-v3')!;
-        expect(staticCache.size).toBe(80);
+        expect(staticCache.size).toBe(160);
         expect(staticCache.has('https://app.test/sounds/notify.mp3')).toBe(true);
         expect(staticCache.has('https://app.test/sounds/pop.mp3')).toBe(true);
         expect(staticCache.has('https://app.test/sounds/send.mp3')).toBe(true);

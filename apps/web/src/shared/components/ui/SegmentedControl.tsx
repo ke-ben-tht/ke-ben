@@ -47,7 +47,7 @@ export function SegmentedControl<T extends string = string>({
             return `${option.value}\u0000${option.label}\u0000${option.disabled ? '1' : '0'}\u0000${accessoryKey}`;
         })
         .join('\u0001');
-    const indicator = useSlidingIndicator(contentRef, value, optionsSignature);
+    const indicatorRef = useSlidingIndicator(contentRef, value, optionsSignature);
 
     useLayoutEffect(() => {
         const trackNode = trackRef.current;
@@ -135,10 +135,8 @@ export function SegmentedControl<T extends string = string>({
             <div ref={trackRef} className="segmented-control-track" role={isTabs ? 'presentation' : undefined}>
                 <div ref={contentRef} className="segmented-control-content" role={isTabs ? 'presentation' : undefined}>
                     <span
+                        ref={indicatorRef}
                         className="sliding-indicator segmented-control-indicator"
-                        style={indicator.style}
-                        data-ready={indicator.ready ? 'true' : undefined}
-                        data-animated={indicator.animated ? 'true' : undefined}
                         aria-hidden="true"
                     />
                     {options.map((option, index) => {

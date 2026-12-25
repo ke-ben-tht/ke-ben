@@ -1,6 +1,7 @@
 import { lazy, Suspense, type ReactNode } from 'react';
 import { ShieldPose } from '../../shared/components/ShieldPose';
 import { KeBenShield } from '../../shared/components/KeBenShield';
+import { usePrefersReducedMotion } from '../../shared/motion';
 import { SilentFallbackBoundary } from './AppErrorBoundary';
 import { getHttpErrorMeta } from './httpErrorCatalog';
 import './error-page.css';
@@ -41,6 +42,7 @@ export function HttpErrorPage({
     onRetry,
 }: HttpErrorPageProps) {
     const meta = getHttpErrorMeta(status);
+    const reducedMotion = usePrefersReducedMotion();
     const titleText = overrideTitle ?? meta.title;
     const descriptionText = overrideDescription ?? meta.description;
 
@@ -59,28 +61,30 @@ export function HttpErrorPage({
     return (
         <>
             <div className="intro-backdrop" aria-hidden="true">
-                <SilentFallbackBoundary>
-                    <Suspense fallback={null}>
-                        <AsciiBackdrop
-                            colors={isDark ? DARK_ERROR_GRADIENT_COLORS : LIGHT_ERROR_GRADIENT_COLORS}
-                            shape="horizon"
-                            characters="01"
-                            cellSize={20}
-                            density={0.68}
-                            gradientOpacity={isDark ? 0.78 : 0.34}
-                            glyphOpacity={isDark ? 0.54 : 0.46}
-                            depthOfField={0.55}
-                            glow={0.35}
-                            flicker={0}
-                            speed={0.45}
-                            grain={0}
-                            mouseInteraction={false}
-                            clickEffect="none"
-                            idleTimeoutMs={1200}
-                            lightMode={!isDark}
-                        />
-                    </Suspense>
-                </SilentFallbackBoundary>
+                {!reducedMotion ? (
+                    <SilentFallbackBoundary>
+                        <Suspense fallback={null}>
+                            <AsciiBackdrop
+                                colors={isDark ? DARK_ERROR_GRADIENT_COLORS : LIGHT_ERROR_GRADIENT_COLORS}
+                                shape="horizon"
+                                characters="01"
+                                cellSize={20}
+                                density={0.68}
+                                gradientOpacity={isDark ? 0.78 : 0.34}
+                                glyphOpacity={isDark ? 0.54 : 0.46}
+                                depthOfField={0.55}
+                                glow={0.35}
+                                flicker={0}
+                                speed={0.45}
+                                grain={0}
+                                mouseInteraction={false}
+                                clickEffect="none"
+                                idleTimeoutMs={1200}
+                                lightMode={!isDark}
+                            />
+                        </Suspense>
+                    </SilentFallbackBoundary>
+                ) : null}
             </div>
             <div className="error-page" data-error-group={meta.group} data-error-status={meta.status}>
                 {themeToggle ? <div className="error-tools">{themeToggle}</div> : null}

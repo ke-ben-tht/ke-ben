@@ -114,6 +114,7 @@ const MAX_CANVAS_PIXELS = 640_000;
 const MAX_FIELD_DIMENSION = 128;
 const IDLE_TARGET_FPS = 24;
 const ACTIVE_TARGET_FPS = 120;
+export const OFFSCREEN_SUSPEND_MS = 6000;
 const DEFAULT_COLORS: readonly string[] = ['#1e3fd8', '#f6f8ff', '#a5d8ff', '#38bdf8'];
 const DEFAULT_CHARACTERS = ' =+xX0S8#@';
 const DEFAULT_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
@@ -405,8 +406,7 @@ void main() {
   }
   float cutoff = smoothstep(0.03, 0.1, value);
   float cellAlpha = uOpacity * cutoff * mix(1.0, 0.35 + 0.65 * level, 0.55) * (1.0 - focus * 0.32);
-  float gradScaleEncoded = exp2(focus * 2.15) * 0.2;
-  outMeta = vec4(index / 255.0, cellAlpha, gradScaleEncoded, focus);
+  outMeta = vec4(index / 255.0, cellAlpha, focus, 0.0);
   if (uLight < 0.5) {
     vec3 light = field.rgb * 0.62 + vec3(0.05) * field.a;
     outGlyphColor = vec4(light * cellAlpha, 0.62 * field.a * cellAlpha);
@@ -426,8 +426,7 @@ uniform sampler2DArray uAtlas;
 uniform highp vec2 uCellInv;
 uniform highp vec2 uOffset;
 uniform highp ivec2 uGridMax;
-uniform vec2 uGradX;
-uniform vec2 uGradY;
+uniform float uBaseLod;
 uniform float uGlow;
 uniform float uGradient;
 uniform float uGrain;
@@ -436,10 +435,6 @@ uniform float uLight;
 in highp vec2 vUv;
 out vec4 outColor;
 ${COMMON_GLSL}
-float sampleLayer(float index, vec2 layerUv, float gradScale) {
-  return textureGrad(uAtlas, vec3(layerUv, index), uGradX * gradScale, uGradY * gradScale).r;
-}
-
 vec4 fetchGlyph(highp vec2 px) {
   highp vec2 coord = (px - uOffset) * uCellInv;
   highp vec2 cell = floor(coord);
@@ -449,10 +444,9 @@ vec4 fetchGlyph(highp vec2 px) {
   float index = floor(meta.x * 255.0 + 0.5);
   vec2 local = coord - cell;
   vec2 layerUv = local * vec2(${ATLAS_U_SPAN.toFixed(6)}, ${(-ATLAS_V_SPAN).toFixed(6)}) + vec2(${ATLAS_U_OFFSET.toFixed(6)}, ${ATLAS_V_OFFSET.toFixed(6)});
-  float gradScale = meta.z * 5.0;
-  float core = sampleLayer(index, layerUv, gradScale);
+  float focus = meta.z;
+  float core = textureLod(uAtlas, vec3(layerUv, index), uBaseLod + focus * 2.15).r;
   if (core <= 0.00001) return vec4(0.0);
-  float focus = meta.w;
   vec2 edge = min(local, 1.0 - local);
   if (focus > 0.01) {
     vec2 focusFade = smoothstep(vec2(0.0), vec2(0.14, 0.10), edge);
@@ -1048,7 +1042,10 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
         let frameSeed = 0;
         let grainClock = 0;
         let animationFrameId = 0;
+        let idleTimerId: number | null = null;
         let resizeFrameId = 0;
+        let suspendTimerId: number | null = null;
+        let suspendedResources = false;
         let hasSizedOnce = false;
         let rectDirty = true;
         let lastFrameTime = 0;
@@ -1316,8 +1313,7 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                 gl.uniform2f(compositeUniforms.uCellInv, 1 / cellWidth, 1 / cellHeight);
                 gl.uniform2f(compositeUniforms.uOffset, offsetX, offsetY);
                 gl.uniform2i(compositeUniforms.uGridMax, gridCols - 1, gridRows - 1);
-                gl.uniform2f(compositeUniforms.uGradX, ATLAS_U_SPAN / cellWidth, 0);
-                gl.uniform2f(compositeUniforms.uGradY, 0, ATLAS_V_SPAN / cellHeight);
+                gl.uniform1f(compositeUniforms.uBaseLod, Math.log2(ATLAS_CELL_HEIGHT / cellHeight));
                 gl.uniform1f(compositeUniforms.uGlow, current.glow * 0.36);
                 gl.uniform1f(compositeUniforms.uGradient, current.gradientOpacity);
                 gl.uniform1f(compositeUniforms.uGrain, current.grain);
@@ -1350,14 +1346,57 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
             }
         };
 
+        const clearSuspendTimer = (): void => {
+            if (suspendTimerId !== null) {
+                window.clearTimeout(suspendTimerId);
+                suspendTimerId = null;
+            }
+        };
+
+        const clearIdleTimer = (): void => {
+            if (idleTimerId !== null) {
+                window.clearTimeout(idleTimerId);
+                idleTimerId = null;
+            }
+        };
+
         const cancelScheduledFrame = (): void => {
+            clearIdleTimer();
             if (animationFrameId) {
                 cancelAnimationFrame(animationFrameId);
                 animationFrameId = 0;
             }
         };
 
-        const isPaused = (): boolean => disposed || !visible || document.hidden || (!windowFocused && shadersReady);
+        const releaseGpuObjects = (): void => {
+            if (!gl.isContextLost()) {
+                destroyRenderTarget(gl, fieldTarget);
+                destroyRenderTarget(gl, cellTarget);
+                if (atlas) {
+                    gl.deleteTexture(atlas.texture);
+                }
+                if (vao) {
+                    gl.deleteVertexArray(vao);
+                }
+                programs.forEach((entry) => gl.deleteProgram(entry.program));
+            }
+            fieldTarget = null;
+            cellTarget = null;
+            atlas = null;
+            atlasKey = '';
+            vao = null;
+            programs = [];
+            fieldProgram = null;
+            cellProgram = null;
+            compositeProgram = null;
+            parallel = null;
+            shadersReady = false;
+            hasDrawnFirstFrame = false;
+            canvas.classList.remove('ascii-backdrop-canvas--visible');
+        };
+
+        const isPaused = (): boolean =>
+            disposed || suspendedResources || !visible || document.hidden || (!windowFocused && shadersReady);
 
         const shouldAnimate = (now: number): boolean => {
             if (!shadersReady) {
@@ -1379,8 +1418,17 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
             return !isIdleExpired;
         };
 
-        const scheduleNextFrame = (): void => {
-            if (isPaused() || animationFrameId) {
+        const scheduleNextFrame = (delayMs = 0): void => {
+            if (isPaused() || animationFrameId || idleTimerId !== null) {
+                return;
+            }
+            if (delayMs > 4) {
+                idleTimerId = window.setTimeout(() => {
+                    idleTimerId = null;
+                    if (!isPaused() && !animationFrameId) {
+                        animationFrameId = requestAnimationFrame(tick);
+                    }
+                }, delayMs);
                 return;
             }
             animationFrameId = requestAnimationFrame(tick);
@@ -1411,11 +1459,14 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                 : hasInteraction
                     ? ACTIVE_TARGET_FPS
                     : IDLE_TARGET_FPS;
+            const frameIntervalMs = 1000 / targetFps;
             if (lastDrawAt > 0 && targetFps < 120) {
-                const frameIntervalMs = 1000 / targetFps;
-                if (now - lastDrawAt < frameIntervalMs - 2.5) {
+                const remainingMs = frameIntervalMs - (now - lastDrawAt);
+                if (remainingMs > 2.5) {
                     if (shouldAnimate(now)) {
-                        scheduleNextFrame();
+                        scheduleNextFrame(
+                            !hasInteraction && targetFps <= 30 ? Math.max(0, Math.round(remainingMs - 8)) : 0,
+                        );
                     } else {
                         lastFrameTime = 0;
                         lastDrawAt = 0;
@@ -1470,7 +1521,9 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                 }
                 return;
             }
-            scheduleNextFrame();
+            const nextDelayMs =
+                !hasInteraction && targetFps <= 30 ? Math.max(0, Math.round(frameIntervalMs - 14)) : 0;
+            scheduleNextFrame(nextDelayMs);
         };
 
         const wake = (immediate = false): void => {
@@ -1478,9 +1531,10 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                 return;
             }
             if (immediate) {
+                clearIdleTimer();
                 lastDrawAt = 0;
             }
-            if (!animationFrameId) {
+            if (!animationFrameId && idleTimerId === null) {
                 animationFrameId = requestAnimationFrame(tick);
             }
         };
@@ -1623,7 +1677,7 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
         let pointerDownBound = false;
         let scrollBound = false;
         const syncPointerListeners = (): void => {
-            const interactiveNow = visible && !reducedMotion;
+            const interactiveNow = visible && !document.hidden && !suspendedResources && !reducedMotion;
             const wantMove = interactiveNow && settingsRef.current.mouseInteraction;
             const wantDown = interactiveNow && settingsRef.current.clickEffect > 0;
             const wantScroll = wantMove || wantDown;
@@ -1650,11 +1704,71 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
             }
         };
 
+        const suspendResources = (): void => {
+            clearSuspendTimer();
+            if (disposed || suspendedResources) {
+                return;
+            }
+            suspendedResources = true;
+            cancelScheduledFrame();
+            trail.count = 0;
+            clicks.count = 0;
+            lastFrameTime = 0;
+            lastDrawAt = 0;
+            syncPointerListeners();
+            container.dataset.fallback = 'true';
+            releaseGpuObjects();
+            canvas.width = 0;
+            canvas.height = 0;
+        };
+
+        const scheduleSuspendWithGrace = (): void => {
+            clearSuspendTimer();
+            if (!suspendedResources && !disposed) {
+                suspendTimerId = window.setTimeout(() => {
+                    suspendTimerId = null;
+                    if ((document.hidden || !visible) && !disposed) {
+                        suspendResources();
+                    }
+                }, OFFSCREEN_SUSPEND_MS);
+            }
+        };
+
+        const resumeResources = (): void => {
+            clearSuspendTimer();
+            if (disposed || document.hidden || !visible) {
+                return;
+            }
+            suspendedResources = false;
+            rectDirty = true;
+            syncPointerListeners();
+            if (!fieldProgram && !initWebGLResources()) {
+                container.dataset.fallback = 'true';
+                return;
+            }
+            delete container.dataset.fallback;
+            introProgress = 1;
+            lastFrameTime = 0;
+            lastDrawAt = 0;
+            lastActivityAt = performance.now();
+            applyResize();
+        };
+
         const handleVisibilityChange = (): void => {
             if (document.hidden) {
                 cancelScheduledFrame();
+                trail.count = 0;
+                clicks.count = 0;
                 lastFrameTime = 0;
                 lastDrawAt = 0;
+                syncPointerListeners();
+                scheduleSuspendWithGrace();
+                return;
+            }
+            clearSuspendTimer();
+            syncPointerListeners();
+            if (visible && (suspendedResources || !fieldProgram)) {
+                resumeResources();
                 return;
             }
             lastFrameTime = 0;
@@ -1732,10 +1846,19 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                         lastFrameTime = 0;
                         lastDrawAt = 0;
                         syncPointerListeners();
+                        scheduleSuspendWithGrace();
                         return;
                     }
+                    if (document.hidden) {
+                        return;
+                    }
+                    clearSuspendTimer();
                     rectDirty = true;
                     syncPointerListeners();
+                    if (suspendedResources || !fieldProgram) {
+                        resumeResources();
+                        return;
+                    }
                     lastFrameTime = 0;
                     if (needsRedraw || shouldAnimate(performance.now())) {
                         wake(true);
@@ -1813,6 +1936,7 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                 return;
             }
             disposed = true;
+            clearSuspendTimer();
             cancelScheduledFrame();
             if (resizeFrameId) {
                 cancelAnimationFrame(resizeFrameId);

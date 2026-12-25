@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AsciiBackdrop } from './AsciiBackdrop';
+import { AsciiBackdrop, OFFSCREEN_SUSPEND_MS } from './AsciiBackdrop';
 
 interface MockWebGL2Tracker {
     context: WebGL2RenderingContext;
@@ -62,8 +62,7 @@ function createMockWebGL2Context(options: { parallelCompile?: boolean } = {}): M
         'uAtlas',
         'uCellInv',
         'uGridMax',
-        'uGradX',
-        'uGradY',
+        'uBaseLod',
         'uGlow',
         'uGradient',
         'uGrain',
@@ -325,8 +324,47 @@ describe('AsciiBackdrop', () => {
         expect(mockGl.attachedVertexShaders[0]).toBe(mockGl.attachedVertexShaders[1]);
         expect(mockGl.attachedVertexShaders[1]).toBe(mockGl.attachedVertexShaders[2]);
         expect(mockGl.fragmentSources[2]).toContain('if (core <= 0.00001) return vec4(0.0);');
+        expect(mockGl.fragmentSources[2]).toContain('textureLod(uAtlas,');
+        expect(mockGl.fragmentSources[2]).not.toContain('textureGrad');
 
         unmount();
+    });
+
+    it('suspends GPU resources after OFFSCREEN_SUSPEND_MS offscreen and recreates them on return', () => {
+        vi.useFakeTimers();
+        try {
+            const { container, unmount } = render(<AsciiBackdrop characters="S1" intro={false} />);
+            act(() => flushNextFrame(16));
+            expect(mockGl.drawArraysCount).toBe(3);
+
+            act(() => {
+                intersectionCallback?.(
+                    [{ isIntersecting: false } as IntersectionObserverEntry],
+                    {} as IntersectionObserver,
+                );
+            });
+            act(() => {
+                vi.advanceTimersByTime(OFFSCREEN_SUSPEND_MS + 50);
+            });
+            expect(
+                container.querySelector('.ascii-backdrop-container')?.getAttribute('data-fallback'),
+            ).toBe('true');
+            expect((mockGl.context.deleteProgram as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(3);
+
+            mockGl.drawArraysCount = 0;
+            act(() => {
+                intersectionCallback?.(
+                    [{ isIntersecting: true } as IntersectionObserverEntry],
+                    {} as IntersectionObserver,
+                );
+            });
+            act(() => flushNextFrame(16));
+            expect(mockGl.drawArraysCount).toBe(3);
+
+            unmount();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('renders the initial unfocused frame once KHR_parallel_shader_compile finishes and then pauses', () => {

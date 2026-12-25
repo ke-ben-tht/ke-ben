@@ -79,6 +79,7 @@ export const SpeakingShield = memo(function SpeakingShield({
     size = 90,
     className = '',
 }: SpeakingShieldProps) {
+    const containerRef = useRef<HTMLDivElement>(null);
     const bodyRef = useRef<SVGGElement>(null);
     const eyesMoveRef = useRef<SVGGElement>(null);
     const eyesOpenRef = useRef<SVGGElement>(null);
@@ -92,6 +93,9 @@ export const SpeakingShield = memo(function SpeakingShield({
 
     useEffect(() => {
         const initialPose = targetRef.current.pose;
+        let lastMouthD = '';
+        let lastMouthOpen: boolean | null = null;
+        let lastBlink = -1;
 
         const applyFrame = (
             bodyY: number,
@@ -113,19 +117,28 @@ export const SpeakingShield = memo(function SpeakingShield({
             if (eyesMoveRef.current) {
                 eyesMoveRef.current.style.transform = `translate3d(${eyeX.toFixed(1)}px, ${eyeY.toFixed(1)}px, 0)`;
             }
-            if (eyesOpenRef.current) {
-                eyesOpenRef.current.style.opacity = String(1 - blink);
-                eyesOpenRef.current.style.transform = `scaleY(${(1 - blink * 0.85).toFixed(3)})`;
-            }
-            if (eyesClosedRef.current) {
-                eyesClosedRef.current.style.opacity = String(blink);
+            if (blink !== lastBlink) {
+                lastBlink = blink;
+                if (eyesOpenRef.current) {
+                    eyesOpenRef.current.style.opacity = String(1 - blink);
+                    eyesOpenRef.current.style.transform = `scaleY(${(1 - blink * 0.85).toFixed(3)})`;
+                }
+                if (eyesClosedRef.current) {
+                    eyesClosedRef.current.style.opacity = String(blink);
+                }
             }
             if (mouthRef.current) {
-                mouthRef.current.setAttribute('d', mouthD);
-                mouthRef.current.setAttribute(
-                    'fill',
-                    mouthOpen ? 'color-mix(in srgb, currentColor 16%, transparent)' : 'none',
-                );
+                if (mouthD !== lastMouthD) {
+                    lastMouthD = mouthD;
+                    mouthRef.current.setAttribute('d', mouthD);
+                }
+                if (mouthOpen !== lastMouthOpen) {
+                    lastMouthOpen = mouthOpen;
+                    mouthRef.current.setAttribute(
+                        'fill',
+                        mouthOpen ? 'color-mix(in srgb, currentColor 16%, transparent)' : 'none',
+                    );
+                }
             }
         };
 
@@ -145,6 +158,7 @@ export const SpeakingShield = memo(function SpeakingShield({
         }
 
         let rafId = 0;
+        let isVisible = true;
         let lastTime = 0;
         let elapsed = 0;
         let speakClock = 0;
@@ -160,6 +174,10 @@ export const SpeakingShield = memo(function SpeakingShield({
 
         const tick = (now: number) => {
             rafId = 0;
+            if (document.hidden || !isVisible) {
+                lastTime = 0;
+                return;
+            }
             const dt = lastTime ? Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000)) : 0.016;
             lastTime = now;
             elapsed += dt;
@@ -233,29 +251,67 @@ export const SpeakingShield = memo(function SpeakingShield({
                 aperture >= 0.08,
             );
 
-            if (!document.hidden) {
+            if (!document.hidden && isVisible) {
                 rafId = window.requestAnimationFrame(tick);
             }
         };
 
+        const pause = () => {
+            if (rafId) {
+                window.cancelAnimationFrame(rafId);
+                rafId = 0;
+            }
+            lastTime = 0;
+        };
+
         const wake = () => {
-            if (!rafId && !document.hidden) {
+            if (!rafId && !document.hidden && isVisible) {
                 lastTime = 0;
                 rafId = window.requestAnimationFrame(tick);
             }
         };
 
-        document.addEventListener('visibilitychange', wake);
+        const handleVisibilityChange = () => {
+            if (document.hidden) {
+                pause();
+                return;
+            }
+            wake();
+        };
+
+        const container = containerRef.current;
+        const intersectionObserver =
+            container && typeof IntersectionObserver !== 'undefined'
+                ? new IntersectionObserver((entries) => {
+                      const nextVisible = entries.some((entry) => entry.isIntersecting);
+                      if (nextVisible === isVisible) {
+                          return;
+                      }
+                      isVisible = nextVisible;
+                      if (!isVisible) {
+                          pause();
+                          return;
+                      }
+                      wake();
+                  })
+                : null;
+        if (container) {
+            intersectionObserver?.observe(container);
+        }
+
+        document.addEventListener('visibilitychange', handleVisibilityChange);
         wake();
 
         return () => {
-            document.removeEventListener('visibilitychange', wake);
-            if (rafId) window.cancelAnimationFrame(rafId);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            intersectionObserver?.disconnect();
+            pause();
         };
     }, [staticPose]);
 
     return (
         <div
+            ref={containerRef}
             className={`speaking-shield speaking-shield--${tone}${speaking ? ' is-speaking' : ''} ${className}`.trim()}
             style={{ width: size, height: size }}
             aria-hidden="true"

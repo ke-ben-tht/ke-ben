@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
 export type DeviceCategory = 'mobile' | 'tablet' | 'desktop';
 
@@ -123,36 +123,65 @@ export function detectDeviceCapabilities(
     };
 }
 
-export function useDeviceCapabilities(): DeviceCapabilities {
-    const [capabilities, setCapabilities] = useState<DeviceCapabilities>(() =>
-        detectDeviceCapabilities(),
-    );
+let cachedDeviceCapabilities: DeviceCapabilities = detectDeviceCapabilities();
+const deviceCapabilityListeners = new Set<() => void>();
+let detachDeviceCapabilityMediaListeners: (() => void) | null = null;
 
-    useEffect(() => {
-        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-            return;
-        }
+function readStableDeviceCapabilities(): DeviceCapabilities {
+    const next = detectDeviceCapabilities();
+    if (
+        cachedDeviceCapabilities.category === next.category &&
+        cachedDeviceCapabilities.isDesktop === next.isDesktop &&
+        cachedDeviceCapabilities.supportsQRScanning === next.supportsQRScanning
+    ) {
+        return cachedDeviceCapabilities;
+    }
+    cachedDeviceCapabilities = next;
+    return cachedDeviceCapabilities;
+}
+
+function handleDeviceCapabilityMediaChange(): void {
+    const previous = cachedDeviceCapabilities;
+    const next = readStableDeviceCapabilities();
+    if (next === previous) {
+        return;
+    }
+    for (const listener of deviceCapabilityListeners) {
+        listener();
+    }
+}
+
+function subscribeDeviceCapabilities(listener: () => void): () => void {
+    if (
+        deviceCapabilityListeners.size === 0 &&
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function'
+    ) {
         const coarseQuery = window.matchMedia('(pointer: coarse)');
         const fineQuery = window.matchMedia('(any-pointer: fine)');
-        const refresh = () => {
-            const next = detectDeviceCapabilities();
-            setCapabilities((current) =>
-                current.category === next.category &&
-                current.supportsQRScanning === next.supportsQRScanning
-                    ? current
-                    : next,
-            );
-        };
-        if (typeof coarseQuery.addEventListener === 'function') {
-            coarseQuery.addEventListener('change', refresh);
-            fineQuery.addEventListener('change', refresh);
-            return () => {
-                coarseQuery.removeEventListener('change', refresh);
-                fineQuery.removeEventListener('change', refresh);
+        if (typeof coarseQuery?.addEventListener === 'function') {
+            coarseQuery.addEventListener('change', handleDeviceCapabilityMediaChange);
+            fineQuery?.addEventListener?.('change', handleDeviceCapabilityMediaChange);
+            detachDeviceCapabilityMediaListeners = () => {
+                coarseQuery.removeEventListener('change', handleDeviceCapabilityMediaChange);
+                fineQuery?.removeEventListener?.('change', handleDeviceCapabilityMediaChange);
             };
         }
-        return undefined;
-    }, []);
+    }
+    deviceCapabilityListeners.add(listener);
+    return () => {
+        deviceCapabilityListeners.delete(listener);
+        if (deviceCapabilityListeners.size === 0 && detachDeviceCapabilityMediaListeners) {
+            detachDeviceCapabilityMediaListeners();
+            detachDeviceCapabilityMediaListeners = null;
+        }
+    };
+}
 
-    return capabilities;
+export function useDeviceCapabilities(): DeviceCapabilities {
+    return useSyncExternalStore(
+        subscribeDeviceCapabilities,
+        readStableDeviceCapabilities,
+        readStableDeviceCapabilities,
+    );
 }

@@ -43,12 +43,51 @@ const HttpErrorPage = lazy(() =>
         default: module.HttpErrorPage,
     })),
 );
-const StudentApp = lazy(() =>
-    import('./features/student/StudentApp').then((module) => ({ default: module.StudentApp })),
-);
-const StaffPortal = lazy(() =>
-    import('./features/staff/StaffPortal').then((module) => ({ default: module.StaffPortal })),
-);
+const loadStudentApp = () =>
+    import('./features/student/StudentApp').then((module) => ({ default: module.StudentApp }));
+const loadStaffPortal = () =>
+    import('./features/staff/StaffPortal').then((module) => ({ default: module.StaffPortal }));
+
+const StudentApp = lazy(loadStudentApp);
+const StaffPortal = lazy(loadStaffPortal);
+
+const ROLE_HINT_STORAGE_KEY = 'keben:role-hint';
+
+function readSessionRoleHint(): 'student' | 'staff' | null {
+    if (typeof window === 'undefined') {
+        return null;
+    }
+    try {
+        const value = window.sessionStorage?.getItem?.(ROLE_HINT_STORAGE_KEY);
+        return value === 'student' || value === 'staff' ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeSessionRoleHint(role: UserProfile['role']): void {
+    if (typeof window === 'undefined') {
+        return;
+    }
+    try {
+        if (role === 'student') {
+            window.sessionStorage?.setItem?.(ROLE_HINT_STORAGE_KEY, 'student');
+        } else if (isWebPortalRole(role)) {
+            window.sessionStorage?.setItem?.(ROLE_HINT_STORAGE_KEY, 'staff');
+        }
+    } catch {
+    }
+}
+
+function clearSessionRoleHint(): void {
+    if (typeof window === 'undefined') {
+        return;
+    }
+    try {
+        window.sessionStorage?.removeItem?.(ROLE_HINT_STORAGE_KEY);
+    } catch {
+    }
+}
 
 const LIGHT_INTRO_GRADIENT_COLORS = ['#1e3fd8', '#f6f8ff', '#a5d8ff', '#38bdf8'] as const;
 const DARK_INTRO_GRADIENT_COLORS = ['#0b1b54', '#163aa8', '#1d5cd6', '#38bdf8'] as const;
@@ -124,6 +163,7 @@ export function App() {
     const resetSessionState = useCallback(
         (notice: string | null = null, options?: { preserveNotice?: boolean }) => {
             const previousUserId = activeUserIdRef.current;
+            clearSessionRoleHint();
             clearRestorativeStorage(previousUserId);
             clearStoredSoundMutedKeys(previousUserId);
             void import('./shared/notifications/sound')
@@ -194,6 +234,13 @@ export function App() {
         const controller = new AbortController();
         setRestoringSession(true);
 
+        const roleHint = readSessionRoleHint();
+        if (roleHint === 'student') {
+            void loadStudentApp().catch(() => {});
+        } else if (roleHint === 'staff') {
+            void loadStaffPortal().catch(() => {});
+        }
+
         void apiClient
             .me(controller.signal)
             .then(async (profile) => {
@@ -208,6 +255,7 @@ export function App() {
                     }
                     return;
                 }
+                writeSessionRoleHint(profile.role);
                 handedOffToTransition = true;
                 runViewTransition('route', () => {
                     if (cancelled || controller.signal.aborted) {
@@ -269,6 +317,7 @@ export function App() {
 
     const handleAuthenticated = useCallback(
         (authenticatedUser: UserProfile, issuedToken: string) => {
+            writeSessionRoleHint(authenticatedUser.role);
             runViewTransition('route', () => {
                 setSessionNotice(null);
                 setToken(issuedToken);

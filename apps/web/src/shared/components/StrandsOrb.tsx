@@ -502,13 +502,26 @@ export const StrandsOrb = memo(function StrandsOrb({
             introStart: -1,
             intro: 0,
             lost: false,
+            visible: true,
             rafId: 0,
             lastFrameMs: 0,
             width: 0,
             height: 0,
         };
 
+        const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
+
+        const isHiddenOrCollapsed = (): boolean => {
+            if (container.closest('[hidden]') !== null) {
+                return true;
+            }
+            return !isJsdom && (container.clientWidth === 0 || container.clientHeight === 0);
+        };
+
         const resize = () => {
+            if (!isJsdom && (container.clientWidth === 0 || container.clientHeight === 0)) {
+                return;
+            }
             const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
             const width = Math.max(1, Math.round((container.clientWidth || size) * dpr));
             const height = Math.max(1, Math.round((container.clientHeight || size) * dpr));
@@ -574,6 +587,16 @@ export const StrandsOrb = memo(function StrandsOrb({
 
         const frame = (now: number) => {
             state.rafId = 0;
+            if (document.hidden || !state.visible || state.lost || isHiddenOrCollapsed()) {
+                state.lastFrameMs = 0;
+                return;
+            }
+            if (state.width === 0 || state.height === 0) {
+                resize();
+                if (state.width === 0 || state.height === 0) {
+                    return;
+                }
+            }
             const dt = state.lastFrameMs ? clamp((now - state.lastFrameMs) / 1000, 0, 0.05) : 0.016;
             state.lastFrameMs = now;
             if (isReduced()) {
@@ -624,13 +647,13 @@ export const StrandsOrb = memo(function StrandsOrb({
 
             draw();
 
-            if (!document.hidden && !state.lost) {
+            if (!document.hidden && state.visible && !state.lost && !isHiddenOrCollapsed()) {
                 state.rafId = window.requestAnimationFrame(frame);
             }
         };
 
         const wake = () => {
-            if (!state.rafId && !state.lost) {
+            if (!state.rafId && !state.lost && !document.hidden && state.visible && !isHiddenOrCollapsed()) {
                 state.lastFrameMs = 0;
                 state.rafId = window.requestAnimationFrame(frame);
             }
@@ -663,12 +686,42 @@ export const StrandsOrb = memo(function StrandsOrb({
         };
 
         const onVisibilityChange = () => {
-            if (!document.hidden) wake();
+            if (document.hidden) {
+                if (state.rafId) {
+                    window.cancelAnimationFrame(state.rafId);
+                    state.rafId = 0;
+                }
+                state.lastFrameMs = 0;
+                return;
+            }
+            wake();
         };
 
         canvas.addEventListener('webglcontextlost', onContextLost);
         canvas.addEventListener('webglcontextrestored', onContextRestored);
         document.addEventListener('visibilitychange', onVisibilityChange);
+
+        const intersectionObserver =
+            typeof IntersectionObserver !== 'undefined'
+                ? new IntersectionObserver((entries) => {
+                      const nextVisible = entries.some((entry) => entry.isIntersecting);
+                      if (nextVisible === state.visible) {
+                          return;
+                      }
+                      state.visible = nextVisible;
+                      if (!state.visible) {
+                          if (state.rafId) {
+                              window.cancelAnimationFrame(state.rafId);
+                              state.rafId = 0;
+                          }
+                          state.lastFrameMs = 0;
+                          return;
+                      }
+                      resize();
+                      wake();
+                  })
+                : null;
+        intersectionObserver?.observe(container);
 
         let resizeRafId = 0;
         const resizeObserver =
@@ -679,7 +732,12 @@ export const StrandsOrb = memo(function StrandsOrb({
                           resizeRafId = 0;
                           if (state.lost) return;
                           resize();
-                          if (!document.hidden) draw();
+                          if (!document.hidden && state.visible && !isHiddenOrCollapsed()) {
+                              draw();
+                              if (!state.rafId && !isReduced()) {
+                                  wake();
+                              }
+                          }
                       });
                   })
                 : null;
@@ -698,6 +756,7 @@ export const StrandsOrb = memo(function StrandsOrb({
             canvas.removeEventListener('webglcontextlost', onContextLost);
             canvas.removeEventListener('webglcontextrestored', onContextRestored);
             document.removeEventListener('visibilitychange', onVisibilityChange);
+            intersectionObserver?.disconnect();
             resizeObserver?.disconnect();
             if (program) gl.deleteProgram(program);
             if (buffer) gl.deleteBuffer(buffer);

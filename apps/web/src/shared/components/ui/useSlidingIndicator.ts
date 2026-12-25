@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { prefersReducedMotion } from '../../motion';
 
 interface IndicatorRect {
@@ -6,17 +6,6 @@ interface IndicatorRect {
     y: number;
     width: number;
     height: number;
-}
-
-interface IndicatorState {
-    rect: IndicatorRect | null;
-    animated: boolean;
-}
-
-export interface SlidingIndicatorState {
-    style: CSSProperties;
-    ready: boolean;
-    animated: boolean;
 }
 
 function measureRelativeRect(container: HTMLElement, target: HTMLElement): IndicatorRect | null {
@@ -80,17 +69,20 @@ export function useSlidingIndicator(
     containerRef: RefObject<HTMLElement | null>,
     activeKey: string,
     layoutSignature?: unknown,
-): SlidingIndicatorState {
-    const [indicator, setIndicator] = useState<IndicatorState>({ rect: null, animated: false });
+): RefObject<HTMLSpanElement | null> {
+    const indicatorRef = useRef<HTMLSpanElement | null>(null);
     const previousKeyRef = useRef<string | null>(null);
     const hasVisibleRectRef = useRef(false);
+    const lastRectRef = useRef<IndicatorRect | null>(null);
+    const lastAnimatedRef = useRef(false);
     const activeKeyRef = useRef(activeKey);
     activeKeyRef.current = activeKey;
 
     const syncIndicatorRef = useRef<(allowAnimation: boolean) => void>(() => {});
     syncIndicatorRef.current = (allowAnimation: boolean) => {
         const container = containerRef.current;
-        if (!container) {
+        const indicatorNode = indicatorRef.current;
+        if (!container || !indicatorNode) {
             return;
         }
         const currentKey = activeKeyRef.current;
@@ -105,9 +97,15 @@ export function useSlidingIndicator(
         const measured = target ? measureRelativeRect(container, target) : null;
         if (!measured) {
             hasVisibleRectRef.current = false;
-            setIndicator((prev) =>
-                prev.rect === null && !prev.animated ? prev : { rect: null, animated: false },
-            );
+            if (lastRectRef.current !== null || lastAnimatedRef.current) {
+                lastRectRef.current = null;
+                lastAnimatedRef.current = false;
+                indicatorNode.style.width = '';
+                indicatorNode.style.height = '';
+                indicatorNode.style.transform = '';
+                indicatorNode.removeAttribute('data-ready');
+                indicatorNode.removeAttribute('data-animated');
+            }
             return;
         }
         const shouldAnimate =
@@ -118,14 +116,22 @@ export function useSlidingIndicator(
             !prefersReducedMotion();
         hasVisibleRectRef.current = true;
         previousKeyRef.current = currentKey;
-        setIndicator((prev) => {
-            if (isSameRect(prev.rect, measured)) {
-                if (!allowAnimation || prev.animated === shouldAnimate) {
-                    return prev;
-                }
+        if (isSameRect(lastRectRef.current, measured)) {
+            if (!allowAnimation || lastAnimatedRef.current === shouldAnimate) {
+                return;
             }
-            return { rect: measured, animated: shouldAnimate };
-        });
+        }
+        lastRectRef.current = measured;
+        lastAnimatedRef.current = shouldAnimate;
+        indicatorNode.style.width = `${measured.width}px`;
+        indicatorNode.style.height = `${measured.height}px`;
+        indicatorNode.style.transform = `translate3d(${measured.x}px, ${measured.y}px, 0)`;
+        indicatorNode.setAttribute('data-ready', 'true');
+        if (shouldAnimate) {
+            indicatorNode.setAttribute('data-animated', 'true');
+        } else {
+            indicatorNode.removeAttribute('data-animated');
+        }
     };
 
     useLayoutEffect(() => {
@@ -168,17 +174,5 @@ export function useSlidingIndicator(
         };
     }, [containerRef, layoutSignature]);
 
-    const style: CSSProperties = indicator.rect
-        ? {
-            width: `${indicator.rect.width}px`,
-            height: `${indicator.rect.height}px`,
-            transform: `translate3d(${indicator.rect.x}px, ${indicator.rect.y}px, 0)`,
-        }
-        : {};
-
-    return {
-        style,
-        ready: indicator.rect !== null,
-        animated: indicator.animated,
-    };
+    return indicatorRef;
 }
