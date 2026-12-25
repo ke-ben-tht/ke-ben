@@ -49,6 +49,7 @@ private struct MessageNotificationPollKey: Equatable {
     let role: String?
     let isActive: Bool
     let isEnabled: Bool
+    let isRealtimeHealthy: Bool
 }
 
 private struct FriendRealtimeConnectionKey: Equatable {
@@ -309,12 +310,22 @@ struct ContentView: View {
         }
     }
 
+    private var isAllRealtimeHealthyForPolling: Bool {
+        let friendsHealthy = app.isPasscodeUnlocked
+            && app.friendRealtime.isConnected
+            && !app.notifications.requiresFriendsReconcile
+        let casesHealthy = app.isCaseRealtimeConnected
+            && !app.notifications.requiresCasesReconcile
+        return friendsHealthy && casesHealthy
+    }
+
     private var messageNotificationPollKey: MessageNotificationPollKey {
         MessageNotificationPollKey(
             userID: app.session?.userID,
             role: app.session?.role,
             isActive: scenePhase == .active,
-            isEnabled: app.notifications.isEnabled
+            isEnabled: app.notifications.isEnabled,
+            isRealtimeHealthy: isAllRealtimeHealthyForPolling
         )
     }
 
@@ -406,6 +417,7 @@ struct ContentView: View {
             }
             app.notifications.setActiveThread(nil)
             app.notifications.requestFriendsReconcile()
+            app.notifications.requestCasesReconcile()
             app.notifications.flushPendingSnapshot(synchronous: false)
             app.notifications.scheduleBackgroundRefreshIfNeeded(for: app.session)
         } else if newPhase == .inactive {
@@ -445,15 +457,21 @@ struct ContentView: View {
             let restoredPendingSession = app.reloadPendingKeychainSessionIfNeeded()
             app.notifications.preloadSoundIfActiveAndEnabled()
             Task {
-                await vault.hydrateInitialStateIfNeeded()
-                await vault.refreshBiometryStateAsync()
-                if restoredPendingSession || shouldRestoreSession {
-                    await app.restoreSession()
-                    if let serverDate = app.lastTrustedServerDate {
-                        vault.reconcileTrustedServerDate(serverDate)
+                async let vaultWork: Void = {
+                    await vault.hydrateInitialStateIfNeeded()
+                    await vault.refreshBiometryStateAsync()
+                }()
+                async let sessionWork: Void = {
+                    if restoredPendingSession || shouldRestoreSession {
+                        await app.restoreSession()
                     }
+                }()
+                async let notificationAuthWork: Void = app.notifications.refreshAuthorizationState(for: app.session?.userID)
+                _ = await (vaultWork, sessionWork, notificationAuthWork)
+                if (restoredPendingSession || shouldRestoreSession),
+                   let serverDate = app.lastTrustedServerDate {
+                    vault.reconcileTrustedServerDate(serverDate)
                 }
-                await app.notifications.refreshAuthorizationState(for: app.session?.userID)
             }
             if !restoredPendingSession {
                 consumePendingNotificationRoute()
@@ -560,10 +578,18 @@ struct ContentView: View {
             return
         }
         var consecutiveErrors = 0
-        let initialSuccess = await app.syncMessageNotifications(force: false)
-        consecutiveErrors = initialSuccess ? 0 : 1
+        if !isAllRealtimeHealthyForPolling {
+            let initialSuccess = await app.syncMessageNotifications(force: false)
+            consecutiveErrors = initialSuccess ? 0 : 1
+        }
         while !Task.isCancelled {
-            let baseSeconds = consecutiveErrors == 0 ? 30.0 : min(180.0, 30.0 * Double(1 << min(consecutiveErrors, 3)))
+            let healthy = isAllRealtimeHealthyForPolling
+            let baseSeconds: Double
+            if healthy {
+                baseSeconds = 300.0
+            } else {
+                baseSeconds = consecutiveErrors == 0 ? 30.0 : min(180.0, 30.0 * Double(1 << min(consecutiveErrors, 3)))
+            }
             let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.15)
             try? await Task.sleep(for: .seconds(jitteredSeconds))
             guard !Task.isCancelled,
@@ -573,7 +599,7 @@ struct ContentView: View {
                   app.session?.userID != nil else {
                 break
             }
-            let succeeded = await app.syncMessageNotifications(force: false)
+            let succeeded = await app.syncMessageNotifications(force: healthy && isAllRealtimeHealthyForPolling)
             consecutiveErrors = succeeded ? 0 : min(consecutiveErrors + 1, 4)
         }
     }
@@ -599,8 +625,9 @@ struct ContentView: View {
     }
 
     private func runInitialSessionBootstrap() async {
-        await vault.hydrateInitialStateIfNeeded()
-        await app.restoreSession()
+        async let vaultHydrate: Void = vault.hydrateInitialStateIfNeeded()
+        async let sessionRestore: Void = app.restoreSession()
+        _ = await (vaultHydrate, sessionRestore)
         if let serverDate = app.lastTrustedServerDate {
             vault.reconcileTrustedServerDate(serverDate)
         }

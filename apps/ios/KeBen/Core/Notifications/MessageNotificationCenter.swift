@@ -727,6 +727,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     private static let backgroundRefreshInterval: TimeInterval = 15 * 60
     private static let maxTrackedPerCaseStates = 256
     private static let maxTrackedPerFriendUnreadStates = 512
+    private static let legacyMigrationCompletedKey = "keben.msg.legacy_migration_done.v1"
 
     private(set) var unreadFriendIDs: Set<String> = []
     private(set) var unreadCaseIDs: Set<String> = []
@@ -742,6 +743,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     private(set) var caseListEventSequence = 0
     private(set) var lastUpdatedCaseID: String?
     private(set) var realtimeStateEpoch = 0
+    private var reconcileStateVersion = 0
 
     @ObservationIgnored private var caseRealtimeStates: [String: PerCaseRealtimeState] = [:]
     @ObservationIgnored private var friendUnreadStates: [String: PerFriendUnreadState] = [:]
@@ -920,8 +922,26 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     var unreadCaseCount: Int { unreadCaseIDs.count }
     var totalUnreadCount: Int { unreadFriendIDs.count + unreadCaseIDs.count }
     var hasFriendsBaseline: Bool { tracker.snapshot.hasFriendsBaseline }
+    var hasCasesBaseline: Bool { tracker.snapshot.hasCasesBaseline }
     var isSyncInProgress: Bool { isSyncing }
-    var requiresFriendsReconcile: Bool { needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline }
+    var requiresFriendsReconcile: Bool {
+        _ = reconcileStateVersion
+        return needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline
+    }
+    var requiresCasesReconcile: Bool {
+        _ = reconcileStateVersion
+        return needsCasesReconcile || !tracker.snapshot.hasCasesBaseline
+    }
+
+    private func syncObservedReconcileState() {
+        let nextFriends = needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline
+        let nextCases = needsCasesReconcile || !tracker.snapshot.hasCasesBaseline
+        if nextFriends != observedRequiresFriendsReconcile || nextCases != observedRequiresCasesReconcile {
+            observedRequiresFriendsReconcile = nextFriends
+            observedRequiresCasesReconcile = nextCases
+            reconcileStateVersion &+= 1
+        }
+    }
 
     private struct InFlightSyncWaiter {
         let id: UUID
@@ -952,6 +972,10 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     @ObservationIgnored private var syncEpoch = 0
     @ObservationIgnored private var needsFriendsReconcile = true
     @ObservationIgnored private var friendsReconcileEpoch = 0
+    @ObservationIgnored private var needsCasesReconcile = true
+    @ObservationIgnored private var casesReconcileEpoch = 0
+    @ObservationIgnored private var observedRequiresFriendsReconcile = true
+    @ObservationIgnored private var observedRequiresCasesReconcile = true
     @ObservationIgnored private var friendDetailFailureBackoff: [String: DetailFailureBackoff] = [:]
     @ObservationIgnored private var caseDetailFailureBackoff: [String: DetailFailureBackoff] = [:]
     @ObservationIgnored private var lastAppliedBadgeCount: Int?
@@ -1010,9 +1034,15 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         isProtectedDataAvailable: Bool = UIApplication.shared.isProtectedDataAvailable
     ) {
         guard !hasCompletedLegacySnapshotMigration, isProtectedDataAvailable else { return }
+        if defaults.bool(forKey: Self.legacyMigrationCompletedKey) {
+            hasCompletedLegacySnapshotMigration = true
+            return
+        }
         hasCompletedLegacySnapshotMigration = true
         migrateLegacyPreferenceKeys()
-        snapshotWriter.migrateLegacyUserDefaultsSnapshotsAsync()
+        snapshotWriter.migrateLegacyUserDefaultsSnapshotsAsync(
+            completionMarkerKey: Self.legacyMigrationCompletedKey
+        )
     }
 
     func configureOnLaunch() {
@@ -1133,6 +1163,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         syncEpoch += 1
         needsFriendsReconcile = true
         friendsReconcileEpoch += 1
+        needsCasesReconcile = true
+        casesReconcileEpoch += 1
         friendDetailFailureBackoff.removeAll()
         caseDetailFailureBackoff.removeAll()
         flushPendingSnapshot(synchronous: false)
@@ -1147,6 +1179,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         guard let nextUserID else {
             tracker = MessageNotificationTracker()
             trackerMutationVersion &+= 1
+            syncObservedReconcileState()
             applyUnreadFriendIDs([])
             applyUnreadCaseIDs([])
             isEnabled = false
@@ -1172,6 +1205,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
 
         tracker = MessageNotificationTracker(snapshot: loadSnapshot(for: nextUserID))
         trackerMutationVersion &+= 1
+        syncObservedReconcileState()
         applyUnreadFriendIDs(tracker.unreadFriendIDs)
         applyUnreadCaseIDs(tracker.unreadCaseIDs)
         isInAppTrackingEnabled = readEnabledPreference(for: nextUserID) != false
@@ -1200,6 +1234,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
 
         tracker = MessageNotificationTracker()
         trackerMutationVersion &+= 1
+        syncObservedReconcileState()
         applyUnreadFriendIDs([])
         applyUnreadCaseIDs([])
         isInAppTrackingEnabled = readEnabledPreference(for: nextUserID) != false
@@ -1209,10 +1244,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         let writer = snapshotWriter
         let legacyKey = snapshotKey(for: nextUserID)
         let loadTask = Task { @MainActor [weak self] in
-            let loadedData = await writer.readDataAsync(forUserID: nextUserID, legacyKey: legacyKey)
-            let decodedSnapshot = loadedData.flatMap {
-                try? SharedJSONCodec.persistence.decode(MessageNotificationSnapshot.self, from: $0)
-            }
+            let decodedSnapshot = await writer.readSnapshotAsync(forUserID: nextUserID, legacyKey: legacyKey)
             guard let self else { return }
             if self.pendingSnapshotLoad?.epoch == bindEpoch {
                 self.pendingSnapshotLoad = nil
@@ -1223,6 +1255,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             }
             if self.trackerMutationVersion == versionAtStart, let decodedSnapshot {
                 self.tracker = MessageNotificationTracker(snapshot: decodedSnapshot)
+                self.syncObservedReconcileState()
                 self.applyUnreadFriendIDs(self.tracker.unreadFriendIDs)
                 self.applyUnreadCaseIDs(self.tracker.unreadCaseIDs)
             }
@@ -1242,6 +1275,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         syncEpoch += 1
         needsFriendsReconcile = true
         friendsReconcileEpoch += 1
+        needsCasesReconcile = true
+        casesReconcileEpoch += 1
         dismissBanner()
         pendingSnapshotLoad?.task.cancel()
         pendingSnapshotLoad = nil
@@ -1254,6 +1289,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         boundUserID = nil
         tracker = MessageNotificationTracker()
         trackerMutationVersion &+= 1
+        syncObservedReconcileState()
         applyUnreadFriendIDs([])
         applyUnreadCaseIDs([])
         resetScopedRealtimeStates()
@@ -1696,6 +1732,13 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
     func requestFriendsReconcile() {
         needsFriendsReconcile = true
         friendsReconcileEpoch += 1
+        syncObservedReconcileState()
+    }
+
+    func requestCasesReconcile() {
+        needsCasesReconcile = true
+        casesReconcileEpoch += 1
+        syncObservedReconcileState()
     }
 
     func awaitInFlightSync() async -> MessageSyncOutcome? {
@@ -1811,6 +1854,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         session: AuthSession,
         force: Bool = false,
         skipFriendsFetch: Bool = false,
+        skipCasesFetch: Bool = false,
         casesProvider: (@MainActor () async throws -> [CaseItem])? = nil,
         onAuthError: (@MainActor (APIErr) -> Void)? = nil
     ) async -> MessageSyncOutcome {
@@ -1827,7 +1871,12 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         let expectedUserID = session.userID
         let epochAtStart = syncEpoch
         let reconcileEpochAtStart = friendsReconcileEpoch
+        let casesReconcileEpochAtStart = casesReconcileEpoch
         let shouldFetchFriends = !skipFriendsFetch || needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline
+        let shouldFetchCases = !skipCasesFetch || needsCasesReconcile || !tracker.snapshot.hasCasesBaseline
+        if !shouldFetchFriends && !shouldFetchCases {
+            return .skipped
+        }
         var snapshotChanged = false
         isSyncing = true
         lastSyncStartedAt = Date()
@@ -1842,16 +1891,19 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         }
 
         let friendsOutcome: Result<[FriendEntry], Error>?
-        let casesOutcome: Result<[CaseItem], Error>
-        if !shouldFetchFriends {
-            friendsOutcome = nil
-            casesOutcome = await fetchCases(using: api, session: session, casesProvider: casesProvider)
-        } else {
+        let casesOutcome: Result<[CaseItem], Error>?
+        if shouldFetchFriends && shouldFetchCases {
             async let friendsResult = fetchFriends(using: api, session: session)
             async let casesResult = fetchCases(using: api, session: session, casesProvider: casesProvider)
             let (fetchedFriends, fetchedCases) = await (friendsResult, casesResult)
             friendsOutcome = fetchedFriends
             casesOutcome = fetchedCases
+        } else if shouldFetchFriends {
+            friendsOutcome = await fetchFriends(using: api, session: session)
+            casesOutcome = nil
+        } else {
+            friendsOutcome = nil
+            casesOutcome = await fetchCases(using: api, session: session, casesProvider: casesProvider)
         }
 
         guard !Task.isCancelled,
@@ -1866,6 +1918,7 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         var friendsFetchedSuccessfully = false
         var casesFetchedSuccessfully = false
         var friendDetailsHadTransientFailure = false
+        var caseDetailsHadTransientFailure = false
         var friendDetailSuccessCount = 0
         var newlyBackedOffFriendCount = 0
         var caseDetailSuccessCount = 0
@@ -1913,32 +1966,34 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             }
         }
 
-        switch casesOutcome {
-        case .success(let cases):
-            hadAnySuccess = true
-            casesFetchedSuccessfully = true
-            let result = tracker.reconcileCasesWithChanges(cases, activeThread: activeThread)
-            if result.snapshotChanged {
-                snapshotChanged = true
-            }
-            for prunedID in result.prunedCaseIDs {
-                caseDetailFailureBackoff.removeValue(forKey: prunedID)
-            }
-            notificationIDsToRemove.append(
-                contentsOf: result.prunedCaseIDs.map { MessageThreadKey.caseThread($0).notificationIdentifier }
-            )
-            let eligibleCaseIDs = Self.filterEligibleIDs(
-                result.changedCaseIDs,
-                backoffMap: caseDetailFailureBackoff,
-                now: evaluationNow
-            )
-            hasMoreChangedCases = eligibleCaseIDs.count > Self.maxDetailChecksPerSync
-            changedCaseIDs = Array(eligibleCaseIDs.prefix(Self.maxDetailChecksPerSync))
-        case .failure(let error):
-            if let apiError = error as? APIErr {
-                onAuthError?(apiError)
-                guard boundUserID == expectedUserID, syncEpoch == epochAtStart, isInAppTrackingEnabled else {
-                    return .skipped
+        if let casesOutcome {
+            switch casesOutcome {
+            case .success(let cases):
+                hadAnySuccess = true
+                casesFetchedSuccessfully = true
+                let result = tracker.reconcileCasesWithChanges(cases, activeThread: activeThread)
+                if result.snapshotChanged {
+                    snapshotChanged = true
+                }
+                for prunedID in result.prunedCaseIDs {
+                    caseDetailFailureBackoff.removeValue(forKey: prunedID)
+                }
+                notificationIDsToRemove.append(
+                    contentsOf: result.prunedCaseIDs.map { MessageThreadKey.caseThread($0).notificationIdentifier }
+                )
+                let eligibleCaseIDs = Self.filterEligibleIDs(
+                    result.changedCaseIDs,
+                    backoffMap: caseDetailFailureBackoff,
+                    now: evaluationNow
+                )
+                hasMoreChangedCases = eligibleCaseIDs.count > Self.maxDetailChecksPerSync
+                changedCaseIDs = Array(eligibleCaseIDs.prefix(Self.maxDetailChecksPerSync))
+            case .failure(let error):
+                if let apiError = error as? APIErr {
+                    onAuthError?(apiError)
+                    guard boundUserID == expectedUserID, syncEpoch == epochAtStart, isInAppTrackingEnabled else {
+                        return .skipped
+                    }
                 }
             }
         }
@@ -2047,6 +2102,8 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
                             now: failureTimestamp
                         )
                         newlyBackedOffCaseCount += 1
+                    } else {
+                        caseDetailsHadTransientFailure = true
                     }
                 }
             }
@@ -2066,6 +2123,14 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         if reconciledFriends {
             needsFriendsReconcile = false
         }
+        let reconciledCases = casesFetchedSuccessfully
+            && !caseDetailsHadTransientFailure
+            && !hasMoreChangedCases
+            && casesReconcileEpoch == casesReconcileEpochAtStart
+        if reconciledCases {
+            needsCasesReconcile = false
+        }
+        syncObservedReconcileState()
         let madeForwardFriendsPagination = friendsFetchedSuccessfully
             && hasMoreChangedFriends
             && (friendDetailSuccessCount > 0 || newlyBackedOffFriendCount > 0)
@@ -2330,9 +2395,30 @@ final class MessageNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         "keben.msg.snapshot.\(userID)"
     }
 
+    nonisolated private static let hexLookupTable: [UInt8] = Array("0123456789abcdef".utf8)
+    nonisolated private static let hashedSuffixCache = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    nonisolated private static let maxHashedSuffixCacheEntries = 64
+
     nonisolated static func hashedPreferenceKeySuffix(for userID: String) -> String {
+        if let cached = hashedSuffixCache.withLock({ $0[userID] }) {
+            return cached
+        }
         let digest = SHA256.hash(data: Data(userID.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var utf8Bytes: [UInt8] = []
+        utf8Bytes.reserveCapacity(64)
+        let table = hexLookupTable
+        for byte in digest {
+            utf8Bytes.append(table[Int(byte >> 4)])
+            utf8Bytes.append(table[Int(byte & 0x0F)])
+        }
+        let hexString = String(decoding: utf8Bytes, as: UTF8.self)
+        hashedSuffixCache.withLock { cache in
+            if cache.count >= maxHashedSuffixCacheEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[userID] = hexString
+        }
+        return hexString
     }
 
     nonisolated private static func isSHA256HexDigest(_ value: String) -> Bool {
@@ -2979,6 +3065,19 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
         }
     }
 
+    func readSnapshotAsync(forUserID userID: String, legacyKey: String) async -> MessageNotificationSnapshot? {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [self] in
+                guard let data = self.readDataLocked(forUserID: userID, legacyKey: legacyKey) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let decoded = try? SharedJSONCodec.persistence.decode(MessageNotificationSnapshot.self, from: data)
+                continuation.resume(returning: decoded)
+            }
+        }
+    }
+
     private func readDataLocked(forUserID userID: String, legacyKey: String) -> Data? {
         let targetURL = snapshotFileURL(forUserID: userID)
         if let fileData = try? Data(contentsOf: targetURL) {
@@ -3059,11 +3158,12 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
         }
     }
 
-    func migrateLegacyUserDefaultsSnapshotsAsync() {
+    func migrateLegacyUserDefaultsSnapshotsAsync(completionMarkerKey: String? = nil) {
         ioQueue.async { [self] in
             let keys = self.defaults.dictionaryRepresentation().keys.filter {
                 $0.hasPrefix(Self.legacySnapshotPrefix)
             }
+            var allMigrated = true
             for key in keys {
                 let userID = String(key.dropFirst(Self.legacySnapshotPrefix.count))
                 guard !userID.isEmpty else {
@@ -3085,7 +3185,12 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
                 }
                 if self.writeProtectedFile(legacyData, to: targetURL) {
                     self.defaults.removeObject(forKey: key)
+                } else {
+                    allMigrated = false
                 }
+            }
+            if allMigrated, let completionMarkerKey {
+                self.defaults.set(true, forKey: completionMarkerKey)
             }
         }
     }
@@ -3114,8 +3219,7 @@ private final class NotificationSnapshotWriter: @unchecked Sendable {
     }
 
     private func snapshotFileURL(forUserID userID: String) -> URL {
-        let digest = SHA256.hash(data: Data(userID.utf8))
-        let hashHex = digest.map { String(format: "%02x", $0) }.joined()
+        let hashHex = MessageNotificationCenter.hashedPreferenceKeySuffix(for: userID)
         return directoryURL.appendingPathComponent("snapshot-\(hashHex).json", isDirectory: false)
     }
 

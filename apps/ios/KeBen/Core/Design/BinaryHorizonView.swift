@@ -1,4 +1,5 @@
 import Metal
+import Observation
 import os
 import QuartzCore
 import SwiftUI
@@ -240,8 +241,63 @@ private enum BinaryHorizonRampLUTBuilder {
     }
 }
 
-private enum BinaryHorizonMetalShared {
-    @MainActor static let resources: BinaryHorizonMetalResources? = BinaryHorizonMetalResources()
+private struct UncheckedMetalValue<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private enum BinaryHorizonPipelineSlot: Sendable {
+    case field(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case fieldSteady(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case cellGrid(UncheckedMetalValue<MTLComputePipelineState?>)
+    case composite(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case compositeSteady(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case parabolicBlur(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case parabolicPassthrough(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case parabolicDomeOnly(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case parabolicCircleOnly(UncheckedMetalValue<MTLRenderPipelineState?>)
+    case parabolicMorph(UncheckedMetalValue<MTLRenderPipelineState?>)
+}
+
+@MainActor
+@Observable
+private final class BinaryHorizonMetalShared {
+    static let shared = BinaryHorizonMetalShared()
+
+    private struct CacheState {
+        var started = false
+        var resources: BinaryHorizonMetalResources?
+    }
+
+    @ObservationIgnored private let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    private(set) var loadedResources: BinaryHorizonMetalResources?
+
+    static var resources: BinaryHorizonMetalResources? {
+        shared.resourcesOrTriggerLoad()
+    }
+
+    private func resourcesOrTriggerLoad() -> BinaryHorizonMetalResources? {
+        if let loadedResources {
+            return loadedResources
+        }
+        let shouldStart = cacheLock.withLock { state -> Bool in
+            if state.started {
+                return false
+            }
+            state.started = true
+            return true
+        }
+        if shouldStart {
+            let lock = cacheLock
+            Task.detached(priority: .userInitiated) {
+                let built = await BinaryHorizonMetalResources.buildAsync()
+                lock.withLock { $0.resources = built }
+                await MainActor.run {
+                    BinaryHorizonMetalShared.shared.loadedResources = built
+                }
+            }
+        }
+        return nil
+    }
 }
 
 private struct ParabolicBlurShaderUniforms {
@@ -249,8 +305,7 @@ private struct ParabolicBlurShaderUniforms {
     var mipParams: SIMD4<Float>
 }
 
-@MainActor
-private final class BinaryHorizonMetalResources {
+private final class BinaryHorizonMetalResources: @unchecked Sendable {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let horizonFieldPipeline: MTLRenderPipelineState
@@ -284,7 +339,39 @@ private final class BinaryHorizonMetalResources {
         }
     }
 
-    init?() {
+    private init(
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue,
+        horizonFieldPipeline: MTLRenderPipelineState,
+        horizonFieldSteadyPipeline: MTLRenderPipelineState,
+        cellGridPipeline: MTLComputePipelineState,
+        compositePipeline: MTLRenderPipelineState,
+        compositeSteadyPipeline: MTLRenderPipelineState,
+        parabolicBlurPipeline: MTLRenderPipelineState?,
+        parabolicPassthroughPipeline: MTLRenderPipelineState?,
+        parabolicDomeOnlyPipeline: MTLRenderPipelineState?,
+        parabolicCircleOnlyPipeline: MTLRenderPipelineState?,
+        parabolicMorphPipeline: MTLRenderPipelineState?,
+        lightRampLUT: MTLTexture,
+        darkRampLUT: MTLTexture
+    ) {
+        self.device = device
+        self.commandQueue = commandQueue
+        self.horizonFieldPipeline = horizonFieldPipeline
+        self.horizonFieldSteadyPipeline = horizonFieldSteadyPipeline
+        self.cellGridPipeline = cellGridPipeline
+        self.compositePipeline = compositePipeline
+        self.compositeSteadyPipeline = compositeSteadyPipeline
+        self.parabolicBlurPipeline = parabolicBlurPipeline
+        self.parabolicPassthroughPipeline = parabolicPassthroughPipeline
+        self.parabolicDomeOnlyPipeline = parabolicDomeOnlyPipeline
+        self.parabolicCircleOnlyPipeline = parabolicCircleOnlyPipeline
+        self.parabolicMorphPipeline = parabolicMorphPipeline
+        self.lightRampLUT = lightRampLUT
+        self.darkRampLUT = darkRampLUT
+    }
+
+    static func buildAsync() async -> BinaryHorizonMetalResources? {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
@@ -300,92 +387,151 @@ private final class BinaryHorizonMetalResources {
             return nil
         }
 
-        let fieldDescriptor = MTLRenderPipelineDescriptor()
-        fieldDescriptor.vertexFunction = vertexFunc
-        fieldDescriptor.fragmentFunction = fieldFragFunc
-        fieldDescriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        fieldDescriptor.colorAttachments[1].pixelFormat = .r8Unorm
+        let deviceBox = UncheckedMetalValue(value: device)
+        let libraryBox = UncheckedMetalValue(value: library)
+        let vertexBox = UncheckedMetalValue(value: vertexFunc)
+        let fieldFragBox = UncheckedMetalValue(value: fieldFragFunc)
+        let fieldSteadyFragBox = UncheckedMetalValue(value: fieldSteadyFragFunc)
+        let cellKernelBox = UncheckedMetalValue(value: cellKernelFunc)
+        let compositeFragBox = UncheckedMetalValue(value: compositeFragFunc)
+        let compositeSteadyFragBox = UncheckedMetalValue(value: compositeSteadyFragFunc)
+        let parabolicDomeVertexBox = library.makeFunction(name: "parabolicDomeVertex").map(UncheckedMetalValue.init)
+        let blurFragmentBox = library.makeFunction(name: "parabolicDomeBlurFragment").map(UncheckedMetalValue.init)
+        let parabolicRectVertexBox = library.makeFunction(name: "parabolicRectVertex").map(UncheckedMetalValue.init)
+        let passthroughFragmentBox = library.makeFunction(name: "parabolicPassthroughFragment").map(UncheckedMetalValue.init)
 
-        let fieldSteadyDescriptor = MTLRenderPipelineDescriptor()
-        fieldSteadyDescriptor.vertexFunction = vertexFunc
-        fieldSteadyDescriptor.fragmentFunction = fieldSteadyFragFunc
-        fieldSteadyDescriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+        var fieldPipeline: MTLRenderPipelineState?
+        var fieldSteadyPipeline: MTLRenderPipelineState?
+        var gridPipeline: MTLComputePipelineState?
+        var builtCompositePipeline: MTLRenderPipelineState?
+        var builtCompositeSteadyPipeline: MTLRenderPipelineState?
+        var parabolicBlur: MTLRenderPipelineState?
+        var parabolicPassthrough: MTLRenderPipelineState?
+        var parabolicDomeOnly: MTLRenderPipelineState?
+        var parabolicCircleOnly: MTLRenderPipelineState?
+        var parabolicMorph: MTLRenderPipelineState?
 
-        let compositeDescriptor = MTLRenderPipelineDescriptor()
-        compositeDescriptor.vertexFunction = vertexFunc
-        compositeDescriptor.fragmentFunction = compositeFragFunc
-        compositeDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        await withTaskGroup(of: BinaryHorizonPipelineSlot.self) { group in
+            group.addTask(priority: .userInitiated) {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertexBox.value
+                descriptor.fragmentFunction = fieldFragBox.value
+                descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+                descriptor.colorAttachments[1].pixelFormat = .r8Unorm
+                return .field(UncheckedMetalValue(value: try? deviceBox.value.makeRenderPipelineState(descriptor: descriptor)))
+            }
+            group.addTask(priority: .userInitiated) {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertexBox.value
+                descriptor.fragmentFunction = fieldSteadyFragBox.value
+                descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+                return .fieldSteady(UncheckedMetalValue(value: try? deviceBox.value.makeRenderPipelineState(descriptor: descriptor)))
+            }
+            group.addTask(priority: .userInitiated) {
+                return .cellGrid(UncheckedMetalValue(value: try? deviceBox.value.makeComputePipelineState(function: cellKernelBox.value)))
+            }
+            group.addTask(priority: .userInitiated) {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertexBox.value
+                descriptor.fragmentFunction = compositeFragBox.value
+                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                return .composite(UncheckedMetalValue(value: try? deviceBox.value.makeRenderPipelineState(descriptor: descriptor)))
+            }
+            group.addTask(priority: .userInitiated) {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertexBox.value
+                descriptor.fragmentFunction = compositeSteadyFragBox.value
+                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                return .compositeSteady(UncheckedMetalValue(value: try? deviceBox.value.makeRenderPipelineState(descriptor: descriptor)))
+            }
+            if let parabolicDomeVertexBox, let blurFragmentBox {
+                group.addTask(priority: .userInitiated) {
+                    let descriptor = MTLRenderPipelineDescriptor()
+                    descriptor.vertexFunction = parabolicDomeVertexBox.value
+                    descriptor.fragmentFunction = blurFragmentBox.value
+                    descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                    return .parabolicBlur(UncheckedMetalValue(value: try? deviceBox.value.makeRenderPipelineState(descriptor: descriptor)))
+                }
+            }
+            if let parabolicRectVertexBox {
+                if let passthroughFragmentBox {
+                    group.addTask(priority: .userInitiated) {
+                        let descriptor = MTLRenderPipelineDescriptor()
+                        descriptor.vertexFunction = parabolicRectVertexBox.value
+                        descriptor.fragmentFunction = passthroughFragmentBox.value
+                        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                        return .parabolicPassthrough(UncheckedMetalValue(value: try? deviceBox.value.makeRenderPipelineState(descriptor: descriptor)))
+                    }
+                }
+                group.addTask(priority: .userInitiated) {
+                    let built = Self.makeParabolicDomePipeline(
+                        device: deviceBox.value,
+                        library: libraryBox.value,
+                        vertexFunction: parabolicRectVertexBox.value,
+                        mode: .parabola
+                    )
+                    return .parabolicDomeOnly(UncheckedMetalValue(value: built))
+                }
+                group.addTask(priority: .userInitiated) {
+                    let built = Self.makeParabolicDomePipeline(
+                        device: deviceBox.value,
+                        library: libraryBox.value,
+                        vertexFunction: parabolicRectVertexBox.value,
+                        mode: .circle
+                    )
+                    return .parabolicCircleOnly(UncheckedMetalValue(value: built))
+                }
+                group.addTask(priority: .userInitiated) {
+                    let built = Self.makeParabolicDomePipeline(
+                        device: deviceBox.value,
+                        library: libraryBox.value,
+                        vertexFunction: parabolicRectVertexBox.value,
+                        mode: .morphing
+                    )
+                    return .parabolicMorph(UncheckedMetalValue(value: built))
+                }
+            }
 
-        let compositeSteadyDescriptor = MTLRenderPipelineDescriptor()
-        compositeSteadyDescriptor.vertexFunction = vertexFunc
-        compositeSteadyDescriptor.fragmentFunction = compositeSteadyFragFunc
-        compositeSteadyDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            for await result in group {
+                switch result {
+                case .field(let box): fieldPipeline = box.value
+                case .fieldSteady(let box): fieldSteadyPipeline = box.value
+                case .cellGrid(let box): gridPipeline = box.value
+                case .composite(let box): builtCompositePipeline = box.value
+                case .compositeSteady(let box): builtCompositeSteadyPipeline = box.value
+                case .parabolicBlur(let box): parabolicBlur = box.value
+                case .parabolicPassthrough(let box): parabolicPassthrough = box.value
+                case .parabolicDomeOnly(let box): parabolicDomeOnly = box.value
+                case .parabolicCircleOnly(let box): parabolicCircleOnly = box.value
+                case .parabolicMorph(let box): parabolicMorph = box.value
+                }
+            }
+        }
 
-        guard let fieldPipeline = try? device.makeRenderPipelineState(descriptor: fieldDescriptor),
-              let fieldSteadyPipeline = try? device.makeRenderPipelineState(descriptor: fieldSteadyDescriptor),
-              let gridPipeline = try? device.makeComputePipelineState(function: cellKernelFunc),
-              let builtCompositePipeline = try? device.makeRenderPipelineState(descriptor: compositeDescriptor),
-              let builtCompositeSteadyPipeline = try? device.makeRenderPipelineState(descriptor: compositeSteadyDescriptor)
-        else {
+        guard let fieldPipeline,
+              let fieldSteadyPipeline,
+              let gridPipeline,
+              let builtCompositePipeline,
+              let builtCompositeSteadyPipeline else {
             return nil
         }
 
-        var parabolicBlur: MTLRenderPipelineState? = nil
-        if let parabolicDomeVertex = library.makeFunction(name: "parabolicDomeVertex"),
-           let blurFragment = library.makeFunction(name: "parabolicDomeBlurFragment") {
-            let blurDescriptor = MTLRenderPipelineDescriptor()
-            blurDescriptor.vertexFunction = parabolicDomeVertex
-            blurDescriptor.fragmentFunction = blurFragment
-            blurDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-            parabolicBlur = try? device.makeRenderPipelineState(descriptor: blurDescriptor)
-        }
-
-        var parabolicPassthrough: MTLRenderPipelineState? = nil
-        var parabolicDomeOnly: MTLRenderPipelineState? = nil
-        var parabolicCircleOnly: MTLRenderPipelineState? = nil
-        var parabolicMorph: MTLRenderPipelineState? = nil
-        if let parabolicRectVertex = library.makeFunction(name: "parabolicRectVertex") {
-            if let passthroughFragment = library.makeFunction(name: "parabolicPassthroughFragment") {
-                let passthroughDescriptor = MTLRenderPipelineDescriptor()
-                passthroughDescriptor.vertexFunction = parabolicRectVertex
-                passthroughDescriptor.fragmentFunction = passthroughFragment
-                passthroughDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-                parabolicPassthrough = try? device.makeRenderPipelineState(descriptor: passthroughDescriptor)
-            }
-            parabolicDomeOnly = Self.makeParabolicDomePipeline(
-                device: device,
-                library: library,
-                vertexFunction: parabolicRectVertex,
-                mode: .parabola
-            )
-            parabolicCircleOnly = Self.makeParabolicDomePipeline(
-                device: device,
-                library: library,
-                vertexFunction: parabolicRectVertex,
-                mode: .circle
-            )
-            parabolicMorph = Self.makeParabolicDomePipeline(
-                device: device,
-                library: library,
-                vertexFunction: parabolicRectVertex,
-                mode: .morphing
-            )
-        }
-
-        self.device = device
-        self.commandQueue = commandQueue
-        self.horizonFieldPipeline = fieldPipeline
-        self.horizonFieldSteadyPipeline = fieldSteadyPipeline
-        self.cellGridPipeline = gridPipeline
-        self.compositePipeline = builtCompositePipeline
-        self.compositeSteadyPipeline = builtCompositeSteadyPipeline
-        self.parabolicBlurPipeline = parabolicBlur
-        self.parabolicPassthroughPipeline = parabolicPassthrough
-        self.parabolicDomeOnlyPipeline = parabolicDomeOnly
-        self.parabolicCircleOnlyPipeline = parabolicCircleOnly
-        self.parabolicMorphPipeline = parabolicMorph
-        self.lightRampLUT = lightLUT
-        self.darkRampLUT = darkLUT
+        return BinaryHorizonMetalResources(
+            device: device,
+            commandQueue: commandQueue,
+            horizonFieldPipeline: fieldPipeline,
+            horizonFieldSteadyPipeline: fieldSteadyPipeline,
+            cellGridPipeline: gridPipeline,
+            compositePipeline: builtCompositePipeline,
+            compositeSteadyPipeline: builtCompositeSteadyPipeline,
+            parabolicBlurPipeline: parabolicBlur,
+            parabolicPassthroughPipeline: parabolicPassthrough,
+            parabolicDomeOnlyPipeline: parabolicDomeOnly,
+            parabolicCircleOnlyPipeline: parabolicCircleOnly,
+            parabolicMorphPipeline: parabolicMorph,
+            lightRampLUT: lightLUT,
+            darkRampLUT: darkLUT
+        )
     }
 
     private static func makeParabolicDomePipeline(

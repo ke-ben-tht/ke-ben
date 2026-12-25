@@ -1,4 +1,5 @@
 import Metal
+import Observation
 import os
 import QuartzCore
 import SwiftUI
@@ -116,17 +117,64 @@ private enum StrandsOrbPalettePrecomputer {
     }
 }
 
-private enum StrandsOrbMetalShared {
-    @MainActor static let resources: StrandsOrbMetalResources? = StrandsOrbMetalResources()
+@MainActor
+@Observable
+private final class StrandsOrbMetalShared {
+    static let shared = StrandsOrbMetalShared()
+
+    private struct CacheState {
+        var started = false
+        var resources: StrandsOrbMetalResources?
+    }
+
+    @ObservationIgnored private let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    private(set) var loadedResources: StrandsOrbMetalResources?
+
+    static var resources: StrandsOrbMetalResources? {
+        shared.resourcesOrTriggerLoad()
+    }
+
+    private func resourcesOrTriggerLoad() -> StrandsOrbMetalResources? {
+        if let loadedResources {
+            return loadedResources
+        }
+        let shouldStart = cacheLock.withLock { state -> Bool in
+            if state.started {
+                return false
+            }
+            state.started = true
+            return true
+        }
+        if shouldStart {
+            let lock = cacheLock
+            Task.detached(priority: .userInitiated) {
+                let built = StrandsOrbMetalResources.build()
+                lock.withLock { $0.resources = built }
+                await MainActor.run {
+                    StrandsOrbMetalShared.shared.loadedResources = built
+                }
+            }
+        }
+        return nil
+    }
 }
 
-@MainActor
-private final class StrandsOrbMetalResources {
+private final class StrandsOrbMetalResources: @unchecked Sendable {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let pipelineState: MTLRenderPipelineState
 
-    init?() {
+    private init(
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue,
+        pipelineState: MTLRenderPipelineState
+    ) {
+        self.device = device
+        self.commandQueue = commandQueue
+        self.pipelineState = pipelineState
+    }
+
+    static func build() -> StrandsOrbMetalResources? {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
@@ -144,9 +192,11 @@ private final class StrandsOrbMetalResources {
             return nil
         }
 
-        self.device = device
-        self.commandQueue = commandQueue
-        self.pipelineState = pipelineState
+        return StrandsOrbMetalResources(
+            device: device,
+            commandQueue: commandQueue,
+            pipelineState: pipelineState
+        )
     }
 }
 
@@ -168,6 +218,7 @@ private final class StrandsOrbMetalHostView: UIView {
     }
 
     var onBoundsReady: (() -> Void)?
+    var onWindowAttachmentChanged: ((Bool) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -182,7 +233,11 @@ private final class StrandsOrbMetalHostView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        updateDrawableGeometry()
+        let attached = window != nil
+        onWindowAttachmentChanged?(attached)
+        if attached {
+            updateDrawableGeometry()
+        }
     }
 
     override func layoutSubviews() {
@@ -339,7 +394,12 @@ private final class StrandsOrbDriver {
     private var reduceMotion = false
     private var enableIntro = true
     private var isSceneActive = true
+    private var isAttachedToWindow = false
     private var isAppBackgroundOrResigning = false
+
+    private var canRender: Bool {
+        isSceneActive && isAttachedToWindow && !isAppBackgroundOrResigning
+    }
 
     private var clock: Double = 0
     private var flowPhase: Double = 0
@@ -365,28 +425,52 @@ private final class StrandsOrbDriver {
         let willResign = center.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleAppInactive(drainGPU: false)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAppInactive(drainGPU: false)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleAppInactive(drainGPU: false)
+                    }
+                }
             }
         }
         let didEnterBackground = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleAppInactive(drainGPU: true)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAppInactive(drainGPU: true)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleAppInactive(drainGPU: true)
+                    }
+                }
             }
         }
         let didBecomeActive = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleAppActive()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleAppActive()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleAppActive()
+                    }
+                }
             }
         }
         let powerChanged = center.addObserver(
@@ -419,11 +503,32 @@ private final class StrandsOrbDriver {
 
     func attach(renderer: StrandsOrbMetalRenderer) {
         self.renderer = renderer
-        renderer.isBackgrounded = isAppBackgroundOrResigning || !isSceneActive
+        renderer.isBackgrounded = !canRender
+        guard canRender else {
+            stopDisplayLink()
+            return
+        }
         if reduceMotion {
             applyStaticState()
             renderOnce()
-        } else if isSceneActive && !isAppBackgroundOrResigning {
+        } else {
+            startDisplayLink()
+            renderOnce()
+        }
+    }
+
+    func setWindowAttached(_ attached: Bool) {
+        guard isAttachedToWindow != attached else { return }
+        isAttachedToWindow = attached
+        renderer?.isBackgrounded = !canRender
+        if !canRender {
+            stopDisplayLink()
+            return
+        }
+        if reduceMotion {
+            applyStaticState()
+            renderOnce()
+        } else {
             startDisplayLink()
             renderOnce()
         }
@@ -469,14 +574,14 @@ private final class StrandsOrbDriver {
 
         if pulseTrigger != lastPulseTrigger {
             lastPulseTrigger = pulseTrigger
-            if !reduceMotion && isSceneActive {
+            if !reduceMotion && canRender {
                 triggerPulse(strength: pulseStrength)
             }
         }
 
-        renderer?.isBackgrounded = isAppBackgroundOrResigning || !isSceneActive
+        renderer?.isBackgrounded = !canRender
 
-        if !isSceneActive || isAppBackgroundOrResigning {
+        if !canRender {
             stopDisplayLink()
             return
         }
@@ -497,10 +602,11 @@ private final class StrandsOrbDriver {
     }
 
     func handleDrawableGeometryChanged() {
+        guard canRender else { return }
         if reduceMotion {
             applyStaticState()
             renderOnce()
-        } else if isSceneActive && !isAppBackgroundOrResigning {
+        } else {
             renderOnce()
         }
     }
@@ -521,8 +627,8 @@ private final class StrandsOrbDriver {
 
     private func handleAppActive() {
         isAppBackgroundOrResigning = false
-        renderer?.isBackgrounded = !isSceneActive
-        guard isSceneActive else { return }
+        renderer?.isBackgrounded = !canRender
+        guard canRender else { return }
         if reduceMotion {
             applyStaticState()
             renderOnce()
@@ -561,7 +667,7 @@ private final class StrandsOrbDriver {
     }
 
     private func startDisplayLink() {
-        guard !reduceMotion, isSceneActive, !isAppBackgroundOrResigning else { return }
+        guard !reduceMotion, canRender else { return }
         if let existing = displayLink {
             if existing.isPaused {
                 lastTimestamp = 0
@@ -594,7 +700,7 @@ private final class StrandsOrbDriver {
     }
 
     private func step(timestamp: TimeInterval) {
-        guard isSceneActive, !isAppBackgroundOrResigning, !reduceMotion else {
+        guard canRender, !reduceMotion else {
             stopDisplayLink()
             return
         }
@@ -750,6 +856,10 @@ private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
         hostView.onBoundsReady = { [weak driver] in
             driver?.handleDrawableGeometryChanged()
         }
+        hostView.onWindowAttachmentChanged = { [weak driver] attached in
+            driver?.setWindowAttached(attached)
+        }
+        driver.setWindowAttached(hostView.window != nil)
         driver.configure(
             parameters: parameters,
             reduceMotion: reduceMotion,
@@ -764,6 +874,7 @@ private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: StrandsOrbMetalHostView, context: Context) {
         uiView.updateDrawableGeometry()
+        context.coordinator.driver.setWindowAttached(uiView.window != nil)
         context.coordinator.driver.configure(
             parameters: parameters,
             reduceMotion: reduceMotion,
@@ -776,6 +887,7 @@ private struct StrandsOrbMetalRepresentable: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: StrandsOrbMetalHostView, coordinator: Coordinator) {
         uiView.onBoundsReady = nil
+        uiView.onWindowAttachmentChanged = nil
         coordinator.driver.detach()
     }
 }
@@ -854,12 +966,13 @@ struct StrandsOrbView: View {
     var pulseTrigger: Int = 0
     var pulseStrength: Double = 0.62
     var enableIntro: Bool = true
+    var isVisible: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        let isActive = scenePhase == .active
+        let isActive = scenePhase == .active && isVisible
 
         Group {
             if let resources = StrandsOrbMetalShared.resources {

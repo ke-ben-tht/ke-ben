@@ -1,5 +1,8 @@
 import Foundation
 import os
+#if canImport(UIKit)
+import UIKit
+#endif
 
 enum APIErr: LocalizedError, Equatable, Sendable {
     case badURL
@@ -363,15 +366,15 @@ private actor ETagCache {
     private final class Node {
         let key: String
         var etag: String
-        var data: Data
-        var decodedValue: (any Sendable)?
+        var estimatedCostBytes: Int
+        var decodedValue: any Sendable
         var prevKey: String?
         var nextKey: String?
 
-        init(key: String, etag: String, data: Data, decodedValue: (any Sendable)?) {
+        init(key: String, etag: String, estimatedCostBytes: Int, decodedValue: any Sendable) {
             self.key = key
             self.etag = etag
-            self.data = data
+            self.estimatedCostBytes = estimatedCostBytes
             self.decodedValue = decodedValue
         }
     }
@@ -383,8 +386,7 @@ private actor ETagCache {
 
     struct EntrySnapshot: Sendable {
         let etag: String
-        let data: Data
-        let decodedValue: (any Sendable)?
+        let decodedValue: any Sendable
     }
 
     private var activeToken: String?
@@ -494,7 +496,7 @@ private actor ETagCache {
             tailKey = key
         }
         nodes[key] = node
-        totalBytes += node.data.count
+        totalBytes += node.estimatedCostBytes
     }
 
     private func unlinkAndRemove(for key: String) {
@@ -511,7 +513,7 @@ private actor ETagCache {
         } else {
             tailKey = prev
         }
-        totalBytes = max(0, totalBytes - removed.data.count)
+        totalBytes = max(0, totalBytes - removed.estimatedCostBytes)
     }
 
     func prepareLookup(for key: String, token: String) -> LookupSnapshot? {
@@ -537,7 +539,7 @@ private actor ETagCache {
             return nil
         }
         moveToHead(node)
-        return EntrySnapshot(etag: node.etag, data: node.data, decodedValue: node.decodedValue)
+        return EntrySnapshot(etag: node.etag, decodedValue: node.decodedValue)
     }
 
     func updateETag(_ refreshedETag: String, for key: String, token: String, expectedEpoch: UInt64) {
@@ -552,21 +554,38 @@ private actor ETagCache {
 
     func store(
         etag: String,
-        data: Data,
-        decodedValue: (any Sendable)?,
+        decodedValue: any Sendable,
+        costBytes: Int,
         for key: String,
         token: String,
         expectedEpoch: UInt64
     ) {
         guard activeToken == token, isEpochValid(expectedEpoch, for: key) else { return }
         unlinkAndRemove(for: key)
-        guard data.count <= maxTotalBytes else { return }
-        while !nodes.isEmpty && (nodes.count >= maxEntries || totalBytes + data.count > maxTotalBytes) {
+        let normalizedCost = max(0, costBytes)
+        guard normalizedCost <= maxTotalBytes else { return }
+        while !nodes.isEmpty && (nodes.count >= maxEntries || totalBytes + normalizedCost > maxTotalBytes) {
             guard let oldestKey = tailKey else { break }
             unlinkAndRemove(for: oldestKey)
         }
-        let node = Node(key: key, etag: etag, data: data, decodedValue: decodedValue)
+        let node = Node(
+            key: key,
+            etag: etag,
+            estimatedCostBytes: normalizedCost,
+            decodedValue: decodedValue
+        )
         insertAtHead(node)
+    }
+
+    func clearOnMemoryWarning() {
+        mutationEpoch &+= 1
+        resetEpoch = mutationEpoch
+        nodes.removeAll()
+        headKey = nil
+        tailKey = nil
+        totalBytes = 0
+        invalidatedPathEpochs.removeAll()
+        invalidatedPrefixEpochs.removeAll()
     }
 
     func remove(for key: String, token: String, expectedEpoch: UInt64) {
@@ -651,7 +670,8 @@ private actor InFlightGETCoordinator {
             let created = Flight(key: key, generation: createdGeneration)
             flightsByGeneration[createdGeneration] = created
             activeGenerationByKey[key] = createdGeneration
-            created.task = Task<Void, Never>.detached { [weak self] in
+            let priority = Task.currentPriority
+            created.task = Task<Void, Never>.detached(priority: priority) { [weak self] in
                 let outcome: Result<any Sendable, Error>
                 do {
                     outcome = .success(try await operation())
@@ -791,7 +811,8 @@ private struct SSEFrameParser<Event: Sendable>: Sendable {
     private var lineBuffer: [UInt8] = []
     private var currentEventType = ""
     private var currentEventID: String?
-    private var dataBuffer: [UInt8] = []
+    private var dataBuffer = Data()
+    private var peakDataBufferBytes = 0
     private var hasDataLine = false
     private var accumulatedDataBytes = 0
     private var oversizedLine = false
@@ -812,7 +833,7 @@ private struct SSEFrameParser<Event: Sendable>: Sendable {
     }
 
     var lineBufferCapacity: Int { lineBuffer.capacity }
-    var dataBufferCapacity: Int { dataBuffer.capacity }
+    var dataBufferCapacity: Int { peakDataBufferBytes }
 
     mutating func consume(byte: UInt8) -> (id: String?, event: Event)? {
         if pendingCR {
@@ -978,6 +999,9 @@ private struct SSEFrameParser<Event: Sendable>: Sendable {
                     hasDataLine = true
                 }
                 dataBuffer.append(contentsOf: valueSlice)
+                if dataBuffer.count > peakDataBufferBytes {
+                    peakDataBufferBytes = dataBuffer.count
+                }
             } else {
                 markEventOversized()
             }
@@ -988,7 +1012,7 @@ private struct SSEFrameParser<Event: Sendable>: Sendable {
     private mutating func dispatchPendingEvent() -> (id: String?, event: Event)? {
         defer { resetPendingEvent() }
         guard !discardingOversizedEvent, hasDataLine else { return nil }
-        guard let decoded = decodeEvent(Data(dataBuffer), currentEventType) else {
+        guard let decoded = decodeEvent(dataBuffer, currentEventType) else {
             return nil
         }
         if let eventID = currentEventID {
@@ -1007,7 +1031,12 @@ private struct SSEFrameParser<Event: Sendable>: Sendable {
     }
 
     private mutating func clearDataBuffer() {
-        dataBuffer.removeAll(keepingCapacity: dataBuffer.capacity <= SSEParserConstants.maxRetainedBufferBytes)
+        if peakDataBufferBytes > SSEParserConstants.maxRetainedBufferBytes {
+            dataBuffer = Data()
+            peakDataBufferBytes = 0
+        } else {
+            dataBuffer.removeAll(keepingCapacity: true)
+        }
     }
 
     private mutating func resetPendingEvent() {
@@ -1074,6 +1103,10 @@ struct FriendSSEParser: Sendable {
         frameParser.consume(chunk: chunk).map { FriendSSEFrame(id: $0.id, event: $0.event) }
     }
 
+    fileprivate mutating func consumeUpdates(chunk: Data) -> [(id: String?, update: FriendStreamUpdate)] {
+        frameParser.consume(chunk: chunk).map { (id: $0.id, update: .event(id: $0.id, event: $0.event)) }
+    }
+
     mutating func flush() -> FriendSSEFrame? {
         guard let framed = frameParser.flush() else { return nil }
         return FriendSSEFrame(id: framed.id, event: framed.event)
@@ -1136,6 +1169,10 @@ struct CaseSSEParser: Sendable {
 
     mutating func consume(chunk: Data) -> [(id: String?, event: CaseSSEEvent)] {
         frameParser.consume(chunk: chunk)
+    }
+
+    fileprivate mutating func consumeUpdates(chunk: Data) -> [(id: String?, update: CaseStreamUpdate)] {
+        frameParser.consume(chunk: chunk).map { (id: $0.id, update: .event(id: $0.id, event: $0.event)) }
     }
 
     mutating func flush() -> (id: String?, event: CaseSSEEvent)? {
@@ -1304,7 +1341,7 @@ struct FriendEventStream: Sendable {
             makeUnauthorized: { .unauthorized($0) },
             makeParser: { FriendSSEParser(lastEventID: $0) },
             consumeChunk: { parser, chunk in
-                parser.consume(chunk: chunk).map { (id: $0.id, update: .event(id: $0.id, event: $0.event)) }
+                parser.consumeUpdates(chunk: chunk)
             },
             flushParser: { parser in
                 guard let trailing = parser.flush() else { return nil }
@@ -1327,7 +1364,7 @@ struct FriendEventStream: Sendable {
             makeUnauthorized: { .unauthorized($0) },
             makeParser: { CaseSSEParser(lastEventID: $0) },
             consumeChunk: { parser, chunk in
-                parser.consume(chunk: chunk).map { (id: $0.id, update: .event(id: $0.id, event: $0.event)) }
+                parser.consumeUpdates(chunk: chunk)
             },
             flushParser: { parser in
                 guard let trailing = parser.flush() else { return nil }
@@ -1535,6 +1572,30 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
     }
 }
 
+private final class MemoryWarningObserverBox: @unchecked Sendable {
+    private let token: (any NSObjectProtocol)?
+
+    init(handler: @escaping @Sendable () -> Void) {
+        #if canImport(UIKit)
+        self.token = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            handler()
+        }
+        #else
+        self.token = nil
+        #endif
+    }
+
+    deinit {
+        if let token {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 final class APIClient: Sendable {
     #if targetEnvironment(simulator)
     static let defaultHost = "http://localhost:8080"
@@ -1573,6 +1634,7 @@ final class APIClient: Sendable {
     private let etagCache: ETagCache
     private let inFlightGETs: InFlightGETCoordinator
     private let eventStream: FriendEventStream
+    private let memoryWarningObserver: MemoryWarningObserverBox
     private final class LockedHTTPDateFormatter: @unchecked Sendable {
         private let lock = NSLock()
         private let formatter: DateFormatter = {
@@ -1620,11 +1682,17 @@ final class APIClient: Sendable {
         session: URLSession = APIClient.defaultSession,
         eventStream: FriendEventStream = FriendEventStream()
     ) {
+        let cache = ETagCache()
         self.session = session
         self.ownsSession = false
-        self.etagCache = ETagCache()
+        self.etagCache = cache
         self.inFlightGETs = InFlightGETCoordinator()
         self.eventStream = eventStream
+        self.memoryWarningObserver = MemoryWarningObserverBox {
+            Task {
+                await cache.clearOnMemoryWarning()
+            }
+        }
     }
 
     init(configuration: URLSessionConfiguration) {
@@ -1633,11 +1701,17 @@ final class APIClient: Sendable {
             delegate: Self.noRedirectDelegate,
             delegateQueue: nil
         )
+        let cache = ETagCache()
         self.session = createdSession
         self.ownsSession = true
-        self.etagCache = ETagCache()
+        self.etagCache = cache
         self.inFlightGETs = InFlightGETCoordinator()
         self.eventStream = FriendEventStream(session: createdSession)
+        self.memoryWarningObserver = MemoryWarningObserverBox {
+            Task {
+                await cache.clearOnMemoryWarning()
+            }
+        }
     }
 
     deinit {
@@ -1709,7 +1783,7 @@ final class APIClient: Sendable {
 
     func profile(for auth: AuthSession) async throws -> UserProfile {
         let req = try request(host: auth.serverHost, pathComponents: ["api", "me"], auth: auth)
-        return try await response(for: req)
+        return try await conditionalResponse(for: req, auth: auth)
     }
 
     func logout(for auth: AuthSession) async throws {
@@ -1731,7 +1805,9 @@ final class APIClient: Sendable {
             body: prefs,
             auth: auth
         )
-        return try await response(for: req)
+        let updated: UserProfile = try await response(for: req)
+        await invalidateCachedPath("/api/me")
+        return updated
     }
 
     func setPasscode(
@@ -1750,7 +1826,9 @@ final class APIClient: Sendable {
             body: payload,
             auth: auth
         )
-        return try await response(for: req)
+        let updated: UserProfile = try await response(for: req)
+        await invalidateCachedPath("/api/me")
+        return updated
     }
 
     func verifyPasscode(_ passcode: String, for auth: AuthSession) async throws -> Bool {
@@ -1991,12 +2069,14 @@ final class APIClient: Sendable {
             body: input,
             auth: auth
         )
-        return try await response(for: req)
+        let created: MoodCheckinResult = try await response(for: req)
+        await invalidateCachedPath("/api/checkins")
+        return created
     }
 
     func listMoodCheckins(for auth: AuthSession) async throws -> [MoodCheckin] {
         let req = try request(host: auth.serverHost, pathComponents: ["api", "checkins"], auth: auth)
-        let res: MoodCheckinsResponse = try await response(for: req)
+        let res: MoodCheckinsResponse = try await conditionalResponse(for: req, auth: auth)
         return res.checkins
     }
 
@@ -2008,12 +2088,14 @@ final class APIClient: Sendable {
             body: input,
             auth: auth
         )
-        return try await response(for: req)
+        let created: WHO5Result = try await response(for: req)
+        await invalidateCachedPath("/api/assessments/who5")
+        return created
     }
 
     func listWHO5(for auth: AuthSession) async throws -> [WHO5Assessment] {
         let req = try request(host: auth.serverHost, pathComponents: ["api", "assessments", "who5"], auth: auth)
-        let res: WHO5ListResponse = try await response(for: req)
+        let res: WHO5ListResponse = try await conditionalResponse(for: req, auth: auth)
         return res.assessments
     }
 
@@ -2455,18 +2537,6 @@ final class APIClient: Sendable {
                     if let cachedDecoded = cached.decodedValue as? Value {
                         return cachedDecoded
                     }
-                    guard let decoded = try? SharedJSONCodec.shared.decode(Value.self, from: cached.data) else {
-                        throw APIErr.decode
-                    }
-                    await self.etagCache.store(
-                        etag: effectiveETag,
-                        data: cached.data,
-                        decodedValue: decoded,
-                        for: cacheKey,
-                        token: auth.token,
-                        expectedEpoch: startEpoch
-                    )
-                    return decoded
                 }
                 let fallbackSnapshot: ETagCache.LookupSnapshot? = !cacheKey.isEmpty
                     ? await self.etagCache.prepareLookup(for: cacheKey, token: auth.token)
@@ -2481,8 +2551,8 @@ final class APIClient: Sendable {
                        !refreshedETag.isEmpty {
                         await self.etagCache.store(
                             etag: refreshedETag,
-                            data: freshData,
                             decodedValue: decoded,
+                            costBytes: freshData.count,
                             for: cacheKey,
                             token: auth.token,
                             expectedEpoch: fallbackEpoch
@@ -2512,8 +2582,8 @@ final class APIClient: Sendable {
                    !responseETag.isEmpty {
                     await self.etagCache.store(
                         etag: responseETag,
-                        data: data,
                         decodedValue: decoded,
+                        costBytes: data.count,
                         for: cacheKey,
                         token: auth.token,
                         expectedEpoch: startEpoch

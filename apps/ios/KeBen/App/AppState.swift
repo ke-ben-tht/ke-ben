@@ -412,6 +412,7 @@ final class AppState {
     private(set) var friendsRefreshNonce = 0
     private(set) var authoritativeProfileSyncNonce = 0
     private(set) var lastTrustedServerDate: Date?
+    private(set) var isCaseRealtimeConnected = false
     @ObservationIgnored private var authoritativeProfileUserID: String?
     var pendingReportConfirmation: (caseID: String, savedOnly: Bool)?
 
@@ -549,7 +550,7 @@ final class AppState {
                 serverHost: APIClient.defaultHost
             )
             session = migrated
-            SharedStore.save(migrated)
+            SharedStore.saveAsync(migrated)
             auth = migrated
         }
         #endif
@@ -567,7 +568,7 @@ final class AppState {
             )
             if updated != session {
                 session = updated
-                SharedStore.save(updated)
+                SharedStore.saveAsync(updated)
             }
             friendRealtime.bindUser(updated.role == "student" ? updated.userID : nil)
             if let serverDate = api.latestServerDate {
@@ -614,7 +615,7 @@ final class AppState {
                 sessionMutationEpoch += 1
                 if updated != session {
                     session = updated
-                    SharedStore.save(updated)
+                    SharedStore.saveAsync(updated)
                 }
                 markAuthoritativeProfileSynced(for: updated.userID)
                 notifications.syncUserPreferences(updated.prefs)
@@ -641,7 +642,7 @@ final class AppState {
                 sessionMutationEpoch += 1
                 if updated != session {
                     session = updated
-                    SharedStore.save(updated)
+                    SharedStore.saveAsync(updated)
                 }
                 markAuthoritativeProfileSynced(for: updated.userID)
                 notifications.syncUserPreferences(updated.prefs)
@@ -669,7 +670,10 @@ final class AppState {
             )
             sessionMutationEpoch += 1
             session = updated
-            SharedStore.save(updated)
+            SharedStore.saveAsync(updated)
+            Task { [api] in
+                await api.invalidateCachedPath("/api/me")
+            }
         }
         markAuthoritativeProfileSynced(for: userID)
     }
@@ -787,6 +791,7 @@ final class AppState {
         }
         defer {
             if caseRealtimeGeneration == streamGeneration {
+                isCaseRealtimeConnected = false
                 cancelPendingCaseRealtimeWork()
             }
         }
@@ -823,6 +828,7 @@ final class AppState {
         }
         switch update {
         case .connected(let isReconnect):
+            isCaseRealtimeConnected = true
             let shouldReconcile = isReconnect || hasConnectedCaseStreamForActiveUser
             hasConnectedCaseStreamForActiveUser = true
             if shouldReconcile {
@@ -831,8 +837,11 @@ final class AppState {
             }
             return true
         case .disconnected:
+            isCaseRealtimeConnected = false
+            notifications.requestCasesReconcile()
             return true
         case .unauthorized(let apiError):
+            isCaseRealtimeConnected = false
             handleAuthTerminationIfNeeded(apiError)
             return false
         case .event(let eventID, let event):
@@ -1150,11 +1159,13 @@ final class AppState {
     func syncMessageNotificationsWithOutcome(force: Bool = false) async -> MessageSyncOutcome {
         guard let auth = session, auth.role == "student" else { return .skipped }
         let skipFriends = !force && friendRealtime.isConnected && !notifications.requiresFriendsReconcile
+        let skipCases = !force && isCaseRealtimeConnected && !notifications.requiresCasesReconcile
         return await notifications.syncNow(
             using: api,
             session: auth,
             force: force,
             skipFriendsFetch: skipFriends,
+            skipCasesFetch: skipCases,
             casesProvider: { [weak self, apiClient = api] in
                 guard let self else {
                     return try await apiClient.listCases(for: auth)
@@ -1197,8 +1208,10 @@ final class AppState {
         pendingFriendReconcileTask?.cancel()
         pendingFriendReconcileTask = nil
         cancelPendingCaseRealtimeWork()
-        SharedStore.clear()
+        isCaseRealtimeConnected = false
+        SharedStore.clearAsync()
         Self.clearDailyReminder()
+        QRCodeImageRenderer.clearCache()
         notifications.clearForSignOut(userID: activeSession?.userID)
         friendRealtime.resetForSignOut()
         caseLastEventID = nil
@@ -1242,7 +1255,7 @@ final class AppState {
             )
             await api.clearETagCache(activatingToken: next.token)
             sessionMutationEpoch += 1
-            SharedStore.save(next)
+            SharedStore.saveAsync(next)
             notifications.setPasscodeLocked(true)
             await notifications.bindSessionAsync(next)
             friendRealtime.bindUser(next.role == "student" ? next.userID : nil)
@@ -1304,8 +1317,10 @@ final class AppState {
         pendingFriendReconcileTask?.cancel()
         pendingFriendReconcileTask = nil
         cancelPendingCaseRealtimeWork()
-        SharedStore.clear()
+        isCaseRealtimeConnected = false
+        SharedStore.clearAsync()
         Self.clearDailyReminder()
+        QRCodeImageRenderer.clearCache()
         notifications.clearForSignOut(userID: previousUserID)
         friendRealtime.resetForSignOut()
         caseLastEventID = nil

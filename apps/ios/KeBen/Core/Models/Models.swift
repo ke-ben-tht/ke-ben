@@ -1310,7 +1310,15 @@ enum SharedStore {
         }
     }
 
+    private static let ioQueue = DispatchQueue(label: "keben.sharedstore.keychain", qos: .userInitiated)
+
     static func loadWithStatus() -> KeychainLoadResult {
+        ioQueue.sync {
+            loadWithStatusLocked()
+        }
+    }
+
+    private static func loadWithStatusLocked() -> KeychainLoadResult {
         switch readKeychainDataWithStatus() {
         case .success(let data):
             if let session = try? SharedJSONCodec.persistence.decode(AuthSession.self, from: data) {
@@ -1324,7 +1332,7 @@ enum SharedStore {
 
         if let legacyData = legacyDefaults.data(forKey: sessionKey),
            let migrated = try? SharedJSONCodec.persistence.decode(AuthSession.self, from: legacyData) {
-            save(migrated)
+            saveLocked(migrated)
             return .loaded(migrated)
         }
         return .notFound
@@ -1338,6 +1346,18 @@ enum SharedStore {
     }
 
     static func save(_ auth: AuthSession) {
+        ioQueue.sync {
+            saveLocked(auth)
+        }
+    }
+
+    static func saveAsync(_ auth: AuthSession) {
+        ioQueue.async {
+            saveLocked(auth)
+        }
+    }
+
+    private static func saveLocked(_ auth: AuthSession) {
         guard let data = try? SharedJSONCodec.persistence.encode(auth) else { return }
         if writeKeychainData(data) {
             legacyDefaults.removeObject(forKey: sessionKey)
@@ -1345,6 +1365,18 @@ enum SharedStore {
     }
 
     static func clear() {
+        ioQueue.sync {
+            clearLocked()
+        }
+    }
+
+    static func clearAsync() {
+        ioQueue.async {
+            clearLocked()
+        }
+    }
+
+    private static func clearLocked() {
         deleteKeychainData()
         legacyDefaults.removeObject(forKey: sessionKey)
     }

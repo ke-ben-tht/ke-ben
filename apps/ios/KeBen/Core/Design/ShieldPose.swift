@@ -216,6 +216,7 @@ enum ShieldReaction: Equatable, Sendable {
 struct ReactionShield: View {
     let reaction: ShieldReaction
     var size: CGFloat = 80
+    var isVisible: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -226,7 +227,7 @@ struct ReactionShield: View {
         let color = AppTheme.mark(scheme)
         let target = reaction.pose
         Group {
-            if reduceMotion || scenePhase != .active {
+            if reduceMotion || !isVisible || scenePhase != .active {
                 KeBenVectorMark(strokeColor: color, externalPose: target, strokeScale: 0.039)
             } else {
                 switch reaction {
@@ -286,7 +287,8 @@ struct ReactionShield: View {
                     SpeakingShieldAnimator(
                         strokeColor: color,
                         tone: tone,
-                        isSpeaking: isSpeaking
+                        isSpeaking: isSpeaking,
+                        isVisible: isVisible
                     )
                 }
             }
@@ -301,16 +303,18 @@ private struct SpeakingShieldAnimator: View {
     let strokeColor: Color
     let tone: WHO5AnalysisTone
     let isSpeaking: Bool
+    var isVisible: Bool = true
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var appearDate = Date()
     @State private var speechStartDate: Date?
     @State private var speechStopDate: Date?
 
-    init(strokeColor: Color, tone: WHO5AnalysisTone, isSpeaking: Bool) {
+    init(strokeColor: Color, tone: WHO5AnalysisTone, isSpeaking: Bool, isVisible: Bool = true) {
         self.strokeColor = strokeColor
         self.tone = tone
         self.isSpeaking = isSpeaking
+        self.isVisible = isVisible
         _speechStartDate = State(initialValue: isSpeaking ? Date() : nil)
     }
 
@@ -322,7 +326,7 @@ private struct SpeakingShieldAnimator: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: frameInterval, paused: scenePhase != .active)) { context in
+        TimelineView(.animation(minimumInterval: frameInterval, paused: !isVisible || scenePhase != .active)) { context in
             let evaluated = evaluatePose(at: context.date)
             KeBenVectorMark(strokeColor: strokeColor, externalPose: evaluated.pose, strokeScale: 0.039)
                 .scaleEffect(evaluated.breathScale)
