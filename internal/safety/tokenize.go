@@ -576,6 +576,7 @@ func tokenizeCore(ws *scanWorkspace, raw string, needAccented, keepSentenceBreak
 	accentedBuf := ws.accentedBuf[:0]
 
 	if raw == "" {
+		ws.normalizedRaw = ""
 		ws.accentedBuf = accentedBuf
 		ws.strippedBuf = strippedBuf
 		return TokenViews{
@@ -750,7 +751,8 @@ func tokenizeCore(ws *scanWorkspace, raw string, needAccented, keepSentenceBreak
 				if !views.hasTripleSlash && curPos+2 < len(raw) && raw[curPos+1] == '/' && raw[curPos+2] == '/' {
 					views.hasTripleSlash = true
 				}
-			} else if b == '*' || b == '?' || b == '@' || b == '$' || b == '!' {
+			} else if (b == '*' || b == '?' || b == '@' || b == '$' || b == '!') &&
+				!views.hasSpacedSymbol && isShortSpacedSymbolField(raw, curPos) {
 				views.hasSpacedSymbol = true
 			}
 			isWS := b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
@@ -900,7 +902,7 @@ func tokenizeCore(ws *scanWorkspace, raw string, needAccented, keepSentenceBreak
 		}
 
 		if !alreadyNormalized && !isKnownNFKCNormalNonVNRune(r) {
-			if !norm.NFKC.IsNormalString(raw) {
+			if !isNFKCNormalFromOffset(raw, curPos) {
 				ws.accentedBuf = accentedBuf[:0]
 				ws.strippedBuf = strippedBuf[:0]
 				return tokenizeCore(ws, norm.NFKC.String(raw), needAccented, keepSentenceBreaks, true)
@@ -1221,6 +1223,7 @@ func tokenizeCore(ws *scanWorkspace, raw string, needAccented, keepSentenceBreak
 	if len(raw) > tokSpanOffsetMax {
 		ws.tokSpans = ws.tokSpans[:0]
 	}
+	ws.normalizedRaw = raw
 	ws.accentedBuf = accentedBuf
 	ws.strippedBuf = strippedBuf
 	if needAccented {

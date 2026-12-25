@@ -325,7 +325,8 @@ func isKnownNFKCNormalNonVNRune(r rune) bool {
 		return true
 	}
 	switch r {
-	case '–', '—', '‘', '’', '“', '”', '•', '·', '₫', '\u200D':
+	case '–', '—', '‘', '’', '“', '”', '•', '·', '₫', '\u200D',
+		'«', '»', '€', '£', '¥', '×', '÷', '±', '°', '©', '®', '→', '←', '↑', '↓':
 		return true
 	default:
 		return false
@@ -337,6 +338,17 @@ func isKnownNFKCNormalRune(r rune) bool {
 		return true
 	}
 	return isKnownNFKCNormalNonVNRune(r)
+}
+
+func isNFKCNormalFromOffset(raw string, offset int) bool {
+	start := offset
+	if start > 0 {
+		_, prevSize := utf8.DecodeLastRuneInString(raw[:start])
+		if prevSize > 0 {
+			start -= prevSize
+		}
+	}
+	return norm.NFKC.IsNormalString(raw[start:])
 }
 
 func normalizeCompatibilityText(raw string) string {
@@ -353,7 +365,7 @@ func normalizeCompatibilityText(raw string) string {
 			i += size
 			continue
 		}
-		if norm.NFKC.IsNormalString(raw) {
+		if isNFKCNormalFromOffset(raw, i) {
 			return raw
 		}
 		return norm.NFKC.String(raw)

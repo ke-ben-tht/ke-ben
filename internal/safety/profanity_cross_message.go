@@ -100,42 +100,31 @@ func isLeetOrCensorFragmentRune(r rune) bool {
 	}
 }
 
-func parseFriendMessageFragment(ws *scanWorkspace, raw string) friendMessageFragment {
-	trimmed := strings.TrimSpace(raw)
-	frag := friendMessageFragment{body: trimmed}
-	if trimmed == "" {
-		frag.isNoiseOnly = true
-		return frag
-	}
-	if len(trimmed) == 1 {
-		b := trimmed[0]
-		if lower := b | 0x20; lower >= 'a' && lower <= 'z' {
-			frag.tokenCount = 1
-			frag.lastTokenLen = 1
-			frag.firstChar = lower
-			frag.singleStrippedLen = 1
-			return frag
-		}
-	}
-	var lastNonSpace rune
-	for _, r := range trimmed {
-		if r < utf8.RuneSelf {
-			if r != ' ' && r != '\t' && r != '\n' && r != '\r' && r != '\v' && r != '\f' {
-				lastNonSpace = r
-				if isLeetOrCensorFragmentRune(r) {
-					frag.hasLeetOrCensor = true
-				}
+func lastVisibleNonSpaceRune(s string) rune {
+	for pos := len(s); pos > 0; {
+		if s[pos-1] < utf8.RuneSelf {
+			b := s[pos-1]
+			pos--
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f' {
+				return rune(b)
 			}
 			continue
 		}
+		r, size := utf8.DecodeLastRuneInString(s[:pos])
+		pos -= size
 		if !unicode.IsSpace(r) && !isIgnoredInvisibleRune(r) {
-			lastNonSpace = r
+			return r
 		}
 	}
-	frag.endsTerminalPunctuation = isFriendTerminalPunctRune(lastNonSpace)
+	return 0
+}
 
-	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, trimmed, false, false)
-	frag.hasAccents = views.HasNonASCII
+func buildFriendMessageFragment(trimmed, normalizedRaw string, views *TokenViews) friendMessageFragment {
+	frag := friendMessageFragment{
+		body:                    trimmed,
+		endsTerminalPunctuation: isFriendTerminalPunctRune(lastVisibleNonSpaceRune(trimmed)),
+		hasAccents:              views.HasNonASCII,
+	}
 	if n := len(views.Stripped); n > 0 {
 		frag.tokenCount = n
 		frag.lastTokenLen = len(views.Stripped[n-1])
@@ -145,6 +134,9 @@ func parseFriendMessageFragment(ws *scanWorkspace, raw string) friendMessageFrag
 			if len(tok0) == 1 {
 				frag.firstChar = tok0[0]
 			}
+			if len(tok0) <= 4 && strings.ContainsAny(trimmed, "*?@$!") {
+				frag.hasLeetOrCensor = true
+			}
 			if len(tok0) <= 3 && views.HasLeetCandidate {
 				frag.hasLeetOrCensor = true
 			}
@@ -152,7 +144,8 @@ func parseFriendMessageFragment(ws *scanWorkspace, raw string) friendMessageFrag
 		return frag
 	}
 
-	if frag.hasLeetOrCensor {
+	if strings.ContainsAny(trimmed, "*?@$!") {
+		frag.hasLeetOrCensor = true
 		var cleanBuf [8]byte
 		clean := cleanBuf[:0]
 		for _, r := range normalizedRaw {
@@ -171,6 +164,27 @@ func parseFriendMessageFragment(ws *scanWorkspace, raw string) friendMessageFrag
 	}
 	frag.isNoiseOnly = true
 	return frag
+}
+
+func parseFriendMessageFragment(ws *scanWorkspace, raw string) friendMessageFragment {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return friendMessageFragment{isNoiseOnly: true}
+	}
+	if len(trimmed) == 1 {
+		b := trimmed[0]
+		if lower := b | 0x20; lower >= 'a' && lower <= 'z' {
+			return friendMessageFragment{
+				body:              trimmed,
+				tokenCount:        1,
+				lastTokenLen:      1,
+				firstChar:         lower,
+				singleStrippedLen: 1,
+			}
+		}
+	}
+	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, trimmed, false, false)
+	return buildFriendMessageFragment(trimmed, normalizedRaw, &views)
 }
 
 func joinReversedPartsInto(buf []byte, parts []string, sep string) []byte {
@@ -471,12 +485,8 @@ func CanTriggerCrossMessageProfanity(currentBody string) bool {
 	return !currentFragment.isNoiseOnly && currentFragment.tokenCount <= 3
 }
 
-func containsFriendMessagesCrossProfanityWithWorkspace(ws *scanWorkspace, currentBody string, history []string, descending bool) bool {
-	if len(history) == 0 {
-		return false
-	}
-	currentFragment := parseFriendMessageFragment(ws, currentBody)
-	if currentFragment.isNoiseOnly || currentFragment.tokenCount > 3 {
+func containsFriendMessagesCrossProfanityFromFragment(ws *scanWorkspace, currentFragment friendMessageFragment, history []string, descending bool) bool {
+	if len(history) == 0 || currentFragment.isNoiseOnly || currentFragment.tokenCount > 3 {
 		return false
 	}
 	cursor := newFriendMessageCursor(ws, currentFragment, history, descending)
@@ -495,6 +505,14 @@ func containsFriendMessagesCrossProfanityWithWorkspace(ws *scanWorkspace, curren
 	return false
 }
 
+func containsFriendMessagesCrossProfanityWithWorkspace(ws *scanWorkspace, currentBody string, history []string, descending bool) bool {
+	if len(history) == 0 {
+		return false
+	}
+	currentFragment := parseFriendMessageFragment(ws, currentBody)
+	return containsFriendMessagesCrossProfanityFromFragment(ws, currentFragment, history, descending)
+}
+
 func containsFriendMessagesCrossProfanity(currentBody string, history []string, descending bool) bool {
 	if len(history) == 0 {
 		return false
@@ -509,10 +527,28 @@ func ContainsCrossMessageProfanityDescending(currentBody string, recentDescendin
 }
 
 func ContainsFriendMessagesProfanity(currentBody string, recentAscending []string) bool {
+	trimmed := strings.TrimSpace(currentBody)
+	if trimmed == "" {
+		return false
+	}
 	ws := acquireWorkspace()
 	defer releaseWorkspace(ws)
-	if containsProfanityWithWorkspace(ws, currentBody) {
-		return true
+	ws.splitCtxChecked = false
+	resetDeobfArenaSlices(ws)
+
+	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, trimmed, false, false)
+	var currentFragment friendMessageFragment
+	canCross := len(recentAscending) > 0 && len(views.Stripped) <= 3
+	if canCross {
+		currentFragment = buildFriendMessageFragment(trimmed, normalizedRaw, &views)
 	}
-	return containsFriendMessagesCrossProfanityWithWorkspace(ws, currentBody, recentAscending, false)
+	if len(views.Stripped) > 0 {
+		if found, _ := containsProfanityEvaluatedWithWorkspace(ws, normalizedRaw, &views, false); found {
+			return true
+		}
+	}
+	if !canCross {
+		return false
+	}
+	return containsFriendMessagesCrossProfanityFromFragment(ws, currentFragment, recentAscending, false)
 }

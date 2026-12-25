@@ -249,17 +249,19 @@ func decodeMixedUTF8VietnameseInto(ws *scanWorkspace, accTok string, useVNI, nee
 	return ws.appendArenaString(accBuf), ws.appendArenaString(strBuf), true
 }
 
-func decodeTelexTokens(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, needAccented bool) ([]string, []string, []uint32, bool, bool) {
+func decodeTelexTokens(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, baseKeys []uint64, needAccented bool) ([]string, []string, []uint32, []uint64, bool, bool) {
 	if len(stripped) == 0 {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, nil, false, false
 	}
 	hasAcc := needAccented && len(accented) == len(stripped)
 	hasHashes := len(baseHashes) == len(stripped)
+	hasKeys := len(baseKeys) == len(stripped)
 	changedAny := false
 	hasSlowTu := false
 	var outAcc []string
 	var outStr []string
 	var outHashes []uint32
+	var outKeys []uint64
 
 	for idx, tok := range stripped {
 		if hasAcc && accented[idx] != tok {
@@ -273,13 +275,22 @@ func decodeTelexTokens(ws *scanWorkspace, accented, stripped []string, baseHashe
 				if hasHashes {
 					outHashes = ws.allocArenaHashes(baseHashes)
 				}
+				if hasKeys {
+					outKeys = ws.allocArenaKeys(baseKeys)
+				}
 				if needAccented {
 					outAcc = ws.allocArenaTokens(accented)
 				}
 			}
 			outStr[idx] = decStr
-			if hasHashes {
-				outHashes[idx] = hashAutomatonToken(decStr)
+			if hasHashes || hasKeys {
+				h, k := hashAndKeyToken(decStr)
+				if hasHashes {
+					outHashes[idx] = h
+				}
+				if hasKeys {
+					outKeys[idx] = k
+				}
 			}
 			if needAccented {
 				outAcc[idx] = decAcc
@@ -299,6 +310,9 @@ func decodeTelexTokens(ws *scanWorkspace, accented, stripped []string, baseHashe
 			if hasHashes {
 				outHashes = ws.allocArenaHashes(baseHashes)
 			}
+			if hasKeys {
+				outKeys = ws.allocArenaKeys(baseKeys)
+			}
 			if needAccented {
 				if hasAcc {
 					outAcc = ws.allocArenaTokens(accented)
@@ -308,8 +322,14 @@ func decodeTelexTokens(ws *scanWorkspace, accented, stripped []string, baseHashe
 			}
 		}
 		outStr[idx] = decStr
-		if hasHashes {
-			outHashes[idx] = hashAutomatonToken(decStr)
+		if hasHashes || hasKeys {
+			h, k := hashAndKeyToken(decStr)
+			if hasHashes {
+				outHashes[idx] = h
+			}
+			if hasKeys {
+				outKeys[idx] = k
+			}
 		}
 		if needAccented {
 			outAcc[idx] = decAcc
@@ -318,7 +338,7 @@ func decodeTelexTokens(ws *scanWorkspace, accented, stripped []string, baseHashe
 			}
 		}
 	}
-	return outAcc, outStr, outHashes, changedAny, hasSlowTu
+	return outAcc, outStr, outHashes, outKeys, changedAny, hasSlowTu
 }
 
 func isValidTelexPrefix(tok string) bool {
@@ -839,17 +859,19 @@ func isCommonNonVNIBase(base string) bool {
 	}
 }
 
-func decodeVNITokens(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, needAccented bool) ([]string, []string, []uint32, bool, bool) {
+func decodeVNITokens(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, baseKeys []uint64, needAccented bool) ([]string, []string, []uint32, []uint64, bool, bool) {
 	if len(stripped) == 0 {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, nil, false, false
 	}
 	hasAcc := needAccented && len(accented) == len(stripped)
 	hasHashes := len(baseHashes) == len(stripped)
+	hasKeys := len(baseKeys) == len(stripped)
 	changedAny := false
 	hasSlowTu := false
 	var outAcc []string
 	var outStr []string
 	var outHashes []uint32
+	var outKeys []uint64
 
 	for idx, tok := range stripped {
 		if hasAcc && accented[idx] != tok {
@@ -863,13 +885,22 @@ func decodeVNITokens(ws *scanWorkspace, accented, stripped []string, baseHashes 
 				if hasHashes {
 					outHashes = ws.allocArenaHashes(baseHashes)
 				}
+				if hasKeys {
+					outKeys = ws.allocArenaKeys(baseKeys)
+				}
 				if needAccented {
 					outAcc = ws.allocArenaTokens(accented)
 				}
 			}
 			outStr[idx] = decStr
-			if hasHashes {
-				outHashes[idx] = hashAutomatonToken(decStr)
+			if hasHashes || hasKeys {
+				h, k := hashAndKeyToken(decStr)
+				if hasHashes {
+					outHashes[idx] = h
+				}
+				if hasKeys {
+					outKeys[idx] = k
+				}
 			}
 			if needAccented {
 				outAcc[idx] = decAcc
@@ -889,6 +920,9 @@ func decodeVNITokens(ws *scanWorkspace, accented, stripped []string, baseHashes 
 			if hasHashes {
 				outHashes = ws.allocArenaHashes(baseHashes)
 			}
+			if hasKeys {
+				outKeys = ws.allocArenaKeys(baseKeys)
+			}
 			if needAccented {
 				if hasAcc {
 					outAcc = ws.allocArenaTokens(accented)
@@ -898,8 +932,14 @@ func decodeVNITokens(ws *scanWorkspace, accented, stripped []string, baseHashes 
 			}
 		}
 		outStr[idx] = decStr
-		if hasHashes {
-			outHashes[idx] = hashAutomatonToken(decStr)
+		if hasHashes || hasKeys {
+			h, k := hashAndKeyToken(decStr)
+			if hasHashes {
+				outHashes[idx] = h
+			}
+			if hasKeys {
+				outKeys[idx] = k
+			}
 		}
 		if needAccented {
 			outAcc[idx] = decAcc
@@ -908,7 +948,7 @@ func decodeVNITokens(ws *scanWorkspace, accented, stripped []string, baseHashes 
 			}
 		}
 	}
-	return outAcc, outStr, outHashes, changedAny, hasSlowTu
+	return outAcc, outStr, outHashes, outKeys, changedAny, hasSlowTu
 }
 
 func decodeVNIToken(tok string, needAccented bool) (string, string, bool) {

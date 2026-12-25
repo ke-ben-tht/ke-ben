@@ -8,26 +8,37 @@ import (
 )
 
 type collapsedPassResult struct {
-	plainAccented  []string
-	plainStripped  []string
-	plainHashes    []uint32
-	plainCommas    []int
-	plainSentences []int
-	plainClauses   []int
-	plainHasSlowTu bool
-	plainHasTelex  bool
-	plainHasVNI    bool
-	symbolAccented []string
-	symbolStripped []string
-	symHashes      []uint32
-	symCommas      []int
-	symSentences   []int
-	symClauses     []int
-	symLeetMask    []bool
-	symHasSlowTu   bool
-	symHasTelex    bool
-	symHasVNI      bool
-	symMapped      bool
+	plainAccented         []string
+	plainStripped         []string
+	plainHashes           []uint32
+	plainKeys             []uint64
+	plainCommas           []int
+	plainSentences        []int
+	plainClauses          []int
+	plainNonASCIIMask     uint64
+	plainHasSlowTu        bool
+	plainHasTelex         bool
+	plainHasVNI           bool
+	plainHasStretched     bool
+	plainHasAdjDup        bool
+	plainHasSingleCharRun bool
+	plainHasLeetCandidate bool
+	symbolAccented        []string
+	symbolStripped        []string
+	symHashes             []uint32
+	symKeys               []uint64
+	symCommas             []int
+	symSentences          []int
+	symClauses            []int
+	symLeetMask           []bool
+	symHasSlowTu          bool
+	symHasTelex           bool
+	symHasVNI             bool
+	symHasStretched       bool
+	symHasAdjDup          bool
+	symHasSingleCharRun   bool
+	symHasLeetCandidate   bool
+	symMapped             bool
 }
 
 type collapseScanState struct {
@@ -36,20 +47,30 @@ type collapseScanState struct {
 	accentedTokens     []string
 	strippedTokens     []string
 	hashes             []uint32
+	keys               []uint64
 	commaBreaks        []int
 	sentenceBreaks     []int
 	clauseBreaks       []int
 	leetIdxs           []int
+	nonASCIIMask       uint64
 	tokenAccentedStart int
 	tokenStrippedStart int
+	singleRun          int
+	singleLetters      int
 	combMask           uint8
 	tokHasCombining    bool
 	tokHadLeetSym      bool
+	tokHasLetter       bool
 	tokHasDigit        bool
+	tokHasLeetDigit    bool
 	tokHasNonASCII     bool
 	hasSlowTu          bool
 	hasTelex           bool
 	hasVNI             bool
+	hasStretched       bool
+	hasAdjDup          bool
+	hasSingleCharRun   bool
+	hasLeetCandidate   bool
 	lastSpace          bool
 	inWord             bool
 	sawSpaceAfterTok   bool
@@ -60,8 +81,9 @@ func (st *collapseScanState) flushToken(ws *scanWorkspace, needAccented bool) {
 	if st.lastSpace {
 		return
 	}
+	var accTok string
 	if needAccented {
-		accTok := unsafeBytesToString(st.accentedBuf[st.tokenAccentedStart:])
+		accTok = unsafeBytesToString(st.accentedBuf[st.tokenAccentedStart:])
 		if st.tokHasCombining {
 			accTok = composeVietnameseNFCInto(ws, accTok)
 		}
@@ -72,23 +94,67 @@ func (st *collapseScanState) flushToken(ws *scanWorkspace, needAccented bool) {
 		st.tokenAccentedStart = len(st.accentedBuf)
 	}
 	strTok := unsafeBytesToString(st.strippedBuf[st.tokenStrippedStart:])
+	tokIdx := len(st.strippedTokens)
 	st.strippedTokens = append(st.strippedTokens, strTok)
-	st.hashes = append(st.hashes, hashAutomatonToken(strTok))
+	tokHash, tokKey := hashAndKeyToken(strTok)
+	st.hashes = append(st.hashes, tokHash)
+	st.keys = append(st.keys, tokKey)
 	st.tokenStrippedStart = len(st.strippedBuf)
-	if st.tokHasDigit {
-		if !st.hasVNI && tokenMayBeVNI(strTok) {
-			st.hasVNI = true
+	if st.tokHasNonASCII && tokIdx < 64 {
+		st.nonASCIIMask |= uint64(1) << uint(tokIdx)
+	}
+	if len(strTok) >= 2 {
+		if st.tokHasDigit {
+			if st.tokHasLetter && st.tokHasLeetDigit {
+				st.hasLeetCandidate = true
+			}
+			if !st.hasVNI && tokenMayBeVNI(strTok) {
+				st.hasVNI = true
+			}
+		} else if !st.hasTelex && tokenMayBeTelexForOrigin(strTok, st.tokHasNonASCII) {
+			st.hasTelex = true
 		}
-	} else if !st.hasTelex && tokenMayBeTelexForOrigin(strTok, st.tokHasNonASCII) {
-		st.hasTelex = true
+		if !st.hasAdjDup || !st.hasStretched {
+			if hasAdjacentDuplicateByte(strTok) {
+				st.hasAdjDup = true
+				if !st.hasStretched && (tokenIsStretched(strTok) || (needAccented && st.tokHasNonASCII && tokenIsStretched(accTok))) {
+					st.hasStretched = true
+				}
+			} else if !st.hasStretched && needAccented && st.tokHasNonASCII && len(strTok) >= 6 {
+				for idx := 0; idx < len(strTok); idx++ {
+					if strTok[idx] >= utf8.RuneSelf {
+						if tokenIsStretched(accTok) {
+							st.hasStretched = true
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if !st.hasSingleCharRun {
+		if isSingleObfCharToken(strTok) {
+			st.singleRun++
+			if isSingleLetterToken(strTok) {
+				st.singleLetters++
+			}
+			if st.singleRun >= 4 && st.singleLetters >= 2 {
+				st.hasSingleCharRun = true
+			}
+		} else {
+			st.singleRun = 0
+			st.singleLetters = 0
+		}
 	}
 	if st.tokHadLeetSym {
-		st.leetIdxs = append(st.leetIdxs, len(st.strippedTokens)-1)
+		st.leetIdxs = append(st.leetIdxs, tokIdx)
 		st.tokHadLeetSym = false
 	}
 	st.combMask = 0
 	st.tokHasCombining = false
+	st.tokHasLetter = false
 	st.tokHasDigit = false
+	st.tokHasLeetDigit = false
 	st.tokHasNonASCII = false
 	st.lastSpace = true
 }
@@ -119,6 +185,11 @@ func (st *collapseScanState) appendASCIIByte(b byte, needAccented bool) {
 	st.strippedBuf = append(st.strippedBuf, b)
 	if b >= '0' && b <= '9' {
 		st.tokHasDigit = true
+		if b != '2' && b != '6' && b != '9' {
+			st.tokHasLeetDigit = true
+		}
+	} else {
+		st.tokHasLetter = true
 	}
 	st.lastSpace = false
 	st.inWord = true
@@ -182,18 +253,28 @@ func initDivergedSymbolState(ws *scanWorkspace, primary *collapseScanState, rawL
 		strippedBuf:        append(ws.symStrBuf[:0], primary.strippedBuf[primary.tokenStrippedStart:]...),
 		strippedTokens:     append(ws.symStrToks[:0], primary.strippedTokens...),
 		hashes:             append(ws.symHashes[:0], primary.hashes...),
+		keys:               append(ws.symKeys[:0], primary.keys...),
 		commaBreaks:        append(ws.symCommas[:0], primary.commaBreaks...),
 		sentenceBreaks:     append(ws.symSentences[:0], primary.sentenceBreaks...),
 		clauseBreaks:       append(ws.symClauses[:0], primary.clauseBreaks...),
 		leetIdxs:           leetBuf,
+		nonASCIIMask:       primary.nonASCIIMask,
 		tokenStrippedStart: 0,
+		singleRun:          primary.singleRun,
+		singleLetters:      primary.singleLetters,
 		combMask:           primary.combMask,
 		tokHasCombining:    primary.tokHasCombining,
+		tokHasLetter:       primary.tokHasLetter,
 		tokHasDigit:        primary.tokHasDigit,
+		tokHasLeetDigit:    primary.tokHasLeetDigit,
 		tokHasNonASCII:     primary.tokHasNonASCII,
 		hasSlowTu:          primary.hasSlowTu,
 		hasTelex:           primary.hasTelex,
 		hasVNI:             primary.hasVNI,
+		hasStretched:       primary.hasStretched,
+		hasAdjDup:          primary.hasAdjDup,
+		hasSingleCharRun:   primary.hasSingleCharRun,
+		hasLeetCandidate:   primary.hasLeetCandidate,
 		lastSpace:          primary.lastSpace,
 		inWord:             primary.inWord,
 		sawSpaceAfterTok:   primary.sawSpaceAfterTok,
@@ -233,11 +314,13 @@ func collapseObfuscatedWordsSinglePass(
 	ws.collapseAccToks = ws.collapseAccToks[:0]
 	ws.collapseStrToks = ws.collapseStrToks[:0]
 	ws.collapseHashes = ws.collapseHashes[:0]
+	ws.collapseKeys = ws.collapseKeys[:0]
 	ws.collapseCommas = ws.collapseCommas[:0]
 	ws.collapseSentences = ws.collapseSentences[:0]
 	ws.collapseClauses = ws.collapseClauses[:0]
 	ws.collapseLeetIdxs = ws.collapseLeetIdxs[:0]
 	ws.symHashes = ws.symHashes[:0]
+	ws.symKeys = ws.symKeys[:0]
 	ws.symCommas = ws.symCommas[:0]
 	ws.symSentences = ws.symSentences[:0]
 	ws.symClauses = ws.symClauses[:0]
@@ -255,6 +338,7 @@ func collapseObfuscatedWordsSinglePass(
 		accentedTokens: ws.collapseAccToks,
 		strippedTokens: ws.collapseStrToks,
 		hashes:         ws.collapseHashes,
+		keys:           ws.collapseKeys,
 		commaBreaks:    ws.collapseCommas,
 		sentenceBreaks: ws.collapseSentences,
 		clauseBreaks:   ws.collapseClauses,
@@ -368,6 +452,7 @@ func collapseObfuscatedWordsSinglePass(
 			}
 			primary.strippedBuf = append(primary.strippedBuf, entry.stripped)
 			primary.combMask = 0
+			primary.tokHasLetter = true
 			primary.tokHasNonASCII = true
 			primary.lastSpace = false
 			primary.inWord = true
@@ -383,6 +468,7 @@ func collapseObfuscatedWordsSinglePass(
 				}
 				sym.strippedBuf = append(sym.strippedBuf, entry.stripped)
 				sym.combMask = 0
+				sym.tokHasLetter = true
 				sym.tokHasNonASCII = true
 				sym.lastSpace = false
 				sym.inWord = true
@@ -505,11 +591,17 @@ func collapseObfuscatedWordsSinglePass(
 		accRune := unicode.ToLower(r)
 		strRune := StripVietnameseRune(r)
 		if unicode.IsLetter(strRune) || unicode.IsDigit(strRune) {
+			isLetter := unicode.IsLetter(strRune)
 			if needAccented {
 				primary.accentedBuf = utf8.AppendRune(primary.accentedBuf, accRune)
 			}
 			primary.strippedBuf = utf8.AppendRune(primary.strippedBuf, strRune)
 			primary.combMask = 0
+			if isLetter {
+				primary.tokHasLetter = true
+			} else {
+				primary.tokHasDigit = true
+			}
 			primary.tokHasNonASCII = true
 			primary.lastSpace = false
 			primary.inWord = true
@@ -521,6 +613,11 @@ func collapseObfuscatedWordsSinglePass(
 				}
 				sym.strippedBuf = utf8.AppendRune(sym.strippedBuf, strRune)
 				sym.combMask = 0
+				if isLetter {
+					sym.tokHasLetter = true
+				} else {
+					sym.tokHasDigit = true
+				}
 				sym.tokHasNonASCII = true
 				sym.lastSpace = false
 				sym.inWord = true
@@ -541,6 +638,7 @@ func collapseObfuscatedWordsSinglePass(
 	ws.collapseAccToks = primary.accentedTokens
 	ws.collapseStrToks = primary.strippedTokens
 	ws.collapseHashes = primary.hashes
+	ws.collapseKeys = primary.keys
 	ws.collapseCommas = primary.commaBreaks
 	ws.collapseSentences = primary.sentenceBreaks
 	ws.collapseClauses = primary.clauseBreaks
@@ -548,39 +646,55 @@ func collapseObfuscatedWordsSinglePass(
 
 	if !wantPlain {
 		return collapsedPassResult{
-			symbolAccented: primary.accentedTokens,
-			symbolStripped: primary.strippedTokens,
-			symHashes:      primary.hashes,
-			symCommas:      primary.commaBreaks,
-			symSentences:   primary.sentenceBreaks,
-			symClauses:     primary.clauseBreaks,
-			symLeetMask:    primary.buildLeetMask(ws),
-			symHasSlowTu:   primary.hasSlowTu,
-			symHasTelex:    primary.hasTelex,
-			symHasVNI:      primary.hasVNI,
-			symMapped:      len(primary.leetIdxs) > 0,
+			symbolAccented:      primary.accentedTokens,
+			symbolStripped:      primary.strippedTokens,
+			symHashes:           primary.hashes,
+			symKeys:             primary.keys,
+			symCommas:           primary.commaBreaks,
+			symSentences:        primary.sentenceBreaks,
+			symClauses:          primary.clauseBreaks,
+			symLeetMask:         primary.buildLeetMask(ws),
+			symHasSlowTu:        primary.hasSlowTu,
+			symHasTelex:         primary.hasTelex,
+			symHasVNI:           primary.hasVNI,
+			symHasStretched:     primary.hasStretched,
+			symHasAdjDup:        primary.hasAdjDup,
+			symHasSingleCharRun: primary.hasSingleCharRun,
+			symHasLeetCandidate: primary.hasLeetCandidate,
+			symMapped:           len(primary.leetIdxs) > 0,
 		}
 	}
 	if !symDiverged {
 		return collapsedPassResult{
-			plainAccented:  primary.accentedTokens,
-			plainStripped:  primary.strippedTokens,
-			plainHashes:    primary.hashes,
-			plainCommas:    primary.commaBreaks,
-			plainSentences: primary.sentenceBreaks,
-			plainClauses:   primary.clauseBreaks,
-			plainHasSlowTu: primary.hasSlowTu,
-			plainHasTelex:  primary.hasTelex,
-			plainHasVNI:    primary.hasVNI,
-			symbolAccented: primary.accentedTokens,
-			symbolStripped: primary.strippedTokens,
-			symHashes:      primary.hashes,
-			symCommas:      primary.commaBreaks,
-			symSentences:   primary.sentenceBreaks,
-			symClauses:     primary.clauseBreaks,
-			symHasSlowTu:   primary.hasSlowTu,
-			symHasTelex:    primary.hasTelex,
-			symHasVNI:      primary.hasVNI,
+			plainAccented:         primary.accentedTokens,
+			plainStripped:         primary.strippedTokens,
+			plainHashes:           primary.hashes,
+			plainKeys:             primary.keys,
+			plainCommas:           primary.commaBreaks,
+			plainSentences:        primary.sentenceBreaks,
+			plainClauses:          primary.clauseBreaks,
+			plainNonASCIIMask:     primary.nonASCIIMask,
+			plainHasSlowTu:        primary.hasSlowTu,
+			plainHasTelex:         primary.hasTelex,
+			plainHasVNI:           primary.hasVNI,
+			plainHasStretched:     primary.hasStretched,
+			plainHasAdjDup:        primary.hasAdjDup,
+			plainHasSingleCharRun: primary.hasSingleCharRun,
+			plainHasLeetCandidate: primary.hasLeetCandidate,
+			symbolAccented:        primary.accentedTokens,
+			symbolStripped:        primary.strippedTokens,
+			symHashes:             primary.hashes,
+			symKeys:               primary.keys,
+			symCommas:             primary.commaBreaks,
+			symSentences:          primary.sentenceBreaks,
+			symClauses:            primary.clauseBreaks,
+			symHasSlowTu:          primary.hasSlowTu,
+			symHasTelex:           primary.hasTelex,
+			symHasVNI:             primary.hasVNI,
+			symHasStretched:       primary.hasStretched,
+			symHasAdjDup:          primary.hasAdjDup,
+			symHasSingleCharRun:   primary.hasSingleCharRun,
+			symHasLeetCandidate:   primary.hasLeetCandidate,
 		}
 	}
 
@@ -590,31 +704,43 @@ func collapseObfuscatedWordsSinglePass(
 	ws.symAccToks = sym.accentedTokens
 	ws.symStrToks = sym.strippedTokens
 	ws.symHashes = sym.hashes
+	ws.symKeys = sym.keys
 	ws.symCommas = sym.commaBreaks
 	ws.symSentences = sym.sentenceBreaks
 	ws.symClauses = sym.clauseBreaks
 	ws.symLeetIdxs = sym.leetIdxs
 	return collapsedPassResult{
-		plainAccented:  primary.accentedTokens,
-		plainStripped:  primary.strippedTokens,
-		plainHashes:    primary.hashes,
-		plainCommas:    primary.commaBreaks,
-		plainSentences: primary.sentenceBreaks,
-		plainClauses:   primary.clauseBreaks,
-		plainHasSlowTu: primary.hasSlowTu,
-		plainHasTelex:  primary.hasTelex,
-		plainHasVNI:    primary.hasVNI,
-		symbolAccented: sym.accentedTokens,
-		symbolStripped: sym.strippedTokens,
-		symHashes:      sym.hashes,
-		symCommas:      sym.commaBreaks,
-		symSentences:   sym.sentenceBreaks,
-		symClauses:     sym.clauseBreaks,
-		symLeetMask:    sym.buildLeetMask(ws),
-		symHasSlowTu:   sym.hasSlowTu,
-		symHasTelex:    sym.hasTelex,
-		symHasVNI:      sym.hasVNI,
-		symMapped:      true,
+		plainAccented:         primary.accentedTokens,
+		plainStripped:         primary.strippedTokens,
+		plainHashes:           primary.hashes,
+		plainKeys:             primary.keys,
+		plainCommas:           primary.commaBreaks,
+		plainSentences:        primary.sentenceBreaks,
+		plainClauses:          primary.clauseBreaks,
+		plainNonASCIIMask:     primary.nonASCIIMask,
+		plainHasSlowTu:        primary.hasSlowTu,
+		plainHasTelex:         primary.hasTelex,
+		plainHasVNI:           primary.hasVNI,
+		plainHasStretched:     primary.hasStretched,
+		plainHasAdjDup:        primary.hasAdjDup,
+		plainHasSingleCharRun: primary.hasSingleCharRun,
+		plainHasLeetCandidate: primary.hasLeetCandidate,
+		symbolAccented:        sym.accentedTokens,
+		symbolStripped:        sym.strippedTokens,
+		symHashes:             sym.hashes,
+		symKeys:               sym.keys,
+		symCommas:             sym.commaBreaks,
+		symSentences:          sym.sentenceBreaks,
+		symClauses:            sym.clauseBreaks,
+		symLeetMask:           sym.buildLeetMask(ws),
+		symHasSlowTu:          sym.hasSlowTu,
+		symHasTelex:           sym.hasTelex,
+		symHasVNI:             sym.hasVNI,
+		symHasStretched:       sym.hasStretched,
+		symHasAdjDup:          sym.hasAdjDup,
+		symHasSingleCharRun:   sym.hasSingleCharRun,
+		symHasLeetCandidate:   sym.hasLeetCandidate,
+		symMapped:             true,
 	}
 }
 
@@ -622,6 +748,7 @@ type leetDecodeResult struct {
 	accented         []string
 	stripped         []string
 	hashes           []uint32
+	keys             []uint64
 	leetMask         []bool
 	changed          bool
 	hasOneInMixed    bool
@@ -631,16 +758,19 @@ type leetDecodeResult struct {
 	changedVNI       bool
 }
 
-func decodeMixedLeetTokens(ws *scanWorkspace, accTokens, strTokens []string, baseHashes []uint32, baseLeetMask []bool, oneMapping rune, needAccented bool) leetDecodeResult {
+func decodeMixedLeetTokens(ws *scanWorkspace, accTokens, strTokens []string, baseHashes []uint32, baseKeys []uint64, baseLeetMask []bool, oneMapping rune, needAccented bool) leetDecodeResult {
 	var outStr []string
 	var outAcc []string
 	var outHashes []uint32
+	var outKeys []uint64
 	var outLeetMask []bool
 	hasHashes := len(baseHashes) == len(strTokens)
+	hasKeys := len(baseKeys) == len(strTokens)
 	res := leetDecodeResult{
 		accented: accTokens,
 		stripped: strTokens,
 		hashes:   baseHashes,
+		keys:     baseKeys,
 		leetMask: baseLeetMask,
 	}
 
@@ -666,14 +796,23 @@ func decodeMixedLeetTokens(ws *scanWorkspace, accTokens, strTokens []string, bas
 			if hasHashes {
 				outHashes = ws.allocArenaHashes(baseHashes)
 			}
+			if hasKeys {
+				outKeys = ws.allocArenaKeys(baseKeys)
+			}
 			if needAccented && len(accTokens) > 0 {
 				outAcc = ws.allocArenaTokens(accTokens)
 			}
 			outLeetMask = ws.allocArenaLeetMask(len(strTokens), baseLeetMask)
 		}
 		outStr[idx] = decoded
-		if hasHashes {
-			outHashes[idx] = hashAutomatonToken(decoded)
+		if hasHashes || hasKeys {
+			h, k := hashAndKeyToken(decoded)
+			if hasHashes {
+				outHashes[idx] = h
+			}
+			if hasKeys {
+				outKeys[idx] = k
+			}
 		}
 		outLeetMask[idx] = true
 		if !res.changedStretched && (tokenIsStretched(decoded) || hasAdjacentDuplicateByte(decoded)) {
@@ -702,6 +841,7 @@ func decodeMixedLeetTokens(ws *scanWorkspace, accTokens, strTokens []string, bas
 	res.accented = outAcc
 	res.stripped = outStr
 	res.hashes = outHashes
+	res.keys = outKeys
 	res.leetMask = outLeetMask
 	return res
 }
@@ -831,18 +971,20 @@ type squashResult struct {
 	accented     []string
 	stripped     []string
 	hashes       []uint32
+	keys         []uint64
 	changed      bool
 	hasSlowTu    bool
 	changedTelex bool
 	changedVNI   bool
 }
 
-func squashTokenPair(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, maxRepeat int, needAccented bool) squashResult {
+func squashTokenPair(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, baseKeys []uint64, maxRepeat int, needAccented bool) squashResult {
 	hasHashes := len(baseHashes) == len(stripped)
+	hasKeys := len(baseKeys) == len(stripped)
 	if !needAccented || len(accented) == 0 || slicesSameHeader(accented, stripped) {
-		sqStr, sqHashes, changed, hasSlowTu, changedTelex, changedVNI := squashTokens(ws, stripped, baseHashes, maxRepeat)
+		sqStr, sqHashes, sqKeys, changed, hasSlowTu, changedTelex, changedVNI := squashTokens(ws, stripped, baseHashes, baseKeys, maxRepeat)
 		if !changed {
-			return squashResult{accented: accented, stripped: stripped, hashes: baseHashes}
+			return squashResult{accented: accented, stripped: stripped, hashes: baseHashes, keys: baseKeys}
 		}
 		var outAcc []string
 		if needAccented && len(accented) > 0 {
@@ -852,6 +994,7 @@ func squashTokenPair(ws *scanWorkspace, accented, stripped []string, baseHashes 
 			accented:     outAcc,
 			stripped:     sqStr,
 			hashes:       sqHashes,
+			keys:         sqKeys,
 			changed:      true,
 			hasSlowTu:    hasSlowTu,
 			changedTelex: changedTelex,
@@ -862,7 +1005,8 @@ func squashTokenPair(ws *scanWorkspace, accented, stripped []string, baseHashes 
 	var outStr []string
 	var outAcc []string
 	var outHashes []uint32
-	res := squashResult{accented: accented, stripped: stripped, hashes: baseHashes}
+	var outKeys []uint64
+	res := squashResult{accented: accented, stripped: stripped, hashes: baseHashes, keys: baseKeys}
 
 	for idx, strTok := range stripped {
 		sqStr, strChanged := squashTokenRepeatsInto(ws, strTok, maxRepeat)
@@ -888,11 +1032,20 @@ func squashTokenPair(ws *scanWorkspace, accented, stripped []string, baseHashes 
 			if hasHashes {
 				outHashes = ws.allocArenaHashes(baseHashes)
 			}
+			if hasKeys {
+				outKeys = ws.allocArenaKeys(baseKeys)
+			}
 		}
 		if strChanged {
 			outStr[idx] = sqStr
-			if hasHashes {
-				outHashes[idx] = hashAutomatonToken(sqStr)
+			if hasHashes || hasKeys {
+				h, k := hashAndKeyToken(sqStr)
+				if hasHashes {
+					outHashes[idx] = h
+				}
+				if hasKeys {
+					outKeys[idx] = k
+				}
 			}
 			if !res.changedTelex && tokenMayBeTelexForOrigin(sqStr, accTok != strTok) {
 				res.changedTelex = true
@@ -914,13 +1067,16 @@ func squashTokenPair(ws *scanWorkspace, accented, stripped []string, baseHashes 
 	res.accented = outAcc
 	res.stripped = outStr
 	res.hashes = outHashes
+	res.keys = outKeys
 	return res
 }
 
-func squashTokens(ws *scanWorkspace, tokens []string, baseHashes []uint32, maxRepeat int) ([]string, []uint32, bool, bool, bool, bool) {
+func squashTokens(ws *scanWorkspace, tokens []string, baseHashes []uint32, baseKeys []uint64, maxRepeat int) ([]string, []uint32, []uint64, bool, bool, bool, bool) {
 	var out []string
 	var outHashes []uint32
+	var outKeys []uint64
 	hasHashes := len(baseHashes) == len(tokens)
+	hasKeys := len(baseKeys) == len(tokens)
 	changed := false
 	hasSlowTu := false
 	changedTelex := false
@@ -934,10 +1090,19 @@ func squashTokens(ws *scanWorkspace, tokens []string, baseHashes []uint32, maxRe
 				if hasHashes {
 					outHashes = ws.allocArenaHashes(baseHashes)
 				}
+				if hasKeys {
+					outKeys = ws.allocArenaKeys(baseKeys)
+				}
 			}
 			out[idx] = squashed
-			if hasHashes {
-				outHashes[idx] = hashAutomatonToken(squashed)
+			if hasHashes || hasKeys {
+				h, k := hashAndKeyToken(squashed)
+				if hasHashes {
+					outHashes[idx] = h
+				}
+				if hasKeys {
+					outKeys[idx] = k
+				}
 			}
 			if !changedTelex && tokenMayBeTelex(squashed) {
 				changedTelex = true
@@ -951,9 +1116,9 @@ func squashTokens(ws *scanWorkspace, tokens []string, baseHashes []uint32, maxRe
 		}
 	}
 	if !changed {
-		return tokens, baseHashes, false, false, false, false
+		return tokens, baseHashes, baseKeys, false, false, false, false
 	}
-	return out, outHashes, true, hasSlowTu, changedTelex, changedVNI
+	return out, outHashes, outKeys, true, hasSlowTu, changedTelex, changedVNI
 }
 
 func squashTokenRepeatsInto(ws *scanWorkspace, token string, maxRepeat int) (string, bool) {
@@ -1278,18 +1443,26 @@ type joinedRunResult struct {
 	accented                []string
 	stripped                []string
 	hashes                  []uint32
+	keys                    []uint64
 	commaBreaks             []int
 	sentenceBreaks          []int
 	clauseBreaks            []int
 	leetMask                []bool
 	hasSlowTu               bool
 	hasUnaccentedSplitTuVan bool
+	hasStretched            bool
+	hasAdjDup               bool
+	hasTelex                bool
+	hasVNI                  bool
+	hasLeetCandidate        bool
+	hasMixedOne             bool
 }
 
-func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, commaBreaks, sentenceBreaks, clauseBreaks []int, baseLeetMask []bool, decodeLeet bool, oneMapping rune) joinedRunResult {
+func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, baseHashes []uint32, baseKeys []uint64, commaBreaks, sentenceBreaks, clauseBreaks []int, baseLeetMask []bool, decodeLeet bool, oneMapping rune) joinedRunResult {
 	n := len(stripped)
 	hasAccented := len(accented) == n
 	hasHashes := len(baseHashes) == n
+	hasKeys := len(baseKeys) == n
 	outStr := ws.reserveArenaTokens(n)
 	var outAcc []string
 	if hasAccented {
@@ -1298,6 +1471,10 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 	var outHashes []uint32
 	if hasHashes {
 		outHashes = ws.reserveArenaHashes(n)
+	}
+	var outKeys []uint64
+	if hasKeys {
+		outKeys = ws.reserveArenaKeys(n)
 	}
 	var outCommas []int
 	if len(commaBreaks) > 0 {
@@ -1314,6 +1491,69 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 	var leetIdxStack [16]int
 	leetIdxs := leetIdxStack[:0]
 	hasSlowTu := false
+	hasStretched := false
+	hasAdjDup := false
+	hasTelex := false
+	hasVNI := false
+	hasLeetCandidate := false
+	hasMixedOne := false
+
+	trackOutToken := func(strTok, accTok string) {
+		nonASCII := hasAccented && accTok != strTok
+		if !hasVNI && tokenMayBeVNI(strTok) {
+			hasVNI = true
+		}
+		if !hasTelex && tokenMayBeTelexForOrigin(strTok, nonASCII) {
+			hasTelex = true
+		}
+		if !hasAdjDup || !hasStretched {
+			if hasAdjacentDuplicateByte(strTok) {
+				hasAdjDup = true
+				if !hasStretched && (tokenIsStretched(strTok) || (nonASCII && tokenIsStretched(accTok))) {
+					hasStretched = true
+				}
+			} else if !hasStretched && nonASCII && tokenIsStretched(accTok) {
+				hasStretched = true
+			}
+		}
+		if !hasLeetCandidate || !hasMixedOne {
+			tokHasLetter := false
+			tokHasLeetDigit := false
+			tokHasOne := false
+			for i := 0; i < len(strTok); i++ {
+				ch := strTok[i]
+				if ch >= utf8.RuneSelf {
+					for _, r := range strTok[i:] {
+						if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= utf8.RuneSelf && unicode.IsLetter(r)) {
+							tokHasLetter = true
+						} else if isLeetDigit(r) {
+							tokHasLeetDigit = true
+							if r == '1' {
+								tokHasOne = true
+							}
+						}
+					}
+					break
+				}
+				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+					tokHasLetter = true
+				} else if ch >= '0' && ch <= '8' && ch != '2' && ch != '6' {
+					tokHasLeetDigit = true
+					if ch == '1' {
+						tokHasOne = true
+					}
+				}
+			}
+			if tokHasLetter {
+				if tokHasLeetDigit {
+					hasLeetCandidate = true
+				}
+				if tokHasOne {
+					hasMixedOne = true
+				}
+			}
+		}
+	}
 
 	commaCursor := 0
 	for commaCursor < len(commaBreaks) && commaBreaks[commaCursor] <= 0 {
@@ -1432,9 +1672,16 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 					}
 				}
 				outStr = append(outStr, joinedStr)
-				if hasHashes {
-					outHashes = append(outHashes, hashAutomatonToken(joinedStr))
+				if hasHashes || hasKeys {
+					h, k := hashAndKeyToken(joinedStr)
+					if hasHashes {
+						outHashes = append(outHashes, h)
+					}
+					if hasKeys {
+						outKeys = append(outKeys, k)
+					}
 				}
+				trackOutToken(joinedStr, joinedAcc)
 				idx = end
 				continue
 			}
@@ -1442,17 +1689,23 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 		if baseLeetMask != nil && idx < len(baseLeetMask) && baseLeetMask[idx] {
 			leetIdxs = append(leetIdxs, len(outStr))
 		}
+		var accTok string
 		if hasAccented {
-			accTok := accented[idx]
+			accTok = accented[idx]
 			outAcc = append(outAcc, accTok)
 			if !hasSlowTu && len(accTok) >= 4 && len(accTok) <= 6 && accTok[0] == 't' && isAccentedSlowTu(accTok) {
 				hasSlowTu = true
 			}
 		}
-		outStr = append(outStr, stripped[idx])
+		strTok := stripped[idx]
+		outStr = append(outStr, strTok)
 		if hasHashes {
 			outHashes = append(outHashes, baseHashes[idx])
 		}
+		if hasKeys {
+			outKeys = append(outKeys, baseKeys[idx])
+		}
+		trackOutToken(strTok, accTok)
 		idx++
 	}
 
@@ -1466,14 +1719,21 @@ func collapseSingleObfCharRuns(ws *scanWorkspace, accented, stripped []string, b
 		}
 	}
 	return joinedRunResult{
-		accented:       outAcc,
-		stripped:       outStr,
-		hashes:         outHashes,
-		commaBreaks:    outCommas,
-		sentenceBreaks: outSentences,
-		clauseBreaks:   outClauses,
-		leetMask:       outLeetMask,
-		hasSlowTu:      hasSlowTu,
+		accented:         outAcc,
+		stripped:         outStr,
+		hashes:           outHashes,
+		keys:             outKeys,
+		commaBreaks:      outCommas,
+		sentenceBreaks:   outSentences,
+		clauseBreaks:     outClauses,
+		leetMask:         outLeetMask,
+		hasSlowTu:        hasSlowTu,
+		hasStretched:     hasStretched,
+		hasAdjDup:        hasAdjDup,
+		hasTelex:         hasTelex,
+		hasVNI:           hasVNI,
+		hasLeetCandidate: hasLeetCandidate,
+		hasMixedOne:      hasMixedOne,
 	}
 }
 
@@ -2179,12 +2439,14 @@ func tryJoinShortSplitTokens(
 	ws.deobfByteArena = ws.deobfByteArena[:0]
 	ws.deobfTokenArena = ws.deobfTokenArena[:0]
 	ws.deobfHashArena = ws.deobfHashArena[:0]
+	ws.deobfKeyArena = ws.deobfKeyArena[:0]
 	ws.deobfCommaArena = ws.deobfCommaArena[:0]
 	ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
 
 	needAccented := views.HasNonASCII
 	outStr := ws.reserveArenaTokens(n)
 	outHashes := ws.reserveArenaHashes(n)
+	outKeys := ws.reserveArenaKeys(n)
 	var outAcc []string
 	if needAccented {
 		outAcc = ws.reserveArenaTokens(n)
@@ -2284,7 +2546,9 @@ func tryJoinShortSplitTokens(
 			prevWasUnaccentedJoinedTu = isUnaccentedJoin && joinedStr == "tu"
 			arenaStr := appendArenaString(ws, joinedStr)
 			outStr = append(outStr, arenaStr)
-			outHashes = append(outHashes, hashAutomatonToken(arenaStr))
+			joinedH, joinedK := hashAndKeyToken(arenaStr)
+			outHashes = append(outHashes, joinedH)
+			outKeys = append(outKeys, joinedK)
 			if needAccented {
 				arenaAcc := arenaStr
 				if joinedAcc != joinedStr {
@@ -2307,10 +2571,13 @@ func tryJoinShortSplitTokens(
 
 		strTok := stripped[idx]
 		outStr = append(outStr, strTok)
-		if len(hashes) == n {
+		if haveKeys {
 			outHashes = append(outHashes, hashes[idx])
+			outKeys = append(outKeys, keys[idx])
 		} else {
-			outHashes = append(outHashes, hashAutomatonToken(strTok))
+			h, k := hashAndKeyToken(strTok)
+			outHashes = append(outHashes, h)
+			outKeys = append(outKeys, k)
 		}
 		if needAccented {
 			accTok := lazyAcc.tokenAt(idx, &tokBuf)
@@ -2336,6 +2603,7 @@ func tryJoinShortSplitTokens(
 		accented:                outAcc,
 		stripped:                outStr,
 		hashes:                  outHashes,
+		keys:                    outKeys,
 		commaBreaks:             outCommas,
 		sentenceBreaks:          outSentences,
 		hasSlowTu:               hasSlowTu,

@@ -1,5 +1,10 @@
 package safety
 
+import (
+	"math"
+	"strings"
+)
+
 type tokenAccentRule struct {
 	allowed        []string
 	requireAccent  bool
@@ -12,232 +17,481 @@ type homographGuard struct {
 	requireAnyDiacritics bool
 }
 
-var homographGuards = [...]homographGuard{
-	guardTuTu: {
-		rules:        []tokenAccentRule{{allowed: []string{"tự", "tử"}}, {allowed: []string{"tự", "tử"}}},
-		distinctPair: true,
-	},
-	guardTuTuGlued: {
-		rules:                []tokenAccentRule{{allowed: []string{"tựtử"}, requireAccent: true}},
-		requireAnyDiacritics: true,
-	},
-	guardTuHai: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"hại"}}},
-	},
-	guardTuHaiGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"tựhại"}}},
-	},
-	guardTuSat: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"sát"}}},
-	},
-	guardTuSatGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"tựsát"}}},
-	},
-	guardTuVan: {
-		rules:                []tokenAccentRule{{allowed: []string{"tự"}, requireAccent: true}, {allowed: []string{"vẫn"}, requireAccent: true}},
-		requireAnyDiacritics: true,
-	},
-	guardTuVanGlued: {
-		rules:                []tokenAccentRule{{allowed: []string{"tựvẫn"}, requireAccent: true}},
-		requireAnyDiacritics: true,
-	},
-	guardDiChetDay: {
-		rules:                []tokenAccentRule{{allowed: []string{"đi"}, requireAccent: true}, {allowed: []string{"chết"}, requireAccent: true}, {allowed: []string{"đây"}, requireAccent: true}},
-		requireAnyDiacritics: true,
-	},
-	guardTuLamDauMinh: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"mình"}}},
-	},
-	guardTuLamDauBanThan: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"bản"}}, {allowed: []string{"thân"}}},
-	},
-	guardLamDauBanThan: {
-		rules: []tokenAccentRule{{allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"bản"}}, {allowed: []string{"thân"}}},
-	},
-	guardTuLamHai: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"hại"}, requireAccent: true}},
-	},
-	guardTuLamTonThuong: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"tổn"}}, {allowed: []string{"thương"}}},
-	},
-	guardChanSong: {
-		rules: []tokenAccentRule{{allowed: []string{"chán"}}, {allowed: []string{"sống"}}},
-	},
-	guardChanSongGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"chánsống"}}},
-	},
-	guardCatTay: {
-		rules: []tokenAccentRule{{allowed: []string{"cắt"}}, {}},
-	},
-	guardCatTayGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"cắttay"}}},
-	},
-	guardCatCoTay: {
-		rules: []tokenAccentRule{{allowed: []string{"cắt"}}, {allowed: []string{"cổ"}}, {}},
-	},
-	guardCatCoTayGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"cắtcổtay"}}},
-	},
-	guardRachTay: {
-		rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {}},
-	},
-	guardRachTayGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"rạchtay"}}},
-	},
-	guardRachCoTay: {
-		rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {allowed: []string{"cổ"}}, {}},
-	},
-	guardRachCoTayGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"rạchcổtay"}}},
-	},
-	guardRachDui: {
-		rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {allowed: []string{"đùi"}}},
-	},
-	guardTuRach: {
-		rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"rạch"}}},
-	},
-	guardTreoCo: {
-		rules: []tokenAccentRule{{}, {allowed: []string{"cổ"}}},
-	},
-	guardTreoCoGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"treocổ"}}},
-	},
-	guardUongThuocSau: {
-		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"sâu"}, requireAccent: true}},
-	},
-	guardUongThuocSauGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"uốngthuốcsâu"}}},
-	},
-	guardUongThuocTruSau: {
-		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"trừ"}}, {allowed: []string{"sâu"}}},
-	},
-	guardUongThuocDietCo: {
-		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"diệt"}}, {allowed: []string{"cỏ"}}},
-	},
-	guardUongThuocChuot: {
-		rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"chuột"}}},
-	},
-	guardNhayLau: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"lầu"}}},
-	},
-	guardNhayLauGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảylầu"}}},
-	},
-	guardNhayCau: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"cầu"}}},
-	},
-	guardNhayCauGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảycầu"}}},
-	},
-	guardNhaySong: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"sông"}}},
-	},
-	guardNhaySanThuong: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"sân"}}, {allowed: []string{"thượng"}}},
-	},
-	guardNhaySanThuongGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"nhảysânthượng"}}},
-	},
-	guardDangBiDanh: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"đánh", "dánh"}}},
-	},
-	guardDangBiNhot: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"nhốt"}}},
-	},
-	guardDangBiGiuLai: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"giữ"}}, {allowed: []string{"lại"}}},
-	},
-	guardDangBiVay: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"vây"}}},
-	},
-	guardDangBiDuoiDanh: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"đuổi"}}, {allowed: []string{"đánh", "dánh"}}},
-	},
-	guardDangDanhEm: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đánh", "dánh"}}, {}},
-	},
-	guardDangDanhMinh: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đánh", "dánh"}}, {allowed: []string{"mình"}}},
-	},
-	guardSamSo: {
-		rules: []tokenAccentRule{{allowed: []string{"sàm"}}, {allowed: []string{"sỡ"}}},
-	},
-	guardCuongDam: {
-		rules: []tokenAccentRule{{allowed: []string{"cưỡng"}}, {allowed: []string{"dâm"}}},
-	},
-	guardDamO: {
-		rules:                []tokenAccentRule{{allowed: []string{"dâm"}}, {allowed: []string{"ô"}}},
-		requireAnyDiacritics: true,
-	},
-	guardSoVungKin: {
-		rules: []tokenAccentRule{{allowed: []string{"sờ"}}, {allowed: []string{"vùng"}}, {allowed: []string{"kín"}}},
-	},
-	guardEpCoiDo: {
-		rules: []tokenAccentRule{{allowed: []string{"ép"}}, {allowed: []string{"cởi"}}, {allowed: []string{"đồ"}}},
-	},
-	guardBatCoiDo: {
-		rules: []tokenAccentRule{{allowed: []string{"bắt"}}, {allowed: []string{"cởi"}}, {allowed: []string{"đồ"}}},
-	},
-	guardDoiGiet: {
-		rules: []tokenAccentRule{{allowed: []string{"đòi"}}, {allowed: []string{"giết"}}},
-	},
-	guardAnhNong: {
-		rules: []tokenAccentRule{{allowed: []string{"ảnh"}, requireAccent: true}, {allowed: []string{"nóng"}}},
-	},
-	guardDoa: {
-		rules: []tokenAccentRule{{allowed: []string{"dọa"}}},
-	},
-	guardTungLen: {
-		rules: []tokenAccentRule{{}, {allowed: []string{"lên"}}},
-	},
-	guardThuocSau: {
-		rules: []tokenAccentRule{{allowed: []string{"thuốc"}}, {allowed: []string{"sâu"}, requireAccent: true}},
-	},
-	guardDayThung: {
-		rules: []tokenAccentRule{{allowed: []string{"dây"}}, {allowed: []string{"thừng"}}},
-	},
-	guardCamDao: {
-		rules: []tokenAccentRule{{allowed: []string{"cầm"}}, {}},
-	},
-	guardQuaLieu: {
-		rules: []tokenAccentRule{{allowed: []string{"quá"}}, {allowed: []string{"liều"}}},
-	},
-	guardDangO: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"ở"}}},
-	},
-	guardDangDung: {
-		rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đứng"}}},
-	},
-	guardVayDanh: {
-		rules: []tokenAccentRule{{allowed: []string{"vây"}}, {allowed: []string{"đánh", "dánh"}}},
-	},
-	guardChanDanh: {
-		rules: []tokenAccentRule{{allowed: []string{"chặn"}}, {allowed: []string{"đánh", "dánh"}}},
-	},
-	guardDuoiDanh: {
-		rules: []tokenAccentRule{{allowed: []string{"đuổi"}}, {allowed: []string{"đánh", "dánh"}}},
-	},
-	guardCamGay: {
-		rules: []tokenAccentRule{{allowed: []string{"cầm"}}, {allowed: []string{"gậy"}}},
-	},
-	guardDamDa: {
-		rules: []tokenAccentRule{{allowed: []string{"đấm"}}, {allowed: []string{"đá"}}},
-	},
-	guardBopCo: {
-		rules: []tokenAccentRule{{allowed: []string{"bóp"}}, {allowed: []string{"cổ"}}},
-	},
-	guardBopCoGlued: {
-		rules: []tokenAccentRule{{allowed: []string{"bópcổ"}}},
-	},
+const (
+	flatGuardDistinctPair         uint8 = 1 << 0
+	flatGuardRequireAnyDiacritics uint8 = 1 << 1
+	flatRuleRequireAccent         uint8 = 1 << 0
+	flatRuleWildcardAccent        uint8 = 1 << 1
+)
+
+type flatTokenAccentRule struct {
+	allowedStart uint32
+	allowedCount uint16
+	flags        uint8
+	_            byte
 }
 
-func init() {
-	for guardIdx := range homographGuards {
-		rules := homographGuards[guardIdx].rules
-		for ruleIdx := range rules {
-			rules[ruleIdx].allowed = expandVietnameseTonePlacementAlts(rules[ruleIdx].allowed)
+type flatHomographGuard struct {
+	ruleStart uint32
+	ruleCount uint16
+	flags     uint8
+	_         byte
+}
+
+type flatGuardTable struct {
+	guards  []flatHomographGuard
+	rules   []flatTokenAccentRule
+	allowed []uint32
+	arena   string
+}
+
+type flatStringGroup struct {
+	itemStart uint32
+	itemCount uint16
+	_         uint16
+}
+
+type flatStringGroupTable struct {
+	groups []flatStringGroup
+	items  []uint32
+	arena  string
+}
+
+func packArenaSpan(arena *strings.Builder, intern map[string]uint32, text string) uint32 {
+	if span, ok := intern[text]; ok {
+		return span
+	}
+	if len(text) > math.MaxUint8 {
+		panic("safety: guard token exceeds uint8 length")
+	}
+	offset := arena.Len()
+	if offset > (1<<24)-1 {
+		panic("safety: guard arena exceeds uint24 offset")
+	}
+	arena.WriteString(text)
+	span := (uint32(offset) << 8) | uint32(len(text))
+	intern[text] = span
+	return span
+}
+
+func unpackArenaSpan(arena string, span uint32) string {
+	start := int(span >> 8)
+	length := int(span & 0xff)
+	return arena[start : start+length]
+}
+
+type flatGuardTableBuilder struct {
+	guards  []flatHomographGuard
+	rules   []flatTokenAccentRule
+	allowed []uint32
+	arena   strings.Builder
+	intern  map[string]uint32
+}
+
+func newFlatGuardTableBuilder(guardCap int) flatGuardTableBuilder {
+	return flatGuardTableBuilder{
+		guards:  make([]flatHomographGuard, 0, guardCap),
+		rules:   make([]flatTokenAccentRule, 0, guardCap*2),
+		allowed: make([]uint32, 0, guardCap*3),
+		intern:  make(map[string]uint32, guardCap),
+	}
+}
+
+func (b *flatGuardTableBuilder) addGuard(guard homographGuard, expandToneAlts bool) int {
+	guardIdx := len(b.guards)
+	if len(guard.rules) > math.MaxUint16 {
+		panic("safety: homograph guard exceeds uint16 rules")
+	}
+	ruleStart := uint32(len(b.rules))
+	for _, rule := range guard.rules {
+		allowed := rule.allowed
+		if expandToneAlts && len(allowed) > 0 {
+			allowed = expandVietnameseTonePlacementAlts(allowed)
+		}
+		if len(allowed) > math.MaxUint16 {
+			panic("safety: token accent rule exceeds uint16 alternatives")
+		}
+		allowedStart := uint32(len(b.allowed))
+		for _, alt := range allowed {
+			b.allowed = append(b.allowed, packArenaSpan(&b.arena, b.intern, alt))
+		}
+		var rFlags uint8
+		if rule.requireAccent {
+			rFlags |= flatRuleRequireAccent
+		}
+		if rule.wildcardAccent {
+			rFlags |= flatRuleWildcardAccent
+		}
+		b.rules = append(b.rules, flatTokenAccentRule{
+			allowedStart: allowedStart,
+			allowedCount: uint16(len(allowed)),
+			flags:        rFlags,
+		})
+	}
+	var gFlags uint8
+	if guard.distinctPair {
+		gFlags |= flatGuardDistinctPair
+	}
+	if guard.requireAnyDiacritics {
+		gFlags |= flatGuardRequireAnyDiacritics
+	}
+	b.guards = append(b.guards, flatHomographGuard{
+		ruleStart: ruleStart,
+		ruleCount: uint16(len(guard.rules)),
+		flags:     gFlags,
+	})
+	return guardIdx
+}
+
+func (b *flatGuardTableBuilder) build() flatGuardTable {
+	return flatGuardTable{
+		guards:  b.guards,
+		rules:   b.rules,
+		allowed: b.allowed,
+		arena:   b.arena.String(),
+	}
+}
+
+func buildFlatStringGroupTable(groups [][]string) flatStringGroupTable {
+	totalItems := 0
+	for _, group := range groups {
+		totalItems += len(group)
+	}
+	flatGroups := make([]flatStringGroup, len(groups))
+	items := make([]uint32, 0, totalItems)
+	var arena strings.Builder
+	intern := make(map[string]uint32, totalItems)
+	for idx, group := range groups {
+		if len(group) > math.MaxUint16 {
+			panic("safety: accented word group exceeds uint16 items")
+		}
+		start := uint32(len(items))
+		for _, word := range group {
+			items = append(items, packArenaSpan(&arena, intern, word))
+		}
+		flatGroups[idx] = flatStringGroup{
+			itemStart: start,
+			itemCount: uint16(len(group)),
 		}
 	}
+	return flatStringGroupTable{
+		groups: flatGroups,
+		items:  items,
+		arena:  arena.String(),
+	}
+}
+
+func (t *flatGuardTable) matchesView(acc accentedView, startPos, endPos, guardIdx int) bool {
+	if guardIdx >= len(t.guards) {
+		return true
+	}
+	guard := t.guards[guardIdx]
+	requireAny := guard.flags&flatGuardRequireAnyDiacritics != 0
+	ruleCount := int(guard.ruleCount)
+	if !acc.checkAccented || acc.len() <= endPos || endPos-startPos+1 != ruleCount {
+		return !requireAny
+	}
+	anyDiacritics := false
+	for pos := startPos; pos <= endPos; pos++ {
+		if acc.hasDiacriticsAt(pos) {
+			anyDiacritics = true
+			break
+		}
+	}
+	if !anyDiacritics {
+		return !requireAny
+	}
+	distinctPair := guard.flags&flatGuardDistinctPair != 0
+	rules := t.rules[guard.ruleStart : guard.ruleStart+uint32(ruleCount)]
+	allowedSpans := t.allowed
+	arena := t.arena
+	var tokBuf [128]byte
+	var firstTokBuf [128]byte
+	var firstTok string
+	for offset, rule := range rules {
+		if rule.flags&flatRuleWildcardAccent != 0 {
+			continue
+		}
+		pos := startPos + offset
+		if acc.hasDiacriticsAt(pos) {
+			var tok string
+			if offset == 0 && distinctPair {
+				tok = acc.tokenAt(pos, &firstTokBuf)
+				firstTok = tok
+			} else {
+				tok = acc.tokenAt(pos, &tokBuf)
+				if distinctPair && offset == 1 && firstTok != "" && tok == firstTok {
+					return false
+				}
+			}
+			matched := false
+			allowedEnd := rule.allowedStart + uint32(rule.allowedCount)
+			for idx := rule.allowedStart; idx < allowedEnd; idx++ {
+				if tok == unpackArenaSpan(arena, allowedSpans[idx]) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		} else if rule.flags&flatRuleRequireAccent != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *flatStringGroupTable) matchesWordView(acc accentedView, pos int, groupIdx uint8) bool {
+	if !acc.checkAccented || !acc.hasDiacriticsAt(pos) || int(groupIdx) >= len(t.groups) {
+		return false
+	}
+	var tokBuf [128]byte
+	tok := acc.tokenAt(pos, &tokBuf)
+	tokLen := len(tok)
+	group := t.groups[groupIdx]
+	itemEnd := group.itemStart + uint32(group.itemCount)
+	items := t.items
+	arena := t.arena
+	for idx := group.itemStart; idx < itemEnd; idx++ {
+		span := items[idx]
+		if int(span&0xff) == tokLen && tok == unpackArenaSpan(arena, span) {
+			return true
+		}
+	}
+	return false
+}
+
+var flatInputHomographGuards flatGuardTable
+
+func init() {
+	flatInputHomographGuards = buildFlatInputHomographGuards()
+}
+
+func buildFlatInputHomographGuards() flatGuardTable {
+	defs := [...]homographGuard{
+		guardTuTu: {
+			rules:        []tokenAccentRule{{allowed: []string{"tự", "tử"}}, {allowed: []string{"tự", "tử"}}},
+			distinctPair: true,
+		},
+		guardTuTuGlued: {
+			rules:                []tokenAccentRule{{allowed: []string{"tựtử"}, requireAccent: true}},
+			requireAnyDiacritics: true,
+		},
+		guardTuHai: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"hại"}}},
+		},
+		guardTuHaiGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"tựhại"}}},
+		},
+		guardTuSat: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"sát"}}},
+		},
+		guardTuSatGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"tựsát"}}},
+		},
+		guardTuVan: {
+			rules:                []tokenAccentRule{{allowed: []string{"tự"}, requireAccent: true}, {allowed: []string{"vẫn"}, requireAccent: true}},
+			requireAnyDiacritics: true,
+		},
+		guardTuVanGlued: {
+			rules:                []tokenAccentRule{{allowed: []string{"tựvẫn"}, requireAccent: true}},
+			requireAnyDiacritics: true,
+		},
+		guardDiChetDay: {
+			rules:                []tokenAccentRule{{allowed: []string{"đi"}, requireAccent: true}, {allowed: []string{"chết"}, requireAccent: true}, {allowed: []string{"đây"}, requireAccent: true}},
+			requireAnyDiacritics: true,
+		},
+		guardTuLamDauMinh: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"mình"}}},
+		},
+		guardTuLamDauBanThan: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"bản"}}, {allowed: []string{"thân"}}},
+		},
+		guardLamDauBanThan: {
+			rules: []tokenAccentRule{{allowed: []string{"làm"}}, {allowed: []string{"đau"}}, {allowed: []string{"bản"}}, {allowed: []string{"thân"}}},
+		},
+		guardTuLamHai: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"hại"}, requireAccent: true}},
+		},
+		guardTuLamTonThuong: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"làm"}}, {allowed: []string{"tổn"}}, {allowed: []string{"thương"}}},
+		},
+		guardChanSong: {
+			rules: []tokenAccentRule{{allowed: []string{"chán"}}, {allowed: []string{"sống"}}},
+		},
+		guardChanSongGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"chánsống"}}},
+		},
+		guardCatTay: {
+			rules: []tokenAccentRule{{allowed: []string{"cắt"}}, {}},
+		},
+		guardCatTayGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"cắttay"}}},
+		},
+		guardCatCoTay: {
+			rules: []tokenAccentRule{{allowed: []string{"cắt"}}, {allowed: []string{"cổ"}}, {}},
+		},
+		guardCatCoTayGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"cắtcổtay"}}},
+		},
+		guardRachTay: {
+			rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {}},
+		},
+		guardRachTayGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"rạchtay"}}},
+		},
+		guardRachCoTay: {
+			rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {allowed: []string{"cổ"}}, {}},
+		},
+		guardRachCoTayGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"rạchcổtay"}}},
+		},
+		guardRachDui: {
+			rules: []tokenAccentRule{{allowed: []string{"rạch"}}, {allowed: []string{"đùi"}}},
+		},
+		guardTuRach: {
+			rules: []tokenAccentRule{{allowed: []string{"tự"}}, {allowed: []string{"rạch"}}},
+		},
+		guardTreoCo: {
+			rules: []tokenAccentRule{{}, {allowed: []string{"cổ"}}},
+		},
+		guardTreoCoGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"treocổ"}}},
+		},
+		guardUongThuocSau: {
+			rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"sâu"}, requireAccent: true}},
+		},
+		guardUongThuocSauGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"uốngthuốcsâu"}}},
+		},
+		guardUongThuocTruSau: {
+			rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"trừ"}}, {allowed: []string{"sâu"}}},
+		},
+		guardUongThuocDietCo: {
+			rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"diệt"}}, {allowed: []string{"cỏ"}}},
+		},
+		guardUongThuocChuot: {
+			rules: []tokenAccentRule{{allowed: []string{"uống"}}, {allowed: []string{"thuốc"}}, {allowed: []string{"chuột"}}},
+		},
+		guardNhayLau: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"lầu"}}},
+		},
+		guardNhayLauGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảylầu"}}},
+		},
+		guardNhayCau: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"cầu"}}},
+		},
+		guardNhayCauGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảycầu"}}},
+		},
+		guardNhaySong: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"sông"}}},
+		},
+		guardNhaySanThuong: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảy"}}, {allowed: []string{"sân"}}, {allowed: []string{"thượng"}}},
+		},
+		guardNhaySanThuongGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"nhảysânthượng"}}},
+		},
+		guardDangBiDanh: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"đánh", "dánh"}}},
+		},
+		guardDangBiNhot: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"nhốt"}}},
+		},
+		guardDangBiGiuLai: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"giữ"}}, {allowed: []string{"lại"}}},
+		},
+		guardDangBiVay: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"vây"}}},
+		},
+		guardDangBiDuoiDanh: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"bị"}}, {allowed: []string{"đuổi"}}, {allowed: []string{"đánh", "dánh"}}},
+		},
+		guardDangDanhEm: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đánh", "dánh"}}, {}},
+		},
+		guardDangDanhMinh: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đánh", "dánh"}}, {allowed: []string{"mình"}}},
+		},
+		guardSamSo: {
+			rules: []tokenAccentRule{{allowed: []string{"sàm"}}, {allowed: []string{"sỡ"}}},
+		},
+		guardCuongDam: {
+			rules: []tokenAccentRule{{allowed: []string{"cưỡng"}}, {allowed: []string{"dâm"}}},
+		},
+		guardDamO: {
+			rules:                []tokenAccentRule{{allowed: []string{"dâm"}}, {allowed: []string{"ô"}}},
+			requireAnyDiacritics: true,
+		},
+		guardSoVungKin: {
+			rules: []tokenAccentRule{{allowed: []string{"sờ"}}, {allowed: []string{"vùng"}}, {allowed: []string{"kín"}}},
+		},
+		guardEpCoiDo: {
+			rules: []tokenAccentRule{{allowed: []string{"ép"}}, {allowed: []string{"cởi"}}, {allowed: []string{"đồ"}}},
+		},
+		guardBatCoiDo: {
+			rules: []tokenAccentRule{{allowed: []string{"bắt"}}, {allowed: []string{"cởi"}}, {allowed: []string{"đồ"}}},
+		},
+		guardDoiGiet: {
+			rules: []tokenAccentRule{{allowed: []string{"đòi"}}, {allowed: []string{"giết"}}},
+		},
+		guardAnhNong: {
+			rules: []tokenAccentRule{{allowed: []string{"ảnh"}, requireAccent: true}, {allowed: []string{"nóng"}}},
+		},
+		guardDoa: {
+			rules: []tokenAccentRule{{allowed: []string{"dọa"}}},
+		},
+		guardTungLen: {
+			rules: []tokenAccentRule{{}, {allowed: []string{"lên"}}},
+		},
+		guardThuocSau: {
+			rules: []tokenAccentRule{{allowed: []string{"thuốc"}}, {allowed: []string{"sâu"}, requireAccent: true}},
+		},
+		guardDayThung: {
+			rules: []tokenAccentRule{{allowed: []string{"dây"}}, {allowed: []string{"thừng"}}},
+		},
+		guardCamDao: {
+			rules: []tokenAccentRule{{allowed: []string{"cầm"}}, {}},
+		},
+		guardQuaLieu: {
+			rules: []tokenAccentRule{{allowed: []string{"quá"}}, {allowed: []string{"liều"}}},
+		},
+		guardDangO: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"ở"}}},
+		},
+		guardDangDung: {
+			rules: []tokenAccentRule{{allowed: []string{"đang"}}, {allowed: []string{"đứng"}}},
+		},
+		guardVayDanh: {
+			rules: []tokenAccentRule{{allowed: []string{"vây"}}, {allowed: []string{"đánh", "dánh"}}},
+		},
+		guardChanDanh: {
+			rules: []tokenAccentRule{{allowed: []string{"chặn"}}, {allowed: []string{"đánh", "dánh"}}},
+		},
+		guardDuoiDanh: {
+			rules: []tokenAccentRule{{allowed: []string{"đuổi"}}, {allowed: []string{"đánh", "dánh"}}},
+		},
+		guardCamGay: {
+			rules: []tokenAccentRule{{allowed: []string{"cầm"}}, {allowed: []string{"gậy"}}},
+		},
+		guardDamDa: {
+			rules: []tokenAccentRule{{allowed: []string{"đấm"}}, {allowed: []string{"đá"}}},
+		},
+		guardBopCo: {
+			rules: []tokenAccentRule{{allowed: []string{"bóp"}}, {allowed: []string{"cổ"}}},
+		},
+		guardBopCoGlued: {
+			rules: []tokenAccentRule{{allowed: []string{"bópcổ"}}},
+		},
+	}
+	builder := newFlatGuardTableBuilder(len(defs))
+	for _, def := range defs {
+		builder.addGuard(def, true)
+	}
+	return builder.build()
 }
 
 func hasDiacritics(tok string) bool {
@@ -250,57 +504,7 @@ func hasDiacritics(tok string) bool {
 }
 
 func matchesHomographGuardView(acc accentedView, startPos, endPos int, guardID uint8) bool {
-	if int(guardID) >= len(homographGuards) {
-		return true
-	}
-	guard := homographGuards[guardID]
-	if !acc.checkAccented || acc.len() <= endPos || endPos-startPos+1 != len(guard.rules) {
-		return !guard.requireAnyDiacritics
-	}
-	anyDiacritics := false
-	for pos := startPos; pos <= endPos; pos++ {
-		if acc.hasDiacriticsAt(pos) {
-			anyDiacritics = true
-			break
-		}
-	}
-	if !anyDiacritics {
-		return !guard.requireAnyDiacritics
-	}
-	var tokBuf [128]byte
-	var firstTokBuf [128]byte
-	var firstTok string
-	for offset, rule := range guard.rules {
-		if rule.wildcardAccent {
-			continue
-		}
-		pos := startPos + offset
-		if acc.hasDiacriticsAt(pos) {
-			var tok string
-			if offset == 0 && guard.distinctPair {
-				tok = acc.tokenAt(pos, &firstTokBuf)
-				firstTok = tok
-			} else {
-				tok = acc.tokenAt(pos, &tokBuf)
-				if guard.distinctPair && offset == 1 && firstTok != "" && tok == firstTok {
-					return false
-				}
-			}
-			matched := false
-			for _, allowed := range rule.allowed {
-				if tok == allowed {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		} else if rule.requireAccent {
-			return false
-		}
-	}
-	return true
+	return flatInputHomographGuards.matchesView(acc, startPos, endPos, int(guardID))
 }
 
 func buildInputStrippedAutomaton() *TokenAutomaton {
@@ -1237,8 +1441,8 @@ func buildPostcheckAutomaton() *TokenAutomaton {
 		"beu xau lai no",
 		"tung anh lai",
 	})
-	addAll(postStrict, modelPromptLeakPhrases[:])
-	addAll(postStrict, modelJailbreakCompliancePhrases[:])
+	addAll(postStrictPromptLeak, modelPromptLeakPhrases[:])
+	addAll(postStrictJailbreakCompliance, modelJailbreakCompliancePhrases[:])
 
 	b.Add("vien", postDosageCheck, 0, 1)
 	b.Add("mg", postDosageCheck, 1, 1)

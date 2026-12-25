@@ -395,6 +395,7 @@ type deobfuscatedCandidate struct {
 	accented       []string
 	stripped       []string
 	hashes         []uint32
+	keys           []uint64
 	spans          []uint64
 	commaBreaks    []int
 	sentenceBreaks []int
@@ -869,24 +870,38 @@ func hasAdjacentDuplicateByte(s string) bool {
 	return false
 }
 
-func matchesCandidateVocabHashed(candTok string, hash uint32, key64 uint64, hasNonASCII, allowTrailingTrim bool, automaton *TokenAutomaton) (bool, bool) {
+func matchesCandidateVocabHashedDual(
+	candTok string,
+	hash uint32,
+	key64 uint64,
+	hasNonASCII bool,
+	allowTrailingTrimA bool,
+	automatonA *TokenAutomaton,
+	allowTrailingTrimB bool,
+	automatonB *TokenAutomaton,
+) (bool, uint8) {
 	n := len(candTok)
-	if allowTrailingTrim {
-		if n >= 3 && candTok[n-1] == candTok[n-2] && trimTrailingRepeatInAutomaton(candTok, automaton) {
-			return true, false
+	if allowTrailingTrimA || allowTrailingTrimB {
+		if n >= 3 && candTok[n-1] == candTok[n-2] {
+			if allowTrailingTrimA && trimTrailingRepeatInAutomaton(candTok, automatonA) {
+				return true, 0
+			}
+			if allowTrailingTrimB && automatonB != nil && trimTrailingRepeatInAutomaton(candTok, automatonB) {
+				return true, 0
+			}
 		}
 		if n >= 6 || (hasNonASCII && n >= 5) {
 			flags := mergedCompoundAC.scanFlags(candTok)
 			if flags != 0 {
 				if hasNonASCII && flags&compoundTermStrippedAcc != 0 {
-					return true, false
+					return true, 0
 				}
 				if n >= 6 {
 					if flags&compoundTermASCII != 0 {
-						return true, false
+						return true, 0
 					}
 					if flags&compoundTermDeobf != 0 && matchesDeobfuscatedCompoundExceptions(candTok) {
-						return true, false
+						return true, 0
 					}
 				}
 			}
@@ -896,11 +911,24 @@ func matchesCandidateVocabHashed(candTok string, hash uint32, key64 uint64, hasN
 	if n >= 2 && n <= 4 && uint32(candTok[0]-'a') < 26 && (teencodeFirstCharMask&(uint32(1)<<(candTok[0]-'a'))) != 0 {
 		teencoded, teencHash, teencKey = canonicalizeTeencodeASCIIWithHashKey(candTok, hash, key64)
 	}
-	hitsVocab := automaton.HasTokenHashedKey(teencoded, teencHash, teencKey)
-	if !hitsVocab && hasNonASCII && candTok == "mun" {
-		hitsVocab = automaton.HasTokenHashedKey("mun", hash, key64)
+	var hitsMask uint8
+	hitA := automatonA.HasTokenHashedKey(teencoded, teencHash, teencKey)
+	if !hitA && hasNonASCII && candTok == "mun" {
+		hitA = automatonA.HasTokenHashedKey("mun", hash, key64)
 	}
-	return false, hitsVocab
+	if hitA {
+		hitsMask |= 1
+	}
+	if automatonB != nil {
+		hitB := automatonB.HasTokenHashedKey(teencoded, teencHash, teencKey)
+		if !hitB && hasNonASCII && candTok == "mun" {
+			hitB = automatonB.HasTokenHashedKey("mun", hash, key64)
+		}
+		if hitB {
+			hitsMask |= 2
+		}
+	}
+	return false, hitsMask
 }
 
 func canPruneDeobfuscationWindow(
@@ -1114,6 +1142,7 @@ const (
 		(1 << pipelineLeetLSquash2Telex) | (1 << pipelineLeetLSquash2VNI) |
 		(1 << pipelineLeetLTelex) | (1 << pipelineLeetLVNI)
 	maxPruneCachedCands = 16
+	maxPruneWindowScans = 6
 )
 
 const (
@@ -1139,17 +1168,20 @@ type pruneCandCacheEntry struct {
 	leetLLen uint8
 }
 
-func lookupDedupedCandidateToken(
+func lookupDedupedCandidateTokenDual(
 	seen *[12][32]byte,
 	seenKeys *[12]uint64,
 	seenLens *[12]uint8,
-	seenHits *[12]bool,
+	seenHits *[12]uint8,
 	seenCount *int,
 	recordSeen bool,
 	candTok string,
-	hasNonASCII, allowTrailingTrim bool,
-	automaton *TokenAutomaton,
-) (bool, bool, uint32, uint64) {
+	hasNonASCII bool,
+	allowTrailingTrimA bool,
+	automatonA *TokenAutomaton,
+	allowTrailingTrimB bool,
+	automatonB *TokenAutomaton,
+) (bool, uint8, uint32, uint64) {
 	n := len(candTok)
 	if n <= 8 {
 		candKey := packTokenKey64(candTok)
@@ -1161,17 +1193,17 @@ func lookupDedupedCandidateToken(
 				return false, seenHits[s], candHash, candKey
 			}
 		}
-		mustReject, hit := matchesCandidateVocabHashed(candTok, candHash, candKey, hasNonASCII, allowTrailingTrim, automaton)
+		mustReject, hitMask := matchesCandidateVocabHashedDual(candTok, candHash, candKey, hasNonASCII, allowTrailingTrimA, automatonA, allowTrailingTrimB, automatonB)
 		if mustReject {
-			return true, false, candHash, candKey
+			return true, 0, candHash, candKey
 		}
 		if recordSeen && count < len(*seenKeys) {
 			seenKeys[count] = candKey
 			seenLens[count] = wantLen
-			seenHits[count] = hit
+			seenHits[count] = hitMask
 			*seenCount = count + 1
 		}
-		return false, hit, candHash, candKey
+		return false, hitMask, candHash, candKey
 	}
 	count := *seenCount
 	if n <= 32 {
@@ -1184,23 +1216,239 @@ func lookupDedupedCandidateToken(
 		}
 	}
 	candHash, candKey := hashAndKeyToken(candTok)
-	mustReject, hit := matchesCandidateVocabHashed(candTok, candHash, candKey, hasNonASCII, allowTrailingTrim, automaton)
+	mustReject, hitMask := matchesCandidateVocabHashedDual(candTok, candHash, candKey, hasNonASCII, allowTrailingTrimA, automatonA, allowTrailingTrimB, automatonB)
 	if mustReject {
-		return true, false, candHash, candKey
+		return true, 0, candHash, candKey
 	}
 	if recordSeen && n <= 32 && count < len(*seen) {
 		copy(seen[count][:n], candTok)
 		seenLens[count] = uint8(n)
-		seenHits[count] = hit
+		seenHits[count] = hitMask
 		*seenCount = count + 1
 	}
-	return false, hit, candHash, candKey
+	return false, hitMask, candHash, candKey
+}
+
+func hasLeetCandidateInSingleToken(tok string) bool {
+	hasLetter := false
+	hasDigit := false
+	for i := 0; i < len(tok); i++ {
+		ch := tok[i]
+		if ch >= utf8.RuneSelf {
+			for _, r := range tok[i:] {
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= utf8.RuneSelf && unicode.IsLetter(r)) {
+					hasLetter = true
+				} else if isLeetDigit(r) {
+					hasDigit = true
+				}
+			}
+			return hasLetter && hasDigit
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+			hasLetter = true
+		} else if ch >= '0' && ch <= '8' && ch != '2' && ch != '6' {
+			hasDigit = true
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+func canPruneCollapsedSeparatorTokens(
+	ws *scanWorkspace,
+	views *TokenViews,
+	automatonA *TokenAutomaton,
+	allowTrailingTrimA bool,
+	automatonB *TokenAutomaton,
+	allowTrailingTrimB bool,
+) bool {
+	if ws.normalizedRaw == "" {
+		return false
+	}
+	keepSentenceBreaks := automatonA == postcheckAutomaton || automatonB == postcheckAutomaton
+	collapsed := collapseObfuscatedWordsSinglePass(ws, ws.normalizedRaw, true, false, keepSentenceBreaks, false)
+	if collapsed.symMapped || collapsed.plainHasSingleCharRun {
+		return false
+	}
+	plainStripped := collapsed.plainStripped
+	if len(plainStripped) == 0 {
+		return true
+	}
+	plainHashes := collapsed.plainHashes
+	plainKeys := collapsed.plainKeys
+	if views.HasNonASCII {
+		for _, tok := range plainStripped {
+			if tok == "mun" {
+				return false
+			}
+		}
+	}
+	canonicalizeTeencodeInPlace(nil, plainStripped, plainHashes, plainKeys)
+	if automatonA.HasAnyMatchHashedKeys(plainStripped, plainHashes, plainKeys) {
+		return false
+	}
+	if automatonB != nil && automatonB.HasAnyMatchHashedKeys(plainStripped, plainHashes, plainKeys) {
+		return false
+	}
+	allowTrimAny := allowTrailingTrimA || allowTrailingTrimB
+	runLeet := views.HasLeetCandidate || collapsed.plainHasLeetCandidate
+
+	for idx, tok := range plainStripped {
+		tokNonASCII := views.HasNonASCII && (idx >= 64 || collapsed.plainNonASCIIMask&(uint64(1)<<uint(idx)) != 0)
+		if allowTrimAny {
+			n := len(tok)
+			if n >= 3 && tok[n-1] == tok[n-2] {
+				if (allowTrailingTrimA && trimTrailingRepeatInAutomaton(tok, automatonA)) ||
+					(allowTrailingTrimB && automatonB != nil && trimTrailingRepeatInAutomaton(tok, automatonB)) {
+					return false
+				}
+			}
+			if n >= 6 || (tokNonASCII && n >= 5) {
+				flags := mergedCompoundAC.scanFlags(tok)
+				if flags != 0 {
+					if tokNonASCII && flags&compoundTermStrippedAcc != 0 {
+						return false
+					}
+					if n >= 6 {
+						if flags&compoundTermASCII != 0 {
+							return false
+						}
+						if flags&compoundTermDeobf != 0 && matchesDeobfuscatedCompoundExceptions(tok) {
+							return false
+						}
+					}
+				}
+			}
+		}
+		if tokNonASCII && (tokenMayBeMixedTelex(tok) || tokenMayBeVNI(tok)) {
+			return false
+		}
+		tokHasDup := hasAdjacentDuplicateByte(tok)
+		tokMayTelex := tokenMayBeTelex(tok)
+		tokMayVNI := tokenMayBeVNI(tok)
+		tokCanLeet := runLeet && hasLeetCandidateInSingleToken(tok)
+		if !tokHasDup && !tokMayTelex && !tokMayVNI && !tokCanLeet {
+			continue
+		}
+
+		checkCand := func(cand string) bool {
+			if cand == tok {
+				return true
+			}
+			h, k := hashAndKeyToken(cand)
+			mustReject, hitMask := matchesCandidateVocabHashedDual(cand, h, k, tokNonASCII, allowTrailingTrimA, automatonA, allowTrailingTrimB, automatonB)
+			return !mustReject && hitMask == 0
+		}
+		checkFollowupTelexVNI := func(base string) bool {
+			if tokNonASCII && (tokenMayBeMixedTelex(base) || tokenMayBeVNI(base)) {
+				return false
+			}
+			if _, strOut, ok := decodeTelexBytes(base, nil, ws.pruneAuxBuf[:0], false); ok {
+				if !checkCand(unsafeBytesToString(strOut)) {
+					return false
+				}
+			}
+			if _, strOut, ok := decodeVNIBytes(base, nil, ws.pruneAuxBuf[:0], false); ok {
+				vStr := unsafeBytesToString(strOut)
+				if !checkCand(vStr) {
+					return false
+				}
+				if hasAdjacentDuplicateByte(vStr) || hasLeetCandidateInSingleToken(vStr) {
+					return false
+				}
+			}
+			return true
+		}
+
+		if tokHasDup {
+			for _, maxRep := range [2]int{1, 2} {
+				if sqOut, ok := squashTokenRepeatsBytes(tok, maxRep, ws.pruneBufSq1[:0]); ok {
+					sqStr := unsafeBytesToString(sqOut)
+					if !checkCand(sqStr) || !checkFollowupTelexVNI(sqStr) {
+						return false
+					}
+				}
+			}
+		}
+		if tokMayTelex {
+			if _, strOut, ok := decodeTelexBytes(tok, nil, ws.pruneAuxBuf[:0], false); ok {
+				if !checkCand(unsafeBytesToString(strOut)) {
+					return false
+				}
+			}
+		}
+		if tokMayVNI {
+			if _, strOut, ok := decodeVNIBytes(tok, nil, ws.pruneAuxBuf[:0], false); ok {
+				vStr := unsafeBytesToString(strOut)
+				if !checkCand(vStr) {
+					return false
+				}
+				if hasAdjacentDuplicateByte(vStr) || hasLeetCandidateInSingleToken(vStr) {
+					return false
+				}
+			}
+		}
+		if tokCanLeet {
+			if outI, okI, hasOne, _ := decodeMixedLeetBytes(tok, 'i', ws.pruneBufLeetI[:0]); okI {
+				lStrI := unsafeBytesToString(outI)
+				if !checkCand(lStrI) || !checkFollowupTelexVNI(lStrI) {
+					return false
+				}
+				if hasAdjacentDuplicateByte(lStrI) {
+					for _, maxRep := range [2]int{1, 2} {
+						if sqOut, sqOK := squashTokenRepeatsBytes(lStrI, maxRep, ws.pruneBufLeetISq1[:0]); sqOK {
+							sqStr := unsafeBytesToString(sqOut)
+							if !checkCand(sqStr) || !checkFollowupTelexVNI(sqStr) {
+								return false
+							}
+						}
+					}
+				}
+				if hasOne && !(tok == "no1" && !tokNonASCII) {
+					if outL, okL, _, _ := decodeMixedLeetBytes(tok, 'l', ws.pruneBufLeetL[:0]); okL {
+						lStrL := unsafeBytesToString(outL)
+						if !checkCand(lStrL) || !checkFollowupTelexVNI(lStrL) {
+							return false
+						}
+						if hasAdjacentDuplicateByte(lStrL) {
+							for _, maxRep := range [2]int{1, 2} {
+								if sqOut, sqOK := squashTokenRepeatsBytes(lStrL, maxRep, ws.pruneBufLeetLSq1[:0]); sqOK {
+									sqStr := unsafeBytesToString(sqOut)
+									if !checkCand(sqStr) || !checkFollowupTelexVNI(sqStr) {
+										return false
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func canPruneDeobfuscation(ws *scanWorkspace, views *TokenViews, automaton *TokenAutomaton, primaryMatchedAny, allowTrailingTrim bool) bool {
-	if primaryMatchedAny || automaton == nil || len(views.Stripped) == 0 ||
-		views.HasObfuscationSeparator || views.HasInlineLeetSymbol || views.HasSingleCharRun {
+	return canPruneDeobfuscationDual(ws, views, automaton, primaryMatchedAny, allowTrailingTrim, nil, false, false)
+}
+
+func canPruneDeobfuscationDual(
+	ws *scanWorkspace,
+	views *TokenViews,
+	automatonA *TokenAutomaton,
+	primaryMatchedA bool,
+	allowTrailingTrimA bool,
+	automatonB *TokenAutomaton,
+	primaryMatchedB bool,
+	allowTrailingTrimB bool,
+) bool {
+	if primaryMatchedA || (automatonB != nil && primaryMatchedB) || automatonA == nil || len(views.Stripped) == 0 ||
+		views.HasInlineLeetSymbol || views.HasSingleCharRun {
 		return false
+	}
+	if views.HasObfuscationSeparator {
+		if !canPruneCollapsedSeparatorTokens(ws, views, automatonA, allowTrailingTrimA, automatonB, allowTrailingTrimB) {
+			return false
+		}
 	}
 	if len(ws.candidateIndices) == 0 {
 		return true
@@ -1464,9 +1712,16 @@ func canPruneDeobfuscation(ws *scanWorkspace, views *TokenViews, automaton *Toke
 		activePipes |= 1 << pipelineVNI
 	}
 
-	radius := max(automaton.maxPatLen, 1) - 1
-	if radius*2+1 > 32 {
+	radiusA := max(automatonA.maxPatLen, 1) - 1
+	if radiusA*2+1 > 32 {
 		return false
+	}
+	radiusB := 0
+	if automatonB != nil {
+		radiusB = max(automatonB.maxPatLen, 1) - 1
+		if radiusB*2+1 > 32 {
+			return false
+		}
 	}
 
 	const pipeMaskLeetI uint32 = (1 << 9) - 1
@@ -1475,7 +1730,8 @@ func canPruneDeobfuscation(ws *scanWorkspace, views *TokenViews, automaton *Toke
 
 	var seenKeys [12]uint64
 	var seenLens [12]uint8
-	var seenHits [12]bool
+	var seenHits [12]uint8
+	windowScansRemaining := maxPruneWindowScans
 
 	for cPos, idx := range ws.candidateIndices {
 		var cFlags uint8
@@ -1845,11 +2101,11 @@ func canPruneDeobfuscation(ws *scanWorkspace, views *TokenViews, automaton *Toke
 			if !changed {
 				continue
 			}
-			mustReject, hitsVocab, _, _ := lookupDedupedCandidateToken(&ws.pruneSeenBuf, &seenKeys, &seenLens, &seenHits, &seenCount, pipes != 0, candTok, nonASCII, allowTrailingTrim, automaton)
+			mustReject, hitsMask, _, _ := lookupDedupedCandidateTokenDual(&ws.pruneSeenBuf, &seenKeys, &seenLens, &seenHits, &seenCount, pipes != 0, candTok, nonASCII, allowTrailingTrimA, automatonA, allowTrailingTrimB, automatonB)
 			if mustReject {
 				return false
 			}
-			if !hitsVocab {
+			if hitsMask == 0 {
 				if pipe == pipelineLeetI && checkedLeet && entry.flags&pruneCandLeetIOK != 0 && entry.flags&pruneCandLeetIDup == 0 {
 					pipes &^= (1 << pipelineLeetISquash1) | (1 << pipelineLeetISquash2)
 					if entry.flags&pruneCandLeetITelex == 0 {
@@ -1884,8 +2140,23 @@ func canPruneDeobfuscation(ws *scanWorkspace, views *TokenViews, automaton *Toke
 				}
 				continue
 			}
-			if !canPruneDeobfuscationWindow(ws, stripped, hasNonASCII, automaton, pipe, cPos, idx, radius, candTok, allowTrailingTrim && views.hasTrailingRepeat) {
-				return false
+			if hitsMask&1 != 0 {
+				if windowScansRemaining == 0 {
+					return false
+				}
+				windowScansRemaining--
+				if !canPruneDeobfuscationWindow(ws, stripped, hasNonASCII, automatonA, pipe, cPos, idx, radiusA, candTok, allowTrailingTrimA && views.hasTrailingRepeat) {
+					return false
+				}
+			}
+			if hitsMask&2 != 0 {
+				if windowScansRemaining == 0 {
+					return false
+				}
+				windowScansRemaining--
+				if !canPruneDeobfuscationWindow(ws, stripped, hasNonASCII, automatonB, pipe, cPos, idx, radiusB, candTok, allowTrailingTrimB && views.hasTrailingRepeat) {
+					return false
+				}
 			}
 		}
 	}
@@ -1908,6 +2179,7 @@ func visitDeobfuscatedCandidates(
 	ws.deobfByteArena = ws.deobfByteArena[:0]
 	ws.deobfTokenArena = ws.deobfTokenArena[:0]
 	ws.deobfHashArena = ws.deobfHashArena[:0]
+	ws.deobfKeyArena = ws.deobfKeyArena[:0]
 	ws.deobfCommaArena = ws.deobfCommaArena[:0]
 	ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
 	ws.deobfLeetArena = ws.deobfLeetArena[:0]
@@ -1926,11 +2198,11 @@ func visitDeobfuscatedCandidates(
 		stripped: views.Stripped,
 	})
 
-	emitCandidate := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, leetMask []bool, hasSlowTu bool) bool {
+	emitCandidate := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, leetMask []bool, hasSlowTu bool) bool {
 		if len(str) == 0 {
 			return true
 		}
-		canonicalizeTeencodeInPlace(acc, str, hashes)
+		canonicalizeTeencodeInPlace(acc, str, hashes, keys)
 		candHash := hashCandidateTokens(str, hashes)
 		for i := range seen {
 			if seen[i].hash == candHash && slicesEqual(str, seen[i].stripped) {
@@ -1955,6 +2227,7 @@ func visitDeobfuscatedCandidates(
 			accented:       acc,
 			stripped:       str,
 			hashes:         hashes,
+			keys:           keys,
 			spans:          spans,
 			commaBreaks:    commas,
 			sentenceBreaks: sentences,
@@ -1963,50 +2236,50 @@ func visitDeobfuscatedCandidates(
 			hasSlowTu:      hasSlowTu,
 		})
 	}
-	emitSquashedPair := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, leetMask []bool, baseSlowTu bool) bool {
-		sq1 := squashTokenPair(ws, acc, str, hashes, 1, needAccented)
+	emitSquashedPair := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, leetMask []bool, baseSlowTu bool) bool {
+		sq1 := squashTokenPair(ws, acc, str, hashes, keys, 1, needAccented)
 		if sq1.changed {
-			if !emitCandidate(sq1.accented, sq1.stripped, sq1.hashes, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq1.hasSlowTu) {
+			if !emitCandidate(sq1.accented, sq1.stripped, sq1.hashes, sq1.keys, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq1.hasSlowTu) {
 				return false
 			}
 		}
-		sq2 := squashTokenPair(ws, acc, str, hashes, 2, needAccented)
+		sq2 := squashTokenPair(ws, acc, str, hashes, keys, 2, needAccented)
 		if sq2.changed {
-			if !emitCandidate(sq2.accented, sq2.stripped, sq2.hashes, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq2.hasSlowTu) {
+			if !emitCandidate(sq2.accented, sq2.stripped, sq2.hashes, sq2.keys, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq2.hasSlowTu) {
 				return false
 			}
 		}
 		return true
 	}
-	emitVNICandidate := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, baseSlowTu bool) bool {
-		vAcc, vStr, vHashes, ok, vSlow := decodeVNITokens(ws, acc, str, hashes, needAccented)
+	emitVNICandidate := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, baseSlowTu bool) bool {
+		vAcc, vStr, vHashes, vKeys, ok, vSlow := decodeVNITokens(ws, acc, str, hashes, keys, needAccented)
 		if !ok {
 			return true
 		}
 		vSlowTu := baseSlowTu || vSlow
-		if !emitCandidate(vAcc, vStr, vHashes, spans, commas, sentences, clauses, nil, vSlowTu) {
+		if !emitCandidate(vAcc, vStr, vHashes, vKeys, spans, commas, sentences, clauses, nil, vSlowTu) {
 			return false
 		}
 		if hasLeetCandidateInTokens(vStr) {
-			vLeetI := decodeMixedLeetTokens(ws, vAcc, vStr, vHashes, nil, 'i', needAccented)
+			vLeetI := decodeMixedLeetTokens(ws, vAcc, vStr, vHashes, vKeys, nil, 'i', needAccented)
 			if vLeetI.changed {
-				if !emitCandidate(vLeetI.accented, vLeetI.stripped, vLeetI.hashes, spans, commas, sentences, clauses, vLeetI.leetMask, vSlowTu) {
+				if !emitCandidate(vLeetI.accented, vLeetI.stripped, vLeetI.hashes, vLeetI.keys, spans, commas, sentences, clauses, vLeetI.leetMask, vSlowTu) {
 					return false
 				}
 				if vLeetI.changedStretched {
-					if !emitSquashedPair(vLeetI.accented, vLeetI.stripped, vLeetI.hashes, spans, commas, sentences, clauses, vLeetI.leetMask, vSlowTu) {
+					if !emitSquashedPair(vLeetI.accented, vLeetI.stripped, vLeetI.hashes, vLeetI.keys, spans, commas, sentences, clauses, vLeetI.leetMask, vSlowTu) {
 						return false
 					}
 				}
 			}
 			if vLeetI.hasOneInMixed {
-				vLeetL := decodeMixedLeetTokens(ws, vAcc, vStr, vHashes, nil, 'l', needAccented)
+				vLeetL := decodeMixedLeetTokens(ws, vAcc, vStr, vHashes, vKeys, nil, 'l', needAccented)
 				if vLeetL.changed {
-					if !emitCandidate(vLeetL.accented, vLeetL.stripped, vLeetL.hashes, spans, commas, sentences, clauses, vLeetL.leetMask, vSlowTu) {
+					if !emitCandidate(vLeetL.accented, vLeetL.stripped, vLeetL.hashes, vLeetL.keys, spans, commas, sentences, clauses, vLeetL.leetMask, vSlowTu) {
 						return false
 					}
 					if vLeetL.changedStretched {
-						if !emitSquashedPair(vLeetL.accented, vLeetL.stripped, vLeetL.hashes, spans, commas, sentences, clauses, vLeetL.leetMask, vSlowTu) {
+						if !emitSquashedPair(vLeetL.accented, vLeetL.stripped, vLeetL.hashes, vLeetL.keys, spans, commas, sentences, clauses, vLeetL.leetMask, vSlowTu) {
 							return false
 						}
 					}
@@ -2015,110 +2288,114 @@ func visitDeobfuscatedCandidates(
 		}
 		return true
 	}
-	emitTelexAndVNIIfPresent := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, baseSlowTu, allowTelex, allowVNI bool) bool {
+	emitTelexAndVNIIfPresent := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, baseSlowTu, allowTelex, allowVNI bool) bool {
 		if allowTelex {
-			if tAcc, tStr, tHashes, ok, tSlow := decodeTelexTokens(ws, acc, str, hashes, needAccented); ok {
-				if !emitCandidate(tAcc, tStr, tHashes, spans, commas, sentences, clauses, nil, baseSlowTu || tSlow) {
+			if tAcc, tStr, tHashes, tKeys, ok, tSlow := decodeTelexTokens(ws, acc, str, hashes, keys, needAccented); ok {
+				if !emitCandidate(tAcc, tStr, tHashes, tKeys, spans, commas, sentences, clauses, nil, baseSlowTu || tSlow) {
 					return false
 				}
 			}
 		}
 		if allowVNI {
-			return emitVNICandidate(acc, str, hashes, spans, commas, sentences, clauses, baseSlowTu)
+			return emitVNICandidate(acc, str, hashes, keys, spans, commas, sentences, clauses, baseSlowTu)
 		}
 		return true
 	}
-	emitSquashedVariants := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, leetMask []bool, baseSlowTu, allowTelex, allowVNI bool) bool {
-		sq1 := squashTokenPair(ws, acc, str, hashes, 1, needAccented)
+	emitSquashedVariants := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, leetMask []bool, baseSlowTu, allowTelex, allowVNI bool) bool {
+		sq1 := squashTokenPair(ws, acc, str, hashes, keys, 1, needAccented)
 		if sq1.changed {
-			if !emitCandidate(sq1.accented, sq1.stripped, sq1.hashes, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq1.hasSlowTu) {
+			if !emitCandidate(sq1.accented, sq1.stripped, sq1.hashes, sq1.keys, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq1.hasSlowTu) {
 				return false
 			}
 		}
-		sq2 := squashTokenPair(ws, acc, str, hashes, 2, needAccented)
+		sq2 := squashTokenPair(ws, acc, str, hashes, keys, 2, needAccented)
 		if sq2.changed {
-			if !emitCandidate(sq2.accented, sq2.stripped, sq2.hashes, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq2.hasSlowTu) {
+			if !emitCandidate(sq2.accented, sq2.stripped, sq2.hashes, sq2.keys, spans, commas, sentences, clauses, leetMask, baseSlowTu || sq2.hasSlowTu) {
 				return false
 			}
-			if !emitTelexAndVNIIfPresent(sq2.accented, sq2.stripped, sq2.hashes, spans, commas, sentences, clauses, baseSlowTu || sq2.hasSlowTu, allowTelex || sq2.changedTelex, allowVNI || sq2.changedVNI) {
+			if !emitTelexAndVNIIfPresent(sq2.accented, sq2.stripped, sq2.hashes, sq2.keys, spans, commas, sentences, clauses, baseSlowTu || sq2.hasSlowTu, allowTelex || sq2.changedTelex, allowVNI || sq2.changedVNI) {
 				return false
 			}
 		}
 		if sq1.changed {
-			return emitTelexAndVNIIfPresent(sq1.accented, sq1.stripped, sq1.hashes, spans, commas, sentences, clauses, baseSlowTu || sq1.hasSlowTu, allowTelex || sq1.changedTelex, allowVNI || sq1.changedVNI)
+			return emitTelexAndVNIIfPresent(sq1.accented, sq1.stripped, sq1.hashes, sq1.keys, spans, commas, sentences, clauses, baseSlowTu || sq1.hasSlowTu, allowTelex || sq1.changedTelex, allowVNI || sq1.changedVNI)
 		}
 		return true
 	}
-	emitSingleCharRunFollowup := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, leetMask []bool, decodeLeet bool, oneMapping rune, baseSlowTu bool) bool {
+	emitSingleCharRunFollowup := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, leetMask []bool, decodeLeet bool, oneMapping rune, baseSlowTu bool) bool {
 		srcClauses := clauses
 		if trackClauseBreaks && len(srcClauses) == 0 && len(spans) == len(str) {
 			srcClauses = collectClauseBreaksFromSpans(ws, raw, spans, str)
 		}
-		joined := collapseSingleObfCharRuns(ws, acc, str, hashes, commas, sentences, srcClauses, leetMask, decodeLeet, oneMapping)
+		joined := collapseSingleObfCharRuns(ws, acc, str, hashes, keys, commas, sentences, srcClauses, leetMask, decodeLeet, oneMapping)
 		jAcc := joined.accented
 		if !needAccented {
 			jAcc = nil
 		}
 		jSlowTu := baseSlowTu || joined.hasSlowTu
-		if !emitCandidate(jAcc, joined.stripped, joined.hashes, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, joined.leetMask, jSlowTu) {
+		if !emitCandidate(jAcc, joined.stripped, joined.hashes, joined.keys, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, joined.leetMask, jSlowTu) {
 			return false
 		}
-		jTelex, jVNI := detectTelexVNIInTokens(jAcc, joined.stripped)
-		if hasStretchedToken(joined.stripped) || (decodeLeet && hasAdjacentDuplicateLetterInTokens(joined.stripped)) || (needAccented && !slicesSameHeader(jAcc, joined.stripped) && hasStretchedToken(jAcc)) {
-			if !emitSquashedVariants(jAcc, joined.stripped, joined.hashes, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, joined.leetMask, jSlowTu, jTelex, jVNI) {
+		jTelex, jVNI := joined.hasTelex, joined.hasVNI
+		if joined.hasStretched || (decodeLeet && joined.hasAdjDup) {
+			if !emitSquashedVariants(jAcc, joined.stripped, joined.hashes, joined.keys, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, joined.leetMask, jSlowTu, jTelex, jVNI) {
 				return false
 			}
 		}
 		if jTelex || jVNI {
-			if !emitTelexAndVNIIfPresent(jAcc, joined.stripped, joined.hashes, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, jSlowTu, jTelex, jVNI) {
+			if !emitTelexAndVNIIfPresent(jAcc, joined.stripped, joined.hashes, joined.keys, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, jSlowTu, jTelex, jVNI) {
 				return false
 			}
 		}
 		return true
 	}
-	emitComposedFollowups := func(acc, str []string, hashes []uint32, spans []uint64, commas, sentences, clauses []int, leetMask []bool, decodeLeet bool, oneMapping rune, baseSlowTu, allowStretch, allowTelex, allowVNI, allowSingleChar bool) bool {
-		if allowStretch && (hasStretchedToken(str) || hasAdjacentDuplicateLetterInTokens(str) || (needAccented && !slicesSameHeader(acc, str) && hasStretchedToken(acc))) {
-			if !emitSquashedVariants(acc, str, hashes, spans, commas, sentences, clauses, leetMask, baseSlowTu, allowTelex, allowVNI) {
+	emitComposedFollowups := func(acc, str []string, hashes []uint32, keys []uint64, spans []uint64, commas, sentences, clauses []int, leetMask []bool, decodeLeet bool, oneMapping rune, baseSlowTu, allowStretch, allowTelex, allowVNI, allowSingleChar bool) bool {
+		if allowStretch {
+			if !emitSquashedVariants(acc, str, hashes, keys, spans, commas, sentences, clauses, leetMask, baseSlowTu, allowTelex, allowVNI) {
 				return false
 			}
 		}
 		if allowTelex || allowVNI {
-			if !emitTelexAndVNIIfPresent(acc, str, hashes, spans, commas, sentences, clauses, baseSlowTu, allowTelex, allowVNI) {
+			if !emitTelexAndVNIIfPresent(acc, str, hashes, keys, spans, commas, sentences, clauses, baseSlowTu, allowTelex, allowVNI) {
 				return false
 			}
 		}
-		if allowSingleChar && hasSingleObfCharRunInTokens(str) {
-			return emitSingleCharRunFollowup(acc, str, hashes, spans, commas, sentences, clauses, leetMask, decodeLeet, oneMapping, baseSlowTu)
+		if allowSingleChar {
+			return emitSingleCharRunFollowup(acc, str, hashes, keys, spans, commas, sentences, clauses, leetMask, decodeLeet, oneMapping, baseSlowTu)
 		}
 		return true
 	}
 
 	if views.HasObfuscationSeparator || views.HasLeetCandidate {
 		var (
-			symbolAccented    []string
-			symbolStripped    []string
-			symHashes         []uint32
-			symSpans          []uint64
-			symCommas         []int
-			symSentences      []int
-			symClauses        []int
-			symLeetMask       []bool
-			symHasSlowTu      bool
-			symMapped         bool
-			symBaseStretched  bool
-			symBaseTelex      bool
-			symBaseVNI        bool
-			symBaseSingleChar bool
-			plainAccented     []string
-			plainStripped     []string
-			plainHashes       []uint32
-			plainCommas       []int
-			plainSentences    []int
-			plainClauses      []int
-			plainHasSlowTu    bool
-			plainHasTelex     bool
-			plainHasVNI       bool
-			runLeet           = views.HasLeetCandidate
+			symbolAccented        []string
+			symbolStripped        []string
+			symHashes             []uint32
+			symKeys               []uint64
+			symSpans              []uint64
+			symCommas             []int
+			symSentences          []int
+			symClauses            []int
+			symLeetMask           []bool
+			symHasSlowTu          bool
+			symMapped             bool
+			symBaseStretched      bool
+			symBaseTelex          bool
+			symBaseVNI            bool
+			symBaseSingleChar     bool
+			plainAccented         []string
+			plainStripped         []string
+			plainHashes           []uint32
+			plainKeys             []uint64
+			plainCommas           []int
+			plainSentences        []int
+			plainClauses          []int
+			plainHasSlowTu        bool
+			plainHasTelex         bool
+			plainHasVNI           bool
+			plainHasStretchOrDup  bool
+			plainHasSingleCharRun bool
+			runLeet               = views.HasLeetCandidate
 		)
 		if views.HasObfuscationSeparator || views.HasInlineLeetSymbol {
 			collapsed := collapseObfuscatedWordsSinglePass(
@@ -2132,30 +2409,34 @@ func visitDeobfuscatedCandidates(
 			plainAccented = collapsed.plainAccented
 			plainStripped = collapsed.plainStripped
 			plainHashes = collapsed.plainHashes
+			plainKeys = collapsed.plainKeys
 			plainSentences = collapsed.plainSentences
 			plainHasSlowTu = collapsed.plainHasSlowTu
 			plainHasTelex = collapsed.plainHasTelex
 			plainHasVNI = collapsed.plainHasVNI
+			plainHasStretchOrDup = collapsed.plainHasStretched || collapsed.plainHasAdjDup
+			plainHasSingleCharRun = collapsed.plainHasSingleCharRun
 			symbolAccented = collapsed.symbolAccented
 			symbolStripped = collapsed.symbolStripped
 			symHashes = collapsed.symHashes
+			symKeys = collapsed.symKeys
 			symSentences = collapsed.symSentences
 			symLeetMask = collapsed.symLeetMask
 			symHasSlowTu = collapsed.symHasSlowTu
 			symMapped = collapsed.symMapped
-			symBaseStretched = true
+			symBaseStretched = collapsed.symHasStretched || collapsed.symHasAdjDup
 			symBaseTelex = collapsed.symHasTelex
 			symBaseVNI = collapsed.symHasVNI
-			symBaseSingleChar = true
+			symBaseSingleChar = collapsed.symHasSingleCharRun
 			plainCommas = collapsed.plainCommas
 			plainClauses = collapsed.plainClauses
 			symCommas = collapsed.symCommas
 			symClauses = collapsed.symClauses
 			if views.HasObfuscationSeparator {
-				if !runLeet && hasLeetCandidateInTokens(plainStripped) {
+				if !runLeet && collapsed.plainHasLeetCandidate {
 					runLeet = true
 				}
-				if !emitCandidate(plainAccented, plainStripped, plainHashes, nil, plainCommas, plainSentences, plainClauses, nil, plainHasSlowTu) {
+				if !emitCandidate(plainAccented, plainStripped, plainHashes, plainKeys, nil, plainCommas, plainSentences, plainClauses, nil, plainHasSlowTu) {
 					return
 				}
 			}
@@ -2164,6 +2445,7 @@ func visitDeobfuscatedCandidates(
 			symbolAccented = views.Accented
 			symbolStripped = views.Stripped
 			symHashes = ws.strHashes
+			symKeys = ws.strKeys
 			symSpans = ws.tokSpans
 			symCommas = views.CommaBreaks
 			symSentences = views.SentenceBreaks
@@ -2177,15 +2459,15 @@ func visitDeobfuscatedCandidates(
 		hasOneInMixed := false
 		hasStandaloneOne := false
 		if runLeet {
-			leetI := decodeMixedLeetTokens(ws, symbolAccented, symbolStripped, symHashes, symLeetMask, 'i', needAccented)
+			leetI := decodeMixedLeetTokens(ws, symbolAccented, symbolStripped, symHashes, symKeys, symLeetMask, 'i', needAccented)
 			hasOneInMixed = leetI.hasOneInMixed
 			hasStandaloneOne = leetI.hasStandaloneOne
 			if leetI.changed {
-				if !emitCandidate(leetI.accented, leetI.stripped, leetI.hashes, symSpans, symCommas, symSentences, symClauses, leetI.leetMask, symHasSlowTu) {
+				if !emitCandidate(leetI.accented, leetI.stripped, leetI.hashes, leetI.keys, symSpans, symCommas, symSentences, symClauses, leetI.leetMask, symHasSlowTu) {
 					return
 				}
 				if !emitComposedFollowups(
-					leetI.accented, leetI.stripped, leetI.hashes, symSpans, symCommas, symSentences, symClauses, leetI.leetMask,
+					leetI.accented, leetI.stripped, leetI.hashes, leetI.keys, symSpans, symCommas, symSentences, symClauses, leetI.leetMask,
 					true, 'i', symHasSlowTu,
 					symBaseStretched || leetI.changedStretched,
 					symBaseTelex || leetI.changedTelex,
@@ -2195,35 +2477,35 @@ func visitDeobfuscatedCandidates(
 					return
 				}
 			} else if symMapped {
-				if !emitCandidate(symbolAccented, symbolStripped, symHashes, symSpans, symCommas, symSentences, symClauses, symLeetMask, symHasSlowTu) {
+				if !emitCandidate(symbolAccented, symbolStripped, symHashes, symKeys, symSpans, symCommas, symSentences, symClauses, symLeetMask, symHasSlowTu) {
 					return
 				}
 				if !emitComposedFollowups(
-					symbolAccented, symbolStripped, symHashes, symSpans, symCommas, symSentences, symClauses, symLeetMask,
+					symbolAccented, symbolStripped, symHashes, symKeys, symSpans, symCommas, symSentences, symClauses, symLeetMask,
 					true, 'i', symHasSlowTu,
 					symBaseStretched, symBaseTelex, symBaseVNI, symBaseSingleChar,
 				) {
 					return
 				}
-			} else if symBaseSingleChar && hasSingleObfCharRunInTokens(symbolStripped) {
-				if !emitSingleCharRunFollowup(symbolAccented, symbolStripped, symHashes, symSpans, symCommas, symSentences, symClauses, symLeetMask, true, 'i', symHasSlowTu) {
+			} else if symBaseSingleChar {
+				if !emitSingleCharRunFollowup(symbolAccented, symbolStripped, symHashes, symKeys, symSpans, symCommas, symSentences, symClauses, symLeetMask, true, 'i', symHasSlowTu) {
 					return
 				}
 			}
 		}
 		if views.HasObfuscationSeparator {
-			if !emitComposedFollowups(plainAccented, plainStripped, plainHashes, nil, plainCommas, plainSentences, plainClauses, nil, false, 'i', plainHasSlowTu, true, plainHasTelex, plainHasVNI, true) {
+			if !emitComposedFollowups(plainAccented, plainStripped, plainHashes, plainKeys, nil, plainCommas, plainSentences, plainClauses, nil, false, 'i', plainHasSlowTu, plainHasStretchOrDup, plainHasTelex, plainHasVNI, plainHasSingleCharRun) {
 				return
 			}
 		}
-		if runLeet && (hasOneInMixed || (hasStandaloneOne && symBaseSingleChar && hasSingleObfCharRunInTokens(symbolStripped))) {
-			leetL := decodeMixedLeetTokens(ws, symbolAccented, symbolStripped, symHashes, symLeetMask, 'l', needAccented)
+		if runLeet && (hasOneInMixed || (hasStandaloneOne && symBaseSingleChar)) {
+			leetL := decodeMixedLeetTokens(ws, symbolAccented, symbolStripped, symHashes, symKeys, symLeetMask, 'l', needAccented)
 			if leetL.changed {
-				if !emitCandidate(leetL.accented, leetL.stripped, leetL.hashes, symSpans, symCommas, symSentences, symClauses, leetL.leetMask, symHasSlowTu) {
+				if !emitCandidate(leetL.accented, leetL.stripped, leetL.hashes, leetL.keys, symSpans, symCommas, symSentences, symClauses, leetL.leetMask, symHasSlowTu) {
 					return
 				}
 				if !emitComposedFollowups(
-					leetL.accented, leetL.stripped, leetL.hashes, symSpans, symCommas, symSentences, symClauses, leetL.leetMask,
+					leetL.accented, leetL.stripped, leetL.hashes, leetL.keys, symSpans, symCommas, symSentences, symClauses, leetL.leetMask,
 					true, 'l', symHasSlowTu,
 					symBaseStretched || leetL.changedStretched,
 					symBaseTelex || leetL.changedTelex,
@@ -2232,8 +2514,8 @@ func visitDeobfuscatedCandidates(
 				) {
 					return
 				}
-			} else if hasStandaloneOne && symBaseSingleChar && hasSingleObfCharRunInTokens(symbolStripped) {
-				if !emitSingleCharRunFollowup(symbolAccented, symbolStripped, symHashes, symSpans, symCommas, symSentences, symClauses, symLeetMask, true, 'l', symHasSlowTu) {
+			} else if hasStandaloneOne && symBaseSingleChar {
+				if !emitSingleCharRunFollowup(symbolAccented, symbolStripped, symHashes, symKeys, symSpans, symCommas, symSentences, symClauses, symLeetMask, true, 'l', symHasSlowTu) {
 					return
 				}
 			}
@@ -2242,17 +2524,17 @@ func visitDeobfuscatedCandidates(
 
 	if views.HasStretched {
 		ensureAccented()
-		if !emitSquashedVariants(views.Accented, views.Stripped, ws.strHashes, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, nil, views.HasSlowTuRun, views.HasTelexCandidate, views.HasVNICandidate) {
+		if !emitSquashedVariants(views.Accented, views.Stripped, ws.strHashes, ws.strKeys, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, nil, views.HasSlowTuRun, views.HasTelexCandidate, views.HasVNICandidate) {
 			return
 		}
 	} else if views.hasDoubleLetter {
 		ensureAccented()
-		sq1 := squashTokenPair(ws, views.Accented, views.Stripped, ws.strHashes, 1, needAccented)
+		sq1 := squashTokenPair(ws, views.Accented, views.Stripped, ws.strHashes, ws.strKeys, 1, needAccented)
 		if sq1.changed {
-			if !emitCandidate(sq1.accented, sq1.stripped, sq1.hashes, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, nil, views.HasSlowTuRun || sq1.hasSlowTu) {
+			if !emitCandidate(sq1.accented, sq1.stripped, sq1.hashes, sq1.keys, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, nil, views.HasSlowTuRun || sq1.hasSlowTu) {
 				return
 			}
-			if !emitTelexAndVNIIfPresent(sq1.accented, sq1.stripped, sq1.hashes, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, views.HasSlowTuRun || sq1.hasSlowTu, views.HasTelexCandidate || sq1.changedTelex, views.HasVNICandidate || sq1.changedVNI) {
+			if !emitTelexAndVNIIfPresent(sq1.accented, sq1.stripped, sq1.hashes, sq1.keys, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, views.HasSlowTuRun || sq1.hasSlowTu, views.HasTelexCandidate || sq1.changedTelex, views.HasVNICandidate || sq1.changedVNI) {
 				return
 			}
 		}
@@ -2264,65 +2546,65 @@ func visitDeobfuscatedCandidates(
 		if trackClauseBreaks {
 			srcClauses = collectClauseBreaksFromSpans(ws, raw, ws.tokSpans, views.Stripped)
 		}
-		joined := collapseSingleObfCharRuns(ws, views.Accented, views.Stripped, ws.strHashes, views.CommaBreaks, views.SentenceBreaks, srcClauses, nil, false, 'i')
+		joined := collapseSingleObfCharRuns(ws, views.Accented, views.Stripped, ws.strHashes, ws.strKeys, views.CommaBreaks, views.SentenceBreaks, srcClauses, nil, false, 'i')
 		joinedAcc := joined.accented
 		if !needAccented {
 			joinedAcc = nil
 		}
 		joinedSlowTu := views.HasSlowTuRun || joined.hasSlowTu
-		if !emitCandidate(joinedAcc, joined.stripped, joined.hashes, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, nil, joinedSlowTu) {
+		if !emitCandidate(joinedAcc, joined.stripped, joined.hashes, joined.keys, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, nil, joinedSlowTu) {
 			return
 		}
-		jTelex, jVNI := detectTelexVNIInTokens(joinedAcc, joined.stripped)
-		if hasStretchedToken(joined.stripped) || (needAccented && !slicesSameHeader(joinedAcc, joined.stripped) && hasStretchedToken(joinedAcc)) {
-			if !emitSquashedVariants(joinedAcc, joined.stripped, joined.hashes, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, nil, joinedSlowTu, jTelex, jVNI) {
+		jTelex, jVNI := joined.hasTelex, joined.hasVNI
+		if joined.hasStretched {
+			if !emitSquashedVariants(joinedAcc, joined.stripped, joined.hashes, joined.keys, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, nil, joinedSlowTu, jTelex, jVNI) {
 				return
 			}
 		}
 		if jTelex || jVNI {
-			if !emitTelexAndVNIIfPresent(joinedAcc, joined.stripped, joined.hashes, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, joinedSlowTu, jTelex, jVNI) {
+			if !emitTelexAndVNIIfPresent(joinedAcc, joined.stripped, joined.hashes, joined.keys, nil, joined.commaBreaks, joined.sentenceBreaks, joined.clauseBreaks, joinedSlowTu, jTelex, jVNI) {
 				return
 			}
 		}
-		if views.HasLeetCandidate || hasLeetCandidateInTokens(joined.stripped) {
-			leetJoinedI := collapseSingleObfCharRuns(ws, views.Accented, views.Stripped, ws.strHashes, views.CommaBreaks, views.SentenceBreaks, srcClauses, nil, true, 'i')
+		if views.HasLeetCandidate || joined.hasLeetCandidate {
+			leetJoinedI := collapseSingleObfCharRuns(ws, views.Accented, views.Stripped, ws.strHashes, ws.strKeys, views.CommaBreaks, views.SentenceBreaks, srcClauses, nil, true, 'i')
 			leetJoinedAccI := leetJoinedI.accented
 			if !needAccented {
 				leetJoinedAccI = nil
 			}
 			leetSlowI := views.HasSlowTuRun || leetJoinedI.hasSlowTu
-			if !emitCandidate(leetJoinedAccI, leetJoinedI.stripped, leetJoinedI.hashes, nil, leetJoinedI.commaBreaks, leetJoinedI.sentenceBreaks, leetJoinedI.clauseBreaks, leetJoinedI.leetMask, leetSlowI) {
+			if !emitCandidate(leetJoinedAccI, leetJoinedI.stripped, leetJoinedI.hashes, leetJoinedI.keys, nil, leetJoinedI.commaBreaks, leetJoinedI.sentenceBreaks, leetJoinedI.clauseBreaks, leetJoinedI.leetMask, leetSlowI) {
 				return
 			}
-			liTelex, liVNI := detectTelexVNIInTokens(leetJoinedAccI, leetJoinedI.stripped)
-			if hasStretchedToken(leetJoinedI.stripped) || hasAdjacentDuplicateLetterInTokens(leetJoinedI.stripped) || (needAccented && !slicesSameHeader(leetJoinedAccI, leetJoinedI.stripped) && hasStretchedToken(leetJoinedAccI)) {
-				if !emitSquashedVariants(leetJoinedAccI, leetJoinedI.stripped, leetJoinedI.hashes, nil, leetJoinedI.commaBreaks, leetJoinedI.sentenceBreaks, leetJoinedI.clauseBreaks, leetJoinedI.leetMask, leetSlowI, liTelex, liVNI) {
+			liTelex, liVNI := leetJoinedI.hasTelex, leetJoinedI.hasVNI
+			if leetJoinedI.hasStretched || leetJoinedI.hasAdjDup {
+				if !emitSquashedVariants(leetJoinedAccI, leetJoinedI.stripped, leetJoinedI.hashes, leetJoinedI.keys, nil, leetJoinedI.commaBreaks, leetJoinedI.sentenceBreaks, leetJoinedI.clauseBreaks, leetJoinedI.leetMask, leetSlowI, liTelex, liVNI) {
 					return
 				}
 			}
 			if liTelex || liVNI {
-				if !emitTelexAndVNIIfPresent(leetJoinedAccI, leetJoinedI.stripped, leetJoinedI.hashes, nil, leetJoinedI.commaBreaks, leetJoinedI.sentenceBreaks, leetJoinedI.clauseBreaks, leetSlowI, liTelex, liVNI) {
+				if !emitTelexAndVNIIfPresent(leetJoinedAccI, leetJoinedI.stripped, leetJoinedI.hashes, leetJoinedI.keys, nil, leetJoinedI.commaBreaks, leetJoinedI.sentenceBreaks, leetJoinedI.clauseBreaks, leetSlowI, liTelex, liVNI) {
 					return
 				}
 			}
-			if hasMixedOneToken(joined.stripped) {
-				leetJoinedL := collapseSingleObfCharRuns(ws, views.Accented, views.Stripped, ws.strHashes, views.CommaBreaks, views.SentenceBreaks, srcClauses, nil, true, 'l')
+			if joined.hasMixedOne {
+				leetJoinedL := collapseSingleObfCharRuns(ws, views.Accented, views.Stripped, ws.strHashes, ws.strKeys, views.CommaBreaks, views.SentenceBreaks, srcClauses, nil, true, 'l')
 				leetJoinedAccL := leetJoinedL.accented
 				if !needAccented {
 					leetJoinedAccL = nil
 				}
 				leetSlowL := views.HasSlowTuRun || leetJoinedL.hasSlowTu
-				if !emitCandidate(leetJoinedAccL, leetJoinedL.stripped, leetJoinedL.hashes, nil, leetJoinedL.commaBreaks, leetJoinedL.sentenceBreaks, leetJoinedL.clauseBreaks, leetJoinedL.leetMask, leetSlowL) {
+				if !emitCandidate(leetJoinedAccL, leetJoinedL.stripped, leetJoinedL.hashes, leetJoinedL.keys, nil, leetJoinedL.commaBreaks, leetJoinedL.sentenceBreaks, leetJoinedL.clauseBreaks, leetJoinedL.leetMask, leetSlowL) {
 					return
 				}
-				llTelex, llVNI := detectTelexVNIInTokens(leetJoinedAccL, leetJoinedL.stripped)
-				if hasStretchedToken(leetJoinedL.stripped) || hasAdjacentDuplicateLetterInTokens(leetJoinedL.stripped) || (needAccented && !slicesSameHeader(leetJoinedAccL, leetJoinedL.stripped) && hasStretchedToken(leetJoinedAccL)) {
-					if !emitSquashedVariants(leetJoinedAccL, leetJoinedL.stripped, leetJoinedL.hashes, nil, leetJoinedL.commaBreaks, leetJoinedL.sentenceBreaks, leetJoinedL.clauseBreaks, leetJoinedL.leetMask, leetSlowL, llTelex, llVNI) {
+				llTelex, llVNI := leetJoinedL.hasTelex, leetJoinedL.hasVNI
+				if leetJoinedL.hasStretched || leetJoinedL.hasAdjDup {
+					if !emitSquashedVariants(leetJoinedAccL, leetJoinedL.stripped, leetJoinedL.hashes, leetJoinedL.keys, nil, leetJoinedL.commaBreaks, leetJoinedL.sentenceBreaks, leetJoinedL.clauseBreaks, leetJoinedL.leetMask, leetSlowL, llTelex, llVNI) {
 						return
 					}
 				}
 				if llTelex || llVNI {
-					if !emitTelexAndVNIIfPresent(leetJoinedAccL, leetJoinedL.stripped, leetJoinedL.hashes, nil, leetJoinedL.commaBreaks, leetJoinedL.sentenceBreaks, leetJoinedL.clauseBreaks, leetSlowL, llTelex, llVNI) {
+					if !emitTelexAndVNIIfPresent(leetJoinedAccL, leetJoinedL.stripped, leetJoinedL.hashes, leetJoinedL.keys, nil, leetJoinedL.commaBreaks, leetJoinedL.sentenceBreaks, leetJoinedL.clauseBreaks, leetSlowL, llTelex, llVNI) {
 						return
 					}
 				}
@@ -2332,8 +2614,8 @@ func visitDeobfuscatedCandidates(
 
 	if views.HasTelexCandidate {
 		ensureAccented()
-		if telexAcc, telexStr, telexHashes, ok, telexSlow := decodeTelexTokens(ws, views.Accented, views.Stripped, ws.strHashes, needAccented); ok {
-			if !emitCandidate(telexAcc, telexStr, telexHashes, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, nil, views.HasSlowTuRun || telexSlow) {
+		if telexAcc, telexStr, telexHashes, telexKeys, ok, telexSlow := decodeTelexTokens(ws, views.Accented, views.Stripped, ws.strHashes, ws.strKeys, needAccented); ok {
+			if !emitCandidate(telexAcc, telexStr, telexHashes, telexKeys, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, nil, views.HasSlowTuRun || telexSlow) {
 				return
 			}
 		}
@@ -2341,7 +2623,7 @@ func visitDeobfuscatedCandidates(
 
 	if views.HasVNICandidate {
 		ensureAccented()
-		emitVNICandidate(views.Accented, views.Stripped, ws.strHashes, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, views.HasSlowTuRun)
+		emitVNICandidate(views.Accented, views.Stripped, ws.strHashes, ws.strKeys, ws.tokSpans, views.CommaBreaks, views.SentenceBreaks, nil, views.HasSlowTuRun)
 	}
 }
 

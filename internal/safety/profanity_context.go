@@ -146,8 +146,8 @@ func (s *splitStringSet) lookupSlow(tok string, hash uint32, key64 uint64) uint8
 }
 
 var (
-	profGuards                   []homographGuard
-	profAccentedWordGroups       [][]string
+	flatProfGuards               flatGuardTable
+	flatProfAccentedWordGroups   flatStringGroupTable
 	profanityAutomaton           *TokenAutomaton
 	censoredProfanityBucket      = buildCensoredProfanityBuckets()
 	censoredProfanityPhraseTable = buildCensoredProfanityPhraseBuckets()
@@ -305,7 +305,8 @@ func parseProfanityPhraseSpec(spec string, requireAnyDiacritics bool) ([]string,
 
 func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 	b := NewAutomatonBuilder()
-	guards := make([]homographGuard, 1, 256)
+	guardBuilder := newFlatGuardTableBuilder(1536)
+	guardBuilder.addGuard(homographGuard{}, false)
 	accentedGroups := make([][]string, 1, 64)
 	accentedStrippedIdx := make(map[string]uint8, 64)
 	accentedStrippedKind := make(map[string]uint8, 64)
@@ -348,11 +349,10 @@ func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 	}
 	addGuardedSpec := func(spec string, requireAnyDiacritics bool) {
 		patterns, guard := parseProfanityPhraseSpec(spec, requireAnyDiacritics)
-		guardIdx := len(guards)
+		guardIdx := guardBuilder.addGuard(guard, false)
 		if guardIdx >= 1792 {
 			panic("safety: profanity guards exceed 1792 limit")
 		}
-		guards = append(guards, guard)
 		for _, pattern := range patterns {
 			b.Add(pattern, profGuardedPage0+uint8(guardIdx>>8), uint8(guardIdx&0xff), 1)
 		}
@@ -370,22 +370,22 @@ func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 
 	addContextPhrase := func(spec string, kind uint8) {
 		patterns, guard := parseProfanityPhraseSpec(spec, false)
-		if len(guards) > math.MaxUint8 {
+		guardIdx := guardBuilder.addGuard(guard, false)
+		if guardIdx > math.MaxUint8 {
 			panic("safety: context profanity guards exceed uint8 limit")
 		}
-		guardID := uint8(len(guards))
-		guards = append(guards, guard)
+		guardID := uint8(guardIdx)
 		for _, pattern := range patterns {
 			b.Add(pattern, kind, guardID, 1)
 		}
 	}
 	addStrictContextPhrase := func(spec string, kind uint8) {
 		patterns, guard := parseProfanityPhraseSpec(spec, true)
-		if len(guards) > math.MaxUint8 {
+		guardIdx := guardBuilder.addGuard(guard, false)
+		if guardIdx > math.MaxUint8 {
 			panic("safety: context profanity guards exceed uint8 limit")
 		}
-		guardID := uint8(len(guards))
-		guards = append(guards, guard)
+		guardID := uint8(guardIdx)
 		for _, pattern := range patterns {
 			b.Add(pattern, kind, guardID, 1)
 		}
@@ -457,67 +457,17 @@ func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 	b.Add("lon", profContextLon, 0, 1)
 	b.Add("thot", profContextThot, 0, 1)
 
-	profGuards = guards
-	profAccentedWordGroups = accentedGroups
+	flatProfGuards = guardBuilder.build()
+	flatProfAccentedWordGroups = buildFlatStringGroupTable(accentedGroups)
 	return b.Build(), b.vocabList
 }
 
 func matchesProfanityGuardView(acc accentedView, startPos, endPos, guardIdx int) bool {
-	if guardIdx >= len(profGuards) {
-		return true
-	}
-	guard := profGuards[guardIdx]
-	if !acc.checkAccented || acc.len() <= endPos || endPos-startPos+1 != len(guard.rules) {
-		return !guard.requireAnyDiacritics
-	}
-	anyDiacritics := false
-	for pos := startPos; pos <= endPos; pos++ {
-		if acc.hasDiacriticsAt(pos) {
-			anyDiacritics = true
-			break
-		}
-	}
-	if !anyDiacritics {
-		return !guard.requireAnyDiacritics
-	}
-	var tokBuf [128]byte
-	for offset, rule := range guard.rules {
-		if rule.wildcardAccent {
-			continue
-		}
-		pos := startPos + offset
-		if acc.hasDiacriticsAt(pos) {
-			tok := acc.tokenAt(pos, &tokBuf)
-			matched := false
-			for _, allowed := range rule.allowed {
-				if tok == allowed {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		} else if rule.requireAccent {
-			return false
-		}
-	}
-	return true
+	return flatProfGuards.matchesView(acc, startPos, endPos, guardIdx)
 }
 
 func matchesAccentedProfanityWordView(acc accentedView, pos int, groupIdx uint8) bool {
-	if !acc.checkAccented || !acc.hasDiacriticsAt(pos) || int(groupIdx) >= len(profAccentedWordGroups) {
-		return false
-	}
-	var tokBuf [128]byte
-	tok := acc.tokenAt(pos, &tokBuf)
-	tokLen := len(tok)
-	for _, candidate := range profAccentedWordGroups[groupIdx] {
-		if len(candidate) == tokLen && tok == candidate {
-			return true
-		}
-	}
-	return false
+	return flatProfAccentedWordGroups.matchesWordView(acc, pos, groupIdx)
 }
 
 func isAllASCIIDigits(tok string) bool {

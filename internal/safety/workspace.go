@@ -81,12 +81,16 @@ const (
 )
 
 const (
-	maxPooledBufferCap = 32768
-	maxPooledTokenCap  = 1024
-	maxPooledArenaCap  = 4096
+	maxHotPooledBufferCap  = 8192
+	maxHotPooledTokenCap   = 256
+	maxColdPooledBufferCap = 4096
+	maxColdPooledTokenCap  = 128
+	maxColdPooledArenaCap  = 512
+	maxPooledPositionCap   = 64
 )
 
 type scanWorkspace struct {
+	normalizedRaw               string
 	accentedBuf                 []byte
 	strippedBuf                 []byte
 	accentedTokens              []string
@@ -105,6 +109,7 @@ type scanWorkspace struct {
 	collapseAccToks             []string
 	collapseStrToks             []string
 	collapseHashes              []uint32
+	collapseKeys                []uint64
 	collapseCommas              []int
 	collapseSentences           []int
 	collapseClauses             []int
@@ -114,6 +119,7 @@ type scanWorkspace struct {
 	symAccToks                  []string
 	symStrToks                  []string
 	symHashes                   []uint32
+	symKeys                     []uint64
 	symCommas                   []int
 	symSentences                []int
 	symClauses                  []int
@@ -121,6 +127,7 @@ type scanWorkspace struct {
 	deobfByteArena              []byte
 	deobfTokenArena             []string
 	deobfHashArena              []uint32
+	deobfKeyArena               []uint64
 	deobfCommaArena             []int
 	deobfSentenceArena          []int
 	deobfLeetArena              []bool
@@ -211,7 +218,7 @@ func acquireWorkspace() *scanWorkspace {
 }
 
 func resetPosSlice(s []int) []int {
-	if cap(s) > maxPooledTokenCap {
+	if cap(s) > maxPooledPositionCap {
 		return nil
 	}
 	return s[:0]
@@ -285,6 +292,26 @@ func (ws *scanWorkspace) reserveArenaHashes(n int) []uint32 {
 	return ws.deobfHashArena[start : start : start+n]
 }
 
+func (ws *scanWorkspace) allocArenaKeys(src []uint64) []uint64 {
+	if ws == nil {
+		return slices.Clone(src)
+	}
+	start := len(ws.deobfKeyArena)
+	ws.deobfKeyArena = append(ws.deobfKeyArena, src...)
+	end := len(ws.deobfKeyArena)
+	return ws.deobfKeyArena[start:end:end]
+}
+
+func (ws *scanWorkspace) reserveArenaKeys(n int) []uint64 {
+	if ws == nil {
+		return make([]uint64, 0, n)
+	}
+	start := len(ws.deobfKeyArena)
+	ws.deobfKeyArena = slices.Grow(ws.deobfKeyArena, n)
+	ws.deobfKeyArena = ws.deobfKeyArena[:start+n]
+	return ws.deobfKeyArena[start : start : start+n]
+}
+
 func (ws *scanWorkspace) reserveArenaCommas(n int) []int {
 	if ws == nil {
 		return make([]int, 0, n)
@@ -347,131 +374,147 @@ func (ws *scanWorkspace) allocArenaLeetMask(n int, base []bool) []bool {
 }
 
 func releaseWorkspace(ws *scanWorkspace) {
-	if cap(ws.accentedBuf) > maxPooledBufferCap || cap(ws.strippedBuf) > maxPooledBufferCap ||
-		cap(ws.accentedTokens) > maxPooledTokenCap || cap(ws.strippedTokens) > maxPooledTokenCap ||
-		cap(ws.strHashes) > maxPooledTokenCap || cap(ws.strKeys) > maxPooledTokenCap ||
-		cap(ws.tokSpans) > maxPooledTokenCap || cap(ws.candidateIndices) > maxPooledTokenCap ||
-		cap(ws.candidateFlags) > maxPooledTokenCap || cap(ws.commaBreaks) > maxPooledTokenCap ||
-		cap(ws.sentenceBreaks) > maxPooledTokenCap {
+	ws.normalizedRaw = ""
+	if cap(ws.accentedBuf) > maxHotPooledBufferCap || cap(ws.strippedBuf) > maxHotPooledBufferCap ||
+		cap(ws.accentedTokens) > maxHotPooledTokenCap || cap(ws.strippedTokens) > maxHotPooledTokenCap ||
+		cap(ws.strHashes) > maxHotPooledTokenCap || cap(ws.strKeys) > maxHotPooledTokenCap ||
+		cap(ws.tokSpans) > maxHotPooledTokenCap || cap(ws.candidateIndices) > maxHotPooledTokenCap ||
+		cap(ws.candidateFlags) > maxHotPooledTokenCap || cap(ws.commaBreaks) > maxHotPooledTokenCap ||
+		cap(ws.sentenceBreaks) > maxHotPooledTokenCap {
 		return
 	}
 	if ws.positionsDirty {
 		ws.resetPositions()
 	}
 	if ws.usedCold {
-		ws.maskedTokens = resetColdStrings(ws.maskedTokens, ws.dirtyMaskedToks, maxPooledTokenCap)
-		ws.collapseAccToks = resetColdStrings(ws.collapseAccToks, ws.dirtyCollapseAccentedTokens, maxPooledTokenCap)
-		ws.collapseStrToks = resetColdStrings(ws.collapseStrToks, ws.dirtyCollapseStrippedTokens, maxPooledTokenCap)
-		ws.symAccToks = resetColdStrings(ws.symAccToks, ws.dirtySymAccToks, maxPooledTokenCap)
-		ws.symStrToks = resetColdStrings(ws.symStrToks, ws.dirtySymStrToks, maxPooledTokenCap)
-		ws.deobfTokenArena = resetColdStrings(ws.deobfTokenArena, ws.dirtyDeobfToks, maxPooledArenaCap)
-		ws.censorTokens = resetColdStrings(ws.censorTokens, ws.dirtyCensorToks, maxPooledTokenCap)
-		if cap(ws.collapseAccBuf) > maxPooledBufferCap {
+		ws.maskedTokens = resetColdStrings(ws.maskedTokens, ws.dirtyMaskedToks, maxColdPooledTokenCap)
+		ws.collapseAccToks = resetColdStrings(ws.collapseAccToks, ws.dirtyCollapseAccentedTokens, maxColdPooledTokenCap)
+		ws.collapseStrToks = resetColdStrings(ws.collapseStrToks, ws.dirtyCollapseStrippedTokens, maxColdPooledTokenCap)
+		ws.symAccToks = resetColdStrings(ws.symAccToks, ws.dirtySymAccToks, maxColdPooledTokenCap)
+		ws.symStrToks = resetColdStrings(ws.symStrToks, ws.dirtySymStrToks, maxColdPooledTokenCap)
+		ws.deobfTokenArena = resetColdStrings(ws.deobfTokenArena, ws.dirtyDeobfToks, maxColdPooledArenaCap)
+		ws.censorTokens = resetColdStrings(ws.censorTokens, ws.dirtyCensorToks, maxColdPooledTokenCap)
+		if cap(ws.collapseAccBuf) > maxColdPooledBufferCap {
 			ws.collapseAccBuf = nil
 		} else {
 			ws.collapseAccBuf = ws.collapseAccBuf[:0]
 		}
-		if cap(ws.collapseStrBuf) > maxPooledBufferCap {
+		if cap(ws.collapseStrBuf) > maxColdPooledBufferCap {
 			ws.collapseStrBuf = nil
 		} else {
 			ws.collapseStrBuf = ws.collapseStrBuf[:0]
 		}
-		if cap(ws.symAccBuf) > maxPooledBufferCap {
+		if cap(ws.symAccBuf) > maxColdPooledBufferCap {
 			ws.symAccBuf = nil
 		} else {
 			ws.symAccBuf = ws.symAccBuf[:0]
 		}
-		if cap(ws.symStrBuf) > maxPooledBufferCap {
+		if cap(ws.symStrBuf) > maxColdPooledBufferCap {
 			ws.symStrBuf = nil
 		} else {
 			ws.symStrBuf = ws.symStrBuf[:0]
 		}
-		if cap(ws.deobfByteArena) > maxPooledBufferCap*2 {
+		if cap(ws.deobfByteArena) > maxColdPooledBufferCap {
 			ws.deobfByteArena = nil
 		} else {
 			ws.deobfByteArena = ws.deobfByteArena[:0]
 		}
-		if cap(ws.censorBuf) > maxPooledBufferCap {
+		if cap(ws.censorBuf) > maxColdPooledBufferCap {
 			ws.censorBuf = nil
 		} else {
 			ws.censorBuf = ws.censorBuf[:0]
 		}
-		if cap(ws.maskedHashes) > maxPooledTokenCap {
+		if cap(ws.maskedHashes) > maxColdPooledTokenCap {
 			ws.maskedHashes = nil
 		} else {
 			ws.maskedHashes = ws.maskedHashes[:0]
 		}
-		if cap(ws.collapseHashes) > maxPooledTokenCap {
+		if cap(ws.collapseHashes) > maxColdPooledTokenCap {
 			ws.collapseHashes = nil
 		} else {
 			ws.collapseHashes = ws.collapseHashes[:0]
 		}
-		if cap(ws.collapseCommas) > maxPooledTokenCap {
+		if cap(ws.collapseKeys) > maxColdPooledTokenCap {
+			ws.collapseKeys = nil
+		} else {
+			ws.collapseKeys = ws.collapseKeys[:0]
+		}
+		if cap(ws.collapseCommas) > maxColdPooledTokenCap {
 			ws.collapseCommas = nil
 		} else {
 			ws.collapseCommas = ws.collapseCommas[:0]
 		}
-		if cap(ws.collapseSentences) > maxPooledTokenCap {
+		if cap(ws.collapseSentences) > maxColdPooledTokenCap {
 			ws.collapseSentences = nil
 		} else {
 			ws.collapseSentences = ws.collapseSentences[:0]
 		}
-		if cap(ws.collapseClauses) > maxPooledTokenCap {
+		if cap(ws.collapseClauses) > maxColdPooledTokenCap {
 			ws.collapseClauses = nil
 		} else {
 			ws.collapseClauses = ws.collapseClauses[:0]
 		}
-		if cap(ws.collapseLeetIdxs) > maxPooledTokenCap {
+		if cap(ws.collapseLeetIdxs) > maxColdPooledTokenCap {
 			ws.collapseLeetIdxs = nil
 		} else {
 			ws.collapseLeetIdxs = ws.collapseLeetIdxs[:0]
 		}
-		if cap(ws.symHashes) > maxPooledTokenCap {
+		if cap(ws.symHashes) > maxColdPooledTokenCap {
 			ws.symHashes = nil
 		} else {
 			ws.symHashes = ws.symHashes[:0]
 		}
-		if cap(ws.symCommas) > maxPooledTokenCap {
+		if cap(ws.symKeys) > maxColdPooledTokenCap {
+			ws.symKeys = nil
+		} else {
+			ws.symKeys = ws.symKeys[:0]
+		}
+		if cap(ws.symCommas) > maxColdPooledTokenCap {
 			ws.symCommas = nil
 		} else {
 			ws.symCommas = ws.symCommas[:0]
 		}
-		if cap(ws.symSentences) > maxPooledTokenCap {
+		if cap(ws.symSentences) > maxColdPooledTokenCap {
 			ws.symSentences = nil
 		} else {
 			ws.symSentences = ws.symSentences[:0]
 		}
-		if cap(ws.symClauses) > maxPooledTokenCap {
+		if cap(ws.symClauses) > maxColdPooledTokenCap {
 			ws.symClauses = nil
 		} else {
 			ws.symClauses = ws.symClauses[:0]
 		}
-		if cap(ws.symLeetIdxs) > maxPooledTokenCap {
+		if cap(ws.symLeetIdxs) > maxColdPooledTokenCap {
 			ws.symLeetIdxs = nil
 		} else {
 			ws.symLeetIdxs = ws.symLeetIdxs[:0]
 		}
-		if cap(ws.deobfHashArena) > maxPooledArenaCap {
+		if cap(ws.deobfHashArena) > maxColdPooledArenaCap {
 			ws.deobfHashArena = nil
 		} else {
 			ws.deobfHashArena = ws.deobfHashArena[:0]
 		}
-		if cap(ws.deobfCommaArena) > maxPooledArenaCap {
+		if cap(ws.deobfKeyArena) > maxColdPooledArenaCap {
+			ws.deobfKeyArena = nil
+		} else {
+			ws.deobfKeyArena = ws.deobfKeyArena[:0]
+		}
+		if cap(ws.deobfCommaArena) > maxColdPooledArenaCap {
 			ws.deobfCommaArena = nil
 		} else {
 			ws.deobfCommaArena = ws.deobfCommaArena[:0]
 		}
-		if cap(ws.deobfSentenceArena) > maxPooledArenaCap {
+		if cap(ws.deobfSentenceArena) > maxColdPooledArenaCap {
 			ws.deobfSentenceArena = nil
 		} else {
 			ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
 		}
-		if cap(ws.deobfLeetArena) > maxPooledArenaCap {
+		if cap(ws.deobfLeetArena) > maxColdPooledArenaCap {
 			ws.deobfLeetArena = nil
 		} else {
 			ws.deobfLeetArena = ws.deobfLeetArena[:0]
 		}
-		if cap(ws.censorLeadD) > maxPooledTokenCap {
+		if cap(ws.censorLeadD) > maxColdPooledTokenCap {
 			ws.censorLeadD = nil
 		} else {
 			ws.censorLeadD = ws.censorLeadD[:0]
@@ -485,7 +528,7 @@ func releaseWorkspace(ws *scanWorkspace) {
 		ws.dirtyCensorToks = 0
 		ws.usedCold = false
 	}
-	if cap(ws.friendJoinBuf) > maxPooledBufferCap {
+	if cap(ws.friendJoinBuf) > maxColdPooledBufferCap {
 		ws.friendJoinBuf = nil
 	} else if len(ws.friendJoinBuf) > 0 {
 		ws.friendJoinBuf = ws.friendJoinBuf[:0]

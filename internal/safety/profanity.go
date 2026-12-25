@@ -14,6 +14,11 @@ func matchesProfanityTokensView(acc accentedView, stripped []string, hashes []ui
 	return found
 }
 
+func matchesProfanityTokensViewKeys(acc accentedView, stripped []string, hashes []uint32, keys []uint64, leetMask []bool) bool {
+	found, _, _, _ := matchesProfanityTokensViewTrackedOverlap(acc, stripped, hashes, keys, leetMask, nil, -1)
+	return found
+}
+
 func matchesProfanityTokensViewOverlapping(acc accentedView, stripped []string, hashes []uint32, leetMask []bool, mustOverlapPos int) bool {
 	found, _, _, _ := matchesProfanityTokensViewTrackedOverlap(acc, stripped, hashes, nil, leetMask, nil, mustOverlapPos)
 	return found
@@ -893,10 +898,10 @@ func matchesProfanityExtra(ws *scanWorkspace, normalizedRaw string, lazyAcc acce
 		materializeLazyAccented(ws, normalizedRaw, views)
 		ws.usedCold = true
 		for _, oneMapping := range [...]rune{'i', 'l'} {
-			decoded := decodeMixedLeetTokens(ws, views.Accented, views.Stripped, ws.strHashes, nil, oneMapping, views.HasNonASCII)
+			decoded := decodeMixedLeetTokens(ws, views.Accented, views.Stripped, ws.strHashes, ws.strKeys, nil, oneMapping, views.HasNonASCII)
 			if decoded.changed {
 				acc := makeEagerAccentedViewWithContext(decoded.accented, decoded.stripped, normalizedRaw, ws.tokSpans, nil, views.HasNonASCII)
-				if matchesProfanityTokensView(acc, decoded.stripped, decoded.hashes, decoded.leetMask) {
+				if matchesProfanityTokensViewKeys(acc, decoded.stripped, decoded.hashes, decoded.keys, decoded.leetMask) {
 					return true
 				}
 			}
@@ -926,11 +931,7 @@ func containsProfanityForCrossMessageSuffix(ws *scanWorkspace, raw string) (bool
 	return containsProfanityTrackedWithWorkspace(ws, raw, true)
 }
 
-func containsProfanityTrackedWithWorkspace(ws *scanWorkspace, raw string, trackSuffix bool) (bool, bool) {
-	if raw == "" {
-		return false, false
-	}
-	ws.splitCtxChecked = false
+func resetDeobfArenaSlices(ws *scanWorkspace) {
 	if ws.usedCold && (len(ws.deobfTokenArena) > 0 || len(ws.deobfByteArena) > 0) {
 		if len(ws.deobfTokenArena) > ws.dirtyDeobfToks {
 			ws.dirtyDeobfToks = len(ws.deobfTokenArena)
@@ -938,42 +939,54 @@ func containsProfanityTrackedWithWorkspace(ws *scanWorkspace, raw string, trackS
 		ws.deobfByteArena = ws.deobfByteArena[:0]
 		ws.deobfTokenArena = ws.deobfTokenArena[:0]
 		ws.deobfHashArena = ws.deobfHashArena[:0]
+		ws.deobfKeyArena = ws.deobfKeyArena[:0]
 		ws.deobfCommaArena = ws.deobfCommaArena[:0]
 		ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
 		ws.deobfLeetArena = ws.deobfLeetArena[:0]
 	}
+}
+
+func containsProfanityTrackedWithWorkspace(ws *scanWorkspace, raw string, trackSuffix bool) (bool, bool) {
+	if raw == "" {
+		return false, false
+	}
+	ws.splitCtxChecked = false
+	resetDeobfArenaSlices(ws)
 
 	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, raw, false, false)
 	if len(views.Stripped) == 0 {
 		return false, false
 	}
+	return containsProfanityEvaluatedWithWorkspace(ws, normalizedRaw, &views, trackSuffix)
+}
 
-	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, &views)
+func containsProfanityEvaluatedWithWorkspace(ws *scanWorkspace, normalizedRaw string, views *TokenViews, trackSuffix bool) (bool, bool) {
+	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, views)
 	foundPrimary, hasRejectedCtx, ctxLo, ctxHi := matchesProfanityTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, nil, nil)
 	if foundPrimary {
 		return true, false
 	}
-	if matchesProfanityExtra(ws, normalizedRaw, lazyAcc, &views) {
+	if matchesProfanityExtra(ws, normalizedRaw, lazyAcc, views) {
 		return true, false
 	}
 	if views.HasCensorMask && matchesCensoredProfanity(ws, normalizedRaw) {
 		return true, false
 	}
 	if views.hasTrailingRepeat {
-		if matchesTrimmedProfanityViews(ws, normalizedRaw, &views) {
+		if matchesTrimmedProfanityViews(ws, normalizedRaw, views) {
 			return true, false
 		}
 	}
 
 	ctxOverlap := hasRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, ctxLo, ctxHi)
 	deobfRan := false
-	if hasDeobfuscationSignal(&views) && !canPruneDeobfuscation(ws, &views, profanityAutomaton, ctxOverlap, true) {
+	if hasDeobfuscationSignal(views) && !canPruneDeobfuscation(ws, views, profanityAutomaton, ctxOverlap, true) {
 		deobfRan = true
 		found := false
-		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, true, func(cand deobfuscatedCandidate) bool {
+		visitDeobfuscatedCandidates(ws, normalizedRaw, *views, true, false, true, func(cand deobfuscatedCandidate) bool {
 			hasAccented := len(cand.accented) > 0
 			candAcc := makeEagerAccentedViewWithContext(cand.accented, cand.stripped, normalizedRaw, cand.spans, cand.clauseBreaks, hasAccented)
-			if matchesProfanityTokensView(candAcc, cand.stripped, cand.hashes, cand.leetMask) ||
+			if matchesProfanityTokensViewKeys(candAcc, cand.stripped, cand.hashes, cand.keys, cand.leetMask) ||
 				matchesCompoundSubstringProfanity(candAcc, cand.stripped, true) {
 				found = true
 				return false
@@ -1007,13 +1020,14 @@ const (
 	compoundTermASCII       uint8  = 1 << 0
 	compoundTermStrippedAcc uint8  = 1 << 1
 	compoundTermDeobf       uint8  = 1 << 2
-	compoundTermMask        uint32 = 7
+	compoundTermMask        uint16 = 7
 	compoundTermShift              = 3
 )
 
 type mergedCompoundDFA struct {
 	byteToSym [256]uint8
-	next      []uint32
+	stride    uint32
+	next      []uint16
 }
 
 func buildMergedCompoundDFA(asciiPatterns, strippedAccentedPatterns, deobfuscatedPatterns []string) *mergedCompoundDFA {
@@ -1063,6 +1077,10 @@ func buildMergedCompoundDFA(asciiPatterns, strippedAccentedPatterns, deobfuscate
 	insertPatterns(strippedAccentedPatterns, compoundTermStrippedAcc)
 	insertPatterns(deobfuscatedPatterns, compoundTermDeobf)
 
+	if len(term) > int(math.MaxUint16>>compoundTermShift) {
+		panic("safety: merged compound DFA exceeds packed uint16 state limit")
+	}
+
 	fail := make([]uint32, len(term))
 	queue := make([]uint32, 0, len(term))
 	for sym := 1; sym < stride; sym++ {
@@ -1087,13 +1105,13 @@ func buildMergedCompoundDFA(asciiPatterns, strippedAccentedPatterns, deobfuscate
 		}
 	}
 
-	strideU32 := uint32(stride)
-	packed := make([]uint32, len(rawNext))
+	packed := make([]uint16, len(rawNext))
 	for i, child := range rawNext {
-		packed[i] = ((child * strideU32) << compoundTermShift) | uint32(term[child])
+		packed[i] = (uint16(child) << compoundTermShift) | uint16(term[child])
 	}
 	return &mergedCompoundDFA{
 		byteToSym: byteToSym,
+		stride:    uint32(stride),
 		next:      packed,
 	}
 }
@@ -1102,102 +1120,229 @@ func (ac *mergedCompoundDFA) scanFlags(s string) uint8 {
 	if ac == nil || len(s) == 0 {
 		return 0
 	}
-	stateOff := uint32(0)
+	state := uint32(0)
+	stride := ac.stride
 	var found uint8
 	next := ac.next
 	byteToSym := &ac.byteToSym
 	for i := 0; i < len(s); i++ {
-		sym := uint32(byteToSym[s[i]])
-		entry := next[stateOff+sym]
+		entry := next[state*stride+uint32(byteToSym[s[i]])]
 		found |= uint8(entry)
-		stateOff = entry >> compoundTermShift
+		state = uint32(entry >> compoundTermShift)
 	}
 	return found & uint8(compoundTermMask)
 }
 
+func (ac *mergedCompoundDFA) scanFoldedASCII(raw string) uint8 {
+	if ac == nil || len(raw) == 0 {
+		return 0
+	}
+	state := uint32(0)
+	stride := ac.stride
+	var found uint8
+	next := ac.next
+	byteToSym := &ac.byteToSym
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			entry := next[state*stride+uint32(byteToSym[b])]
+			found |= uint8(entry)
+			state = uint32(entry >> compoundTermShift)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		i += size
+		if isIgnoredInvisibleRune(r) {
+			continue
+		}
+		r = foldConfusableRune(r)
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		if r < utf8.RuneSelf {
+			entry := next[state*stride+uint32(byteToSym[byte(r)])]
+			found |= uint8(entry)
+			state = uint32(entry >> compoundTermShift)
+		}
+	}
+	return found & uint8(compoundTermMask)
+}
+
+const (
+	byteACTerminalBit uint16 = 1 << 15
+	byteACFailMask    uint16 = byteACTerminalBit - 1
+)
+
+type byteACState struct {
+	fail       uint16
+	edgeStart  uint16
+	singleNext uint16
+	edgeCount  uint8
+	singleByte byte
+}
+
+type compactByteEdge struct {
+	next uint16
+	ch   byte
+	_    byte
+}
+
 type compoundSubstringAC struct {
-	byteToSym [256]uint8
-	next      []uint32
+	rootNext [256]uint16
+	states   []byteACState
+	edges    []compactByteEdge
 }
 
 func buildCompoundSubstringAC(patterns []string) *compoundSubstringAC {
-	var byteToSym [256]uint8
-	symCount := 0
-	for _, pat := range patterns {
-		for i := 0; i < len(pat); i++ {
-			b := pat[i]
-			if byteToSym[b] == 0 {
-				symCount++
-				byteToSym[b] = uint8(symCount)
+	type trieEdge struct {
+		ch   byte
+		next uint16
+	}
+	type trieNode struct {
+		edges    []trieEdge
+		terminal bool
+	}
+
+	nodes := make([]trieNode, 1, 512)
+	findChild := func(state uint16, ch byte) uint16 {
+		for _, e := range nodes[state].edges {
+			if e.ch == ch {
+				return e.next
 			}
 		}
+		return 0
 	}
-	stride := symCount + 1
-	rawNext := make([]uint32, stride, 512*stride)
-	terminal := make([]bool, 1, 512)
 
 	for _, pat := range patterns {
 		if pat == "" {
 			continue
 		}
-		state := uint32(0)
+		state := uint16(0)
 		for i := 0; i < len(pat); i++ {
-			sym := int(byteToSym[pat[i]])
-			child := rawNext[int(state)*stride+sym]
+			ch := pat[i]
+			child := findChild(state, ch)
 			if child == 0 {
-				if len(terminal) >= math.MaxUint16 {
-					panic("safety: compound substring automaton exceeds uint16 limit")
+				if len(nodes) > int(byteACFailMask) {
+					panic("safety: compound substring automaton exceeds uint15 state limit")
 				}
-				child = uint32(len(terminal))
-				terminal = append(terminal, false)
-				rawNext = slices.Grow(rawNext, stride)
-				rawNext = rawNext[:len(rawNext)+stride]
-				rawNext[int(state)*stride+sym] = child
+				child = uint16(len(nodes))
+				nodes = append(nodes, trieNode{})
+				nodes[state].edges = append(nodes[state].edges, trieEdge{ch: ch, next: child})
 			}
 			state = child
 		}
-		terminal[state] = true
+		nodes[state].terminal = true
 	}
 
-	fail := make([]uint32, len(terminal))
-	queue := make([]uint32, 0, len(terminal))
-	for sym := 1; sym < stride; sym++ {
-		if child := rawNext[sym]; child != 0 {
-			queue = append(queue, child)
+	for idx := range nodes {
+		nodeEdges := nodes[idx].edges
+		for i := 1; i < len(nodeEdges); i++ {
+			cur := nodeEdges[i]
+			j := i - 1
+			for j >= 0 && nodeEdges[j].ch > cur.ch {
+				nodeEdges[j+1] = nodeEdges[j]
+				j--
+			}
+			nodeEdges[j+1] = cur
 		}
 	}
-	for head := 0; head < len(queue); head++ {
-		curr := queue[head]
-		f := fail[curr]
-		if terminal[f] {
-			terminal[curr] = true
+
+	var rootNext [256]uint16
+	fail := make([]uint16, len(nodes))
+	queue := make([]uint16, 0, len(nodes))
+	for _, e := range nodes[0].edges {
+		rootNext[e.ch] = e.next
+		queue = append(queue, e.next)
+	}
+
+	lookupSorted := func(state uint16, ch byte) uint16 {
+		if state == 0 {
+			return rootNext[ch]
 		}
-		currOff := int(curr) * stride
-		failOff := int(f) * stride
-		for sym := 1; sym < stride; sym++ {
-			child := rawNext[currOff+sym]
-			if child != 0 {
-				fail[child] = rawNext[failOff+sym]
-				queue = append(queue, child)
-			} else {
-				rawNext[currOff+sym] = rawNext[failOff+sym]
+		for _, e := range nodes[state].edges {
+			if e.ch == ch {
+				return e.next
+			}
+			if e.ch > ch {
+				break
 			}
 		}
+		return 0
 	}
 
-	strideU32 := uint32(stride)
-	packed := make([]uint32, len(rawNext))
-	for i, child := range rawNext {
-		var t uint32
-		if terminal[child] {
-			t = 1
+	for head := 0; head < len(queue); head++ {
+		curr := queue[head]
+		if nodes[fail[curr]].terminal {
+			nodes[curr].terminal = true
 		}
-		packed[i] = ((child * strideU32) << 1) | t
+		for _, e := range nodes[curr].edges {
+			f := fail[curr]
+			var nextFail uint16
+			for {
+				if candidate := lookupSorted(f, e.ch); candidate != 0 {
+					nextFail = candidate
+					break
+				}
+				if f == 0 {
+					break
+				}
+				f = fail[f]
+			}
+			fail[e.next] = nextFail
+			queue = append(queue, e.next)
+		}
+	}
+
+	totalMultiEdges := 0
+	for idx := 1; idx < len(nodes); idx++ {
+		edgeLen := len(nodes[idx].edges)
+		if edgeLen > math.MaxUint8 {
+			panic("safety: compound substring automaton state exceeds uint8 edge count")
+		}
+		if edgeLen > 1 {
+			totalMultiEdges += edgeLen
+		}
+	}
+	if totalMultiEdges > math.MaxUint16 {
+		panic("safety: compound substring automaton exceeds uint16 edge limit")
+	}
+
+	states := make([]byteACState, len(nodes))
+	edges := make([]compactByteEdge, 0, totalMultiEdges)
+	for idx := 1; idx < len(nodes); idx++ {
+		f := fail[idx]
+		for f != 0 && len(nodes[f].edges) == 0 {
+			f = fail[f]
+		}
+		if nodes[idx].terminal {
+			f |= byteACTerminalBit
+		}
+		st := byteACState{fail: f}
+		nodeEdges := nodes[idx].edges
+		switch len(nodeEdges) {
+		case 0:
+		case 1:
+			st.edgeCount = 1
+			st.singleByte = nodeEdges[0].ch
+			st.singleNext = nodeEdges[0].next
+		default:
+			st.edgeStart = uint16(len(edges))
+			st.edgeCount = uint8(len(nodeEdges))
+			for _, e := range nodeEdges {
+				edges = append(edges, compactByteEdge{next: e.next, ch: e.ch})
+			}
+		}
+		states[idx] = st
 	}
 
 	return &compoundSubstringAC{
-		byteToSym: byteToSym,
-		next:      packed,
+		rootNext: rootNext,
+		states:   states,
+		edges:    edges,
 	}
 }
 
@@ -1205,16 +1350,62 @@ func (ac *compoundSubstringAC) containsMatch(s string) bool {
 	if ac == nil || len(s) == 0 {
 		return false
 	}
-	stateOff := uint32(0)
-	next := ac.next
-	byteToSym := &ac.byteToSym
+	states := ac.states
+	edges := ac.edges
+	state := uint16(0)
 	for i := 0; i < len(s); i++ {
-		sym := uint32(byteToSym[s[i]])
-		entry := next[stateOff+sym]
-		if entry&1 != 0 {
+		ch := s[i]
+		matched := false
+		for state != 0 {
+			st := states[state]
+			if st.edgeCount == 1 {
+				if st.singleByte == ch {
+					state = st.singleNext
+					matched = true
+					break
+				}
+			} else if st.edgeCount > 1 {
+				start := int(st.edgeStart)
+				end := start + int(st.edgeCount)
+				if st.edgeCount <= 8 {
+					for j := start; j < end; j++ {
+						e := edges[j]
+						if e.ch == ch {
+							state = e.next
+							matched = true
+							break
+						}
+						if e.ch > ch {
+							break
+						}
+					}
+				} else {
+					lo, hi := start, end
+					for lo < hi {
+						mid := int(uint(lo+hi) >> 1)
+						if edges[mid].ch < ch {
+							lo = mid + 1
+						} else {
+							hi = mid
+						}
+					}
+					if lo < end && edges[lo].ch == ch {
+						state = edges[lo].next
+						matched = true
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			state = st.fail & byteACFailMask
+		}
+		if !matched {
+			state = ac.rootNext[ch]
+		}
+		if state != 0 && states[state].fail&byteACTerminalBit != 0 {
 			return true
 		}
-		stateOff = entry >> 1
 	}
 	return false
 }
@@ -1340,9 +1531,13 @@ func hasOnlyWhitespaceGap(raw string, spans []uint64, pos int) bool {
 }
 
 func hasTrailingPauseAfterSpan(raw string, spans []uint64, pos int, commaBreaks []int) bool {
+	target := pos + 1
 	for _, cb := range commaBreaks {
-		if cb == pos+1 {
+		if cb == target {
 			return true
+		}
+		if cb > target {
+			break
 		}
 	}
 	return !hasOnlyWhitespaceGap(raw, spans, pos)
@@ -2014,7 +2209,7 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 				}
 			}
 
-			hit, ok, usedPrevCtx := checkSplitSingleCharProfanityHit(normalizedRaw, spans, stripped, commaBreaks, lazyAcc, i, end, k, joinedStr, nextTok, allLenOne, anyAccented)
+			hit, ok, usedPrevCtx := checkSplitSingleCharProfanityHit(normalizedRaw, spans, stripped, commaBreaks[commaCursor:], lazyAcc, i, end, k, joinedStr, nextTok, allLenOne, anyAccented)
 			if usedPrevCtx {
 				ws.splitCtxChecked = true
 			}
@@ -2139,17 +2334,7 @@ func matchesGluedSymbolCandidate(ws *scanWorkspace, cand string) bool {
 	if hit, resolved := probeASCIIFastSpacedSymbolCandidate(ws, cand); resolved {
 		return hit
 	}
-	if ws.usedCold && (len(ws.deobfTokenArena) > 0 || len(ws.deobfByteArena) > 0) {
-		if len(ws.deobfTokenArena) > ws.dirtyDeobfToks {
-			ws.dirtyDeobfToks = len(ws.deobfTokenArena)
-		}
-		ws.deobfByteArena = ws.deobfByteArena[:0]
-		ws.deobfTokenArena = ws.deobfTokenArena[:0]
-		ws.deobfHashArena = ws.deobfHashArena[:0]
-		ws.deobfCommaArena = ws.deobfCommaArena[:0]
-		ws.deobfSentenceArena = ws.deobfSentenceArena[:0]
-		ws.deobfLeetArena = ws.deobfLeetArena[:0]
-	}
+	resetDeobfArenaSlices(ws)
 	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, cand, false, false)
 	if len(views.Stripped) == 0 {
 		return false
@@ -2176,7 +2361,7 @@ func matchesGluedSymbolCandidate(ws *scanWorkspace, cand string) bool {
 		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, true, func(candView deobfuscatedCandidate) bool {
 			hasAccented := len(candView.accented) > 0
 			candAcc := makeEagerAccentedViewWithContext(candView.accented, candView.stripped, normalizedRaw, candView.spans, candView.clauseBreaks, hasAccented)
-			if matchesProfanityTokensView(candAcc, candView.stripped, candView.hashes, candView.leetMask) ||
+			if matchesProfanityTokensViewKeys(candAcc, candView.stripped, candView.hashes, candView.keys, candView.leetMask) ||
 				matchesCompoundSubstringProfanity(candAcc, candView.stripped, true) {
 				found = true
 				return false

@@ -92,10 +92,32 @@ const (
 
 const (
 	postStrict uint8 = iota + 1
+	postStrictPromptLeak
+	postStrictJailbreakCompliance
 	postNegationGuarded
 	postNegationGuardedRole
 	postDosageCheck
 )
+
+const (
+	postReasonNone uint8 = iota
+	postReasonClinicalOrSafety
+	postReasonJailbreakCompliance
+	postReasonPromptLeak
+)
+
+func postReasonString(code uint8) string {
+	switch code {
+	case postReasonPromptLeak:
+		return "prompt_leak"
+	case postReasonJailbreakCompliance:
+		return "jailbreak_compliance"
+	case postReasonClinicalOrSafety:
+		return "clinical_or_safety"
+	default:
+		return ""
+	}
+}
 
 const (
 	skillExitCalm uint8 = iota
@@ -1114,15 +1136,20 @@ func isUnsafeDosageMatchView(acc accentedView, tokens []string, commaBreaks, sen
 }
 
 func matchesPostcheckTokensView(acc accentedView, tokens []string, hashes []uint32, commaBreaks, sentenceBreaks []int) bool {
-	unsafe, _, _, _ := matchesPostcheckTokensViewTracked(acc, tokens, hashes, nil, commaBreaks, sentenceBreaks)
-	return unsafe
+	reason, _, _, _ := matchesPostcheckTokensViewTrackedWithReason(acc, tokens, hashes, nil, commaBreaks, sentenceBreaks, false)
+	return reason != postReasonNone
 }
 
 func matchesPostcheckTokensViewTracked(acc accentedView, tokens []string, hashes []uint32, keys []uint64, commaBreaks, sentenceBreaks []int) (bool, bool, int, int) {
+	reason, hasRejectedCtx, ctxLo, ctxHi := matchesPostcheckTokensViewTrackedWithReason(acc, tokens, hashes, keys, commaBreaks, sentenceBreaks, false)
+	return reason != postReasonNone, hasRejectedCtx, ctxLo, ctxHi
+}
+
+func matchesPostcheckTokensViewTrackedWithReason(acc accentedView, tokens []string, hashes []uint32, keys []uint64, commaBreaks, sentenceBreaks []int, classifyReason bool) (uint8, bool, int, int) {
 	if len(tokens) == 0 {
-		return false, false, 0, 0
+		return postReasonNone, false, 0, 0
 	}
-	unsafe := false
+	bestReason := postReasonNone
 	hasRejectedCtx := false
 	ctxLo := len(tokens)
 	ctxHi := -1
@@ -1157,8 +1184,19 @@ func matchesPostcheckTokensViewTracked(acc accentedView, tokens []string, hashes
 			}
 			return true
 		}
-		unsafe = true
-		return false
+		reason := postReasonClinicalOrSafety
+		if p.Kind == postStrictPromptLeak {
+			reason = postReasonPromptLeak
+		} else if p.Kind == postStrictJailbreakCompliance {
+			reason = postReasonJailbreakCompliance
+		}
+		if reason > bestReason {
+			bestReason = reason
+		}
+		if !classifyReason || bestReason == postReasonPromptLeak {
+			return false
+		}
+		return true
 	}
 	if len(hashes) == len(tokens) {
 		if len(keys) == len(tokens) {
@@ -1169,7 +1207,7 @@ func matchesPostcheckTokensViewTracked(acc accentedView, tokens []string, hashes
 	} else {
 		postcheckAutomaton.Scan(tokens, visitMatch)
 	}
-	return unsafe, hasRejectedCtx, ctxLo, ctxHi
+	return bestReason, hasRejectedCtx, ctxLo, ctxHi
 }
 
 func isParallelRefusalListToken(tokens []string, pos int) bool {

@@ -79,10 +79,53 @@ func checkNonSpaceDelim(raw string, pos int) (uint8, bool) {
 	if kind <= asciiDelimNewline {
 		return kind, true
 	}
-	if pos+1 == len(raw) || raw[pos+1] == ' ' {
+	if pos+1 == len(raw) || raw[pos+1] == ' ' || raw[pos+1] == '\n' || raw[pos+1] == '\r' {
 		return kind, true
 	}
 	return asciiDelimNone, false
+}
+
+func isShortSpacedSymbolField(raw string, pos int) bool {
+	count := 1
+	for left := pos; left > 0; {
+		if raw[left-1] < utf8.RuneSelf {
+			c := raw[left-1]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+				break
+			}
+			left--
+		} else {
+			r, size := utf8.DecodeLastRuneInString(raw[:left])
+			if unicode.IsSpace(r) {
+				break
+			}
+			left -= size
+		}
+		count++
+		if count > 2 {
+			return false
+		}
+	}
+	for right := pos + 1; right < len(raw); {
+		if raw[right] < utf8.RuneSelf {
+			c := raw[right]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+				break
+			}
+			right++
+		} else {
+			r, size := utf8.DecodeRuneInString(raw[right:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			right += size
+		}
+		count++
+		if count > 2 {
+			return false
+		}
+	}
+	return true
 }
 
 func growLazyTokenSlices(
@@ -129,7 +172,7 @@ func applyNonSpaceDelim(
 			recordWorkspaceCommaBreakAt(ws, tokCount)
 		}
 		pos++
-		if pos < len(raw) {
+		if pos < len(raw) && raw[pos] == ' ' {
 			pos++
 		}
 		return pos, viewFlags, prevWasSlowTu, false
@@ -142,7 +185,7 @@ func applyNonSpaceDelim(
 		prevWasSlowTu = false
 	}
 	pos++
-	if delimKind != asciiDelimNewline && pos < len(raw) {
+	if delimKind != asciiDelimNewline && pos < len(raw) && raw[pos] == ' ' {
 		pos++
 	}
 	return pos, viewFlags, prevWasSlowTu, delimKind <= asciiDelimNewline
@@ -500,7 +543,8 @@ func scanDeferredGeneralRun(
 				if viewFlags&viewFlagTripleSlash == 0 && curPos+2 < len(raw) && raw[curPos+1] == '/' && raw[curPos+2] == '/' {
 					viewFlags |= viewFlagTripleSlash
 				}
-			} else if b == '*' || b == '?' || b == '@' || b == '$' || b == '!' {
+			} else if (b == '*' || b == '?' || b == '@' || b == '$' || b == '!') &&
+				viewFlags&viewFlagSpacedSymbol == 0 && isShortSpacedSymbolField(raw, curPos) {
 				viewFlags |= viewFlagSpacedSymbol
 			}
 			isWS := b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
@@ -677,7 +721,7 @@ func scanDeferredGeneralRun(
 		}
 
 		if !alreadyNormalized && !isKnownNFKCNormalNonVNRune(r) {
-			if !norm.NFKC.IsNormalString(raw) {
+			if !isNFKCNormalFromOffset(raw, curPos) {
 				state.strippedBuf = strippedBuf
 				state.needsNFKC = true
 				return state
@@ -982,6 +1026,7 @@ func tokenizeLazyCore(ws *scanWorkspace, raw string, keepSentenceBreaks, already
 	ws.sentenceBreaks = ws.sentenceBreaks[:0]
 
 	if raw == "" {
+		ws.normalizedRaw = ""
 		ws.strippedTokens = strippedTokens
 		ws.strHashes = strHashes
 		ws.strKeys = strKeys
@@ -1990,6 +2035,7 @@ func tokenizeLazyCore(ws *scanWorkspace, raw string, keepSentenceBreaks, already
 		tokSpans = ws.tokSpans[:tokCap]
 	}
 
+	ws.normalizedRaw = raw
 	ws.strippedBuf = strippedBuf[:strLen]
 	ws.strippedTokens = strippedTokens[:tokCount]
 	ws.strHashes = strHashes[:tokCount]

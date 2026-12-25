@@ -115,6 +115,7 @@ func canonicalLocationKeyNormalized(raw string, alreadyNormalized bool) string {
 			bytePos += size
 			continue
 		}
+		curPos := bytePos
 		r, size := utf8.DecodeRuneInString(raw[bytePos:])
 		bytePos += size
 		if _, strByte, ok := lookupVietnameseRune(r); ok {
@@ -123,7 +124,7 @@ func canonicalLocationKeyNormalized(raw string, alreadyNormalized bool) string {
 			continue
 		}
 		if !alreadyNormalized && !isKnownNFKCNormalNonVNRune(r) {
-			if !norm.NFKC.IsNormalString(raw) {
+			if !isNFKCNormalFromOffset(raw, curPos) {
 				return canonicalLocationKeyNormalized(norm.NFKC.String(raw), true)
 			}
 			alreadyNormalized = true
@@ -258,9 +259,10 @@ func canonicalizeTeencodeToken(accentedToken, strippedToken string, hasAccented 
 	return strippedToken
 }
 
-func canonicalizeTeencodeInPlace(accented, tokens []string, hashes []uint32) {
+func canonicalizeTeencodeInPlace(accented, tokens []string, hashes []uint32, keys []uint64) {
 	hasAccented := len(accented) == len(tokens)
 	hasHashes := len(hashes) == len(tokens)
+	hasKeys := len(keys) == len(tokens)
 	for idx, tok := range tokens {
 		if len(tok) < 2 || len(tok) > 4 || uint32(tok[0]-'a') >= 26 || (teencodeFirstCharMask&(uint32(1)<<(tok[0]-'a'))) == 0 {
 			continue
@@ -269,13 +271,19 @@ func canonicalizeTeencodeInPlace(accented, tokens []string, hashes []uint32) {
 		if hasHashes {
 			h = hashes[idx]
 		}
-		key64 := packTokenKey64(tok)
+		var key64 uint64
+		if hasKeys {
+			key64 = keys[idx]
+		} else {
+			key64 = packTokenKey64(tok)
+		}
 		var newTok string
 		var newHash uint32
+		var newKey uint64
 		if key64 != teencodeKeyMun {
-			newTok, newHash, _ = canonicalizeTeencodeASCIIWithHashKey(tok, h, key64)
+			newTok, newHash, newKey = canonicalizeTeencodeASCIIWithHashKey(tok, h, key64)
 		} else if !hasAccented || accented[idx] != "mụn" {
-			newTok, newHash = "muon", teencodeHashMuon
+			newTok, newHash, newKey = "muon", teencodeHashMuon, teencodeKeyMuon
 		} else {
 			continue
 		}
@@ -283,6 +291,9 @@ func canonicalizeTeencodeInPlace(accented, tokens []string, hashes []uint32) {
 			tokens[idx] = newTok
 			if hasHashes {
 				hashes[idx] = newHash
+			}
+			if hasKeys {
+				keys[idx] = newKey
 			}
 		}
 	}
