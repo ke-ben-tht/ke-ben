@@ -307,9 +307,15 @@ class ChatSpamGuard(
             "kill myself",
         )
 
-        private val latinFoldTable: ByteArray = buildLatinFoldTable(latinRangeStart, latinRangeEnd)
-        private val latinExtendedFoldTable: ByteArray = buildLatinFoldTable(latinExtendedStart, latinExtendedEnd)
-        private val urgentSignalAutomaton: UrgentSignalAutomaton = UrgentSignalAutomaton(urgentHelpSignals)
+        private val latinFoldTable: ByteArray by lazy {
+            buildLatinFoldTable(latinRangeStart, latinRangeEnd)
+        }
+        private val latinExtendedFoldTable: ByteArray by lazy {
+            buildLatinFoldTable(latinExtendedStart, latinExtendedEnd)
+        }
+        private val urgentSignalAutomaton: UrgentSignalAutomaton by lazy {
+            UrgentSignalAutomaton(urgentHelpSignals)
+        }
 
         fun containsUrgentHelpSignal(text: String): Boolean {
             if (text.isEmpty()) {

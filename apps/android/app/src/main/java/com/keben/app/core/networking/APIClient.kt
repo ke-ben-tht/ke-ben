@@ -305,6 +305,7 @@ class APIClient(
     fun trimMemoryCaches() {
         synchronized(cacheControlLock) {
             globalClearEpoch.incrementAndGet()
+            bucketMutationEpochs.clear()
             etagCache.clear(matchingToken = null)
         }
         synchronized(validatedHostCacheLock) {
@@ -481,7 +482,13 @@ class APIClient(
             pathSegments = listOf("api", "me"),
             auth = auth,
         )
-        return executeJson(ClientKind.DEFAULT, request, UserProfile.serializer())
+        return executeConditionalJson(
+            request = request,
+            auth = auth,
+            cacheBucket = profileCacheBucket,
+            deserializer = UserProfile.serializer(),
+            cachedVerifier = { cached -> cached as? UserProfile },
+        )
     }
 
     suspend fun updatePreferences(
@@ -496,7 +503,12 @@ class APIClient(
             serializer = UserPreferences.serializer(),
             auth = auth,
         )
-        return executeJson(ClientKind.DEFAULT, request, UserProfile.serializer())
+        val updatedProfile = executeJson(ClientKind.DEFAULT, request, UserProfile.serializer())
+        invalidateCachedPath(
+            path = apiPathFrom(request.url.encodedPath, "/api/me"),
+            cacheBucket = profileCacheBucket,
+        )
+        return updatedProfile
     }
 
     suspend fun setPasscode(
@@ -516,7 +528,12 @@ class APIClient(
             serializer = SetPasscodeRequest.serializer(),
             auth = auth,
         )
-        return executeJson(ClientKind.DEFAULT, request, UserProfile.serializer())
+        val updatedProfile = executeJson(ClientKind.DEFAULT, request, UserProfile.serializer())
+        invalidateCachedPath(
+            path = apiPathFrom(request.url.encodedPath, "/api/me"),
+            cacheBucket = profileCacheBucket,
+        )
+        return updatedProfile
     }
 
     suspend fun verifyPasscode(
@@ -1307,7 +1324,12 @@ class APIClient(
             serializer = MoodCheckinRequest.serializer(),
             auth = auth,
         )
-        return executeJson(ClientKind.DEFAULT, request, MoodCheckinResult.serializer())
+        val created = executeJson(ClientKind.DEFAULT, request, MoodCheckinResult.serializer())
+        invalidateCachedPath(
+            path = request.url.encodedPath,
+            cacheBucket = moodCheckinsCacheBucket,
+        )
+        return created
     }
 
     suspend fun listMoodCheckins(auth: AuthSession): List<MoodCheckin> {
@@ -1316,7 +1338,13 @@ class APIClient(
             pathSegments = listOf("api", "checkins"),
             auth = auth,
         )
-        val response = executeJson(ClientKind.DEFAULT, request, MoodCheckinsResponse.serializer())
+        val response = executeConditionalJson(
+            request = request,
+            auth = auth,
+            cacheBucket = moodCheckinsCacheBucket,
+            deserializer = MoodCheckinsResponse.serializer(),
+            cachedVerifier = { cached -> cached as? MoodCheckinsResponse },
+        )
         return response.checkins
     }
 
@@ -1332,7 +1360,12 @@ class APIClient(
             serializer = Who5Request.serializer(),
             auth = auth,
         )
-        return executeJson(ClientKind.DEFAULT, request, Who5Result.serializer())
+        val created = executeJson(ClientKind.DEFAULT, request, Who5Result.serializer())
+        invalidateCachedPath(
+            path = request.url.encodedPath,
+            cacheBucket = who5CacheBucket,
+        )
+        return created
     }
 
     suspend fun analyzeWho5(
@@ -1347,7 +1380,12 @@ class APIClient(
             body = emptyPostBody,
             auth = auth,
         )
-        return executeJson(ClientKind.AI, request, Who5AnalysisResult.serializer())
+        val analysis = executeJson(ClientKind.AI, request, Who5AnalysisResult.serializer())
+        invalidateCachedPath(
+            path = apiPathFrom(request.url.encodedPath, "/api/assessments/who5"),
+            cacheBucket = who5CacheBucket,
+        )
+        return analysis
     }
 
     suspend fun listWho5(auth: AuthSession): List<Who5Assessment> {
@@ -1356,7 +1394,13 @@ class APIClient(
             pathSegments = listOf("api", "assessments", "who5"),
             auth = auth,
         )
-        val response = executeJson(ClientKind.DEFAULT, request, Who5ListResponse.serializer())
+        val response = executeConditionalJson(
+            request = request,
+            auth = auth,
+            cacheBucket = who5CacheBucket,
+            deserializer = Who5ListResponse.serializer(),
+            cachedVerifier = { cached -> cached as? Who5ListResponse },
+        )
         return response.assessments
     }
 
@@ -1974,14 +2018,37 @@ class APIClient(
             }
 
             val activeClient = clientFor(clientKind)
-            val rawResponse = executeRaw(activeClient, activeRequest)
+            val streamResponse = executeConditionalStreamingJson(
+                client = activeClient,
+                request = activeRequest,
+                deserializer = deserializer,
+            )
 
-            if (rawResponse.statusCode == 304) {
-                val cachedEntry = etagCache.get(auth.token, cacheKey)
-                val verifiedDecoded = cachedEntry?.let { entry -> cachedVerifier(entry.decoded) }
-                if (cachedEntry != null && verifiedDecoded != null) {
-                    val refreshedEtag = rawResponse.etag?.trim().orEmpty()
-                    if (refreshedEtag.isNotEmpty()) {
+            when (streamResponse) {
+                is ConditionalStreamResponse.NotModified -> {
+                    val cachedEntry = etagCache.get(auth.token, cacheKey)
+                    val verifiedDecoded = cachedEntry?.let { entry -> cachedVerifier(entry.decoded) }
+                    if (cachedEntry != null && verifiedDecoded != null) {
+                        val refreshedEtag = streamResponse.etag?.trim().orEmpty()
+                        if (refreshedEtag.isNotEmpty()) {
+                            synchronized(cacheControlLock) {
+                                if (
+                                    isCacheEpochUnchangedLocked(
+                                        token = auth.token,
+                                        globalEpochAtStart = globalEpochAtStart,
+                                        tokenEpochAtStart = tokenEpochAtStart,
+                                        bucketCounter = bucketCounter,
+                                        bucketEpochAtStart = bucketEpochAtStart,
+                                    )
+                                ) {
+                                    etagCache.updateEtag(auth.token, cacheKey, refreshedEtag)
+                                }
+                            }
+                        }
+                        verifiedDecoded
+                    } else if (cachedEntry != null && cachedEntry.rawBytes.isNotEmpty()) {
+                        val refreshedEtag = streamResponse.etag?.trim().orEmpty()
+                        val reparsed = decodeJson(cachedEntry.rawBytes, deserializer)
                         synchronized(cacheControlLock) {
                             if (
                                 isCacheEpochUnchangedLocked(
@@ -1992,14 +2059,65 @@ class APIClient(
                                     bucketEpochAtStart = bucketEpochAtStart,
                                 )
                             ) {
-                                etagCache.updateEtag(auth.token, cacheKey, refreshedEtag)
+                                etagCache.putOwned(
+                                    token = auth.token,
+                                    key = cacheKey,
+                                    encodedPath = requestEncodedPath,
+                                    etag = refreshedEtag.ifEmpty { cachedEntry.etag },
+                                    rawBytes = emptyByteArray,
+                                    decoded = reparsed,
+                                    estimatedBytes = estimateDecodedCacheBytes(cachedEntry.rawBytes.size.toLong()),
+                                )
                             }
                         }
+                        reparsed
+                    } else {
+                        val (freshGlobalEpoch, freshTokenEpoch, freshBucketCounter, freshBucketEpoch) =
+                            captureCacheEpochSnapshot(auth.token, cacheBucket)
+                        val freshResponse = executeConditionalStreamingJson(
+                            client = activeClient,
+                            request = request,
+                            deserializer = deserializer,
+                        )
+                        if (freshResponse !is ConditionalStreamResponse.Decoded) {
+                            throw ApiError.fromHttpResponse(
+                                statusCode = 304,
+                                responseBody = "",
+                                retryAfterHeader = null,
+                            )
+                        }
+                        val freshDecoded = freshResponse.value
+                        val freshEtag = freshResponse.etag?.trim().orEmpty()
+                        if (freshEtag.isNotEmpty()) {
+                            synchronized(cacheControlLock) {
+                                if (
+                                    isCacheEpochUnchangedLocked(
+                                        token = auth.token,
+                                        globalEpochAtStart = freshGlobalEpoch,
+                                        tokenEpochAtStart = freshTokenEpoch,
+                                        bucketCounter = freshBucketCounter,
+                                        bucketEpochAtStart = freshBucketEpoch,
+                                    )
+                                ) {
+                                    etagCache.putOwned(
+                                        token = auth.token,
+                                        key = cacheKey,
+                                        encodedPath = requestEncodedPath,
+                                        etag = freshEtag,
+                                        rawBytes = emptyByteArray,
+                                        decoded = freshDecoded,
+                                        estimatedBytes = estimateDecodedCacheBytes(freshResponse.responseBytes),
+                                    )
+                                }
+                            }
+                        }
+                        freshDecoded
                     }
-                    verifiedDecoded
-                } else if (cachedEntry != null && cachedEntry.rawBytes.isNotEmpty()) {
-                    val refreshedEtag = rawResponse.etag?.trim().orEmpty()
-                    val reparsed = decodeJson(cachedEntry.rawBytes, deserializer)
+                }
+
+                is ConditionalStreamResponse.Decoded -> {
+                    val decoded = streamResponse.value
+                    val responseEtag = streamResponse.etag?.trim().orEmpty()
                     synchronized(cacheControlLock) {
                         if (
                             isCacheEpochUnchangedLocked(
@@ -2010,86 +2128,23 @@ class APIClient(
                                 bucketEpochAtStart = bucketEpochAtStart,
                             )
                         ) {
-                            etagCache.putOwned(
-                                token = auth.token,
-                                key = cacheKey,
-                                encodedPath = requestEncodedPath,
-                                etag = refreshedEtag.ifEmpty { cachedEntry.etag },
-                                rawBytes = emptyByteArray,
-                                decoded = reparsed,
-                                estimatedBytes = estimateDecodedCacheBytes(cachedEntry.rawBytes.size),
-                            )
-                        }
-                    }
-                    reparsed
-                } else {
-                    val (freshGlobalEpoch, freshTokenEpoch, freshBucketCounter, freshBucketEpoch) =
-                        captureCacheEpochSnapshot(auth.token, cacheBucket)
-                    val freshResponse = sendCheckedRaw(activeClient, request)
-                    val freshDecoded = decodeJson(freshResponse.bodyBytes, deserializer)
-                    val freshEtag = freshResponse.etag?.trim().orEmpty()
-                    if (freshEtag.isNotEmpty()) {
-                        synchronized(cacheControlLock) {
-                            if (
-                                isCacheEpochUnchangedLocked(
-                                    token = auth.token,
-                                    globalEpochAtStart = freshGlobalEpoch,
-                                    tokenEpochAtStart = freshTokenEpoch,
-                                    bucketCounter = freshBucketCounter,
-                                    bucketEpochAtStart = freshBucketEpoch,
-                                )
-                            ) {
+                            if (responseEtag.isNotEmpty()) {
                                 etagCache.putOwned(
                                     token = auth.token,
                                     key = cacheKey,
                                     encodedPath = requestEncodedPath,
-                                    etag = freshEtag,
+                                    etag = responseEtag,
                                     rawBytes = emptyByteArray,
-                                    decoded = freshDecoded,
-                                    estimatedBytes = estimateDecodedCacheBytes(freshResponse.bodyBytes.size),
+                                    decoded = decoded,
+                                    estimatedBytes = estimateDecodedCacheBytes(streamResponse.responseBytes),
                                 )
+                            } else {
+                                etagCache.invalidate(cacheKey)
                             }
                         }
                     }
-                    freshDecoded
+                    decoded
                 }
-            } else {
-                if (rawResponse.statusCode !in 200..299) {
-                    throw ApiError.fromHttpResponse(
-                        statusCode = rawResponse.statusCode,
-                        responseBody = rawResponse.bodyText(),
-                        retryAfterHeader = rawResponse.retryAfter,
-                    )
-                }
-
-                val decoded = decodeJson(rawResponse.bodyBytes, deserializer)
-                val responseEtag = rawResponse.etag?.trim().orEmpty()
-                synchronized(cacheControlLock) {
-                    if (
-                        isCacheEpochUnchangedLocked(
-                            token = auth.token,
-                            globalEpochAtStart = globalEpochAtStart,
-                            tokenEpochAtStart = tokenEpochAtStart,
-                            bucketCounter = bucketCounter,
-                            bucketEpochAtStart = bucketEpochAtStart,
-                        )
-                    ) {
-                        if (responseEtag.isNotEmpty()) {
-                            etagCache.putOwned(
-                                token = auth.token,
-                                key = cacheKey,
-                                encodedPath = requestEncodedPath,
-                                etag = responseEtag,
-                                rawBytes = emptyByteArray,
-                                decoded = decoded,
-                                estimatedBytes = estimateDecodedCacheBytes(rawResponse.bodyBytes.size),
-                            )
-                        } else {
-                            etagCache.invalidate(cacheKey)
-                        }
-                    }
-                }
-                decoded
             }
         }
         return if (skipCache) {
@@ -2145,6 +2200,96 @@ class APIClient(
             )
         }
         return rawResponse
+    }
+
+    private sealed class ConditionalStreamResponse<out T> {
+        data class NotModified(
+            val etag: String?,
+        ) : ConditionalStreamResponse<Nothing>()
+
+        data class Decoded<out T>(
+            val value: T,
+            val etag: String?,
+            val responseBytes: Long,
+        ) : ConditionalStreamResponse<T>()
+    }
+
+    private suspend fun <T> executeConditionalStreamingJson(
+        client: OkHttpClient,
+        request: Request,
+        deserializer: DeserializationStrategy<T>,
+    ): ConditionalStreamResponse<T> = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        val cancelledByCoroutine = AtomicBoolean(false)
+        continuation.invokeOnCancellation {
+            cancelledByCoroutine.set(true)
+            call.cancel()
+        }
+        call.enqueue(
+            object : Callback {
+                override fun onFailure(
+                    call: Call,
+                    e: IOException,
+                ) {
+                    if (cancelledByCoroutine.get() || !continuation.isActive) {
+                        return
+                    }
+                    continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(
+                    call: Call,
+                    response: Response,
+                ) {
+                    try {
+                        val result = response.use { httpResponse ->
+                            val statusCode = httpResponse.code
+                            if (statusCode == 304) {
+                                return@use ConditionalStreamResponse.NotModified(
+                                    etag = httpResponse.header("ETag"),
+                                )
+                            }
+                            if (statusCode !in 200..299) {
+                                val errorBody = readBoundedErrorBody(httpResponse)
+                                throw ApiError.fromHttpResponse(
+                                    statusCode = statusCode,
+                                    responseBody = errorBody,
+                                    retryAfterHeader = httpResponse.header("Retry-After"),
+                                )
+                            }
+                            val declaredLength = httpResponse.body.contentLength()
+                            if (declaredLength > maxResponseBodyBytes.toLong()) {
+                                throw IOException(
+                                    "Response body exceeds maximum allowed size of $maxResponseBodyBytes bytes",
+                                )
+                            }
+                            val boundedStream = BoundedInputStream(
+                                delegate = httpResponse.body.byteStream(),
+                                maxBytes = maxResponseBodyBytes.toLong(),
+                            )
+                            val decoded = decodeJsonStream(boundedStream, deserializer)
+                            ConditionalStreamResponse.Decoded(
+                                value = decoded,
+                                etag = httpResponse.header("ETag"),
+                                responseBytes = boundedStream.totalBytesRead,
+                            )
+                        }
+                        if (!cancelledByCoroutine.get() && continuation.isActive) {
+                            continuation.resume(result)
+                        }
+                    } catch (error: IOException) {
+                        if (cancelledByCoroutine.get() || !continuation.isActive) {
+                            return
+                        }
+                        continuation.resumeWithException(error)
+                    } catch (error: Throwable) {
+                        if (!cancelledByCoroutine.get() && continuation.isActive) {
+                            continuation.resumeWithException(error)
+                        }
+                    }
+                }
+            },
+        )
     }
 
     private suspend fun <T> executeStreamingJson(
@@ -2294,8 +2439,14 @@ class APIClient(
         )
     }
 
-    private fun bucketEpochCounter(bucket: String): AtomicLong =
-        bucketMutationEpochs.computeIfAbsent(bucket) { AtomicLong(0L) }
+    private fun bucketEpochCounter(bucket: String): AtomicLong {
+        bucketMutationEpochs[bucket]?.let { existing -> return existing }
+        if (bucketMutationEpochs.size >= maxTrackedMutationBuckets) {
+            globalClearEpoch.incrementAndGet()
+            bucketMutationEpochs.clear()
+        }
+        return bucketMutationEpochs.computeIfAbsent(bucket) { AtomicLong(0L) }
+    }
 
     private fun isCacheEpochUnchangedLocked(
         token: String,
@@ -2308,8 +2459,8 @@ class APIClient(
             (tokenClearEpochs[token] ?: 0L) == tokenEpochAtStart &&
             bucketCounter.get() == bucketEpochAtStart
 
-    private fun estimateDecodedCacheBytes(responseByteCount: Int): Long =
-        maxOf(responseByteCount.toLong() * 2L, minEstimatedCacheEntryBytes)
+    private fun estimateDecodedCacheBytes(responseByteCount: Long): Long =
+        maxOf(responseByteCount * 2L, minEstimatedCacheEntryBytes)
 
     private fun invalidateCaseCaches(
         casesListPath: String,
@@ -2521,7 +2672,8 @@ class APIClient(
         private val delegate: InputStream,
         private val maxBytes: Long,
     ) : InputStream() {
-        private var totalBytesRead: Long = 0L
+        var totalBytesRead: Long = 0L
+            private set
 
         override fun read(): Int {
             val byteValue = delegate.read()
@@ -2601,6 +2753,10 @@ class APIClient(
         private const val debugEmulatorDefaultHost: String = "http://10.0.2.2:8080"
         private const val defaultMaxRequestsPerHost: Int = 16
         private const val maxValidatedHostCacheEntries: Int = 8
+        private const val maxTrackedMutationBuckets: Int = 256
+        private const val profileCacheBucket: String = "profile"
+        private const val moodCheckinsCacheBucket: String = "moodCheckins"
+        private const val who5CacheBucket: String = "who5"
         private const val casesCacheBucket: String = "cases"
         private const val friendsCacheBucket: String = "friends"
         private const val adminSchoolsCacheBucket: String = "adminSchools"

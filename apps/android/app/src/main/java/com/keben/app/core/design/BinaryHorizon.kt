@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.core.graphics.createBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -924,8 +924,6 @@ private fun BinaryHorizonShaderHost(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
-    val isLifecycleResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val screenDensity = max(LocalDensity.current.density, 0.001f)
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -935,77 +933,79 @@ private fun BinaryHorizonShaderHost(
         }
     }
 
-    LaunchedEffect(driver, isLifecycleResumed, reduceMotion) {
-        if (!isLifecycleResumed || reduceMotion) {
+    LaunchedEffect(driver, lifecycleOwner, reduceMotion) {
+        if (reduceMotion) {
             return@LaunchedEffect
         }
-        val slowFrameTracker = BinaryHorizonSlowFrameTracker(
-            warmupFrames = BinaryHorizonSlowFrameTracker.defaultWarmupFrames,
-        )
-        while (coroutineContext.isActive && !isDegradedToFallback) {
-            if (!driver.shouldRunFrameLoop()) {
-                driver.wakeSignal.receive()
-            }
-            driver.wakeSignal.tryReceive()
-            var lastAdvanceNanos = 0L
-            var previousVsyncNanos = 0L
-            var drewPreviousActiveFrame = false
-            slowFrameTracker.reset()
-            while (coroutineContext.isActive && !isDegradedToFallback && driver.shouldRunFrameLoop()) {
-                val frameNanos = withFrameNanos { it }
-                val hasViewport = viewportSize.width > 0 && viewportSize.height > 0
-                val isActivelyAnimating = driver.isActivelyAnimating()
-                if (!isActivelyAnimating) {
-                    slowFrameTracker.reset()
-                    drewPreviousActiveFrame = false
-                } else if (drewPreviousActiveFrame && previousVsyncNanos != 0L && hasViewport) {
-                    val frameDurationNanos = frameNanos - previousVsyncNanos
-                    if (
-                        slowFrameTracker.recordFrame(
-                            frameDurationNanos = frameDurationNanos,
-                            isActivelyAnimating = true,
-                        )
-                    ) {
-                        BinaryHorizonShaderCache.markDegraded()
-                        isDegradedToFallback = true
-                        break
-                    }
-                    drewPreviousActiveFrame = false
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val slowFrameTracker = BinaryHorizonSlowFrameTracker(
+                warmupFrames = BinaryHorizonSlowFrameTracker.defaultWarmupFrames,
+            )
+            while (coroutineContext.isActive && !isDegradedToFallback) {
+                if (!driver.shouldRunFrameLoop()) {
+                    driver.wakeSignal.receive()
                 }
-                previousVsyncNanos = frameNanos
-
-                val minIntervalNanos = if (isActivelyAnimating) {
-                    activeMinFrameIntervalNanos
-                } else {
-                    idleCoastMinFrameIntervalNanos
-                }
-                if (lastAdvanceNanos != 0L && frameNanos - lastAdvanceNanos < minIntervalNanos) {
+                driver.wakeSignal.tryReceive()
+                var lastAdvanceNanos = 0L
+                var previousVsyncNanos = 0L
+                var drewPreviousActiveFrame = false
+                slowFrameTracker.reset()
+                while (coroutineContext.isActive && !isDegradedToFallback && driver.shouldRunFrameLoop()) {
+                    val frameNanos = withFrameNanos { it }
+                    val hasViewport = viewportSize.width > 0 && viewportSize.height > 0
+                    val isActivelyAnimating = driver.isActivelyAnimating()
                     if (!isActivelyAnimating) {
-                        val remainingMs = ((minIntervalNanos - (frameNanos - lastAdvanceNanos)) / 1_000_000L)
-                            .coerceAtLeast(1L)
-                        withTimeoutOrNull(remainingMs) {
-                            driver.wakeSignal.receive()
+                        slowFrameTracker.reset()
+                        drewPreviousActiveFrame = false
+                    } else if (drewPreviousActiveFrame && previousVsyncNanos != 0L && hasViewport) {
+                        val frameDurationNanos = frameNanos - previousVsyncNanos
+                        if (
+                            slowFrameTracker.recordFrame(
+                                frameDurationNanos = frameDurationNanos,
+                                isActivelyAnimating = true,
+                            )
+                        ) {
+                            BinaryHorizonShaderCache.markDegraded()
+                            isDegradedToFallback = true
+                            break
                         }
+                        drewPreviousActiveFrame = false
                     }
-                    continue
-                }
-                val deltaSeconds = if (lastAdvanceNanos == 0L) {
-                    initialFrameDeltaSeconds
-                } else {
-                    ((frameNanos - lastAdvanceNanos) / nanosPerSecond).toFloat()
-                }
-                lastAdvanceNanos = frameNanos
-                driver.advanceFrame(deltaSeconds)
-                if (hasViewport && driver.isActivelyAnimating()) {
-                    drewPreviousActiveFrame = true
-                } else if (!driver.isActivelyAnimating()) {
-                    slowFrameTracker.reset()
-                    drewPreviousActiveFrame = false
-                    if (driver.shouldRunFrameLoop()) {
-                        val coastSleepMs = (idleCoastMinFrameIntervalNanos / 1_000_000L) - 4L
-                        if (coastSleepMs > 0L) {
-                            withTimeoutOrNull(coastSleepMs) {
+                    previousVsyncNanos = frameNanos
+
+                    val minIntervalNanos = if (isActivelyAnimating) {
+                        activeMinFrameIntervalNanos
+                    } else {
+                        idleCoastMinFrameIntervalNanos
+                    }
+                    if (lastAdvanceNanos != 0L && frameNanos - lastAdvanceNanos < minIntervalNanos) {
+                        if (!isActivelyAnimating) {
+                            val remainingMs = ((minIntervalNanos - (frameNanos - lastAdvanceNanos)) / 1_000_000L)
+                                .coerceAtLeast(1L)
+                            withTimeoutOrNull(remainingMs) {
                                 driver.wakeSignal.receive()
+                            }
+                        }
+                        continue
+                    }
+                    val deltaSeconds = if (lastAdvanceNanos == 0L) {
+                        initialFrameDeltaSeconds
+                    } else {
+                        ((frameNanos - lastAdvanceNanos) / nanosPerSecond).toFloat()
+                    }
+                    lastAdvanceNanos = frameNanos
+                    driver.advanceFrame(deltaSeconds)
+                    if (hasViewport && driver.isActivelyAnimating()) {
+                        drewPreviousActiveFrame = true
+                    } else if (!driver.isActivelyAnimating()) {
+                        slowFrameTracker.reset()
+                        drewPreviousActiveFrame = false
+                        if (driver.shouldRunFrameLoop()) {
+                            val coastSleepMs = (idleCoastMinFrameIntervalNanos / 1_000_000L) - 4L
+                            if (coastSleepMs > 0L) {
+                                withTimeoutOrNull(coastSleepMs) {
+                                    driver.wakeSignal.receive()
+                                }
                             }
                         }
                     }

@@ -66,6 +66,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -114,6 +116,8 @@ class PrivacyAutoLockController(
 
     private val mutableState = MutableStateFlow(BackgroundAutoLockState())
     val state: StateFlow<BackgroundAutoLockState> = mutableState.asStateFlow()
+
+    fun currentAutoLockEventCount(): Long = synchronized(stateLock) { autoLockEventCount }
 
     private val processLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStart(owner: LifecycleOwner) {
@@ -667,15 +671,22 @@ fun PrivacyShieldHost(
     ApplyWindowSecureFlag(enabled = isSessionActive)
 
     if (autoLockController != null) {
-        val autoLockState by autoLockController.state.collectAsStateWithLifecycle()
+        val initialAutoLockEventCount = remember(autoLockController) {
+            autoLockController.currentAutoLockEventCount()
+        }
+        val autoLockEventCount by remember(autoLockController) {
+            autoLockController.state
+                .map { state -> state.autoLockEventCount }
+                .distinctUntilChanged()
+        }.collectAsStateWithLifecycle(initialValue = initialAutoLockEventCount)
         val currentOnAutoLock by rememberUpdatedState(onAutoLock)
         var lastObservedEventCount by remember(autoLockController) {
-            mutableLongStateOf(autoLockState.autoLockEventCount)
+            mutableLongStateOf(autoLockEventCount)
         }
 
-        LaunchedEffect(autoLockController, autoLockState.autoLockEventCount) {
-            if (autoLockState.autoLockEventCount > lastObservedEventCount) {
-                lastObservedEventCount = autoLockState.autoLockEventCount
+        LaunchedEffect(autoLockController, autoLockEventCount) {
+            if (autoLockEventCount > lastObservedEventCount) {
+                lastObservedEventCount = autoLockEventCount
                 currentOnAutoLock()
             }
         }

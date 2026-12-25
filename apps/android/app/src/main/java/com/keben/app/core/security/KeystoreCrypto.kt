@@ -788,6 +788,48 @@ object AesGcmCrypto {
         }
     }
 
+    private fun estimatePlaintextByteSizeFromHeader(
+        prefixHeader: ByteArray,
+        fileLength: Long,
+    ): Long? {
+        if (prefixHeader.size < CHUNKED_AEAD_HEADER_SIZE_BYTES) {
+            return null
+        }
+        return if (hasChunkedV3Magic(prefixHeader) || hasChunkedV2Magic(prefixHeader)) {
+            val chunkSize = readBigEndianInt(prefixHeader, 8)
+            if (chunkSize !in MIN_CHUNKED_AEAD_CHUNK_SIZE_BYTES..MAX_CHUNKED_AEAD_CHUNK_SIZE_BYTES) {
+                return null
+            }
+            val payloadBytes = fileLength - CHUNKED_AEAD_HEADER_SIZE_BYTES.toLong()
+            if (payloadBytes < TAG_SIZE_BYTES.toLong()) {
+                return null
+            }
+            val encryptedChunkMaxSize = chunkSize.toLong() + TAG_SIZE_BYTES.toLong()
+            val chunkCount = (payloadBytes + encryptedChunkMaxSize - 1L) / encryptedChunkMaxSize
+            if (chunkCount <= 0L || chunkCount > MAX_CHUNK_INDEX + 1L) {
+                return null
+            }
+            val lastChunkEncryptedSize = payloadBytes - (chunkCount - 1L) * encryptedChunkMaxSize
+            if (lastChunkEncryptedSize < TAG_SIZE_BYTES.toLong()) {
+                return null
+            }
+            val overheadBytes = chunkCount * TAG_SIZE_BYTES.toLong()
+            if (overheadBytes > payloadBytes) {
+                return null
+            }
+            payloadBytes - overheadBytes
+        } else if (hasSingleShotV3Magic(prefixHeader)) {
+            val overhead = (SINGLE_SHOT_V3_HEADER_SIZE_BYTES + TAG_SIZE_BYTES).toLong()
+            if (fileLength < overhead) {
+                null
+            } else {
+                fileLength - overhead
+            }
+        } else {
+            (fileLength - (IV_SIZE_BYTES + TAG_SIZE_BYTES).toLong()).coerceAtLeast(0L)
+        }
+    }
+
     fun estimatePlaintextByteSize(source: File): Long? {
         if (!source.isFile) {
             return null
@@ -811,39 +853,7 @@ object AesGcmCrypto {
                     return null
                 }
             }
-            if (hasChunkedV3Magic(prefixHeader) || hasChunkedV2Magic(prefixHeader)) {
-                val chunkSize = readBigEndianInt(prefixHeader, 8)
-                if (chunkSize !in MIN_CHUNKED_AEAD_CHUNK_SIZE_BYTES..MAX_CHUNKED_AEAD_CHUNK_SIZE_BYTES) {
-                    return null
-                }
-                val payloadBytes = fileLength - CHUNKED_AEAD_HEADER_SIZE_BYTES.toLong()
-                if (payloadBytes < TAG_SIZE_BYTES.toLong()) {
-                    return null
-                }
-                val encryptedChunkMaxSize = chunkSize.toLong() + TAG_SIZE_BYTES.toLong()
-                val chunkCount = (payloadBytes + encryptedChunkMaxSize - 1L) / encryptedChunkMaxSize
-                if (chunkCount <= 0L || chunkCount > MAX_CHUNK_INDEX + 1L) {
-                    return null
-                }
-                val lastChunkEncryptedSize = payloadBytes - (chunkCount - 1L) * encryptedChunkMaxSize
-                if (lastChunkEncryptedSize < TAG_SIZE_BYTES.toLong()) {
-                    return null
-                }
-                val overheadBytes = chunkCount * TAG_SIZE_BYTES.toLong()
-                if (overheadBytes > payloadBytes) {
-                    return null
-                }
-                payloadBytes - overheadBytes
-            } else if (hasSingleShotV3Magic(prefixHeader)) {
-                val overhead = (SINGLE_SHOT_V3_HEADER_SIZE_BYTES + TAG_SIZE_BYTES).toLong()
-                if (fileLength < overhead) {
-                    null
-                } else {
-                    fileLength - overhead
-                }
-            } else {
-                (fileLength - (IV_SIZE_BYTES + TAG_SIZE_BYTES).toLong()).coerceAtLeast(0L)
-            }
+            estimatePlaintextByteSizeFromHeader(prefixHeader, fileLength)
         } catch (_: Exception) {
             null
         } finally {
@@ -862,22 +872,22 @@ object AesGcmCrypto {
         if (!source.exists()) {
             throw FileNotFoundException("Encrypted source file not found")
         }
-        if (source.length() < (IV_SIZE_BYTES + TAG_SIZE_BYTES).toLong()) {
+        val fileLength = source.length()
+        if (fileLength < (IV_SIZE_BYTES + TAG_SIZE_BYTES).toLong()) {
             throw KeystoreCorruptionException("Encrypted payload is truncated")
         }
-        val estimatedSize = (estimatePlaintextByteSize(source) ?: source.length())
-            .coerceIn(0L, Int.MAX_VALUE.toLong())
-            .toInt()
         val prefixHeader = ByteArray(CHUNKED_AEAD_HEADER_SIZE_BYTES)
-        val output = object : ByteArrayOutputStream(estimatedSize.coerceAtLeast(64)) {
-            fun zeroBackingBuffer() {
-                Arrays.fill(buf, 0.toByte())
-            }
-        }
-        var succeeded = false
+        var output: ZeroableByteArrayOutputStream? = null
         try {
             FileInputStream(source).use { input ->
                 readFullyOrThrowCorrupted(input, prefixHeader, CHUNKED_AEAD_HEADER_SIZE_BYTES)
+                val estimatedSize = (estimatePlaintextByteSizeFromHeader(prefixHeader, fileLength) ?: fileLength)
+                    .coerceIn(0L, Int.MAX_VALUE.toLong())
+                    .toInt()
+                val stream = ZeroableByteArrayOutputStream(
+                    initialCapacity = estimatedSize.coerceAtLeast(64),
+                )
+                output = stream
                 val secretKey = SecretKeySpec(key, AES_ALGORITHM)
                 when {
                     hasChunkedV3Magic(prefixHeader) -> {
@@ -888,7 +898,7 @@ object AesGcmCrypto {
                             header = prefixHeader,
                             input = input,
                             secretKey = secretKey,
-                            output = output,
+                            output = stream,
                             associatedData = associatedData,
                             digest = null,
                             checkCancellation = checkCancellation,
@@ -902,7 +912,7 @@ object AesGcmCrypto {
                             header = prefixHeader,
                             input = input,
                             secretKey = secretKey,
-                            output = output,
+                            output = stream,
                             associatedData = ByteArray(0),
                             digest = null,
                             checkCancellation = checkCancellation,
@@ -916,7 +926,7 @@ object AesGcmCrypto {
                             prefixBytes = prefixHeader,
                             input = input,
                             secretKey = secretKey,
-                            output = output,
+                            output = stream,
                             associatedData = associatedData,
                             digest = null,
                             checkCancellation = checkCancellation,
@@ -930,16 +940,14 @@ object AesGcmCrypto {
                             prefixBytes = prefixHeader,
                             input = input,
                             secretKey = secretKey,
-                            output = output,
+                            output = stream,
                             digest = null,
                             checkCancellation = checkCancellation,
                         )
                     }
                 }
             }
-            val result = output.toByteArray()
-            succeeded = true
-            return result
+            return checkNotNull(output).toByteArrayAndRelease()
         } catch (error: KeystoreCorruptionException) {
             throw error
         } catch (error: AEADBadTagException) {
@@ -948,10 +956,7 @@ object AesGcmCrypto {
             throw KeystoreCorruptionException("Failed to decrypt AES-GCM payload", error)
         } finally {
             Arrays.fill(prefixHeader, 0.toByte())
-            output.zeroBackingBuffer()
-            if (!succeeded) {
-                output.reset()
-            }
+            output?.close()
         }
     }
 

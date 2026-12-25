@@ -6,6 +6,7 @@ import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -39,7 +40,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -588,10 +589,15 @@ private class StrandsOrbShaderHolder(
 private object StrandsOrbShaderFactory {
     private val compilationLock = Any()
     private var compilationFailed: Boolean = false
+    private var pooledHolder: StrandsOrbShaderHolder? = null
 
-    fun createHolder(): StrandsOrbShaderHolder? = synchronized(compilationLock) {
+    fun checkoutHolder(): StrandsOrbShaderHolder? = synchronized(compilationLock) {
         if (compilationFailed) {
             return null
+        }
+        pooledHolder?.let { reused ->
+            pooledHolder = null
+            return reused
         }
         runCatching {
             val shader = RuntimeShader(strandsOrbAgslSource)
@@ -603,6 +609,12 @@ private object StrandsOrbShaderFactory {
             compilationFailed = true
         }.getOrNull()
     }
+
+    fun returnHolder(holder: StrandsOrbShaderHolder) = synchronized(compilationLock) {
+        if (!compilationFailed && pooledHolder == null) {
+            pooledHolder = holder
+        }
+    }
 }
 
 @Composable
@@ -611,11 +623,11 @@ fun StrandsOrb(
     size: Dp = 196.dp,
     config: StrandsOrbConfig = StrandsOrbConfig(),
     pulseTrigger: Int = 0,
+    isVisible: Boolean = true,
 ) {
     val isInspection = LocalInspectionMode.current
     val reduceMotion = LocalReduceMotion.current || isInspection
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val isLifecycleResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val simulation = remember {
         StrandsOrbSimulation(config).apply {
@@ -640,25 +652,27 @@ fun StrandsOrb(
         }
     }
 
-    LaunchedEffect(isLifecycleResumed, reduceMotion) {
-        if (!isLifecycleResumed || reduceMotion) {
+    LaunchedEffect(lifecycleOwner, isVisible, reduceMotion) {
+        if (!isVisible || reduceMotion) {
             return@LaunchedEffect
         }
-        var lastFrameNanos = 0L
-        while (isActive) {
-            val frameNanos = withFrameNanos { it }
-            val deltaSeconds = if (lastFrameNanos == 0L) {
-                strandsDefaultDeltaSeconds
-            } else {
-                ((frameNanos - lastFrameNanos) / strandsNanosPerSecond).toFloat()
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var lastFrameNanos = 0L
+            while (isActive) {
+                val frameNanos = withFrameNanos { it }
+                val deltaSeconds = if (lastFrameNanos == 0L) {
+                    strandsDefaultDeltaSeconds
+                } else {
+                    ((frameNanos - lastFrameNanos) / strandsNanosPerSecond).toFloat()
+                }
+                lastFrameNanos = frameNanos
+                simulation.advance(
+                    deltaSeconds = deltaSeconds,
+                    config = currentConfig,
+                    reducedMotion = false,
+                )
+                frameTickState.longValue = frameNanos
             }
-            lastFrameNanos = frameNanos
-            simulation.advance(
-                deltaSeconds = deltaSeconds,
-                config = currentConfig,
-                reducedMotion = false,
-            )
-            frameTickState.longValue = frameNanos
         }
     }
 
@@ -695,7 +709,14 @@ private fun StrandsOrbAgslHost(
 ) {
     var runtimeFailed by remember { mutableStateOf(false) }
     val shaderHolder = remember(runtimeFailed) {
-        if (runtimeFailed) null else StrandsOrbShaderFactory.createHolder()
+        if (runtimeFailed) null else StrandsOrbShaderFactory.checkoutHolder()
+    }
+    if (shaderHolder != null) {
+        DisposableEffect(shaderHolder) {
+            onDispose {
+                StrandsOrbShaderFactory.returnHolder(shaderHolder)
+            }
+        }
     }
     if (shaderHolder == null || runtimeFailed) {
         StrandsOrbCanvasFallback(
@@ -817,6 +838,7 @@ private fun StrandsOrbCanvasFallback(
     val paletteColors = strandsPaletteColors
     val pathCache = remember { StrandsFallbackPathCache() }
     val uniformScratch = remember { FloatArray(strandsUniformFloatCount) }
+    val axisPointsScratch = remember { FloatArray(49 * 2) }
 
     Box(
         modifier = modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
@@ -938,6 +960,9 @@ private fun StrandsOrbCanvasFallback(
                         val endFade = 1f - smoothstepCpu(0.45f, 1f, abs(normX))
                         val screenX = center.x + normX * baseRadius
                         val axisScreenY = center.y - axisY * baseRadius
+                        val scratchIndex = step * 2
+                        axisPointsScratch[scratchIndex] = screenX
+                        axisPointsScratch[scratchIndex + 1] = axisScreenY
                         val warmY = axisScreenY - warmSpan * endFade * baseRadius
                         val coolY = axisScreenY - coolSpan * endFade * baseRadius
                         if (step == 0) {
@@ -951,10 +976,9 @@ private fun StrandsOrbCanvasFallback(
                         }
                     }
                     for (step in sampleCount downTo 0) {
-                        val normX = (2f * step / sampleCount - 1f) * extent
-                        val axisY = ((axisC3 * normX + axisC2) * normX + axisC1) * normX + axisC0
-                        val screenX = center.x + normX * baseRadius
-                        val axisScreenY = center.y - axisY * baseRadius
+                        val scratchIndex = step * 2
+                        val screenX = axisPointsScratch[scratchIndex]
+                        val axisScreenY = axisPointsScratch[scratchIndex + 1]
                         pathCache.warmRibbonPath.lineTo(screenX, axisScreenY)
                         pathCache.coolRibbonPath.lineTo(screenX, axisScreenY)
                     }

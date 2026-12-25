@@ -33,6 +33,7 @@ data class MoodCheckin(
     val createdAt: String,
 )
 
+@Immutable
 @Serializable
 data class MoodCheckinResult(
     val checkin: MoodCheckin,
@@ -134,6 +135,7 @@ data class AiTurnRequest(
     val who5AssessmentId: String? = null,
 )
 
+@Immutable
 @Serializable
 data class AiTurnResponse(
     @SerialName("session_id")

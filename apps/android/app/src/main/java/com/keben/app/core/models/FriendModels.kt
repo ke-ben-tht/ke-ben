@@ -19,6 +19,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.encoding.decodeStructure
 import kotlinx.serialization.encoding.encodeStructure
 
+@Immutable
 @Serializable
 data class FriendLookupResult(
     @SerialName("friend_code")
@@ -30,6 +31,7 @@ data class FriendLookupResult(
     val friendshipId: String? = null,
 )
 
+@Immutable
 @Serializable
 data class FriendEntry(
     @SerialName("friendship_id")

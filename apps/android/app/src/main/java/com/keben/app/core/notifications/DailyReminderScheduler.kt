@@ -16,6 +16,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -236,6 +237,7 @@ class DailyReminderReceiver : BroadcastReceiver() {
                     )
                 }
             } finally {
+                receiverScope.cancel()
                 pendingResult.finish()
             }
         }
@@ -284,6 +286,7 @@ class BootReceiver : BroadcastReceiver() {
                     )
                 }
             } finally {
+                receiverScope.cancel()
                 pendingResult.finish()
             }
         }

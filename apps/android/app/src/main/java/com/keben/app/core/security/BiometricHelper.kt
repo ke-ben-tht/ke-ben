@@ -15,6 +15,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
@@ -38,6 +41,9 @@ sealed class BiometricSecretResult {
 @Stable
 interface BiometricAuthenticator {
     fun canAuthenticate(): Boolean
+    val canAuthenticateState: StateFlow<Boolean>
+        get() = MutableStateFlow(canAuthenticate()).asStateFlow()
+    suspend fun refreshCanAuthenticate(): Boolean = canAuthenticate()
     fun canAuthenticateWithDeviceCredential(): Boolean = false
     fun label(): String
     fun lastErrorMessage(): String? = null
@@ -124,8 +130,19 @@ class AndroidBiometricAuthenticator internal constructor(
     @Volatile
     private var latestErrorMessage: String? = null
 
+    private val _canAuthenticateState = MutableStateFlow(false)
+    override val canAuthenticateState: StateFlow<Boolean> = _canAuthenticateState.asStateFlow()
+
     override fun canAuthenticate(): Boolean {
-        return precheckStatusProvider(appContext) == BiometricManager.BIOMETRIC_SUCCESS
+        val available = precheckStatusProvider(appContext) == BiometricManager.BIOMETRIC_SUCCESS
+        if (_canAuthenticateState.value != available) {
+            _canAuthenticateState.value = available
+        }
+        return available
+    }
+
+    override suspend fun refreshCanAuthenticate(): Boolean = withContext(ioDispatcher) {
+        canAuthenticate()
     }
 
     override fun canAuthenticateWithDeviceCredential(): Boolean {

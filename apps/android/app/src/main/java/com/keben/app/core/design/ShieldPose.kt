@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import com.keben.app.R
 import kotlin.math.PI
 import kotlin.math.abs
@@ -108,8 +108,8 @@ fun ShieldPose(
     val detailColor = pose.detailColor(colors)
     val reduceMotion = LocalReduceMotion.current
     val isInspection = LocalInspectionMode.current
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val isStatic = isInspection || reduceMotion || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isStatic = isInspection || reduceMotion
 
     val basePainter = painterResource(id = pose.baseDrawableRes)
     val detailPainter = painterResource(id = pose.detailDrawableRes)
@@ -125,19 +125,23 @@ fun ShieldPose(
     val progress = remember(pose) { Animatable(if (isStatic) 1f else 0f) }
     var hasCompleted by remember(pose) { mutableStateOf(false) }
 
-    LaunchedEffect(pose, isStatic) {
+    LaunchedEffect(pose, lifecycleOwner, isStatic) {
         if (isStatic) {
             progress.snapTo(1f)
         } else if (!hasCompleted) {
-            progress.snapTo(0f)
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = pose.durationMillis,
-                    easing = LinearEasing,
-                ),
-            )
-            hasCompleted = true
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                if (!hasCompleted) {
+                    progress.snapTo(0f)
+                    progress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(
+                            durationMillis = pose.durationMillis,
+                            easing = LinearEasing,
+                        ),
+                    )
+                    hasCompleted = true
+                }
+            }
         }
     }
 

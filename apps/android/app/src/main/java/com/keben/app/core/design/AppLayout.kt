@@ -2,12 +2,15 @@ package com.keben.app.core.design
 
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.SnapSpec
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.TweenSpec
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 
 object AppLayout {
@@ -37,6 +40,7 @@ object AppMotion {
     private const val gentleStiffness = 440f
     private const val snappyDampingRatio = 0.88f
     private const val snappyStiffness = 800f
+    private const val predictiveBackDurationMillis = 240
 
     val feedbackTween: TweenSpec<Float> = tween(
         durationMillis = feedbackDurationMillis,
@@ -53,25 +57,48 @@ object AppMotion {
         stiffness = snappyStiffness,
     )
 
-    fun <T> feedbackTween(): TweenSpec<T> = tween(
+    val predictiveBackIntOffsetTween: TweenSpec<IntOffset> = tween(
+        durationMillis = predictiveBackDurationMillis,
+        easing = FastOutSlowInEasing,
+    )
+
+    val placementIntOffsetSpring: SpringSpec<IntOffset> = spring(
+        dampingRatio = gentleDampingRatio,
+        stiffness = gentleStiffness,
+        visibilityThreshold = IntOffset.VisibilityThreshold,
+    )
+
+    private val sharedFeedbackTween: TweenSpec<Any> = tween(
         durationMillis = feedbackDurationMillis,
         easing = FastOutSlowInEasing,
     )
 
-    fun <T> gentleSpring(): SpringSpec<T> = spring(
+    private val sharedGentleSpring: SpringSpec<Any> = spring(
         dampingRatio = gentleDampingRatio,
         stiffness = gentleStiffness,
     )
 
-    fun <T> snappySpring(): SpringSpec<T> = spring(
+    private val sharedSnappySpring: SpringSpec<Any> = spring(
         dampingRatio = snappyDampingRatio,
         stiffness = snappyStiffness,
     )
 
+    private val sharedSnapSpec: SnapSpec<Any> = snap()
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T> feedbackTween(): TweenSpec<T> = sharedFeedbackTween as TweenSpec<T>
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T> gentleSpring(): SpringSpec<T> = sharedGentleSpring as SpringSpec<T>
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T> snappySpring(): SpringSpec<T> = sharedSnappySpring as SpringSpec<T>
+
+    @Suppress("UNCHECKED_CAST")
     fun <T> motionSpec(
         spec: FiniteAnimationSpec<T>,
         reduceMotion: Boolean,
     ): FiniteAnimationSpec<T> {
-        return if (reduceMotion) snap() else spec
+        return if (reduceMotion) sharedSnapSpec as FiniteAnimationSpec<T> else spec
     }
 }

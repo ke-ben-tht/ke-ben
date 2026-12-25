@@ -137,14 +137,19 @@ interface AppNotificationCoordinator {
     val isInAppTrackingEnabled: Boolean
         get() = isEnabled
     val hasFriendsBaseline: Boolean
+    val hasCasesBaseline: Boolean
+        get() = true
     val isSyncInProgress: Boolean
     val requiresFriendsReconcile: Boolean
+    val requiresCasesReconcile: Boolean
+        get() = false
 
     fun bindSession(session: AuthSession?)
     fun syncUserPreferences(prefs: UserPreferences)
     fun setPasscodeLocked(locked: Boolean) = Unit
     fun clearForSignOut(userId: String?)
     fun requestFriendsReconcile()
+    fun requestCasesReconcile() = Unit
     suspend fun awaitInFlightSync(): MessageSyncOutcome?
 
     suspend fun handleRealtimeFriendMessage(
@@ -176,6 +181,7 @@ interface AppNotificationCoordinator {
         session: AuthSession,
         force: Boolean = false,
         skipFriendsFetch: Boolean = false,
+        skipCasesFetch: Boolean = false,
         casesProvider: (suspend () -> List<CaseItem>)? = null,
         onAuthError: ((ApiError) -> Unit)? = null,
     ): MessageSyncOutcome
@@ -185,8 +191,10 @@ object NoOpAppNotificationCoordinator : AppNotificationCoordinator {
     override val isEnabled: Boolean = false
     override val isInAppTrackingEnabled: Boolean = false
     override val hasFriendsBaseline: Boolean = true
+    override val hasCasesBaseline: Boolean = true
     override val isSyncInProgress: Boolean = false
     override val requiresFriendsReconcile: Boolean = false
+    override val requiresCasesReconcile: Boolean = false
 
     override fun bindSession(session: AuthSession?) = Unit
 
@@ -195,6 +203,8 @@ object NoOpAppNotificationCoordinator : AppNotificationCoordinator {
     override fun clearForSignOut(userId: String?) = Unit
 
     override fun requestFriendsReconcile() = Unit
+
+    override fun requestCasesReconcile() = Unit
 
     override suspend fun awaitInFlightSync(): MessageSyncOutcome? = null
 
@@ -227,6 +237,7 @@ object NoOpAppNotificationCoordinator : AppNotificationCoordinator {
         session: AuthSession,
         force: Boolean,
         skipFriendsFetch: Boolean,
+        skipCasesFetch: Boolean,
         casesProvider: (suspend () -> List<CaseItem>)?,
         onAuthError: ((ApiError) -> Unit)?,
     ): MessageSyncOutcome = MessageSyncOutcome.Skipped
@@ -312,6 +323,9 @@ class AppState internal constructor(
 
     private val _sessionPendingKeystoreUnlock = MutableStateFlow(false)
     val sessionPendingKeystoreUnlock: StateFlow<Boolean> = _sessionPendingKeystoreUnlock.asStateFlow()
+
+    private val _isCaseRealtimeConnected = MutableStateFlow(false)
+    val isCaseRealtimeConnected: StateFlow<Boolean> = _isCaseRealtimeConnected.asStateFlow()
 
     private val _isPasscodeUnlocked = MutableStateFlow(false)
     val isPasscodeUnlocked: StateFlow<Boolean> = _isPasscodeUnlocked.asStateFlow()
@@ -918,68 +932,95 @@ class AppState internal constructor(
             }
             var hasConnectedInStream = false
 
-            api.caseEventStream(auth = auth, lastEventId = resumeId).collectWhile { update ->
-                val isCurrentStream = synchronized(stateLock) {
-                    caseRealtimeGeneration == streamGeneration && isSameActiveSessionLocked(auth)
-                }
-                if (!currentCoroutineContext().isActive || !isCurrentStream) {
-                    return@collectWhile false
-                }
-                when (update) {
-                    CaseStreamUpdate.Connected -> {
-                        val isReconnect = hasConnectedInStream
-                        hasConnectedInStream = true
-                        if (isReconnect) {
+            try {
+                api.caseEventStream(auth = auth, lastEventId = resumeId).collectWhile { update ->
+                    val isCurrentStream = synchronized(stateLock) {
+                        caseRealtimeGeneration == streamGeneration && isSameActiveSessionLocked(auth)
+                    }
+                    if (!currentCoroutineContext().isActive || !isCurrentStream) {
+                        return@collectWhile false
+                    }
+                    when (update) {
+                        CaseStreamUpdate.Connected -> {
+                            synchronized(stateLock) {
+                                if (caseRealtimeGeneration == streamGeneration && isSameActiveSessionLocked(auth)) {
+                                    _isCaseRealtimeConnected.value = true
+                                }
+                            }
+                            val isReconnect = hasConnectedInStream
+                            hasConnectedInStream = true
+                            if (isReconnect) {
+                                notifications.requestCasesReconcile()
+                                invalidateCasesCache()
+                                _caseSseEvents.tryEmit(CaseSseEvent(type = EVENT_TYPE_RESYNC))
+                                launchSessionTask(
+                                    context = ioDispatcher,
+                                    expectedUserId = auth.userId,
+                                ) {
+                                    val stillCurrentStream = synchronized(stateLock) {
+                                        caseRealtimeGeneration == streamGeneration &&
+                                            isSameActiveSessionLocked(auth)
+                                    }
+                                    if (stillCurrentStream) {
+                                        syncMessageNotifications(force = true)
+                                    }
+                                }
+                            }
+                            true
+                        }
+
+                        CaseStreamUpdate.Disconnected -> {
+                            synchronized(stateLock) {
+                                if (caseRealtimeGeneration == streamGeneration) {
+                                    _isCaseRealtimeConnected.value = false
+                                }
+                            }
+                            notifications.requestCasesReconcile()
+                            true
+                        }
+
+                        is CaseStreamUpdate.Unauthorized -> {
+                            synchronized(stateLock) {
+                                if (caseRealtimeGeneration == streamGeneration) {
+                                    _isCaseRealtimeConnected.value = false
+                                }
+                            }
+                            handleAuthTerminationIfNeeded(update.error)
+                            false
+                        }
+
+                        is CaseStreamUpdate.Event -> {
+                            val shouldDeliver = synchronized(stateLock) {
+                                if (
+                                    caseRealtimeGeneration != streamGeneration ||
+                                    !isSameActiveSessionLocked(auth)
+                                ) {
+                                    false
+                                } else {
+                                    val eventId = update.frame.eventId
+                                    if (!eventId.isNullOrEmpty() && caseLastEventUserId == auth.userId) {
+                                        caseLastEventId = eventId
+                                    }
+                                    true
+                                }
+                            }
+                            if (!shouldDeliver) {
+                                return@collectWhile false
+                            }
                             invalidateCasesCache()
-                            _caseSseEvents.tryEmit(CaseSseEvent(type = EVENT_TYPE_RESYNC))
-                            launchSessionTask(
-                                context = ioDispatcher,
-                                expectedUserId = auth.userId,
-                            ) {
-                                val stillCurrentStream = synchronized(stateLock) {
-                                    caseRealtimeGeneration == streamGeneration &&
-                                        isSameActiveSessionLocked(auth)
-                                }
-                                if (stillCurrentStream) {
-                                    syncMessageNotifications(force = true)
-                                }
-                            }
+                            _caseSseEvents.tryEmit(update.frame.event)
+                            enqueueRealtimeCaseEvent(
+                                event = update.frame.event,
+                                auth = auth,
+                            )
+                            true
                         }
-                        true
                     }
-
-                    CaseStreamUpdate.Disconnected -> true
-
-                    is CaseStreamUpdate.Unauthorized -> {
-                        handleAuthTerminationIfNeeded(update.error)
-                        false
-                    }
-
-                    is CaseStreamUpdate.Event -> {
-                        val shouldDeliver = synchronized(stateLock) {
-                            if (
-                                caseRealtimeGeneration != streamGeneration ||
-                                !isSameActiveSessionLocked(auth)
-                            ) {
-                                false
-                            } else {
-                                val eventId = update.frame.eventId
-                                if (!eventId.isNullOrEmpty() && caseLastEventUserId == auth.userId) {
-                                    caseLastEventId = eventId
-                                }
-                                true
-                            }
-                        }
-                        if (!shouldDeliver) {
-                            return@collectWhile false
-                        }
-                        invalidateCasesCache()
-                        _caseSseEvents.tryEmit(update.frame.event)
-                        enqueueRealtimeCaseEvent(
-                            event = update.frame.event,
-                            auth = auth,
-                        )
-                        true
+                }
+            } finally {
+                synchronized(stateLock) {
+                    if (caseRealtimeGeneration == streamGeneration) {
+                        _isCaseRealtimeConnected.value = false
                     }
                 }
             }
@@ -1171,11 +1212,15 @@ class AppState internal constructor(
         val skipFriends = !force &&
             friendRealtime.isConnected.value &&
             !notifications.requiresFriendsReconcile
+        val skipCases = !force &&
+            _isCaseRealtimeConnected.value &&
+            !notifications.requiresCasesReconcile
         return notifications.syncNow(
             api = api,
             session = auth,
             force = force,
             skipFriendsFetch = skipFriends,
+            skipCasesFetch = skipCases,
             casesProvider = {
                 fetchCasesCoalesced(
                     maxAgeMillis = if (force) 0L else FOREGROUND_SYNC_CASES_MAX_AGE_MS,
@@ -1227,6 +1272,7 @@ class AppState internal constructor(
             caseChatDrafts.clear()
             authoritativeProfileUserId = null
             _session.value = null
+            _isCaseRealtimeConnected.value = false
             _pendingReportConfirmation.value = null
             _caseMutationSignal.value = null
             _sessionPendingKeystoreUnlock.value = false
@@ -1277,6 +1323,7 @@ class AppState internal constructor(
         val cleanup = synchronized(stateLock) {
             friendRealtimeGeneration += 1L
             caseRealtimeGeneration += 1L
+            _isCaseRealtimeConnected.value = false
             val reconcile = pendingFriendReconcileJob
             pendingFriendReconcileJob = null
             val caseJobs = detachRealtimeCaseJobsLocked()
@@ -1692,6 +1739,7 @@ class AppState internal constructor(
             caseChatDrafts.clear()
             authoritativeProfileUserId = null
             _session.value = null
+            _isCaseRealtimeConnected.value = false
             _pendingReportConfirmation.value = null
             _caseMutationSignal.value = null
             _sessionPendingKeystoreUnlock.value = false

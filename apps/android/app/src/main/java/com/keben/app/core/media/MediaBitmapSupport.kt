@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
+import com.keben.app.core.security.ZeroableByteArrayOutputStream
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -280,28 +281,56 @@ object MediaBitmapSupport {
         if (!file.isFile) {
             return false
         }
-        val toRead = minOf(file.length(), MAX_HEADER_PROBE_BYTES.toLong()).toInt()
-        if (toRead < 10) {
+        val fileLength = file.length()
+        if (fileLength < 10L) {
             return false
         }
-        val header = ByteArray(toRead)
+        val initialLimit = minOf(fileLength, HEADER_SNIFF_BYTES.toLong()).toInt()
+        val sniffHeader = ByteArray(initialLimit)
+        var jpegProbeBuffer: ByteArray? = null
         return try {
-            val read = FileInputStream(file).use { stream ->
-                var total = 0
-                while (total < toRead) {
-                    val chunk = stream.read(header, total, toRead - total)
+            FileInputStream(file).use { stream ->
+                var sniffRead = 0
+                while (sniffRead < initialLimit) {
+                    val chunk = stream.read(sniffHeader, sniffRead, initialLimit - sniffRead)
                     if (chunk < 0) {
                         break
                     }
-                    total += chunk
+                    sniffRead += chunk
                 }
-                total
+                if (sniffRead < 10) {
+                    return false
+                }
+                val isJpeg = sniffHeader[0] == 0xFF.toByte() && sniffHeader[1] == 0xD8.toByte()
+                val sniffDimensions = probeHeaderDimensions(sniffHeader, sniffRead)
+                if (sniffDimensions != null) {
+                    return !isWithinSafeDecodeBounds(sniffDimensions.first, sniffDimensions.second)
+                }
+                if (!isJpeg) {
+                    return false
+                }
+                val targetLimit = minOf(fileLength, MAX_HEADER_PROBE_BYTES.toLong()).toInt()
+                if (targetLimit <= sniffRead) {
+                    return false
+                }
+                val expandedBuffer = ByteArray(targetLimit)
+                jpegProbeBuffer = expandedBuffer
+                System.arraycopy(sniffHeader, 0, expandedBuffer, 0, sniffRead)
+                var totalRead = sniffRead
+                while (totalRead < targetLimit) {
+                    val chunk = stream.read(expandedBuffer, totalRead, targetLimit - totalRead)
+                    if (chunk < 0) {
+                        break
+                    }
+                    totalRead += chunk
+                }
+                hasRejectedOversizedHeaderDimensions(expandedBuffer, totalRead)
             }
-            hasRejectedOversizedHeaderDimensions(header, read)
         } catch (_: Exception) {
             false
         } finally {
-            Arrays.fill(header, 0.toByte())
+            Arrays.fill(sniffHeader, 0.toByte())
+            jpegProbeBuffer?.let { buffer -> Arrays.fill(buffer, 0.toByte()) }
         }
     }
 
@@ -610,6 +639,73 @@ object MediaBitmapSupport {
         }
     }
 
+    fun decodeBitmapForPdf(
+        file: File,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        preferRgb565ForJpeg: Boolean = true,
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT == 0 || !file.isFile || targetWidthPx <= 0 || targetHeightPx <= 0) {
+            return null
+        }
+        if (hasRejectedOversizedHeaderDimensions(file)) {
+            return null
+        }
+        val boundsOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOptions)
+        val sourceWidth = boundsOptions.outWidth
+        val sourceHeight = boundsOptions.outHeight
+        if (!isWithinSafeDecodeBounds(sourceWidth, sourceHeight)) {
+            return null
+        }
+        val sampleSize = computeBitmapSampleSize(
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            targetWidth = targetWidthPx,
+            targetHeight = targetHeightPx,
+        )
+        val isJpeg = boundsOptions.outMimeType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.equals("image/jpeg", ignoreCase = true) == true
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            if (preferRgb565ForJpeg && isJpeg) {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+        }
+        val decoded = try {
+            BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (!isJpeg) {
+            return decoded
+        }
+        val orientation = readJpegExifOrientation(file)
+        return try {
+            val oriented = applyJpegOrientationIfNeeded(decoded, orientation)
+            if (oriented !== decoded) {
+                decoded.recycle()
+            }
+            oriented
+        } catch (_: OutOfMemoryError) {
+            if (!decoded.isRecycled) {
+                decoded.recycle()
+            }
+            null
+        } catch (_: Exception) {
+            if (!decoded.isRecycled) {
+                decoded.recycle()
+            }
+            null
+        }
+    }
+
     fun createBlurredBitmap(
         source: Bitmap,
         maxDimension: Int,
@@ -764,7 +860,9 @@ object MediaBitmapSupport {
         var currentBitmap: Bitmap = initialBitmap
         var preferredMatch: ByteArray? = null
         var bestUnderMaxBytes: ByteArray? = null
-        val outputBuffer = ByteArrayOutputStream(TRANSCODE_BUFFER_INITIAL_BYTES)
+        val outputBuffer = ZeroableByteArrayOutputStream(
+            initialCapacity = TRANSCODE_BUFFER_INITIAL_BYTES,
+        )
         try {
             var stepIndex = -1
             while (preferredMatch == null) {
@@ -787,7 +885,7 @@ object MediaBitmapSupport {
                 }
                 for (quality in qualities) {
                     checkCancellation()
-                    outputBuffer.reset()
+                    outputBuffer.zeroAndReset()
                     val clampedQuality = quality.coerceIn(1, 100)
                     val compressed = currentBitmap.compress(
                         Bitmap.CompressFormat.JPEG,
@@ -797,16 +895,16 @@ object MediaBitmapSupport {
                     if (!compressed) {
                         continue
                     }
-                    val size = outputBuffer.size()
+                    val size = outputBuffer.size
                     if (size <= 0) {
                         continue
                     }
                     if (size <= preferredMaxBytes) {
-                        preferredMatch = outputBuffer.toByteArray()
+                        preferredMatch = outputBuffer.toExactByteArrayAndZero()
                         break
                     }
                     if (size <= hardMaxBytes && bestUnderMaxBytes == null) {
-                        bestUnderMaxBytes = outputBuffer.toByteArray()
+                        bestUnderMaxBytes = outputBuffer.toExactByteArrayAndZero()
                     }
                 }
                 stepIndex += 1
@@ -841,6 +939,8 @@ object MediaBitmapSupport {
                 currentBitmap.recycle()
             }
             throw error
+        } finally {
+            outputBuffer.close()
         }
     }
 
@@ -1510,138 +1610,152 @@ object MediaBitmapSupport {
         if (requireOrientationOne && readJpegExifOrientation(bytes) != 1) {
             return null
         }
-        val output = ByteArrayOutputStream(bytes.size)
-        output.write(0xFF)
-        output.write(0xD8)
-        var position = 2
-        var sawSos = false
-        var sawEoi = false
-        while (position < bytes.size) {
-            if (bytes[position] != 0xFF.toByte()) {
-                return null
-            }
-            while (position < bytes.size && bytes[position] == 0xFF.toByte()) {
-                position += 1
-            }
-            if (position >= bytes.size) {
-                return null
-            }
-            val marker = bytes[position].toInt() and 0xFF
-            position += 1
-            if (marker == 0xD9) {
-                output.write(0xFF)
-                output.write(0xD9)
-                sawEoi = true
-                break
-            }
-            if (marker == 0x00 || marker == 0xD8) {
-                return null
-            }
-            if (marker == 0x01 || marker in 0xD0..0xD7) {
-                output.write(0xFF)
-                output.write(marker)
-                continue
-            }
-            if (position + 2 > bytes.size) {
-                return null
-            }
-            val segmentLength = ((bytes[position].toInt() and 0xFF) shl 8) or
-                (bytes[position + 1].toInt() and 0xFF)
-            val segmentEndLong = position.toLong() + segmentLength.toLong()
-            if (segmentLength < 2 || segmentEndLong > bytes.size.toLong()) {
-                return null
-            }
-            val segmentEnd = segmentEndLong.toInt()
-            val shouldStrip = when {
-                marker in 0xE1..0xEF || marker == 0xFE -> true
-                marker == 0xE0 -> !hasJfifHeader(bytes, position + 2, segmentEnd)
-                else -> false
-            }
-            if (shouldStrip) {
-                position = segmentEnd
-                continue
-            }
+        val output = ZeroableByteArrayOutputStream(
+            initialCapacity = bytes.size,
+            maxBytes = bytes.size,
+        )
+        try {
             output.write(0xFF)
-            output.write(marker)
-            output.write(bytes, position, segmentEnd - position)
-            if (marker == 0xDA) {
-                sawSos = true
-                var scanPos = segmentEnd
-                var nextMarkerStart = -1
-                while (scanPos < bytes.size) {
-                    if (bytes[scanPos] != 0xFF.toByte()) {
-                        scanPos += 1
-                        continue
-                    }
-                    val markerPrefixStart = scanPos
-                    var afterFf = scanPos + 1
-                    while (afterFf < bytes.size && bytes[afterFf] == 0xFF.toByte()) {
-                        afterFf += 1
-                    }
-                    if (afterFf >= bytes.size) {
-                        return null
-                    }
-                    val escapedMarker = bytes[afterFf].toInt() and 0xFF
-                    if (escapedMarker == 0x00 || escapedMarker in 0xD0..0xD7) {
-                        scanPos = afterFf + 1
-                        continue
-                    }
-                    nextMarkerStart = markerPrefixStart
-                    break
-                }
-                if (nextMarkerStart < 0) {
+            output.write(0xD8)
+            var position = 2
+            var sawSos = false
+            var sawEoi = false
+            while (position < bytes.size) {
+                if (bytes[position] != 0xFF.toByte()) {
                     return null
                 }
-                output.write(bytes, segmentEnd, nextMarkerStart - segmentEnd)
-                position = nextMarkerStart
-            } else {
-                position = segmentEnd
+                while (position < bytes.size && bytes[position] == 0xFF.toByte()) {
+                    position += 1
+                }
+                if (position >= bytes.size) {
+                    return null
+                }
+                val marker = bytes[position].toInt() and 0xFF
+                position += 1
+                if (marker == 0xD9) {
+                    output.write(0xFF)
+                    output.write(0xD9)
+                    sawEoi = true
+                    break
+                }
+                if (marker == 0x00 || marker == 0xD8) {
+                    return null
+                }
+                if (marker == 0x01 || marker in 0xD0..0xD7) {
+                    output.write(0xFF)
+                    output.write(marker)
+                    continue
+                }
+                if (position + 2 > bytes.size) {
+                    return null
+                }
+                val segmentLength = ((bytes[position].toInt() and 0xFF) shl 8) or
+                    (bytes[position + 1].toInt() and 0xFF)
+                val segmentEndLong = position.toLong() + segmentLength.toLong()
+                if (segmentLength < 2 || segmentEndLong > bytes.size.toLong()) {
+                    return null
+                }
+                val segmentEnd = segmentEndLong.toInt()
+                val shouldStrip = when {
+                    marker in 0xE1..0xEF || marker == 0xFE -> true
+                    marker == 0xE0 -> !hasJfifHeader(bytes, position + 2, segmentEnd)
+                    else -> false
+                }
+                if (shouldStrip) {
+                    position = segmentEnd
+                    continue
+                }
+                output.write(0xFF)
+                output.write(marker)
+                output.write(bytes, position, segmentEnd - position)
+                if (marker == 0xDA) {
+                    sawSos = true
+                    var scanPos = segmentEnd
+                    var nextMarkerStart = -1
+                    while (scanPos < bytes.size) {
+                        if (bytes[scanPos] != 0xFF.toByte()) {
+                            scanPos += 1
+                            continue
+                        }
+                        val markerPrefixStart = scanPos
+                        var afterFf = scanPos + 1
+                        while (afterFf < bytes.size && bytes[afterFf] == 0xFF.toByte()) {
+                            afterFf += 1
+                        }
+                        if (afterFf >= bytes.size) {
+                            return null
+                        }
+                        val escapedMarker = bytes[afterFf].toInt() and 0xFF
+                        if (escapedMarker == 0x00 || escapedMarker in 0xD0..0xD7) {
+                            scanPos = afterFf + 1
+                            continue
+                        }
+                        nextMarkerStart = markerPrefixStart
+                        break
+                    }
+                    if (nextMarkerStart < 0) {
+                        return null
+                    }
+                    output.write(bytes, segmentEnd, nextMarkerStart - segmentEnd)
+                    position = nextMarkerStart
+                } else {
+                    position = segmentEnd
+                }
             }
+            return if (sawSos && sawEoi) output.toByteArrayAndRelease() else null
+        } finally {
+            output.close()
         }
-        return if (sawSos && sawEoi) output.toByteArray() else null
     }
 
     fun stripPngMetadata(bytes: ByteArray): ByteArray? {
         if (bytes.size < 8 || detectMimeFromMagicBytes(bytes, 8) != "image/png") {
             return null
         }
-        val output = ByteArrayOutputStream(bytes.size)
-        output.write(bytes, 0, 8)
-        var offset = 8
-        var sawIhdr = false
-        var sawIdat = false
-        var sawIend = false
-        while (offset < bytes.size) {
-            if (offset.toLong() + 12L > bytes.size.toLong()) {
-                return null
+        val output = ZeroableByteArrayOutputStream(
+            initialCapacity = bytes.size,
+            maxBytes = bytes.size,
+        )
+        try {
+            output.write(bytes, 0, 8)
+            var offset = 8
+            var sawIhdr = false
+            var sawIdat = false
+            var sawIend = false
+            while (offset < bytes.size) {
+                if (offset.toLong() + 12L > bytes.size.toLong()) {
+                    return null
+                }
+                val chunkLength = readUInt32BE(bytes, offset)
+                if (chunkLength > 0x7FFFFFFFL) {
+                    return null
+                }
+                val chunkTotalEnd = offset.toLong() + 12L + chunkLength
+                if (chunkTotalEnd > bytes.size.toLong()) {
+                    return null
+                }
+                val chunkType = String(bytes, offset + 4, 4, Charsets.US_ASCII)
+                if (!sawIhdr && chunkType != "IHDR") {
+                    return null
+                }
+                if (chunkType == "IHDR") {
+                    sawIhdr = true
+                } else if (chunkType == "IDAT") {
+                    sawIdat = true
+                }
+                if (chunkType in SAFE_PNG_CHUNKS) {
+                    output.write(bytes, offset, (chunkTotalEnd - offset.toLong()).toInt())
+                }
+                offset = chunkTotalEnd.toInt()
+                if (chunkType == "IEND") {
+                    sawIend = true
+                    break
+                }
             }
-            val chunkLength = readUInt32BE(bytes, offset)
-            if (chunkLength > 0x7FFFFFFFL) {
-                return null
-            }
-            val chunkTotalEnd = offset.toLong() + 12L + chunkLength
-            if (chunkTotalEnd > bytes.size.toLong()) {
-                return null
-            }
-            val chunkType = String(bytes, offset + 4, 4, Charsets.US_ASCII)
-            if (!sawIhdr && chunkType != "IHDR") {
-                return null
-            }
-            if (chunkType == "IHDR") {
-                sawIhdr = true
-            } else if (chunkType == "IDAT") {
-                sawIdat = true
-            }
-            if (chunkType in SAFE_PNG_CHUNKS) {
-                output.write(bytes, offset, (chunkTotalEnd - offset.toLong()).toInt())
-            }
-            offset = chunkTotalEnd.toInt()
-            if (chunkType == "IEND") {
-                sawIend = true
-                break
-            }
+            return if (sawIhdr && sawIdat && sawIend) output.toByteArrayAndRelease() else null
+        } finally {
+            output.close()
         }
-        return if (sawIhdr && sawIdat && sawIend) output.toByteArray() else null
     }
 
     fun stripWebpMetadata(bytes: ByteArray): ByteArray? {
@@ -1653,59 +1767,66 @@ object MediaBitmapSupport {
         if (riffEnd < 12L) {
             return null
         }
-        val output = ByteArrayOutputStream(bytes.size)
-        output.write(bytes, 0, 12)
-        var offset = 12L
-        var sawImageChunk = false
-        while (offset < riffEnd) {
-            if (offset + 8L > riffEnd) {
-                return null
-            }
-            val startIndex = offset.toInt()
-            val fourCc = String(bytes, startIndex, 4, Charsets.US_ASCII)
-            val chunkSize = readUInt32LE(bytes, startIndex + 4)
-            val paddedSize = chunkSize + (chunkSize and 1L)
-            val dataEnd = offset + 8L + chunkSize
-            val chunkEnd = offset + 8L + paddedSize
-            if (dataEnd > riffEnd || chunkEnd > bytes.size.toLong()) {
-                return null
-            }
-            when (fourCc) {
-                "EXIF", "XMP " -> Unit
-                "VP8X" -> {
-                    if (chunkSize < 10L) {
-                        return null
+        val output = ZeroableByteArrayOutputStream(
+            initialCapacity = bytes.size,
+            maxBytes = bytes.size,
+        )
+        try {
+            output.write(bytes, 0, 12)
+            var offset = 12L
+            var sawImageChunk = false
+            while (offset < riffEnd) {
+                if (offset + 8L > riffEnd) {
+                    return null
+                }
+                val startIndex = offset.toInt()
+                val fourCc = String(bytes, startIndex, 4, Charsets.US_ASCII)
+                val chunkSize = readUInt32LE(bytes, startIndex + 4)
+                val paddedSize = chunkSize + (chunkSize and 1L)
+                val dataEnd = offset + 8L + chunkSize
+                val chunkEnd = offset + 8L + paddedSize
+                if (dataEnd > riffEnd || chunkEnd > bytes.size.toLong()) {
+                    return null
+                }
+                when (fourCc) {
+                    "EXIF", "XMP " -> Unit
+                    "VP8X" -> {
+                        if (chunkSize < 10L) {
+                            return null
+                        }
+                        output.write(bytes, startIndex, 8)
+                        val cleanedFlags = (bytes[startIndex + 8].toInt() and 0xFF) and 0xF3
+                        output.write(cleanedFlags)
+                        output.write(bytes, startIndex + 9, (chunkSize - 1L).toInt())
+                        if ((chunkSize and 1L) == 1L) {
+                            output.write(0)
+                        }
                     }
-                    output.write(bytes, startIndex, 8)
-                    val cleanedFlags = (bytes[startIndex + 8].toInt() and 0xFF) and 0xF3
-                    output.write(cleanedFlags)
-                    output.write(bytes, startIndex + 9, (chunkSize - 1L).toInt())
-                    if ((chunkSize and 1L) == 1L) {
-                        output.write(0)
+                    else -> {
+                        if (fourCc == "VP8 " || fourCc == "VP8L" || fourCc == "ANMF") {
+                            sawImageChunk = true
+                        }
+                        output.write(bytes, startIndex, (8L + chunkSize).toInt())
+                        if ((chunkSize and 1L) == 1L) {
+                            output.write(0)
+                        }
                     }
                 }
-                else -> {
-                    if (fourCc == "VP8 " || fourCc == "VP8L" || fourCc == "ANMF") {
-                        sawImageChunk = true
-                    }
-                    output.write(bytes, startIndex, (8L + chunkSize).toInt())
-                    if ((chunkSize and 1L) == 1L) {
-                        output.write(0)
-                    }
-                }
+                offset = chunkEnd
             }
-            offset = chunkEnd
+            if (!sawImageChunk) {
+                return null
+            }
+            val result = output.toByteArrayAndRelease()
+            val payloadSize = result.size - 8
+            result[4] = (payloadSize and 0xFF).toByte()
+            result[5] = ((payloadSize ushr 8) and 0xFF).toByte()
+            result[6] = ((payloadSize ushr 16) and 0xFF).toByte()
+            result[7] = ((payloadSize ushr 24) and 0xFF).toByte()
+            return result
+        } finally {
+            output.close()
         }
-        if (!sawImageChunk) {
-            return null
-        }
-        val result = output.toByteArray()
-        val payloadSize = result.size - 8
-        result[4] = (payloadSize and 0xFF).toByte()
-        result[5] = ((payloadSize ushr 8) and 0xFF).toByte()
-        result[6] = ((payloadSize ushr 16) and 0xFF).toByte()
-        result[7] = ((payloadSize ushr 24) and 0xFF).toByte()
-        return result
     }
 
     fun stripGifMetadata(bytes: ByteArray): ByteArray? {
@@ -1721,66 +1842,73 @@ object MediaBitmapSupport {
             }
             offset += gctSize
         }
-        val output = ByteArrayOutputStream(bytes.size)
-        output.write(bytes, 0, offset)
-        var sawImage = false
-        var sawTrailer = false
-        while (offset < bytes.size) {
-            when (bytes[offset].toInt() and 0xFF) {
-                0x3B -> {
-                    output.write(0x3B)
-                    sawTrailer = true
-                    break
-                }
-                0x2C -> {
-                    if (offset + 10 > bytes.size) {
-                        return null
+        val output = ZeroableByteArrayOutputStream(
+            initialCapacity = bytes.size,
+            maxBytes = bytes.size,
+        )
+        try {
+            output.write(bytes, 0, offset)
+            var sawImage = false
+            var sawTrailer = false
+            while (offset < bytes.size) {
+                when (bytes[offset].toInt() and 0xFF) {
+                    0x3B -> {
+                        output.write(0x3B)
+                        sawTrailer = true
+                        break
                     }
-                    val imagePacked = bytes[offset + 9].toInt() and 0xFF
-                    val lctSize = if ((imagePacked and 0x80) != 0) {
-                        3 * (1 shl ((imagePacked and 0x07) + 1))
-                    } else {
-                        0
-                    }
-                    val lzwMinOffset = offset + 10 + lctSize
-                    if (lzwMinOffset >= bytes.size) {
-                        return null
-                    }
-                    val blockEnd = findGifSubBlocksEnd(bytes, lzwMinOffset + 1)
-                    if (blockEnd < 0) {
-                        return null
-                    }
-                    output.write(bytes, offset, blockEnd - offset)
-                    sawImage = true
-                    offset = blockEnd
-                }
-                0x21 -> {
-                    if (offset + 2 > bytes.size) {
-                        return null
-                    }
-                    val label = bytes[offset + 1].toInt() and 0xFF
-                    val blockEnd = findGifSubBlocksEnd(bytes, offset + 2)
-                    if (blockEnd < 0) {
-                        return null
-                    }
-                    val keepExtension = when (label) {
-                        0xF9, 0x01 -> true
-                        0xFF -> {
-                            offset + 14 <= blockEnd &&
-                                (bytes[offset + 2].toInt() and 0xFF) == 11 &&
-                                String(bytes, offset + 3, 11, Charsets.US_ASCII) in ALLOWED_GIF_APPLICATION_IDS
+                    0x2C -> {
+                        if (offset + 10 > bytes.size) {
+                            return null
                         }
-                        else -> false
-                    }
-                    if (keepExtension) {
+                        val imagePacked = bytes[offset + 9].toInt() and 0xFF
+                        val lctSize = if ((imagePacked and 0x80) != 0) {
+                            3 * (1 shl ((imagePacked and 0x07) + 1))
+                        } else {
+                            0
+                        }
+                        val lzwMinOffset = offset + 10 + lctSize
+                        if (lzwMinOffset >= bytes.size) {
+                            return null
+                        }
+                        val blockEnd = findGifSubBlocksEnd(bytes, lzwMinOffset + 1)
+                        if (blockEnd < 0) {
+                            return null
+                        }
                         output.write(bytes, offset, blockEnd - offset)
+                        sawImage = true
+                        offset = blockEnd
                     }
-                    offset = blockEnd
+                    0x21 -> {
+                        if (offset + 2 > bytes.size) {
+                            return null
+                        }
+                        val label = bytes[offset + 1].toInt() and 0xFF
+                        val blockEnd = findGifSubBlocksEnd(bytes, offset + 2)
+                        if (blockEnd < 0) {
+                            return null
+                        }
+                        val keepExtension = when (label) {
+                            0xF9, 0x01 -> true
+                            0xFF -> {
+                                offset + 14 <= blockEnd &&
+                                    (bytes[offset + 2].toInt() and 0xFF) == 11 &&
+                                    String(bytes, offset + 3, 11, Charsets.US_ASCII) in ALLOWED_GIF_APPLICATION_IDS
+                            }
+                            else -> false
+                        }
+                        if (keepExtension) {
+                            output.write(bytes, offset, blockEnd - offset)
+                        }
+                        offset = blockEnd
+                    }
+                    else -> return null
                 }
-                else -> return null
             }
+            return if (sawImage && sawTrailer) output.toByteArrayAndRelease() else null
+        } finally {
+            output.close()
         }
-        return if (sawImage && sawTrailer) output.toByteArray() else null
     }
 
     fun isAnimatedGif(bytes: ByteArray): Boolean {

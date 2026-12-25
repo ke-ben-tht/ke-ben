@@ -3,11 +3,7 @@ package com.keben.app.core.design
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -16,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,8 +38,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
@@ -316,12 +314,13 @@ fun ReactionShield(
     kind: ReactionShieldKind,
     modifier: Modifier = Modifier,
     size: Dp = 72.dp,
+    isVisible: Boolean = true,
 ) {
     val markColor = KeBenTheme.colors.mark
     val reduceMotion = LocalReduceMotion.current
     val isInspection = LocalInspectionMode.current
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val isStatic = isInspection || reduceMotion || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isStatic = isInspection || reduceMotion
 
     var hasCompletedNod by remember { mutableStateOf(false) }
     var lastTriggeredMoodLevel by remember { mutableStateOf<Int?>(null) }
@@ -355,12 +354,16 @@ fun ReactionShield(
                 markColor = markColor,
                 hasCompletedNod = hasCompletedNod,
                 onNodCompleted = { hasCompletedNod = true },
+                lifecycleOwner = lifecycleOwner,
+                isVisible = isVisible,
                 modifier = decorativeModifier,
             )
         }
         ReactionShieldKind.Breathe -> {
             BreatheReactionShield(
                 markColor = markColor,
+                lifecycleOwner = lifecycleOwner,
+                isVisible = isVisible,
                 modifier = decorativeModifier,
             )
         }
@@ -371,6 +374,8 @@ fun ReactionShield(
                 markColor = markColor,
                 lastTriggeredMoodLevel = lastTriggeredMoodLevel,
                 onMoodTriggered = { triggeredLevel -> lastTriggeredMoodLevel = triggeredLevel },
+                lifecycleOwner = lifecycleOwner,
+                isVisible = isVisible,
                 modifier = decorativeModifier,
             )
         }
@@ -379,6 +384,8 @@ fun ReactionShield(
                 tone = kind.tone,
                 isSpeaking = kind.isSpeaking,
                 markColor = markColor,
+                lifecycleOwner = lifecycleOwner,
+                isVisible = isVisible,
                 modifier = decorativeModifier,
             )
         }
@@ -390,22 +397,29 @@ private fun NodReactionShield(
     markColor: Color,
     hasCompletedNod: Boolean,
     onNodCompleted: () -> Unit,
+    lifecycleOwner: LifecycleOwner,
+    isVisible: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val progress = remember { Animatable(if (hasCompletedNod) 1f else 0f) }
     val pathCache = remember { ShieldMarkPathCache() }
 
-    LaunchedEffect(hasCompletedNod) {
-        if (!hasCompletedNod) {
-            progress.snapTo(0f)
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = nodDurationMillis,
-                    easing = LinearEasing,
-                ),
-            )
-            onNodCompleted()
+    LaunchedEffect(hasCompletedNod, isVisible, lifecycleOwner) {
+        if (!isVisible || hasCompletedNod) {
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (!hasCompletedNod) {
+                progress.snapTo(0f)
+                progress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = nodDurationMillis,
+                        easing = LinearEasing,
+                    ),
+                )
+                onNodCompleted()
+            }
         }
     }
 
@@ -432,26 +446,35 @@ private fun NodReactionShield(
 @Composable
 private fun BreatheReactionShield(
     markColor: Color,
+    lifecycleOwner: LifecycleOwner,
+    isVisible: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "reactionShieldBreathe")
-    val phaseState = infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = breatheDurationMillis,
-                easing = LinearEasing,
-            ),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "reactionShieldBreathePhase",
-    )
+    val phaseState = remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(lifecycleOwner, isVisible) {
+        if (!isVisible) {
+            return@LaunchedEffect
+        }
+        val cycleDurationNanos = breatheDurationMillis.toDouble() * 1_000_000.0
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var lastFrameNanos = 0L
+            while (isActive) {
+                val frameNanos = withFrameNanos { it }
+                if (lastFrameNanos != 0L) {
+                    val deltaNanos = (frameNanos - lastFrameNanos).coerceAtLeast(0L)
+                    val nextPhase = (phaseState.floatValue + (deltaNanos / cycleDurationNanos).toFloat()) % 1f
+                    phaseState.floatValue = nextPhase
+                }
+                lastFrameNanos = frameNanos
+            }
+        }
+    }
 
     Box(
         modifier = modifier
             .graphicsLayer {
-                val breatheScale = (1.02 - 0.02 * cos(phaseState.value * 2.0 * PI)).toFloat()
+                val breatheScale = (1.02 - 0.02 * cos(phaseState.floatValue * 2.0 * PI)).toFloat()
                 scaleX = breatheScale
                 scaleY = breatheScale
             }
@@ -533,6 +556,8 @@ private fun MoodReactionShield(
     markColor: Color,
     lastTriggeredMoodLevel: Int?,
     onMoodTriggered: (Int?) -> Unit,
+    lifecycleOwner: LifecycleOwner,
+    isVisible: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val smileCurve = remember { Animatable(restingReactionPose.smileCurve) }
@@ -541,102 +566,107 @@ private fun MoodReactionShield(
     val bodyOffsetY = remember { Animatable(0f) }
     val pathCache = remember { ShieldMarkPathCache() }
 
-    LaunchedEffect(level) {
-        if (level == lastTriggeredMoodLevel) {
+    LaunchedEffect(level, isVisible, lifecycleOwner) {
+        if (!isVisible || level == lastTriggeredMoodLevel) {
             return@LaunchedEffect
         }
-        onMoodTriggered(level)
-        if (level == null) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (level == lastTriggeredMoodLevel) {
+                return@repeatOnLifecycle
+            }
+            onMoodTriggered(level)
+            if (level == null) {
+                coroutineScope {
+                    launch {
+                        smileCurve.animateTo(
+                            targetValue = restingReactionPose.smileCurve,
+                            animationSpec = tween(
+                                durationMillis = moodTransitionDurationMillis,
+                                easing = smoothCubicEasing,
+                            ),
+                        )
+                    }
+                    launch {
+                        smileScaleX.animateTo(
+                            targetValue = restingReactionPose.smileScaleX,
+                            animationSpec = tween(
+                                durationMillis = moodTransitionDurationMillis,
+                                easing = smoothCubicEasing,
+                            ),
+                        )
+                    }
+                    launch {
+                        bodyTiltDegrees.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(
+                                durationMillis = moodTransitionDurationMillis,
+                                easing = smoothCubicEasing,
+                            ),
+                        )
+                    }
+                    launch {
+                        bodyOffsetY.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(
+                                durationMillis = moodTransitionDurationMillis,
+                                easing = smoothCubicEasing,
+                            ),
+                        )
+                    }
+                }
+                return@repeatOnLifecycle
+            }
+
+            val peakHopOffsetY = if (level == 5) -8f / shieldUnitExtent else 0f
             coroutineScope {
                 launch {
                     smileCurve.animateTo(
                         targetValue = restingReactionPose.smileCurve,
-                        animationSpec = tween(
-                            durationMillis = moodTransitionDurationMillis,
-                            easing = smoothCubicEasing,
-                        ),
+                        animationSpec = keyframes {
+                            durationMillis = moodTotalDurationMillis
+                            smileCurve.value at 0 using smoothCubicEasing
+                            targetPose.smileCurve at moodEnterEndMillis using LinearEasing
+                            targetPose.smileCurve at moodHoldEndMillis using smoothCubicEasing
+                            restingReactionPose.smileCurve at moodTotalDurationMillis
+                        },
                     )
                 }
                 launch {
                     smileScaleX.animateTo(
                         targetValue = restingReactionPose.smileScaleX,
-                        animationSpec = tween(
-                            durationMillis = moodTransitionDurationMillis,
-                            easing = smoothCubicEasing,
-                        ),
+                        animationSpec = keyframes {
+                            durationMillis = moodTotalDurationMillis
+                            smileScaleX.value at 0 using smoothCubicEasing
+                            targetPose.smileScaleX at moodEnterEndMillis using LinearEasing
+                            targetPose.smileScaleX at moodHoldEndMillis using smoothCubicEasing
+                            restingReactionPose.smileScaleX at moodTotalDurationMillis
+                        },
                     )
                 }
                 launch {
                     bodyTiltDegrees.animateTo(
                         targetValue = 0f,
-                        animationSpec = tween(
-                            durationMillis = moodTransitionDurationMillis,
-                            easing = smoothCubicEasing,
-                        ),
+                        animationSpec = keyframes {
+                            durationMillis = moodTotalDurationMillis
+                            bodyTiltDegrees.value at 0 using smoothCubicEasing
+                            targetPose.bodyTiltDegrees at moodEnterEndMillis using LinearEasing
+                            targetPose.bodyTiltDegrees at moodHoldEndMillis using smoothCubicEasing
+                            0f at moodTotalDurationMillis
+                        },
                     )
                 }
                 launch {
                     bodyOffsetY.animateTo(
                         targetValue = 0f,
-                        animationSpec = tween(
-                            durationMillis = moodTransitionDurationMillis,
-                            easing = smoothCubicEasing,
-                        ),
+                        animationSpec = keyframes {
+                            durationMillis = moodHopEndMillis
+                            bodyOffsetY.value at 0 using smoothCubicEasing
+                            0f at moodEnterEndMillis using smoothCubicEasing
+                            peakHopOffsetY at moodHopPeakMillis using smoothCubicEasing
+                            0f at moodHopEndMillis
+                        },
                     )
                 }
-            }
-            return@LaunchedEffect
-        }
-
-        val peakHopOffsetY = if (level == 5) -8f / shieldUnitExtent else 0f
-        coroutineScope {
-            launch {
-                smileCurve.animateTo(
-                    targetValue = restingReactionPose.smileCurve,
-                    animationSpec = keyframes {
-                        durationMillis = moodTotalDurationMillis
-                        smileCurve.value at 0 using smoothCubicEasing
-                        targetPose.smileCurve at moodEnterEndMillis using LinearEasing
-                        targetPose.smileCurve at moodHoldEndMillis using smoothCubicEasing
-                        restingReactionPose.smileCurve at moodTotalDurationMillis
-                    },
-                )
-            }
-            launch {
-                smileScaleX.animateTo(
-                    targetValue = restingReactionPose.smileScaleX,
-                    animationSpec = keyframes {
-                        durationMillis = moodTotalDurationMillis
-                        smileScaleX.value at 0 using smoothCubicEasing
-                        targetPose.smileScaleX at moodEnterEndMillis using LinearEasing
-                        targetPose.smileScaleX at moodHoldEndMillis using smoothCubicEasing
-                        restingReactionPose.smileScaleX at moodTotalDurationMillis
-                    },
-                )
-            }
-            launch {
-                bodyTiltDegrees.animateTo(
-                    targetValue = 0f,
-                    animationSpec = keyframes {
-                        durationMillis = moodTotalDurationMillis
-                        bodyTiltDegrees.value at 0 using smoothCubicEasing
-                        targetPose.bodyTiltDegrees at moodEnterEndMillis using LinearEasing
-                        targetPose.bodyTiltDegrees at moodHoldEndMillis using smoothCubicEasing
-                        0f at moodTotalDurationMillis
-                    },
-                )
-            }
-            launch {
-                bodyOffsetY.animateTo(
-                    targetValue = 0f,
-                    animationSpec = keyframes {
-                        durationMillis = moodHopEndMillis
-                        bodyOffsetY.value at 0 using smoothCubicEasing
-                        0f at moodEnterEndMillis using smoothCubicEasing
-                        peakHopOffsetY at moodHopPeakMillis using smoothCubicEasing
-                        0f at moodHopEndMillis
-                    },
-                )
             }
         }
     }
@@ -732,6 +762,8 @@ private fun SpeakReactionShield(
     tone: ReactionShieldTone,
     isSpeaking: Boolean,
     markColor: Color,
+    lifecycleOwner: LifecycleOwner,
+    isVisible: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val currentTone by rememberUpdatedState(tone)
@@ -740,22 +772,27 @@ private fun SpeakReactionShield(
     val pathCache = remember { ShieldMarkPathCache() }
     val frameTickState = remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(Unit) {
-        var lastFrameNanos = 0L
-        while (isActive) {
-            val frameNanos = withFrameNanos { it }
-            val deltaSeconds = if (lastFrameNanos == 0L) {
-                speakDefaultDeltaSeconds
-            } else {
-                ((frameNanos - lastFrameNanos) / speakNanosPerSecond).toFloat()
+    LaunchedEffect(lifecycleOwner, isVisible) {
+        if (!isVisible) {
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var lastFrameNanos = 0L
+            while (isActive) {
+                val frameNanos = withFrameNanos { it }
+                val deltaSeconds = if (lastFrameNanos == 0L) {
+                    speakDefaultDeltaSeconds
+                } else {
+                    ((frameNanos - lastFrameNanos) / speakNanosPerSecond).toFloat()
+                }
+                lastFrameNanos = frameNanos
+                motionState.advance(
+                    deltaSeconds = deltaSeconds,
+                    targetPose = currentTone.targetPose,
+                    isSpeaking = currentIsSpeaking,
+                )
+                frameTickState.longValue = frameNanos
             }
-            lastFrameNanos = frameNanos
-            motionState.advance(
-                deltaSeconds = deltaSeconds,
-                targetPose = currentTone.targetPose,
-                isSpeaking = currentIsSpeaking,
-            )
-            frameTickState.longValue = frameNanos
         }
     }
 
@@ -902,8 +939,8 @@ class ShieldMarkPathCache {
             !hasOpenEyes ||
             lastOpenEyeScaleX != scaleX ||
             lastOpenEyeScaleY != scaleY ||
-            lastOpenEyeOffsetX != offsetX ||
-            lastOpenEyeOffsetY != offsetY
+            abs(offsetX - lastOpenEyeOffsetX) >= 0.02f ||
+            abs(offsetY - lastOpenEyeOffsetY) >= 0.02f
         ) {
             openEyesPath.rewind()
             populateOpenEyesPath(

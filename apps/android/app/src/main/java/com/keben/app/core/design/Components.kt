@@ -103,6 +103,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
@@ -110,6 +113,7 @@ import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
 import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
@@ -129,6 +133,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -214,39 +219,24 @@ fun AppCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = KeBenTheme.colors
-    val reduceMotion = LocalReduceMotion.current
     val cardBorder = remember(colors.cardStroke) {
         BorderStroke(1.dp, colors.cardStroke)
     }
 
     if (onClick != null) {
-        val interactionSource = remember { MutableInteractionSource() }
-        val isPressed by interactionSource.collectIsPressedAsState()
-        val scaleState = animateFloatAsState(
-            targetValue = if (isPressed && !reduceMotion) pressedCardScale else 1f,
-            animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-            label = "appCardScale",
-        )
-        val alphaState = animateFloatAsState(
-            targetValue = if (isPressed) pressedCardAlpha else 1f,
-            animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
-            label = "appCardAlpha",
-        )
-
         Surface(
             onClick = onClick,
-            modifier = modifier.graphicsLayer {
-                scaleX = scaleState.value
-                scaleY = scaleState.value
-                alpha = alphaState.value
-            },
+            modifier = modifier.pressScaleAlpha(
+                enabled = true,
+                pressedScale = pressedCardScale,
+                pressedAlpha = pressedCardAlpha,
+            ),
             shape = appCardShape,
             color = colors.cardBackground,
             contentColor = colors.textPrimary,
             border = cardBorder,
             shadowElevation = 0.dp,
             tonalElevation = 0.dp,
-            interactionSource = interactionSource,
         ) {
             Column(
                 modifier = Modifier.padding(padding),
@@ -437,18 +427,6 @@ fun ProminentCapsuleButton(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val reduceMotion = LocalReduceMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (isPressed && enabled && !loading && !reduceMotion) {
-            pressedCardScale
-        } else {
-            1f
-        },
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "prominentButtonScale",
-    )
 
     val activeFill = if (isDestructive) colors.prominentRedFill else colors.prominentAccentFill
     val disabledFill = if (loading) activeFill.copy(alpha = 0.88f) else activeFill.copy(alpha = 0.42f)
@@ -459,10 +437,11 @@ fun ProminentCapsuleButton(
         onClick = onClick,
         modifier = modifier
             .defaultMinSize(minHeight = AppLayout.primaryButtonMinHeight)
-            .graphicsLayer {
-                scaleX = scaleState.value
-                scaleY = scaleState.value
-            }
+            .pressScaleAlpha(
+                enabled = isInteractive,
+                pressedScale = pressedCardScale,
+                pressedAlpha = 1f,
+            )
             .semantics {
                 if (loading) {
                     stateDescription = "Đang xử lý"
@@ -484,7 +463,6 @@ fun ProminentCapsuleButton(
             disabledElevation = 0.dp,
         ),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-        interactionSource = interactionSource,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -526,14 +504,6 @@ fun SecondaryCapsuleButton(
     val typography = KeBenTheme.typography
     val isDark = KeBenTheme.isDark
     val isHighContrast = KeBenTheme.isHighContrast
-    val reduceMotion = LocalReduceMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (isPressed && enabled && !reduceMotion) pressedCardScale else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "secondaryButtonScale",
-    )
 
     val resolvedContentTint = tint ?: colors.accentText
     val containerColor = if (tint != null) {
@@ -556,10 +526,11 @@ fun SecondaryCapsuleButton(
         onClick = onClick,
         modifier = modifier
             .defaultMinSize(minHeight = AppLayout.secondaryButtonMinHeight)
-            .graphicsLayer {
-                scaleX = scaleState.value
-                scaleY = scaleState.value
-            },
+            .pressScaleAlpha(
+                enabled = enabled,
+                pressedScale = pressedCardScale,
+                pressedAlpha = 1f,
+            ),
         enabled = enabled,
         shape = CircleShape,
         colors = ButtonDefaults.outlinedButtonColors(
@@ -570,7 +541,6 @@ fun SecondaryCapsuleButton(
         ),
         border = BorderStroke(1.dp, borderColor),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-        interactionSource = interactionSource,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1782,6 +1752,221 @@ private class HorizontalShakeNode(
                     val damping = 1f - currentPhase
                     val angle = currentPhase * fullTurnRadians * horizontalShakeCycles
                     translationX = amountPx * damping * sin(angle)
+                }
+            }
+        }
+    }
+}
+
+fun Modifier.pressScaleAlpha(
+    enabled: Boolean = true,
+    pressedScale: Float = pressedCardScale,
+    pressedAlpha: Float = 1f,
+): Modifier = this then PressScaleAlphaElement(
+    enabled = enabled,
+    pressedScale = pressedScale,
+    pressedAlpha = pressedAlpha,
+)
+
+private class PressScaleAlphaElement(
+    private val enabled: Boolean,
+    private val pressedScale: Float,
+    private val pressedAlpha: Float,
+) : ModifierNodeElement<PressScaleAlphaNode>() {
+    override fun create(): PressScaleAlphaNode = PressScaleAlphaNode(
+        enabled = enabled,
+        pressedScale = pressedScale,
+        pressedAlpha = pressedAlpha,
+    )
+
+    override fun update(node: PressScaleAlphaNode) {
+        node.updateConfig(
+            enabled = enabled,
+            pressedScale = pressedScale,
+            pressedAlpha = pressedAlpha,
+        )
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "pressScaleAlpha"
+        properties["enabled"] = enabled
+        properties["pressedScale"] = pressedScale
+        properties["pressedAlpha"] = pressedAlpha
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PressScaleAlphaElement) return false
+        return enabled == other.enabled &&
+            pressedScale == other.pressedScale &&
+            pressedAlpha == other.pressedAlpha
+    }
+
+    override fun hashCode(): Int {
+        var result = enabled.hashCode()
+        result = 31 * result + pressedScale.hashCode()
+        result = 31 * result + pressedAlpha.hashCode()
+        return result
+    }
+}
+
+private class PressScaleAlphaNode(
+    private var enabled: Boolean,
+    private var pressedScale: Float,
+    private var pressedAlpha: Float,
+) : Modifier.Node(),
+    LayoutModifierNode,
+    PointerInputModifierNode,
+    CompositionLocalConsumerModifierNode {
+    private val scaleAnimatable = Animatable(1f)
+    private val alphaAnimatable = Animatable(1f)
+    private var scaleJob: Job? = null
+    private var alphaJob: Job? = null
+    private var isPressed: Boolean = false
+
+    fun updateConfig(
+        enabled: Boolean,
+        pressedScale: Float,
+        pressedAlpha: Float,
+    ) {
+        val wasEnabled = this.enabled
+        this.enabled = enabled
+        this.pressedScale = pressedScale
+        this.pressedAlpha = pressedAlpha
+        if (wasEnabled && !enabled && isPressed) {
+            setPressed(false)
+        }
+    }
+
+    override fun onAttach() {
+        isPressed = false
+        if (scaleAnimatable.value != 1f || alphaAnimatable.value != 1f) {
+            scaleJob?.cancel()
+            alphaJob?.cancel()
+            scaleJob = coroutineScope.launch { scaleAnimatable.snapTo(1f) }
+            alphaJob = coroutineScope.launch { alphaAnimatable.snapTo(1f) }
+        }
+    }
+
+    override fun onDetach() {
+        isPressed = false
+        scaleJob?.cancel()
+        alphaJob?.cancel()
+        scaleJob = null
+        alphaJob = null
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (pass != PointerEventPass.Final) {
+            return
+        }
+        if (!enabled) {
+            if (isPressed) {
+                setPressed(false)
+            }
+            return
+        }
+        when (pointerEvent.type) {
+            PointerEventType.Press -> {
+                val hasUnconsumedDown = pointerEvent.changes.any { change ->
+                    change.pressed && !change.isConsumed
+                }
+                if (hasUnconsumedDown) {
+                    setPressed(true)
+                }
+            }
+
+            PointerEventType.Move -> {
+                if (isPressed) {
+                    val stillPressedInside = pointerEvent.changes.any { change ->
+                        change.pressed &&
+                            !change.isConsumed &&
+                            change.position.x >= 0f &&
+                            change.position.y >= 0f &&
+                            change.position.x <= bounds.width.toFloat() &&
+                            change.position.y <= bounds.height.toFloat()
+                    }
+                    if (!stillPressedInside) {
+                        setPressed(false)
+                    }
+                }
+            }
+
+            PointerEventType.Release,
+            PointerEventType.Exit,
+            -> {
+                if (isPressed && pointerEvent.changes.none { change -> change.pressed }) {
+                    setPressed(false)
+                }
+            }
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        if (isPressed) {
+            setPressed(false)
+        }
+    }
+
+    private fun setPressed(pressed: Boolean) {
+        if (isPressed == pressed) {
+            return
+        }
+        isPressed = pressed
+        if (!isAttached) {
+            return
+        }
+        val reduceMotion = currentValueOf(LocalReduceMotion)
+        val targetScale = if (pressed && enabled && !reduceMotion) pressedScale else 1f
+        val targetAlpha = if (pressed && enabled) pressedAlpha else 1f
+
+        if (scaleAnimatable.value != targetScale || scaleAnimatable.targetValue != targetScale) {
+            scaleJob?.cancel()
+            scaleJob = coroutineScope.launch {
+                if (reduceMotion) {
+                    scaleAnimatable.snapTo(targetScale)
+                } else {
+                    scaleAnimatable.animateTo(
+                        targetValue = targetScale,
+                        animationSpec = AppMotion.snappySpring,
+                    )
+                }
+            }
+        }
+        if (alphaAnimatable.value != targetAlpha || alphaAnimatable.targetValue != targetAlpha) {
+            alphaJob?.cancel()
+            alphaJob = coroutineScope.launch {
+                if (reduceMotion) {
+                    alphaAnimatable.snapTo(targetAlpha)
+                } else {
+                    alphaAnimatable.animateTo(
+                        targetValue = targetAlpha,
+                        animationSpec = AppMotion.feedbackTween,
+                    )
+                }
+            }
+        }
+    }
+
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints,
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(x = 0, y = 0) {
+                val currentScale = scaleAnimatable.value
+                val currentAlpha = alphaAnimatable.value
+                if (currentScale != 1f) {
+                    scaleX = currentScale
+                    scaleY = currentScale
+                }
+                if (currentAlpha != 1f) {
+                    alpha = currentAlpha
                 }
             }
         }

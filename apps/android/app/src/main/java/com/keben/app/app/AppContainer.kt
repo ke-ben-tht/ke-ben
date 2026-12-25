@@ -164,6 +164,7 @@ class AppContainer(context: Context) {
             modifiedBeforeMillis = launchCutoffMillis,
         )
         applicationScope.launch {
+            biometrics.refreshCanAuthenticate()
             appState.isInitialSessionLoaded.first { loaded -> loaded }
             reconcileVaultForUser(appState.currentSession?.userId)
             _vaultStore.value.hydrateInitialStateIfNeeded()
@@ -291,6 +292,7 @@ class AppContainer(context: Context) {
     private fun handleEnterBackground() {
         notifications.setActiveThread(null)
         notifications.requestFriendsReconcile()
+        notifications.requestCasesReconcile()
         notifications.flushSnapshot()
         notifications.scheduleBackgroundRefreshIfNeeded(appState.currentSession)
     }
@@ -313,8 +315,9 @@ class AppContainer(context: Context) {
             if (!restoredPendingSession) {
                 _foregroundResumeNonce.update { current -> current + 1L }
             }
+            biometrics.refreshCanAuthenticate()
             _vaultStore.value.hydrateInitialStateIfNeeded()
-            _vaultStore.value.refreshBiometricsStateAsync()
+            _vaultStore.value.refreshExistingVaultDataAsync()
             if (restoredPendingSession || didAutoLockInBackground) {
                 appState.restoreSession()
             }
@@ -333,7 +336,9 @@ class AppContainer(context: Context) {
             tempDirProvider = { vaultTempDirectoryFor(userScope) },
             secureStore = secureKeyValueStore,
             userScope = userScope,
-            biometricsAvailable = { biometrics.canAuthenticate() },
+            biometricsAvailable = { biometrics.canAuthenticateState.value },
+            biometricsState = biometrics.canAuthenticateState,
+            refreshBiometricsAction = { biometrics.refreshCanAuthenticate() },
             pdfExporter = VaultPdfExporter(context = appContext),
             deferInitialProbe = true,
             shareDirProvider = { vaultShareDirectory },

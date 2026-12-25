@@ -1,5 +1,6 @@
 package com.keben.app.core.models
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -14,6 +15,7 @@ val KeBenJson: Json = Json {
     encodeDefaults = true
 }
 
+@Immutable
 @Serializable
 data class UserPreferences(
     @SerialName("quick_report_label")
@@ -49,6 +51,7 @@ data class UserPreferences(
         get() = discreetNotifications == true
 }
 
+@Immutable
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class AuthSession(
@@ -83,6 +86,7 @@ data class AuthSession(
         get() = name.ifEmpty { username }
 }
 
+@Immutable
 @Serializable
 data class UserProfile(
     val id: String,

@@ -418,6 +418,9 @@ class MessageNotificationCenter private constructor(
     private val _requiresFriendsReconcile = MutableStateFlow(true)
     val requiresFriendsReconcile: StateFlow<Boolean> = _requiresFriendsReconcile.asStateFlow()
 
+    private val _requiresCasesReconcile = MutableStateFlow(true)
+    val requiresCasesReconcile: StateFlow<Boolean> = _requiresCasesReconcile.asStateFlow()
+
     private val _dailyReminderEnabled = MutableStateFlow(false)
     val dailyReminderEnabled: StateFlow<Boolean> = _dailyReminderEnabled.asStateFlow()
 
@@ -432,6 +435,9 @@ class MessageNotificationCenter private constructor(
 
     val hasFriendsBaseline: Boolean
         get() = synchronized(stateLock) { tracker.snapshot.hasFriendsBaseline }
+
+    val hasCasesBaseline: Boolean
+        get() = synchronized(stateLock) { tracker.snapshot.hasCasesBaseline }
 
     val isSyncInProgress: Boolean
         get() = synchronized(stateLock) { isSyncing }
@@ -462,6 +468,8 @@ class MessageNotificationCenter private constructor(
     private var syncEpoch: Long = 0L
     private var needsFriendsReconcile: Boolean = true
     private var friendsReconcileEpoch: Long = 0L
+    private var needsCasesReconcile: Boolean = true
+    private var casesReconcileEpoch: Long = 0L
 
     private var persistGeneration: Long = 0L
     private var persistDebounceJob: Job? = null
@@ -532,11 +540,17 @@ class MessageNotificationCenter private constructor(
             override val hasFriendsBaseline: Boolean
                 get() = this@MessageNotificationCenter.hasFriendsBaseline
 
+            override val hasCasesBaseline: Boolean
+                get() = this@MessageNotificationCenter.hasCasesBaseline
+
             override val isSyncInProgress: Boolean
                 get() = this@MessageNotificationCenter.isSyncInProgress
 
             override val requiresFriendsReconcile: Boolean
                 get() = this@MessageNotificationCenter.requiresFriendsReconcile.value
+
+            override val requiresCasesReconcile: Boolean
+                get() = this@MessageNotificationCenter.requiresCasesReconcile.value
 
             override fun bindSession(session: AuthSession?) {
                 this@MessageNotificationCenter.bindSession(session)
@@ -556,6 +570,10 @@ class MessageNotificationCenter private constructor(
 
             override fun requestFriendsReconcile() {
                 this@MessageNotificationCenter.requestFriendsReconcile()
+            }
+
+            override fun requestCasesReconcile() {
+                this@MessageNotificationCenter.requestCasesReconcile()
             }
 
             override suspend fun awaitInFlightSync(): MessageSyncOutcome? =
@@ -614,12 +632,14 @@ class MessageNotificationCenter private constructor(
                 session: AuthSession,
                 force: Boolean,
                 skipFriendsFetch: Boolean,
+                skipCasesFetch: Boolean,
                 casesProvider: (suspend () -> List<CaseItem>)?,
                 onAuthError: ((ApiError) -> Unit)?,
             ): MessageSyncOutcome = this@MessageNotificationCenter.syncNow(
                 session = session,
                 force = force,
                 skipFriends = skipFriendsFetch,
+                skipCases = skipCasesFetch,
                 casesProvider = casesProvider,
                 onAuthError = onAuthError,
                 api = api,
@@ -674,6 +694,8 @@ class MessageNotificationCenter private constructor(
             syncEpoch += 1L
             needsFriendsReconcile = true
             friendsReconcileEpoch += 1L
+            needsCasesReconcile = true
+            casesReconcileEpoch += 1L
             bindGeneration += 1L
             boundUserId = nextUserId
             boundSession = if (nextUserId != null) session else null
@@ -692,6 +714,7 @@ class MessageNotificationCenter private constructor(
                 _isPermissionDenied.value = false
                 _pendingRoute.value = null
                 updateRequiresFriendsReconcileLocked()
+                updateRequiresCasesReconcileLocked()
                 shouldClearNotifications = true
             } else {
                 val existingRoute = _pendingRoute.value
@@ -703,6 +726,7 @@ class MessageNotificationCenter private constructor(
                 publishUnreadStateLocked()
                 _isInAppTrackingEnabled.value = readEnabledPreferenceLocked(nextUserId) != false
                 updateRequiresFriendsReconcileLocked()
+                updateRequiresCasesReconcileLocked()
                 shouldLaunchHydration = true
             }
         }
@@ -758,6 +782,14 @@ class MessageNotificationCenter private constructor(
         }
     }
 
+    fun requestCasesReconcile() {
+        synchronized(stateLock) {
+            needsCasesReconcile = true
+            casesReconcileEpoch += 1L
+            updateRequiresCasesReconcileLocked()
+        }
+    }
+
     suspend fun awaitInFlightSync(): MessageSyncOutcome? {
         val activeDeferred = synchronized(stateLock) {
             if (isSyncing) inFlightSyncDeferred else null
@@ -769,6 +801,7 @@ class MessageNotificationCenter private constructor(
         session: AuthSession,
         force: Boolean = false,
         skipFriends: Boolean = false,
+        skipCases: Boolean = false,
         casesProvider: (suspend () -> List<CaseItem>)? = null,
         onAuthError: ((ApiError) -> Unit)? = null,
         api: APIClient = apiProvider(),
@@ -781,13 +814,15 @@ class MessageNotificationCenter private constructor(
             bindSession(session)
         }
         ensureHydratedForSession(session.userId)
-        withContext(Dispatchers.IO) {
-            refreshPermissionStateInternal()
-        }
 
         val expectedUserId = session.userId
         val startState = synchronized(stateLock) {
             if (boundUserId != expectedUserId || !_isInAppTrackingEnabled.value || isSyncing) {
+                return MessageSyncOutcome.Skipped
+            }
+            val shouldFetchFriends = !skipFriends || needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline
+            val shouldFetchCases = !skipCases || needsCasesReconcile || !tracker.snapshot.hasCasesBaseline
+            if (!shouldFetchFriends && !shouldFetchCases) {
                 return MessageSyncOutcome.Skipped
             }
             val nowElapsedMs = monotonicElapsedMs()
@@ -805,7 +840,9 @@ class MessageNotificationCenter private constructor(
             SyncStartState(
                 epochAtStart = syncEpoch,
                 reconcileEpochAtStart = friendsReconcileEpoch,
-                shouldFetchFriends = !skipFriends || needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline,
+                casesReconcileEpochAtStart = casesReconcileEpoch,
+                shouldFetchFriends = shouldFetchFriends,
+                shouldFetchCases = shouldFetchCases,
                 previousSnapshot = tracker.snapshot,
                 deferred = deferred,
             )
@@ -819,10 +856,12 @@ class MessageNotificationCenter private constructor(
                 } else {
                     null
                 }
-                val casesDeferred = async {
-                    fetchCasesSafe(api, session, casesProvider)
+                val casesDeferred = if (startState.shouldFetchCases) {
+                    async { fetchCasesSafe(api, session, casesProvider) }
+                } else {
+                    null
                 }
-                friendsDeferred?.await() to casesDeferred.await()
+                friendsDeferred?.await() to casesDeferred?.await()
             }
             val friendsOutcome = fetched.first
             val casesOutcome = fetched.second
@@ -834,6 +873,8 @@ class MessageNotificationCenter private constructor(
             var hadAnySuccess = false
             var friendsFetchedSuccessfully = false
             var friendDetailsHadFailure = false
+            var casesFetchedSuccessfully = false
+            var caseDetailsHadFailure = false
             var friendsList: List<FriendEntry>? = null
             var casesList: List<CaseItem>? = null
 
@@ -855,20 +896,23 @@ class MessageNotificationCenter private constructor(
                 )
             }
 
-            casesOutcome.fold(
-                onSuccess = { cases ->
-                    hadAnySuccess = true
-                    casesList = cases
-                },
-                onFailure = { error ->
-                    if (error is ApiError) {
-                        onAuthError?.invoke(error)
-                        if (!isSyncStillValid(expectedUserId, startState.epochAtStart)) {
-                            return MessageSyncOutcome.Skipped
+            if (casesOutcome != null) {
+                casesOutcome.fold(
+                    onSuccess = { cases ->
+                        hadAnySuccess = true
+                        casesFetchedSuccessfully = true
+                        casesList = cases
+                    },
+                    onFailure = { error ->
+                        if (error is ApiError) {
+                            onAuthError?.invoke(error)
+                            if (!isSyncStillValid(expectedUserId, startState.epochAtStart)) {
+                                return MessageSyncOutcome.Skipped
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
 
             val reconcileBatch = synchronized(stateLock) {
                 if (boundUserId != expectedUserId || syncEpoch != startState.epochAtStart || !_isInAppTrackingEnabled.value) {
@@ -879,6 +923,7 @@ class MessageNotificationCenter private constructor(
                     var nextHasMoreChangedFriends = false
                     var nextChangedFriendIds: List<String> = emptyList()
                     var nextFriendMap: Map<String, FriendEntry> = emptyMap()
+                    var nextHasMoreChangedCases = false
                     var nextChangedCaseIds: List<String> = emptyList()
 
                     val loadedFriends = friendsList
@@ -900,6 +945,7 @@ class MessageNotificationCenter private constructor(
                         for (prunedId in result.prunedCaseIds) {
                             removedTags.add(MessageThreadKey.CaseThread(prunedId).notificationIdentifier)
                         }
+                        nextHasMoreChangedCases = result.changedCaseIds.size > MAX_DETAIL_CHECKS_PER_SYNC
                         nextChangedCaseIds = result.changedCaseIds.take(MAX_DETAIL_CHECKS_PER_SYNC)
                     }
 
@@ -908,6 +954,7 @@ class MessageNotificationCenter private constructor(
                         hasMoreChangedFriends = nextHasMoreChangedFriends,
                         changedFriendIds = nextChangedFriendIds,
                         friendMap = nextFriendMap,
+                        hasMoreChangedCases = nextHasMoreChangedCases,
                         changedCaseIds = nextChangedCaseIds,
                     )
                 }
@@ -955,6 +1002,7 @@ class MessageNotificationCenter private constructor(
                             fetchedCaseDetails.add(caseId to detail)
                         },
                         onFailure = { error ->
+                            caseDetailsHadFailure = true
                             if (error is ApiError) {
                                 onAuthError?.invoke(error)
                                 if (!isSyncStillValid(expectedUserId, startState.epochAtStart)) {
@@ -1034,6 +1082,16 @@ class MessageNotificationCenter private constructor(
                         needsFriendsReconcile = false
                     }
                     updateRequiresFriendsReconcileLocked()
+
+                    val reconciledCases = casesFetchedSuccessfully &&
+                        !caseDetailsHadFailure &&
+                        !reconcileBatch.hasMoreChangedCases &&
+                        casesReconcileEpoch == startState.casesReconcileEpochAtStart
+                    if (reconciledCases) {
+                        needsCasesReconcile = false
+                    }
+                    updateRequiresCasesReconcileLocked()
+
                     publishUnreadStateLocked()
                     val currentSnapshot = tracker.snapshot
                     SyncCommitResult(
@@ -1068,12 +1126,14 @@ class MessageNotificationCenter private constructor(
                 reconcileBatch.hasMoreChangedFriends
             val friendsFailed = startState.shouldFetchFriends &&
                 (!friendsFetchedSuccessfully || friendDetailsHadFailure)
+            val casesFailed = startState.shouldFetchCases &&
+                (!casesFetchedSuccessfully || caseDetailsHadFailure)
 
             finalOutcome = MessageSyncOutcome(
                 hadAnySuccess = hadAnySuccess,
                 reconciledFriends = commitResult.reconciledFriends,
                 hasMoreChangedFriends = madeForwardFriendsPagination,
-                failed = !hadAnySuccess || friendsFailed,
+                failed = !hadAnySuccess || friendsFailed || casesFailed,
             )
             return finalOutcome
         } finally {
@@ -1475,11 +1535,30 @@ class MessageNotificationCenter private constructor(
     }
 
     fun handleNotificationIntent(intent: Intent?): Boolean {
-        if (intent == null || !hasValidIntentNonce(intent)) {
+        if (intent == null) {
             return false
         }
         val route = parseNotificationRoute(intent) ?: return false
-        setPendingRoute(route)
+        val nonceCandidate = intent.getStringExtra(EXTRA_NOTIFICATION_NONCE)
+            ?.takeIf { value -> value.isNotEmpty() }
+            ?: return false
+        val cachedExpected = cachedIntentNonce
+        if (cachedExpected != null) {
+            val matches = Pbkdf2Crypto.constantTimeEquals(
+                nonceCandidate.toByteArray(Charsets.UTF_8),
+                cachedExpected.toByteArray(Charsets.UTF_8),
+            )
+            if (!matches) {
+                return false
+            }
+            setPendingRoute(route)
+            return true
+        }
+        scope.launch(Dispatchers.IO) {
+            if (verifyIntentNonce(nonceCandidate)) {
+                setPendingRoute(route)
+            }
+        }
         return true
     }
 
@@ -1605,6 +1684,8 @@ class MessageNotificationCenter private constructor(
                 inFlightSyncDeferred = null
                 needsFriendsReconcile = true
                 friendsReconcileEpoch += 1L
+                needsCasesReconcile = true
+                casesReconcileEpoch += 1L
                 persistGeneration += 1L
                 debounceToCancel = persistDebounceJob
                 persistDebounceJob = null
@@ -1614,6 +1695,7 @@ class MessageNotificationCenter private constructor(
                 tracker = MessageNotificationTracker()
                 publishUnreadStateLocked()
                 updateRequiresFriendsReconcileLocked()
+                updateRequiresCasesReconcileLocked()
                 _isEnabled.value = false
                 _isInAppTrackingEnabled.value = false
                 _isPermissionDenied.value = false
@@ -1719,6 +1801,8 @@ class MessageNotificationCenter private constructor(
             pendingHydrationGeneration = null
             needsFriendsReconcile = true
             friendsReconcileEpoch += 1L
+            needsCasesReconcile = true
+            casesReconcileEpoch += 1L
             persistGeneration += 1L
             debounceToCancel = persistDebounceJob
             persistDebounceJob = null
@@ -1734,6 +1818,7 @@ class MessageNotificationCenter private constructor(
             tracker = MessageNotificationTracker()
             publishUnreadStateLocked()
             updateRequiresFriendsReconcileLocked()
+            updateRequiresCasesReconcileLocked()
             _isEnabled.value = false
             _isInAppTrackingEnabled.value = false
             _isPermissionDenied.value = false
@@ -2904,6 +2989,7 @@ class MessageNotificationCenter private constructor(
         tracker = MessageNotificationTracker(decodedSnapshot)
         publishUnreadStateLocked()
         updateRequiresFriendsReconcileLocked()
+        updateRequiresCasesReconcileLocked()
 
         _isPermissionGranted.value = permissionGranted
         val storedPreference = readEnabledPreferenceLocked(userId, preferences)
@@ -3130,6 +3216,13 @@ class MessageNotificationCenter private constructor(
         val required = needsFriendsReconcile || !tracker.snapshot.hasFriendsBaseline
         if (_requiresFriendsReconcile.value != required) {
             _requiresFriendsReconcile.value = required
+        }
+    }
+
+    private fun updateRequiresCasesReconcileLocked() {
+        val required = needsCasesReconcile || !tracker.snapshot.hasCasesBaseline
+        if (_requiresCasesReconcile.value != required) {
+            _requiresCasesReconcile.value = required
         }
     }
 
@@ -3393,7 +3486,9 @@ class MessageNotificationCenter private constructor(
     private data class SyncStartState(
         val epochAtStart: Long,
         val reconcileEpochAtStart: Long,
+        val casesReconcileEpochAtStart: Long,
         val shouldFetchFriends: Boolean,
+        val shouldFetchCases: Boolean,
         val previousSnapshot: MessageNotificationSnapshot,
         val deferred: CompletableDeferred<MessageSyncOutcome?>,
     )
@@ -3403,6 +3498,7 @@ class MessageNotificationCenter private constructor(
         val hasMoreChangedFriends: Boolean,
         val changedFriendIds: List<String>,
         val friendMap: Map<String, FriendEntry>,
+        val hasMoreChangedCases: Boolean,
         val changedCaseIds: List<String>,
     )
 

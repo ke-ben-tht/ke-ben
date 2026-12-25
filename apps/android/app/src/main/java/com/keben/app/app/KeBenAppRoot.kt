@@ -12,8 +12,6 @@ import android.os.Build
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -63,7 +61,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
@@ -574,9 +571,13 @@ private fun AuthenticatedShell(
 
     val vault by container.vaultStore.collectAsStateWithLifecycle()
     val isPasscodeUnlocked by appState.isPasscodeUnlocked.collectAsStateWithLifecycle()
+    val isFriendRealtimeConnected by appState.friendRealtime.isConnected.collectAsStateWithLifecycle()
+    val isCaseRealtimeConnected by appState.isCaseRealtimeConnected.collectAsStateWithLifecycle()
     val vaultHasSharedPasscode by vault.hasSharedPasscode.collectAsStateWithLifecycle()
     val authoritativeProfileSyncNonce by appState.authoritativeProfileSyncNonce.collectAsStateWithLifecycle()
     val isInAppTrackingEnabled by notifications.isInAppTrackingEnabled.collectAsStateWithLifecycle()
+    val requiresFriendsReconcile by notifications.requiresFriendsReconcile.collectAsStateWithLifecycle()
+    val requiresCasesReconcile by notifications.requiresCasesReconcile.collectAsStateWithLifecycle()
     val pendingNotificationRoute by notifications.pendingRoute.collectAsStateWithLifecycle()
     val foregroundResumeNonce by container.foregroundResumeNonce.collectAsStateWithLifecycle()
     val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
@@ -584,6 +585,10 @@ private fun AuthenticatedShell(
 
     val isForegroundActive = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val isForegroundVisible = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val areRealtimeStreamsHealthyAndReconciled = isFriendRealtimeConnected &&
+        !requiresFriendsReconcile &&
+        isCaseRealtimeConnected &&
+        !requiresCasesReconcile
 
     var selectedTab by rememberSaveable { mutableStateOf(StudentTab.HOME) }
     val homeBackStack = rememberNavBackStack(HomeRoute.Root)
@@ -941,9 +946,6 @@ private fun AuthenticatedShell(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                coroutineScope.launch {
-                    container.vaultStore.value.refreshBiometricsStateAsync()
-                }
                 consumePendingNotificationRoute()
                 consumePendingFriendSearchIfReady(routeIfLocked = false)
             }
@@ -954,11 +956,18 @@ private fun AuthenticatedShell(
         }
     }
 
-    LaunchedEffect(session.userId, session.role, isForegroundActive, isInAppTrackingEnabled) {
+    LaunchedEffect(
+        session.userId,
+        session.role,
+        isForegroundActive,
+        isInAppTrackingEnabled,
+        areRealtimeStreamsHealthyAndReconciled,
+    ) {
         if (
             !isForegroundActive ||
             !isInAppTrackingEnabled ||
-            session.role != AppState.STUDENT_ROLE
+            session.role != AppState.STUDENT_ROLE ||
+            areRealtimeStreamsHealthyAndReconciled
         ) {
             return@LaunchedEffect
         }
@@ -978,11 +987,16 @@ private fun AuthenticatedShell(
                 (baseSeconds * Random.nextDouble(POLL_JITTER_MIN, POLL_JITTER_MAX) * 1_000.0).toLong()
             delay(jitteredMillis)
             val liveSession = appState.currentSession
+            val streamsHealthyAndReconciled = appState.friendRealtime.isConnected.value &&
+                !notifications.requiresFriendsReconcile.value &&
+                appState.isCaseRealtimeConnected.value &&
+                !notifications.requiresCasesReconcile.value
             if (
                 !isActive ||
                 !isForegroundActive ||
                 !notifications.isInAppTrackingEnabled.value ||
-                liveSession?.role != AppState.STUDENT_ROLE
+                liveSession?.role != AppState.STUDENT_ROLE ||
+                streamsHealthyAndReconciled
             ) {
                 break
             }
@@ -1151,64 +1165,18 @@ private fun AuthenticatedShell(
                     tabSaveableStateHolder.SaveableStateProvider(key = selectedTab) {
                         when (selectedTab) {
                             StudentTab.HOME -> {
-                                NavDisplay(
-                                    backStack = homeBackStack,
-                                    modifier = Modifier.fillMaxSize(),
-                                    onBack = {
-                                        if (homeBackStack.size > 1) {
-                                            homeBackStack.removeAt(homeBackStack.lastIndex)
-                                        }
-                                    },
-                                    entryDecorators = listOf(
-                                        rememberSaveableStateHolderNavEntryDecorator(),
-                                    ),
-                                    transitionSpec = {
-                                        if (reduceMotion) {
-                                            EnterTransition.None togetherWith ExitTransition.None
-                                        } else {
-                                            slideInHorizontally(
-                                                animationSpec = AppMotion.gentleSpring(),
-                                            ) { fullWidth -> fullWidth } +
-                                                fadeIn(animationSpec = AppMotion.feedbackTween()) togetherWith
-                                                slideOutHorizontally(
-                                                    animationSpec = AppMotion.gentleSpring(),
-                                                ) { fullWidth -> -fullWidth / 4 } +
-                                                fadeOut(animationSpec = AppMotion.feedbackTween())
-                                        }
-                                    },
-                                    popTransitionSpec = {
-                                        if (reduceMotion) {
-                                            EnterTransition.None togetherWith ExitTransition.None
-                                        } else {
-                                            slideInHorizontally(
-                                                animationSpec = AppMotion.gentleSpring(),
-                                            ) { fullWidth -> -fullWidth / 4 } +
-                                                fadeIn(animationSpec = AppMotion.feedbackTween()) togetherWith
-                                                slideOutHorizontally(
-                                                    animationSpec = AppMotion.gentleSpring(),
-                                                ) { fullWidth -> fullWidth } +
-                                                fadeOut(animationSpec = AppMotion.feedbackTween())
-                                        }
-                                    },
-                                    predictivePopTransitionSpec = { _ ->
-                                        if (reduceMotion) {
-                                            EnterTransition.None togetherWith ExitTransition.None
-                                        } else {
-                                            val predictiveSpec = tween<IntOffset>(
-                                                durationMillis = PREDICTIVE_BACK_DURATION_MS,
-                                                easing = FastOutSlowInEasing,
-                                            )
-                                            slideInHorizontally(
-                                                animationSpec = predictiveSpec,
-                                            ) { fullWidth -> -fullWidth / 4 } +
-                                                fadeIn(animationSpec = AppMotion.feedbackTween()) togetherWith
-                                                slideOutHorizontally(
-                                                    animationSpec = predictiveSpec,
-                                                ) { fullWidth -> fullWidth } +
-                                                fadeOut(animationSpec = AppMotion.feedbackTween())
-                                        }
-                                    },
-                                    entryProvider = entryProvider {
+                                val homeSaveableDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
+                                val homeEntryDecorators = remember(homeSaveableDecorator) {
+                                    listOf(homeSaveableDecorator)
+                                }
+                                val homeEntryProvider = remember(
+                                    appState,
+                                    vault,
+                                    notifications,
+                                    biometrics,
+                                    homeBackStack,
+                                ) {
+                                    entryProvider<NavKey> {
                                         entry<HomeRoute.Root> {
                                             HomeReportScreen(
                                                 appState = appState,
@@ -1291,7 +1259,61 @@ private fun AuthenticatedShell(
                                                 modifier = Modifier.fillMaxSize(),
                                             )
                                         }
+                                    }
+                                }
+                                NavDisplay(
+                                    backStack = homeBackStack,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onBack = {
+                                        if (homeBackStack.size > 1) {
+                                            homeBackStack.removeAt(homeBackStack.lastIndex)
+                                        }
                                     },
+                                    entryDecorators = homeEntryDecorators,
+                                    transitionSpec = {
+                                        if (reduceMotion) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else {
+                                            slideInHorizontally(
+                                                animationSpec = AppMotion.gentleSpring(),
+                                            ) { fullWidth -> fullWidth } +
+                                                fadeIn(animationSpec = AppMotion.feedbackTween()) togetherWith
+                                                slideOutHorizontally(
+                                                    animationSpec = AppMotion.gentleSpring(),
+                                                ) { fullWidth -> -fullWidth / 4 } +
+                                                fadeOut(animationSpec = AppMotion.feedbackTween())
+                                        }
+                                    },
+                                    popTransitionSpec = {
+                                        if (reduceMotion) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else {
+                                            slideInHorizontally(
+                                                animationSpec = AppMotion.gentleSpring(),
+                                            ) { fullWidth -> -fullWidth / 4 } +
+                                                fadeIn(animationSpec = AppMotion.feedbackTween()) togetherWith
+                                                slideOutHorizontally(
+                                                    animationSpec = AppMotion.gentleSpring(),
+                                                ) { fullWidth -> fullWidth } +
+                                                fadeOut(animationSpec = AppMotion.feedbackTween())
+                                        }
+                                    },
+                                    predictivePopTransitionSpec = { _ ->
+                                        if (reduceMotion) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else {
+                                            val predictiveSpec = AppMotion.predictiveBackIntOffsetTween
+                                            slideInHorizontally(
+                                                animationSpec = predictiveSpec,
+                                            ) { fullWidth -> -fullWidth / 4 } +
+                                                fadeIn(animationSpec = AppMotion.feedbackTween()) togetherWith
+                                                slideOutHorizontally(
+                                                    animationSpec = predictiveSpec,
+                                                ) { fullWidth -> fullWidth } +
+                                                fadeOut(animationSpec = AppMotion.feedbackTween())
+                                        }
+                                    },
+                                    entryProvider = homeEntryProvider,
                                 )
                             }
 
