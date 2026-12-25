@@ -113,6 +113,14 @@ func (s *Store) Login(ctx context.Context, username, password string) (User, str
 		return User{}, "", ErrInvalidCredentials
 	}
 
+	snapExt, authCacheable := s.syncExternalStamp(cacheDomainAuth)
+	var snapAuthGen uint64
+	var snapAuthMut uint64
+	if authCacheable {
+		snapAuthGen = s.authGen.Load()
+		snapAuthMut = s.authMutationSeq.Load()
+	}
+
 	var user User
 	var passHash string
 	var schoolID sql.NullString
@@ -167,11 +175,12 @@ func (s *Store) Login(ctx context.Context, username, password string) (User, str
 	if err != nil {
 		return User{}, "", err
 	}
-	tokenHash := HashToken(token)
+	tokenDigest, tokenHash := hashTokenDigestAndHex(token)
 
 	var prunedSessions bool
 	var prunedAtNano int64
 	var deletedPushByUser map[string]int64
+	var sessionCreatedAt time.Time
 	inFlightMask := cacheDomain(0)
 	lastPrune := s.lastSessionPrune.Load()
 	if lastPrune == 0 || time.Now().UTC().UnixNano()-lastPrune >= int64(sessionPruneInterval)-int64(time.Minute) {
@@ -196,6 +205,7 @@ func (s *Store) Login(ctx context.Context, username, password string) (User, str
 			return ErrAccountDisabled
 		}
 		now := time.Now().UTC()
+		sessionCreatedAt = now
 		if err := s.insertSessionHashConn(ctx, tokenHash, user.ID, now); err != nil {
 			return err
 		}
@@ -218,6 +228,19 @@ func (s *Store) Login(ctx context.Context, username, password string) (User, str
 		for prunedUserID, deletedCount := range deletedPushByUser {
 			s.decrementUserPushSubCount(prunedUserID, deletedCount)
 		}
+		if authCacheable && s.readCache != nil &&
+			s.externalGen.Load() == snapExt &&
+			s.authGen.Load() == snapAuthGen &&
+			s.authMutationSeq.Load() == snapAuthMut {
+			expiresAt := sessionCreatedAt.Add(sessionTTL).Truncate(time.Microsecond)
+			s.readCache.putAuth(tokenDigest, cachedAuthEntry{
+				extGen:        snapExt,
+				authGen:       snapAuthGen,
+				user:          user,
+				expiresAt:     expiresAt,
+				expiresAtNano: expiresAt.UnixNano(),
+			}, sessionCreatedAt, nil)
+		}
 	}); err != nil {
 		return User{}, "", err
 	}
@@ -234,6 +257,13 @@ func hashTokenDigest(trimmed string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(trimmed))
 }
 
+func hashTokenDigestAndHex(trimmed string) ([sha256.Size]byte, string) {
+	digest := hashTokenDigest(trimmed)
+	var encoded [sha256.Size * 2]byte
+	hex.Encode(encoded[:], digest[:])
+	return digest, string(encoded[:])
+}
+
 func (s *Store) AuthenticateTokenCachedOnly(token string) (User, bool) {
 	trimmed := strings.TrimSpace(token)
 	if trimmed == "" {
@@ -242,27 +272,32 @@ func (s *Store) AuthenticateTokenCachedOnly(token string) (User, bool) {
 	return s.AuthenticateTokenDigestCachedOnly(hashTokenDigest(trimmed))
 }
 
-func (s *Store) AuthenticateTokenDigestCachedOnly(tokenDigest [sha256.Size]byte) (User, bool) {
+func (s *Store) AuthenticateTokenDigestCachedWithExpiry(digest [sha256.Size]byte) (User, int64, bool) {
 	snapExt, cacheable := s.syncExternalStamp(cacheDomainAuth)
 	if !cacheable {
-		return User{}, false
+		return User{}, 0, false
 	}
 	snapAuth := s.authGen.Load()
-	cached, ok := s.readCache.getAuth(tokenDigest, snapExt, snapAuth)
+	cached, ok := s.readCache.getAuth(digest, snapExt, snapAuth)
 	if !ok {
-		return User{}, false
+		return User{}, 0, false
 	}
 	expiresAtNano := cached.expiresAtNano
 	if expiresAtNano == 0 {
 		expiresAtNano = cached.expiresAt.UnixNano()
 	}
 	if time.Now().UnixNano() >= expiresAtNano {
-		return User{}, false
+		return User{}, 0, false
 	}
 	if cached.user.Status != UserStatusActive {
-		return User{}, false
+		return User{}, 0, false
 	}
-	return cached.user, true
+	return cached.user, expiresAtNano, true
+}
+
+func (s *Store) AuthenticateTokenDigestCachedOnly(tokenDigest [sha256.Size]byte) (User, bool) {
+	user, _, ok := s.AuthenticateTokenDigestCachedWithExpiry(tokenDigest)
+	return user, ok
 }
 
 func (s *Store) AuthenticateToken(ctx context.Context, token string) (User, error) {
@@ -352,14 +387,15 @@ func (s *Store) AuthenticateTokenDigest(ctx context.Context, tokenDigest [sha256
 		return User{}, ErrAccountDisabled
 	}
 
-	if cacheable {
+	if cacheable && s.canCommitAuthCacheWrite(snapExt, snapAuth, snapAuthMut) {
 		s.readCache.putAuth(tokenDigest, cachedAuthEntry{
-			extGen:    snapExt,
-			authGen:   snapAuth,
-			user:      user,
-			expiresAt: expiresAt,
+			extGen:        snapExt,
+			authGen:       snapAuth,
+			user:          user,
+			expiresAt:     expiresAt,
+			expiresAtNano: expiresAt.UnixNano(),
 		}, now, func() bool {
-			return s.canCommitAuthCacheWrite(snapExt, snapAuth, snapAuthMut)
+			return s.canCommitAuthCacheWriteLocked(snapExt, snapAuth, snapAuthMut)
 		})
 	}
 

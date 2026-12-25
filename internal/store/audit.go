@@ -47,14 +47,6 @@ func (s *Store) insertAuditLogTx(ctx context.Context, tx *sql.Tx, actorID, actor
 	return InsertAuditLogTx(ctx, tx, actorID, actorRole, action, targetType, targetID, detail)
 }
 
-func (s *Store) insertAuditLogConn(ctx context.Context, actorID, actorRole, action, targetType, targetID string, detail any) error {
-	detailJSON, err := encodeAuditDetail(detail)
-	if err != nil {
-		return err
-	}
-	return s.insertAuditLogConnRaw(ctx, actorID, actorRole, action, targetType, targetID, detailJSON)
-}
-
 func (s *Store) insertAuditLogConnRaw(ctx context.Context, actorID, actorRole, action, targetType, targetID, detailJSON string) error {
 	return s.insertAuditLogConnRawAt(ctx, actorID, actorRole, action, targetType, targetID, detailJSON, FormatTime(time.Now()))
 }
@@ -417,6 +409,14 @@ func (s *Store) listAuditLogs(ctx context.Context, targetType, targetID string, 
 		destSlice = destBuf[:8]
 	}
 
+	type auditDetailSpan struct {
+		logIdx int
+		start  int
+		end    int
+	}
+	var detailArena []byte
+	var detailSpans []auditDetailSpan
+
 	for rows.Next() {
 		actorID = sql.NullString{}
 		if err := rows.Scan(destSlice...); err != nil {
@@ -430,19 +430,36 @@ func (s *Store) listAuditLogs(ctx context.Context, targetType, targetID string, 
 		if detailRaw == "" || detailRaw == "{}" || strings.TrimSpace(detailRaw) == "" {
 			entry.Detail = staticEmptyJSONObject
 		} else {
-			entry.Detail = json.RawMessage(detailRaw)
+			if detailArena == nil {
+				detailArena = make([]byte, 0, min(limit, 64)*64)
+				detailSpans = make([]auditDetailSpan, 0, min(limit, 64))
+			}
+			start := len(detailArena)
+			detailArena = append(detailArena, detailRaw...)
+			detailSpans = append(detailSpans, auditDetailSpan{
+				logIdx: len(logs),
+				start:  start,
+				end:    len(detailArena),
+			})
+			entry.Detail = nil
 		}
 		logs = append(logs, entry)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	for _, span := range detailSpans {
+		logs[span.logIdx].Detail = detailArena[span.start:span.end:span.end]
+	}
 
-	if cacheAllowed && s.readCache != nil && estimateAuditLogsBytes(logs) <= maxAuditLogsEntryBytes {
-		canCommit := func() bool {
-			return s.canCommitCacheWrite(cacheDomainAudit, extGen, snapAuditGen, &s.auditGen)
+	if cacheAllowed && s.readCache != nil {
+		sizeBytes := estimateAuditLogsBytes(logs)
+		if sizeBytes <= maxAuditLogsEntryBytes && s.canCommitCacheWrite(cacheDomainAudit, extGen, snapAuditGen, &s.auditGen) {
+			logs = trimOwnedSlice(logs)
+			s.readCache.auditLogsCache.putOwnedSized(cacheKey, extGen, snapAuditGen, 0, 0, logs, sizeBytes, func() bool {
+				return s.canCommitCacheWriteLocked(cacheDomainAudit, extGen, snapAuditGen, &s.auditGen)
+			})
 		}
-		s.readCache.auditLogsCache.putOwned(cacheKey, extGen, snapAuditGen, 0, 0, logs, canCommit)
 	}
 	if readOnlyView {
 		return logs, nil

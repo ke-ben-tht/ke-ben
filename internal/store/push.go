@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -74,10 +73,12 @@ func (s *Store) reconcilePushSubCounts(ctx context.Context, extGen uint64) bool 
 	}
 	var perShard [pushSubShardCount]map[string]uint16
 	var total int64
+	var userID string
+	var count int64
+	dest := [2]any{&userID, &count}
+	destSlice := dest[:]
 	for rows.Next() {
-		var userID string
-		var count int64
-		if scanErr := rows.Scan(&userID, &count); scanErr != nil {
+		if scanErr := rows.Scan(destSlice...); scanErr != nil {
 			_ = rows.Close()
 			return false
 		}
@@ -106,7 +107,7 @@ func (s *Store) reconcilePushSubCounts(ctx context.Context, extGen uint64) bool 
 	for i := range s.pushSubShards {
 		s.pushSubShards[i].mu.Lock()
 	}
-	if s.localWriteInFlight.Load() || s.pushSubMutationSeq.Load() != mutSeqBefore || (extGen != 0 && s.externalGen.Load() != extGen) || !s.stampMatchesKnown() {
+	if s.localWriteInFlight.Load() || s.pushSubMutationSeq.Load() != mutSeqBefore || (extGen != 0 && s.externalGen.Load() != extGen) || !s.stampMatchesKnownNoSyscall(cacheDomainPush) {
 		for i := len(s.pushSubShards) - 1; i >= 0; i-- {
 			s.pushSubShards[i].mu.Unlock()
 		}
@@ -309,11 +310,13 @@ func (s *Store) UpsertWebPushSubscriptionWithSession(
 	if cleanUserID == "" || cleanEndpoint == "" || cleanP256DH == "" || cleanAuth == "" {
 		return WebPushSubscription{}, ErrValidation
 	}
-	uaRunes := []rune(strings.TrimSpace(userAgent))
-	if len(uaRunes) > maxWebPushUserAgentRunes {
-		uaRunes = uaRunes[:maxWebPushUserAgentRunes]
+	cleanUA := strings.TrimSpace(userAgent)
+	if len(cleanUA) > maxWebPushUserAgentRunes {
+		uaRunes := []rune(cleanUA)
+		if len(uaRunes) > maxWebPushUserAgentRunes {
+			cleanUA = string(uaRunes[:maxWebPushUserAgentRunes])
+		}
 	}
-	cleanUA := string(uaRunes)
 
 	subID, err := NewID("wpush")
 	if err != nil {
@@ -474,19 +477,22 @@ func (s *Store) DeleteWebPushEndpoint(ctx context.Context, endpoint string) erro
 }
 
 func (s *Store) scanWebPushSubRows(rows *sql.Rows) ([]WebPushSubscription, error) {
-	var subs []WebPushSubscription
+	subs := make([]WebPushSubscription, 0, 4)
+	var subscription WebPushSubscription
 	var rawPrefs string
+	dest := [7]any{
+		&subscription.ID,
+		&subscription.UserID,
+		&subscription.Endpoint,
+		&subscription.P256DH,
+		&subscription.Auth,
+		&subscription.UpdatedAt,
+		&rawPrefs,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var subscription WebPushSubscription
-		if scanErr := rows.Scan(
-			&subscription.ID,
-			&subscription.UserID,
-			&subscription.Endpoint,
-			&subscription.P256DH,
-			&subscription.Auth,
-			&subscription.UpdatedAt,
-			&rawPrefs,
-		); scanErr != nil {
+		subscription = WebPushSubscription{}
+		if scanErr := rows.Scan(destSlice...); scanErr != nil {
 			return nil, scanErr
 		}
 		prefs, parseErr := s.parseCachedUserPreferences(rawPrefs)
@@ -540,10 +546,8 @@ func (s *Store) ListWebPushSubscriptionsForUserIDs(ctx context.Context, userIDs 
 	if len(unique) == 1 {
 		rows, err = s.stmts.listWebPushSubsSingle.QueryContext(ctx, UserStatusActive, unique[0], nowStr)
 	} else {
-		idsJSON, marshalErr := json.Marshal(unique)
-		if marshalErr != nil {
-			return nil, marshalErr
-		}
+		var idsBuf [512]byte
+		idsJSON := appendJSONStringArray(idsBuf[:0], unique)
 		rows, err = s.stmts.listWebPushSubsMulti.QueryContext(ctx, string(idsJSON), UserStatusActive, nowStr)
 	}
 	if err != nil {

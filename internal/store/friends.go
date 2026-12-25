@@ -342,9 +342,11 @@ func (s *Store) loadRecentSenderFriendMessageBodiesConn(ctx context.Context, fri
 	}
 	defer rows.Close()
 
+	var rowBody string
+	dest := [1]any{&rowBody}
+	destSlice := dest[:]
 	for rows.Next() {
-		var rowBody string
-		if scanErr := rows.Scan(&rowBody); scanErr != nil {
+		if scanErr := rows.Scan(destSlice...); scanErr != nil {
 			return nil, scanErr
 		}
 		descBodies = append(descBodies, rowBody)
@@ -388,8 +390,13 @@ func scanFriendshipForActor(row *sql.Row) (friendshipRecord, error) {
 	return rec, nil
 }
 
-func (s *Store) loadFriendshipForActorReadTx(ctx context.Context, tx *sql.Tx, actorID, friendshipID string) (friendshipRecord, error) {
-	stmt := tx.StmtContext(ctx, s.stmts.loadFriendshipForActor)
+func (s *Store) loadFriendshipForActorSnapshot(ctx context.Context, snap *readSnapshot, actorID, friendshipID string) (friendshipRecord, error) {
+	if snap.pinned != nil {
+		return scanFriendshipForActor(
+			snap.pinned.loadFriendshipForActor.QueryRowContext(ctx, actorID, friendshipID, actorID, actorID),
+		)
+	}
+	stmt := snap.tx.StmtContext(ctx, s.stmts.loadFriendshipForActor)
 	defer stmt.Close()
 	return scanFriendshipForActor(
 		stmt.QueryRowContext(ctx, actorID, friendshipID, actorID, actorID),
@@ -629,9 +636,9 @@ func (s *Store) lookupAcceptedFriendshipPeerWithToken(ctx context.Context, actor
 
 	if lowStatus == UserStatusActive && lowRole == RoleStudent &&
 		highStatus == UserStatusActive && highRole == RoleStudent &&
-		cacheable {
+		cacheable && s.canCommitFriendshipMetaCache(snapExt, snapAuth, snapFriend, snapMetaGen) {
 		s.readCache.putFriendshipMeta(trimmedID, snapExt, snapAuth, snapFriend, snapMetaGen, userLowID, userHighID, func() bool {
-			return s.canCommitFriendshipMetaCache(snapExt, snapAuth, snapFriend, snapMetaGen)
+			return s.canCommitFriendshipMetaCacheLocked(snapExt, snapAuth, snapFriend, snapMetaGen)
 		})
 	}
 	if !wantToken {
@@ -720,7 +727,10 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 			var status string
 			err := s.stmts.lookupFriendshipByPair.QueryRowContext(ctx, lowID, highID).Scan(&friendshipID, &requesterID, &status)
 			if errors.Is(err, sql.ErrNoRows) {
-				if friendCacheable {
+				if friendCacheable &&
+					s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) &&
+					s.readCache.getUserFriendVer(lowID) == lowVer &&
+					s.readCache.getUserFriendVer(highID) == highVer {
 					s.readCache.putFriendPair(friendPairKey{lowID: lowID, highID: highID}, cachedFriendPairEntry{
 						extGen:    snapExt,
 						friendGen: snapFriend,
@@ -728,7 +738,7 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 						highVer:   highVer,
 						exists:    false,
 					}, func() bool {
-						return s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) &&
+						return s.canCommitFriendDomainAtomicsLocked(snapExt, snapAuth, snapFriend) &&
 							s.readCache.getUserFriendVer(lowID) == lowVer &&
 							s.readCache.getUserFriendVer(highID) == highVer
 					})
@@ -742,7 +752,10 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 			if err != nil {
 				return FriendLookupResult{}, err
 			}
-			if friendCacheable {
+			if friendCacheable &&
+				s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) &&
+				s.readCache.getUserFriendVer(lowID) == lowVer &&
+				s.readCache.getUserFriendVer(highID) == highVer {
 				s.readCache.putFriendPair(friendPairKey{lowID: lowID, highID: highID}, cachedFriendPairEntry{
 					extGen:       snapExt,
 					friendGen:    snapFriend,
@@ -753,7 +766,7 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 					requesterID:  requesterID,
 					status:       status,
 				}, func() bool {
-					return s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) &&
+					return s.canCommitFriendDomainAtomicsLocked(snapExt, snapAuth, snapFriend) &&
 						s.readCache.getUserFriendVer(lowID) == lowVer &&
 						s.readCache.getUserFriendVer(highID) == highVer
 				})
@@ -809,7 +822,7 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 		return FriendLookupResult{}, err
 	}
 
-	if authCacheable {
+	if authCacheable && s.canCommitCacheWrite(cacheDomainAuth, snapExt, snapAuth, &s.authGen) {
 		s.readCache.putFriendCode(targetFriendCode, cachedFriendCodeEntry{
 			extGen:  snapExt,
 			authGen: snapAuth,
@@ -820,7 +833,7 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 				friendCode: targetFriendCode,
 			},
 		}, func() bool {
-			return s.canCommitCacheWrite(cacheDomainAuth, snapExt, snapAuth, &s.authGen)
+			return s.canCommitCacheWriteLocked(cacheDomainAuth, snapExt, snapAuth, &s.authGen)
 		})
 	}
 
@@ -840,20 +853,24 @@ func (s *Store) LookupFriendByCode(ctx context.Context, actor User, rawCode stri
 		if actor.ID != lowID {
 			lowVer, highVer = targetVer, snapActorVer
 		}
-		s.readCache.putFriendPair(friendPairKey{lowID: lowID, highID: highID}, cachedFriendPairEntry{
-			extGen:       snapExt,
-			friendGen:    snapFriend,
-			lowVer:       lowVer,
-			highVer:      highVer,
-			exists:       friendshipID.Valid,
-			friendshipID: friendshipID.String,
-			requesterID:  requesterID.String,
-			status:       status.String,
-		}, func() bool {
-			return s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) &&
-				s.readCache.getUserFriendVer(actor.ID) == snapActorVer &&
-				s.readCache.getUserFriendVer(targetID) == targetVer
-		})
+		if s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) &&
+			s.readCache.getUserFriendVer(actor.ID) == snapActorVer &&
+			s.readCache.getUserFriendVer(targetID) == targetVer {
+			s.readCache.putFriendPair(friendPairKey{lowID: lowID, highID: highID}, cachedFriendPairEntry{
+				extGen:       snapExt,
+				friendGen:    snapFriend,
+				lowVer:       lowVer,
+				highVer:      highVer,
+				exists:       friendshipID.Valid,
+				friendshipID: friendshipID.String,
+				requesterID:  requesterID.String,
+				status:       status.String,
+			}, func() bool {
+				return s.canCommitFriendDomainAtomicsLocked(snapExt, snapAuth, snapFriend) &&
+					s.readCache.getUserFriendVer(actor.ID) == snapActorVer &&
+					s.readCache.getUserFriendVer(targetID) == targetVer
+			})
+		}
 	}
 
 	if !friendshipID.Valid {
@@ -927,26 +944,29 @@ func (s *Store) listFriends(ctx context.Context, actor User, readOnlyView bool) 
 	}
 	defer rows.Close()
 
-	entries := make([]FriendEntry, 0)
+	entries := make([]FriendEntry, 0, 16)
+	var entry FriendEntry
+	var requesterID string
+	var peerName string
+	var peerUsername string
+	var lastMessageRecalledInt int
+	dest := [11]any{
+		&entry.FriendshipID,
+		&requesterID,
+		&entry.Status,
+		&entry.CreatedAt,
+		&entry.UpdatedAt,
+		&entry.FriendCode,
+		&peerName,
+		&peerUsername,
+		&entry.LastMessageBody,
+		&entry.LastMessageAt,
+		&lastMessageRecalledInt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var entry FriendEntry
-		var requesterID string
-		var peerName string
-		var peerUsername string
-		var lastMessageRecalledInt int
-		if err := rows.Scan(
-			&entry.FriendshipID,
-			&requesterID,
-			&entry.Status,
-			&entry.CreatedAt,
-			&entry.UpdatedAt,
-			&entry.FriendCode,
-			&peerName,
-			&peerUsername,
-			&entry.LastMessageBody,
-			&entry.LastMessageAt,
-			&lastMessageRecalledInt,
-		); err != nil {
+		entry = FriendEntry{}
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		entry.LastMessageRecalled = lastMessageRecalledInt != 0
@@ -960,10 +980,16 @@ func (s *Store) listFriends(ctx context.Context, actor User, readOnlyView bool) 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if cacheable {
-		s.readCache.putFriendsList(actor.ID, snapExt, snapAuth, snapFriend, snapUserVer, entries, func() bool {
-			return s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend)
-		})
+	if cacheable && s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) {
+		canCommitLocked := func() bool {
+			return s.canCommitFriendDomainAtomicsLocked(snapExt, snapAuth, snapFriend)
+		}
+		if readOnlyView {
+			entries = trimOwnedSlice(entries)
+			s.readCache.putFriendsListOwned(actor.ID, snapExt, snapAuth, snapFriend, snapUserVer, entries, canCommitLocked)
+		} else {
+			s.readCache.putFriendsList(actor.ID, snapExt, snapAuth, snapFriend, snapUserVer, entries, canCommitLocked)
+		}
 	}
 	return entries, nil
 }
@@ -1472,170 +1498,229 @@ func (s *Store) listFriendMessagesPage(ctx context.Context, actor User, friendsh
 		}
 	}
 
-	readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return FriendMessagesResult{}, err
-	}
-	defer func() {
-		_ = readTx.Rollback()
-	}()
+	var rec friendshipRecord
+	var messages []FriendMessage
+	var hasMore bool
 
-	rec, err := s.loadFriendshipForActorReadTx(ctx, readTx, actor.ID, trimmedID)
-	if err != nil {
-		return FriendMessagesResult{}, err
-	}
-	if rec.peerStatus != UserStatusActive || rec.peerRole != RoleStudent {
-		return FriendMessagesResult{}, ErrNotFound
-	}
-	if rec.status != FriendshipStatusAccepted {
-		return FriendMessagesResult{}, fmt.Errorf("%w: friendship is not accepted", ErrForbidden)
-	}
+	err := s.withReadSnapshot(ctx, func(snap *readSnapshot) error {
+		if snap.pinned != nil {
+			if prepErr := snap.pinned.ensureFriendMsgStmts(ctx); prepErr != nil {
+				return prepErr
+			}
+		}
 
-	actorName := friendDisplayName(actor.Name, actor.Username)
-	peerName := friendDisplayName(rec.peerName, rec.peerUsername)
+		var loadErr error
+		rec, loadErr = s.loadFriendshipForActorSnapshot(ctx, snap, actor.ID, trimmedID)
+		if loadErr != nil {
+			return loadErr
+		}
+		if rec.peerStatus != UserStatusActive || rec.peerRole != RoleStudent {
+			return ErrNotFound
+		}
+		if rec.status != FriendshipStatusAccepted {
+			return fmt.Errorf("%w: friendship is not accepted", ErrForbidden)
+		}
 
-	scanRows := func(rows *sql.Rows, capHint int) ([]FriendMessage, error) {
-		defer rows.Close()
-		out := make([]FriendMessage, 0, min(capHint, 32))
-		for rows.Next() {
+		actorName := friendDisplayName(actor.Name, actor.Username)
+		peerName := friendDisplayName(rec.peerName, rec.peerUsername)
+
+		scanRows := func(rows *sql.Rows, capHint int) ([]FriendMessage, error) {
+			defer rows.Close()
+			out := make([]FriendMessage, 0, min(capHint, 32))
 			var msg FriendMessage
 			var recalledAt string
-			var reply FriendMessageReply
-			var replySenderID, replyRecalledAt string
-			if err := rows.Scan(
+			var replyID string
+			var replySenderID string
+			var replyBody string
+			var replyRecalledAt string
+			var replySlab []FriendMessageReply
+			var replyMsgIndices []int
+			dest := [10]any{
 				&msg.ID,
 				&msg.FriendshipID,
 				&msg.SenderID,
 				&msg.Body,
 				&msg.CreatedAt,
 				&recalledAt,
-				&reply.MessageID,
+				&replyID,
 				&replySenderID,
-				&reply.Body,
+				&replyBody,
 				&replyRecalledAt,
-			); err != nil {
-				return nil, err
 			}
-			if recalledAt != "" {
-				msg.Recalled = true
-				msg.RecalledAt = recalledAt
-				msg.Body = ""
-			}
-			if msg.SenderID == actor.ID {
-				msg.IsMine = true
-				msg.SenderName = actorName
-			} else {
-				msg.IsMine = false
-				msg.SenderName = peerName
-			}
-			if reply.MessageID != "" {
-				reply.SenderName = peerName
-				if replySenderID == actor.ID {
-					reply.SenderName = actorName
+			destSlice := dest[:]
+			for rows.Next() {
+				msg = FriendMessage{}
+				if scanErr := rows.Scan(destSlice...); scanErr != nil {
+					return nil, scanErr
 				}
-				reply.Recalled = replyRecalledAt != ""
-				msg.ReplyTo = &reply
+				if recalledAt != "" {
+					msg.Recalled = true
+					msg.RecalledAt = recalledAt
+					msg.Body = ""
+				}
+				if msg.SenderID == actor.ID {
+					msg.IsMine = true
+					msg.SenderName = actorName
+				} else {
+					msg.IsMine = false
+					msg.SenderName = peerName
+				}
+				if replyID != "" {
+					if replySlab == nil {
+						replySlab = make([]FriendMessageReply, 0, min(capHint, 8))
+						replyMsgIndices = make([]int, 0, min(capHint, 8))
+					}
+					replySenderName := peerName
+					if replySenderID == actor.ID {
+						replySenderName = actorName
+					}
+					replySlab = append(replySlab, FriendMessageReply{
+						MessageID:  replyID,
+						SenderName: replySenderName,
+						Body:       replyBody,
+						Recalled:   replyRecalledAt != "",
+					})
+					replyMsgIndices = append(replyMsgIndices, len(out))
+				}
+				out = append(out, msg)
 			}
-			out = append(out, msg)
+			if rowsErr := rows.Err(); rowsErr != nil {
+				return nil, rowsErr
+			}
+			for i, msgIdx := range replyMsgIndices {
+				out[msgIdx].ReplyTo = &replySlab[i]
+			}
+			return out, nil
 		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
 
-	queryLatestWindow := func() ([]FriendMessage, bool, error) {
-		msgStmt := readTx.StmtContext(ctx, s.stmts.listFriendMessages)
-		defer msgStmt.Close()
-		rows, err := msgStmt.QueryContext(ctx, rec.id, limit+1)
-		if err != nil {
-			return nil, false, err
+		queryLatestWindow := func() ([]FriendMessage, bool, error) {
+			var rows *sql.Rows
+			var qErr error
+			if snap.pinned != nil {
+				rows, qErr = snap.pinned.listFriendMessages.QueryContext(ctx, rec.id, limit+1)
+			} else {
+				msgStmt := snap.tx.StmtContext(ctx, s.stmts.listFriendMessages)
+				defer msgStmt.Close()
+				rows, qErr = msgStmt.QueryContext(ctx, rec.id, limit+1)
+			}
+			if qErr != nil {
+				return nil, false, qErr
+			}
+			msgs, scanErr := scanRows(rows, limit+1)
+			if scanErr != nil {
+				return nil, false, scanErr
+			}
+			more := len(msgs) > limit
+			if more {
+				msgs = msgs[:limit]
+			}
+			slices.Reverse(msgs)
+			return msgs, more, nil
 		}
-		msgs, err := scanRows(rows, limit+1)
-		if err != nil {
-			return nil, false, err
-		}
-		more := len(msgs) > limit
-		if more {
-			msgs = msgs[:limit]
-		}
-		slices.Reverse(msgs)
-		return msgs, more, nil
-	}
 
-	var messages []FriendMessage
-	var hasMore bool
+		queryAnchor := func(targetID string) (string, string, error) {
+			var anchorCreatedAt string
+			var anchorID string
+			var anchorErr error
+			if snap.pinned != nil {
+				anchorErr = snap.pinned.lookupFriendMsgAnchor.QueryRowContext(ctx, rec.id, targetID).Scan(&anchorCreatedAt, &anchorID)
+			} else {
+				anchorStmt := snap.tx.StmtContext(ctx, s.stmts.lookupFriendMessageAnchor)
+				anchorErr = anchorStmt.QueryRowContext(ctx, rec.id, targetID).Scan(&anchorCreatedAt, &anchorID)
+				_ = anchorStmt.Close()
+			}
+			return anchorCreatedAt, anchorID, anchorErr
+		}
 
-	switch {
-	case afterID != "":
-		anchorStmt := readTx.StmtContext(ctx, s.stmts.lookupFriendMessageAnchor)
-		var anchorCreatedAt string
-		var anchorID string
-		anchorErr := anchorStmt.QueryRowContext(ctx, rec.id, afterID).Scan(&anchorCreatedAt, &anchorID)
-		_ = anchorStmt.Close()
-		if errors.Is(anchorErr, sql.ErrNoRows) {
-			messages, hasMore, err = queryLatestWindow()
-			if err != nil {
-				return FriendMessagesResult{}, err
+		switch {
+		case afterID != "":
+			anchorCreatedAt, anchorID, anchorErr := queryAnchor(afterID)
+			if errors.Is(anchorErr, sql.ErrNoRows) {
+				var winErr error
+				messages, hasMore, winErr = queryLatestWindow()
+				if winErr != nil {
+					return winErr
+				}
+			} else if anchorErr != nil {
+				return anchorErr
+			} else {
+				var rows *sql.Rows
+				var queryErr error
+				if snap.pinned != nil {
+					rows, queryErr = snap.pinned.listFriendMessagesAfter.QueryContext(ctx, rec.id, anchorCreatedAt, anchorID, limit+1)
+					if queryErr != nil {
+						return queryErr
+					}
+					messages, queryErr = scanRows(rows, limit+1)
+				} else {
+					afterStmt := snap.tx.StmtContext(ctx, s.stmts.listFriendMessagesAfter)
+					rows, queryErr = afterStmt.QueryContext(ctx, rec.id, anchorCreatedAt, anchorID, limit+1)
+					if queryErr != nil {
+						_ = afterStmt.Close()
+						return queryErr
+					}
+					messages, queryErr = scanRows(rows, limit+1)
+					_ = afterStmt.Close()
+				}
+				if queryErr != nil {
+					return queryErr
+				}
+				if len(messages) > limit {
+					hasMore = true
+					messages = messages[:limit]
+				}
 			}
-		} else if anchorErr != nil {
-			return FriendMessagesResult{}, anchorErr
-		} else {
-			afterStmt := readTx.StmtContext(ctx, s.stmts.listFriendMessagesAfter)
-			rows, queryErr := afterStmt.QueryContext(ctx, rec.id, anchorCreatedAt, anchorID, limit+1)
-			if queryErr != nil {
-				_ = afterStmt.Close()
-				return FriendMessagesResult{}, queryErr
+		case beforeID != "":
+			anchorCreatedAt, anchorID, anchorErr := queryAnchor(beforeID)
+			if errors.Is(anchorErr, sql.ErrNoRows) {
+				messages = []FriendMessage{}
+			} else if anchorErr != nil {
+				return anchorErr
+			} else {
+				var rows *sql.Rows
+				var queryErr error
+				if snap.pinned != nil {
+					rows, queryErr = snap.pinned.listFriendMessagesBef.QueryContext(ctx, rec.id, anchorCreatedAt, anchorID, limit+1)
+					if queryErr != nil {
+						return queryErr
+					}
+					messages, queryErr = scanRows(rows, limit+1)
+				} else {
+					beforeStmt := snap.tx.StmtContext(ctx, s.stmts.listFriendMessagesBefore)
+					rows, queryErr = beforeStmt.QueryContext(ctx, rec.id, anchorCreatedAt, anchorID, limit+1)
+					if queryErr != nil {
+						_ = beforeStmt.Close()
+						return queryErr
+					}
+					messages, queryErr = scanRows(rows, limit+1)
+					_ = beforeStmt.Close()
+				}
+				if queryErr != nil {
+					return queryErr
+				}
+				if len(messages) > limit {
+					hasMore = true
+					messages = messages[:limit]
+				}
+				slices.Reverse(messages)
 			}
-			messages, err = scanRows(rows, limit+1)
-			_ = afterStmt.Close()
-			if err != nil {
-				return FriendMessagesResult{}, err
-			}
-			if len(messages) > limit {
-				hasMore = true
-				messages = messages[:limit]
+		default:
+			var winErr error
+			messages, hasMore, winErr = queryLatestWindow()
+			if winErr != nil {
+				return winErr
 			}
 		}
-	case beforeID != "":
-		anchorStmt := readTx.StmtContext(ctx, s.stmts.lookupFriendMessageAnchor)
-		var anchorCreatedAt string
-		var anchorID string
-		anchorErr := anchorStmt.QueryRowContext(ctx, rec.id, beforeID).Scan(&anchorCreatedAt, &anchorID)
-		_ = anchorStmt.Close()
-		if errors.Is(anchorErr, sql.ErrNoRows) {
-			messages = []FriendMessage{}
-		} else if anchorErr != nil {
-			return FriendMessagesResult{}, anchorErr
-		} else {
-			beforeStmt := readTx.StmtContext(ctx, s.stmts.listFriendMessagesBefore)
-			rows, queryErr := beforeStmt.QueryContext(ctx, rec.id, anchorCreatedAt, anchorID, limit+1)
-			if queryErr != nil {
-				_ = beforeStmt.Close()
-				return FriendMessagesResult{}, queryErr
-			}
-			messages, err = scanRows(rows, limit+1)
-			_ = beforeStmt.Close()
-			if err != nil {
-				return FriendMessagesResult{}, err
-			}
-			if len(messages) > limit {
-				hasMore = true
-				messages = messages[:limit]
-			}
-			slices.Reverse(messages)
-		}
-	default:
-		messages, hasMore, err = queryLatestWindow()
-		if err != nil {
-			return FriendMessagesResult{}, err
-		}
-	}
 
-	if len(messages) > 0 {
-		if err := s.attachFriendMessageReactionsReadTx(ctx, readTx, rec.id, actor.ID, messages); err != nil {
-			return FriendMessagesResult{}, err
+		if len(messages) > 0 {
+			if reactErr := s.attachFriendMessageReactionsSnapshot(ctx, snap, rec.id, actor.ID, messages); reactErr != nil {
+				return reactErr
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return FriendMessagesResult{}, err
 	}
 
 	entry := rec.toEntry(actor.ID)
@@ -1661,17 +1746,23 @@ func (s *Store) listFriendMessagesPage(ctx context.Context, actor User, friendsh
 		Messages:   messages,
 		HasMore:    hasMore,
 	}
-	if isDefaultWindow && cacheable {
-		s.readCache.putFriendMessages(cacheKey, snapExt, snapAuth, snapFriend, snapMsgVer, result, func() bool {
-			return s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend)
-		})
+	if isDefaultWindow && cacheable && s.canCommitFriendDomainAtomics(snapExt, snapAuth, snapFriend) {
+		canCommitLocked := func() bool {
+			return s.canCommitFriendDomainAtomicsLocked(snapExt, snapAuth, snapFriend)
+		}
+		if readOnlyView {
+			result = trimOwnedFriendMessagesResult(result)
+			s.readCache.putFriendMessagesOwned(cacheKey, snapExt, snapAuth, snapFriend, snapMsgVer, result, canCommitLocked)
+		} else {
+			s.readCache.putFriendMessages(cacheKey, snapExt, snapAuth, snapFriend, snapMsgVer, result, canCommitLocked)
+		}
 	}
 	return result, nil
 }
 
-func (s *Store) attachFriendMessageReactionsReadTx(
+func (s *Store) attachFriendMessageReactionsSnapshot(
 	ctx context.Context,
-	tx *sql.Tx,
+	snap *readSnapshot,
 	friendshipID, actorID string,
 	messages []FriendMessage,
 ) error {
@@ -1689,19 +1780,27 @@ func (s *Store) attachFriendMessageReactionsReadTx(
 	}
 	idsJSON = append(idsJSON, ']')
 
-	stmt := tx.StmtContext(ctx, s.stmts.listFriendMessageReactionsBatch)
-	defer stmt.Close()
-	rows, err := stmt.QueryContext(ctx, string(idsJSON), friendshipID)
+	var rows *sql.Rows
+	var err error
+	if snap.pinned != nil {
+		rows, err = snap.pinned.listFriendMsgReactions.QueryContext(ctx, string(idsJSON), friendshipID)
+	} else {
+		stmt := snap.tx.StmtContext(ctx, s.stmts.listFriendMessageReactionsBatch)
+		defer stmt.Close()
+		rows, err = stmt.QueryContext(ctx, string(idsJSON), friendshipID)
+	}
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
+	var messageID string
+	var userID string
+	var emoji string
+	dest := [3]any{&messageID, &userID, &emoji}
+	destSlice := dest[:]
 	for rows.Next() {
-		var messageID string
-		var userID string
-		var emoji string
-		if err := rows.Scan(&messageID, &userID, &emoji); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return err
 		}
 		idx, ok := msgIndex[messageID]
@@ -2014,10 +2113,12 @@ func (s *Store) ToggleFriendMessageReaction(
 		if listErr != nil {
 			return listErr
 		}
+		var uid string
+		var em string
+		dest := [2]any{&uid, &em}
+		destSlice := dest[:]
 		for rows.Next() {
-			var uid string
-			var em string
-			if scanErr := rows.Scan(&uid, &em); scanErr != nil {
+			if scanErr := rows.Scan(destSlice...); scanErr != nil {
 				_ = rows.Close()
 				return scanErr
 			}

@@ -2,14 +2,13 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -113,10 +112,7 @@ func (s *Store) Logout(ctx context.Context, rawToken string) error {
 		return nil
 	}
 
-	tokenDigest := hashTokenDigest(trimmed)
-	var encoded [sha256.Size * 2]byte
-	hex.Encode(encoded[:], tokenDigest[:])
-	tokenHash := string(encoded[:])
+	tokenDigest, tokenHash := hashTokenDigestAndHex(trimmed)
 
 	var revokedUserID string
 	var deletedPushSubs int64
@@ -199,9 +195,7 @@ func (s *Store) RegisterStudent(ctx context.Context, in RegisterStudentInput) (U
 	if err != nil {
 		return User{}, "", err
 	}
-	tokenHash := HashToken(rawToken)
-
-	tokenDigest := hashTokenDigest(rawToken)
+	tokenDigest, tokenHash := hashTokenDigestAndHex(rawToken)
 	var createdUser User
 	var sessionCreatedAt time.Time
 
@@ -260,14 +254,19 @@ func (s *Store) RegisterStudent(ctx context.Context, in RegisterStudentInput) (U
 			return err
 		}
 
-		if err := s.insertAuditLogConn(
+		var regDetailBuf [128]byte
+		regDetail := append(regDetailBuf[:0], `{"school_id":`...)
+		regDetail = appendJSONString(regDetail, schoolID)
+		regDetail = append(regDetail, '}')
+		if err := s.insertAuditLogConnRawAt(
 			ctx,
 			userID,
 			RoleStudent,
 			"student_registered",
 			"user",
 			userID,
-			map[string]any{"school_id": schoolID},
+			string(regDetail),
+			createdAt,
 		); err != nil {
 			return err
 		}
@@ -543,17 +542,21 @@ func (s *Store) recordPasscodeFailure(ctx context.Context, userID string) (int, 
 			return execErr
 		}
 		if lockDur > 0 {
-			return s.insertAuditLogConn(
+			var lockDetailBuf [128]byte
+			lockDetail := append(lockDetailBuf[:0], `{"failed_attempts":`...)
+			lockDetail = strconv.AppendInt(lockDetail, int64(nextAttempts), 10)
+			lockDetail = append(lockDetail, `,"locked_until":`...)
+			lockDetail = appendJSONString(lockDetail, nextLockedUntil)
+			lockDetail = append(lockDetail, '}')
+			return s.insertAuditLogConnRawAt(
 				ctx,
 				userID,
 				role,
 				"passcode_locked",
 				"user",
 				userID,
-				map[string]any{
-					"failed_attempts": nextAttempts,
-					"locked_until":    nextLockedUntil,
-				},
+				string(lockDetail),
+				FormatTime(now),
 			)
 		}
 		return nil
@@ -1236,17 +1239,19 @@ func (s *Store) listSchoolInviteCodes(ctx context.Context, actor User, schoolIDF
 	}
 	defer rows.Close()
 
-	invites := make([]InviteCode, 0)
+	invites := make([]InviteCode, 0, 16)
+	var invite InviteCode
+	dest := [6]any{
+		&invite.Code,
+		&invite.SchoolID,
+		&invite.MaxUses,
+		&invite.UsedCount,
+		&invite.ExpiresAt,
+		&invite.CreatedAt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var invite InviteCode
-		if err := rows.Scan(
-			&invite.Code,
-			&invite.SchoolID,
-			&invite.MaxUses,
-			&invite.UsedCount,
-			&invite.ExpiresAt,
-			&invite.CreatedAt,
-		); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		invites = append(invites, invite)
@@ -1254,10 +1259,16 @@ func (s *Store) listSchoolInviteCodes(ctx context.Context, actor User, schoolIDF
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if cacheAllowed {
-		s.readCache.adminInvitesCache.put(cleanFilter, extGen, snapInvitesGen, snapSchoolGen, 0, invites, func() bool {
-			return s.canCommitCacheWritePair(cacheDomainInvites|cacheDomainSchool, extGen, snapInvitesGen, &s.invitesGen, snapSchoolGen, &s.schoolGen)
-		})
+	if cacheAllowed && s.canCommitCacheWritePair(cacheDomainInvites|cacheDomainSchool, extGen, snapInvitesGen, &s.invitesGen, snapSchoolGen, &s.schoolGen) {
+		canCommitLocked := func() bool {
+			return s.canCommitCacheWritePairLocked(cacheDomainInvites|cacheDomainSchool, extGen, snapInvitesGen, &s.invitesGen, snapSchoolGen, &s.schoolGen)
+		}
+		if readOnlyView {
+			invites = trimOwnedSlice(invites)
+			s.readCache.adminInvitesCache.putOwned(cleanFilter, extGen, snapInvitesGen, snapSchoolGen, 0, invites, canCommitLocked)
+		} else {
+			s.readCache.adminInvitesCache.put(cleanFilter, extGen, snapInvitesGen, snapSchoolGen, 0, invites, canCommitLocked)
+		}
 	}
 	return invites, nil
 }
@@ -1476,17 +1487,19 @@ func (s *Store) listSchools(ctx context.Context, actor User, readOnlyView bool) 
 	}
 	defer rows.Close()
 
-	schools := make([]School, 0)
+	schools := make([]School, 0, 16)
+	var school School
+	dest := [6]any{
+		&school.ID,
+		&school.Name,
+		&school.Level,
+		&school.SLAOrangeMins,
+		&school.SLAYellowMins,
+		&school.CreatedAt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var school School
-		if err := rows.Scan(
-			&school.ID,
-			&school.Name,
-			&school.Level,
-			&school.SLAOrangeMins,
-			&school.SLAYellowMins,
-			&school.CreatedAt,
-		); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		schools = append(schools, school)
@@ -1494,10 +1507,16 @@ func (s *Store) listSchools(ctx context.Context, actor User, readOnlyView bool) 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if cacheable {
-		s.readCache.putSchoolsList(actorSchool, snapExt, snapSchool, schools, func() bool {
-			return s.canCommitCacheWrite(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen)
-		})
+	if cacheable && s.canCommitCacheWrite(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen) {
+		canCommitLocked := func() bool {
+			return s.canCommitCacheWriteLocked(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen)
+		}
+		if readOnlyView {
+			schools = trimOwnedSlice(schools)
+			s.readCache.putSchoolsListOwned(actorSchool, snapExt, snapSchool, schools, canCommitLocked)
+		} else {
+			s.readCache.putSchoolsList(actorSchool, snapExt, snapSchool, schools, canCommitLocked)
+		}
 	}
 	return schools, nil
 }
@@ -1612,20 +1631,24 @@ func (s *Store) listManagedUsersFiltered(ctx context.Context, actor User, school
 	}
 	defer rows.Close()
 
-	users := make([]AdminManagedUser, 0)
+	users := make([]AdminManagedUser, 0, 32)
 	counselorIDs := make([]string, 0)
+	var item AdminManagedUser
+	var schoolID sql.NullString
+	dest := [7]any{
+		&item.ID,
+		&item.Username,
+		&item.Name,
+		&item.Role,
+		&schoolID,
+		&item.Status,
+		&item.CreatedAt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var item AdminManagedUser
-		var schoolID sql.NullString
-		if err := rows.Scan(
-			&item.ID,
-			&item.Username,
-			&item.Name,
-			&item.Role,
-			&schoolID,
-			&item.Status,
-			&item.CreatedAt,
-		); err != nil {
+		item = AdminManagedUser{}
+		schoolID = sql.NullString{}
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		if schoolID.Valid {
@@ -1652,13 +1675,16 @@ func (s *Store) listManagedUsersFiltered(ctx context.Context, actor User, school
 		}
 	}
 
-	if cacheAllowed {
-		cachedCopy := users
-		if !readOnlyView {
+	if cacheAllowed && s.canCommitCacheWriteTriple(cacheDomainAdminUsers|cacheDomainCounselorAssign|cacheDomainSchool, extGen, snapUsersGen, &s.adminUsersGen, snapAssignGen, &s.counselorAssignGen, snapSchoolGen, &s.schoolGen) {
+		var cachedCopy []AdminManagedUser
+		if readOnlyView {
+			users = trimOwnedSlice(users)
+			cachedCopy = users
+		} else {
 			cachedCopy = cloneAdminManagedUsers(users)
 		}
 		s.readCache.adminUsersCache.putOwned(cacheKey, extGen, snapUsersGen, snapAssignGen, snapSchoolGen, cachedCopy, func() bool {
-			return s.canCommitCacheWriteTriple(cacheDomainAdminUsers|cacheDomainCounselorAssign|cacheDomainSchool, extGen, snapUsersGen, &s.adminUsersGen, snapAssignGen, &s.counselorAssignGen, snapSchoolGen, &s.schoolGen)
+			return s.canCommitCacheWriteTripleLocked(cacheDomainAdminUsers|cacheDomainCounselorAssign|cacheDomainSchool, extGen, snapUsersGen, &s.adminUsersGen, snapAssignGen, &s.counselorAssignGen, snapSchoolGen, &s.schoolGen)
 		})
 	}
 	return users, nil
@@ -2108,9 +2134,11 @@ func queryCounselorSchoolIDs(ctx context.Context, runner queryRunner, userID str
 	defer rows.Close()
 
 	var assigned []string
+	var sid string
+	dest := [1]any{&sid}
+	destSlice := dest[:]
 	for rows.Next() {
-		var sid string
-		if err := rows.Scan(&sid); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		assigned = append(assigned, sid)
@@ -2686,9 +2714,11 @@ func ensureSchoolsExist(ctx context.Context, runner queryRunner, schoolIDs []str
 	defer rows.Close()
 
 	existing := make(map[string]struct{}, len(schoolIDs))
+	var foundID string
+	dest := [1]any{&foundID}
+	destSlice := dest[:]
 	for rows.Next() {
-		var foundID string
-		if err := rows.Scan(&foundID); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return err
 		}
 		existing[foundID] = struct{}{}
@@ -2748,9 +2778,12 @@ func (s *Store) loadCounselorSchoolMap(ctx context.Context, counselorIDs []strin
 	}
 	defer rows.Close()
 
+	var userID string
+	var schoolID string
+	dest := [2]any{&userID, &schoolID}
+	destSlice := dest[:]
 	for rows.Next() {
-		var userID, schoolID string
-		if err := rows.Scan(&userID, &schoolID); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		result[userID] = append(result[userID], schoolID)
@@ -2891,12 +2924,16 @@ func revokeUserSessionsTx(ctx context.Context, tx *sql.Tx, userID string) error 
 }
 
 func (s *Store) pruneExpiredSessionsAndPushConn(ctx context.Context, now time.Time) (bool, map[string]int64, error) {
+	return s.pruneExpiredSessionsAndPushConnAt(ctx, now, sessionPruneInterval)
+}
+
+func (s *Store) pruneExpiredSessionsAndPushConnAt(ctx context.Context, now time.Time, minInterval time.Duration) (bool, map[string]int64, error) {
 	if s.txPrunedSessions {
 		return false, nil, nil
 	}
 	nowNano := now.UnixNano()
 	lastNano := s.lastSessionPrune.Load()
-	if lastNano != 0 && nowNano-lastNano < int64(sessionPruneInterval) {
+	if lastNano != 0 && nowNano-lastNano < int64(minInterval) {
 		return false, nil, nil
 	}
 	nowStr := FormatTime(now)
@@ -2906,9 +2943,11 @@ func (s *Store) pruneExpiredSessionsAndPushConn(ctx context.Context, now time.Ti
 		if err != nil {
 			return false, nil, err
 		}
+		var prunedUserID string
+		dest := [1]any{&prunedUserID}
+		destSlice := dest[:]
 		for rows.Next() {
-			var prunedUserID string
-			if scanErr := rows.Scan(&prunedUserID); scanErr != nil {
+			if scanErr := rows.Scan(destSlice...); scanErr != nil {
 				_ = rows.Close()
 				return false, nil, scanErr
 			}

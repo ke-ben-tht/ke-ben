@@ -187,6 +187,64 @@ const reconcileDirsSQL = `SELECT j.value
 				       AND ca.file_path IS NOT NULL AND ca.file_path != ''
 				 )`
 
+const (
+	caseByIDSQL          = caseSelectColumns + ` FROM cases WHERE id = ?`
+	counselorCaseByIDSQL = counselorCaseSelectColumns + ` FROM cases c LEFT JOIN users u ON u.id = c.assigned_to WHERE c.id = ?`
+	caseMessagesSQL      = `SELECT id, case_id, sender_id, sender_role, body, created_at
+		 FROM case_messages
+		 WHERE case_id = ?
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT ?`
+	caseAttachmentsSQL = `SELECT id, case_id, sha256_hash, file_path, mime_type, metadata_note, sensitive_under_18, created_at
+		 FROM case_attachments
+		 WHERE case_id = ?
+		 ORDER BY created_at ASC, id ASC
+		 LIMIT ?`
+	isCounselorAssignedSQL = `SELECT 1 FROM counselor_schools WHERE user_id = ? AND school_id = ?`
+
+	loadFriendshipForActorSQL = `SELECT f.id, f.user_low_id, f.user_high_id, f.requester_id, f.status, f.created_at, f.updated_at, f.last_message_body, f.last_message_at, f.last_message_recalled,
+		        COALESCE(u.friend_code, ''), u.name, u.username, u.status, u.role
+		 FROM friendships f
+		 JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
+		 WHERE f.id = ? AND (f.user_low_id = ? OR f.user_high_id = ?)`
+	listFriendMessagesSQL = friendMessagePageSQL + `
+		 ORDER BY m.created_at DESC, m.id DESC
+		 LIMIT ?`
+	lookupFriendMessageAnchorSQL = `SELECT created_at, id
+		 FROM friend_messages
+		 WHERE friendship_id = ? AND id = ?`
+	listFriendMessagesAfterSQL = friendMessagePageSQL + `
+		 AND (m.created_at, m.id) > (?, ?)
+		 ORDER BY m.created_at ASC, m.id ASC
+		 LIMIT ?`
+	listFriendMessagesBeforeSQL = friendMessagePageSQL + `
+		 AND (m.created_at, m.id) < (?, ?)
+		 ORDER BY m.created_at DESC, m.id DESC
+		 LIMIT ?`
+	listFriendMessageReactionsBatchSQL = `SELECT r.message_id, r.user_id, r.emoji
+		 FROM json_each(?) j
+		 CROSS JOIN friend_message_reactions r
+		   ON r.friendship_id = ? AND r.message_id = j.value`
+
+	counselorCaseKeysSingleSQL = `SELECT rowid, closed_rank, lane_rank, sla_due_at, created_at
+		 FROM cases
+		 WHERE school_id = ?` + caseTriageOrder + ` LIMIT ?`
+	counselorCaseKeysSingleStatusSQL = `SELECT rowid, 0, lane_rank, sla_due_at, created_at
+		 FROM cases
+		 WHERE school_id = ? AND status = ?` + caseStatusFilteredTriageOrder + ` LIMIT ?`
+	counselorCaseKeysSingleLaneSQL = `SELECT rowid, closed_rank, lane_rank, sla_due_at, created_at
+		 FROM cases
+		 WHERE school_id = ? AND lane_rank = ?` + caseLaneFilteredTriageOrder + ` LIMIT ?`
+	counselorCaseKeysSingleLaneStatusSQL = `SELECT rowid, 0, lane_rank, sla_due_at, created_at
+		 FROM cases
+		 WHERE school_id = ? AND status = ? AND lane_rank = ?` + caseLaneStatusFilteredTriageOrder + ` LIMIT ?`
+)
+
+var counselorCasesByRowIDJSONSQL = `SELECT j.key, ` + counselorCaseSelectColumns[len("SELECT"):] + `
+		 FROM json_each(?) j
+		 CROSS JOIN cases c ON c.rowid = j.value
+		 LEFT JOIN users u ON u.id = c.assigned_to`
+
 type rawWriteStatement struct {
 	stmt  driver.Stmt
 	exec  driver.StmtExecContext
@@ -414,7 +472,8 @@ type preparedStatements struct {
 	caseMessages                            *sql.Stmt
 	caseAttachments                         *sql.Stmt
 	caseAttachmentCount                     *sql.Stmt
-	listStoredAttachmentsRead               *sql.Stmt
+	reconcileFilesRead                      *sql.Stmt
+	reconcileDirsRead                       *sql.Stmt
 	studentCases                            *sql.Stmt
 	counselorSchools                        *sql.Stmt
 	counselorSchoolRows                     *sql.Stmt
@@ -429,10 +488,10 @@ type preparedStatements struct {
 	counselorCasesSingleStatus              *sql.Stmt
 	counselorCasesSingleLane                *sql.Stmt
 	counselorCasesSingleLaneStatus          *sql.Stmt
-	counselorCaseRowIDsSingleOffset         *sql.Stmt
-	counselorCaseRowIDsSingleStatusOffset   *sql.Stmt
-	counselorCaseRowIDsSingleLaneOffset     *sql.Stmt
-	counselorCaseRowIDsSingleLaneStatusOff  *sql.Stmt
+	counselorCasesSingleOffset              *sql.Stmt
+	counselorCasesSingleStatusOffset        *sql.Stmt
+	counselorCasesSingleLaneOffset          *sql.Stmt
+	counselorCasesSingleLaneStatusOffset    *sql.Stmt
 	counselorCasesSingleKeyset              *sql.Stmt
 	counselorCasesSingleStatusKeyset        *sql.Stmt
 	counselorCasesSingleLaneKeyset          *sql.Stmt
@@ -569,6 +628,10 @@ type preparedStatements struct {
 	listCaseStoredAttachmentIDsTx           *sql.Stmt
 	storedAttachmentExistsTx                *sql.Stmt
 	caseHasStoredAttachmentsTx              *sql.Stmt
+	reconcileFilesTx                        *sql.Stmt
+	reconcileDirsTx                         *sql.Stmt
+	userAnonCodeByIDTx                      *sql.Stmt
+	updateUserAnonCodeTx                    *sql.Stmt
 	pruneViewCaseAuditLogsTx                *sql.Stmt
 	deleteCaseMessagesByCaseTx              *sql.Stmt
 	deleteCaseAttachmentsByCaseTx           *sql.Stmt
@@ -667,25 +730,19 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 ORDER BY name ASC, id ASC
 		 LIMIT ?`)
 
-	prepare(readDB, &stmts.caseByID, caseSelectColumns+` FROM cases WHERE id = ?`)
+	prepare(readDB, &stmts.caseByID, caseByIDSQL)
 
-	prepare(readDB, &stmts.counselorCaseByID, counselorCaseSelectColumns+` FROM cases c LEFT JOIN users u ON u.id = c.assigned_to WHERE c.id = ?`)
+	prepare(readDB, &stmts.counselorCaseByID, counselorCaseByIDSQL)
 
-	prepare(readDB, &stmts.caseMessages, `SELECT id, case_id, sender_id, sender_role, body, created_at
-		 FROM case_messages
-		 WHERE case_id = ?
-		 ORDER BY created_at DESC, id DESC
-		 LIMIT ?`)
+	prepare(readDB, &stmts.caseMessages, caseMessagesSQL)
 
-	prepare(readDB, &stmts.caseAttachments, `SELECT id, case_id, sha256_hash, file_path, mime_type, metadata_note, sensitive_under_18, created_at
-		 FROM case_attachments
-		 WHERE case_id = ?
-		 ORDER BY created_at ASC, id ASC
-		 LIMIT ?`)
+	prepare(readDB, &stmts.caseAttachments, caseAttachmentsSQL)
 
 	prepare(readDB, &stmts.caseAttachmentCount, `SELECT COUNT(*) FROM case_attachments WHERE case_id = ?`)
 
-	prepare(readDB, &stmts.listStoredAttachmentsRead, `SELECT case_id, id FROM case_attachments WHERE file_path IS NOT NULL AND file_path != ''`)
+	prepare(readDB, &stmts.reconcileFilesRead, reconcileFilesSQL)
+
+	prepare(readDB, &stmts.reconcileDirsRead, reconcileDirsSQL)
 
 	prepare(readDB, &stmts.studentCases, caseSelectColumns+` FROM cases WHERE reporter_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`)
 
@@ -697,7 +754,7 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 WHERE cs.user_id = ?
 		 ORDER BY s.name ASC, s.id ASC`)
 
-	prepare(readDB, &stmts.isCounselorAssigned, `SELECT 1 FROM counselor_schools WHERE user_id = ? AND school_id = ?`)
+	prepare(readDB, &stmts.isCounselorAssigned, isCounselorAssignedSQL)
 
 	prepare(readDB, &stmts.schoolExists, `SELECT 1 FROM schools WHERE id = ?`)
 
@@ -761,27 +818,21 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 LEFT JOIN users u ON u.id = c.assigned_to
 		 WHERE c.school_id = ? AND c.status = ? AND c.lane_rank = ?`+counselorCaseLaneStatusFilteredTriageOrder+` LIMIT ?`)
 
-	prepare(readDB, &stmts.counselorCaseRowIDsSingleOffset, counselorCaseRowIDsSingleOffsetQuery)
-	prepare(readDB, &stmts.counselorCaseRowIDsSingleStatusOffset, counselorCaseRowIDsSingleStatusOffsetQuery)
-	prepare(readDB, &stmts.counselorCaseRowIDsSingleLaneOffset, counselorCaseRowIDsSingleLaneOffsetQuery)
-	prepare(readDB, &stmts.counselorCaseRowIDsSingleLaneStatusOff, counselorCaseRowIDsSingleLaneStatusOffsetQuery)
+	prepare(readDB, &stmts.counselorCasesSingleOffset, counselorCasesSingleOffsetQuery)
+	prepare(readDB, &stmts.counselorCasesSingleStatusOffset, counselorCasesSingleStatusOffsetQuery)
+	prepare(readDB, &stmts.counselorCasesSingleLaneOffset, counselorCasesSingleLaneOffsetQuery)
+	prepare(readDB, &stmts.counselorCasesSingleLaneStatusOffset, counselorCasesSingleLaneStatusOffsetQuery)
 
 	prepare(readDB, &stmts.counselorCasesSingleKeyset, counselorCasesSingleKeysetQuery)
 	prepare(readDB, &stmts.counselorCasesSingleStatusKeyset, counselorCasesSingleStatusKeysetQuery)
 	prepare(readDB, &stmts.counselorCasesSingleLaneKeyset, counselorCasesSingleLaneKeysetQuery)
 	prepare(readDB, &stmts.counselorCasesSingleLaneStatusKeyset, counselorCasesSingleLaneStatusKeysetQuery)
 
-	prepare(readDB, &stmts.counselorCaseKeysSingle, `SELECT rowid, closed_rank, lane_rank, sla_due_at, created_at
-		 FROM cases
-		 WHERE school_id = ?`+caseTriageOrder+` LIMIT ?`)
+	prepare(readDB, &stmts.counselorCaseKeysSingle, counselorCaseKeysSingleSQL)
 
-	prepare(readDB, &stmts.counselorCaseKeysSingleStatus, `SELECT rowid, 0, lane_rank, sla_due_at, created_at
-		 FROM cases
-		 WHERE school_id = ? AND status = ?`+caseStatusFilteredTriageOrder+` LIMIT ?`)
+	prepare(readDB, &stmts.counselorCaseKeysSingleStatus, counselorCaseKeysSingleStatusSQL)
 
-	prepare(readDB, &stmts.counselorCaseKeysSingleLane, `SELECT rowid, closed_rank, lane_rank, sla_due_at, created_at
-		 FROM cases
-		 WHERE school_id = ? AND lane_rank = ?`+caseLaneFilteredTriageOrder+` LIMIT ?`)
+	prepare(readDB, &stmts.counselorCaseKeysSingleLane, counselorCaseKeysSingleLaneSQL)
 
 	prepare(readDB, &stmts.counselorCaseKeysSingleKeyset, caseKeysetSingleQuery)
 	prepare(readDB, &stmts.counselorCaseKeysSingleStatusKeyset, caseKeysetSingleStatusQuery)
@@ -789,14 +840,9 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 	prepare(readDB, &stmts.counselorCaseKeysSingleLaneStatusKeyset, caseKeysetSingleLaneStatusQuery)
 	prepare(readDB, &stmts.counselorCaseKeysetAnchor, caseKeysetAnchorQuery)
 
-	prepare(readDB, &stmts.counselorCaseKeysSingleLaneStatus, `SELECT rowid, 0, lane_rank, sla_due_at, created_at
-		 FROM cases
-		 WHERE school_id = ? AND status = ? AND lane_rank = ?`+caseLaneStatusFilteredTriageOrder+` LIMIT ?`)
+	prepare(readDB, &stmts.counselorCaseKeysSingleLaneStatus, counselorCaseKeysSingleLaneStatusSQL)
 
-	prepare(readDB, &stmts.counselorCasesByRowIDJSON, `SELECT j.key, `+counselorCaseSelectColumns[len("SELECT"):]+`
-		 FROM json_each(?) j
-		 CROSS JOIN cases c ON c.rowid = j.value
-		 LEFT JOIN users u ON u.id = c.assigned_to`)
+	prepare(readDB, &stmts.counselorCasesByRowIDJSON, counselorCasesByRowIDJSONSQL)
 
 	prepare(readDB, &stmts.schoolEscalatedCases, caseSelectColumns+`
 		 FROM cases
@@ -844,36 +890,19 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 		 JOIN users uh ON uh.id = f.user_high_id
 		 WHERE f.id = ?`)
 
-	prepare(readDB, &stmts.loadFriendshipForActor, `SELECT f.id, f.user_low_id, f.user_high_id, f.requester_id, f.status, f.created_at, f.updated_at, f.last_message_body, f.last_message_at, f.last_message_recalled,
-		        COALESCE(u.friend_code, ''), u.name, u.username, u.status, u.role
-		 FROM friendships f
-		 JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
-		 WHERE f.id = ? AND (f.user_low_id = ? OR f.user_high_id = ?)`)
+	prepare(readDB, &stmts.loadFriendshipForActor, loadFriendshipForActorSQL)
 
 	prepare(readDB, &stmts.listFriends, listFriendsSQL)
 
-	prepare(readDB, &stmts.listFriendMessages, friendMessagePageSQL+`
-		 ORDER BY m.created_at DESC, m.id DESC
-		 LIMIT ?`)
+	prepare(readDB, &stmts.listFriendMessages, listFriendMessagesSQL)
 
-	prepare(readDB, &stmts.lookupFriendMessageAnchor, `SELECT created_at, id
-		 FROM friend_messages
-		 WHERE friendship_id = ? AND id = ?`)
+	prepare(readDB, &stmts.lookupFriendMessageAnchor, lookupFriendMessageAnchorSQL)
 
-	prepare(readDB, &stmts.listFriendMessagesAfter, friendMessagePageSQL+`
-		 AND (m.created_at, m.id) > (?, ?)
-		 ORDER BY m.created_at ASC, m.id ASC
-		 LIMIT ?`)
+	prepare(readDB, &stmts.listFriendMessagesAfter, listFriendMessagesAfterSQL)
 
-	prepare(readDB, &stmts.listFriendMessagesBefore, friendMessagePageSQL+`
-		 AND (m.created_at, m.id) < (?, ?)
-		 ORDER BY m.created_at DESC, m.id DESC
-		 LIMIT ?`)
+	prepare(readDB, &stmts.listFriendMessagesBefore, listFriendMessagesBeforeSQL)
 
-	prepare(readDB, &stmts.listFriendMessageReactionsBatch, `SELECT r.message_id, r.user_id, r.emoji
-		 FROM json_each(?) j
-		 CROSS JOIN friend_message_reactions r
-		   ON r.friendship_id = ? AND r.message_id = j.value`)
+	prepare(readDB, &stmts.listFriendMessageReactionsBatch, listFriendMessageReactionsBatchSQL)
 
 	prepare(readDB, &stmts.listAuditLogsAll, `SELECT id, actor_id, actor_role, action, target_type, target_id, detail_json, created_at
 		 FROM audit_logs
@@ -1442,6 +1471,14 @@ func prepareStoreStatements(ctx context.Context, readDB *sql.DB, writeConn *sql.
 
 	prepareConn(&stmts.caseHasStoredAttachmentsTx, `SELECT 1 FROM case_attachments WHERE case_id = ? AND file_path IS NOT NULL AND file_path != '' LIMIT 1`)
 
+	prepareConn(&stmts.reconcileFilesTx, reconcileFilesSQL)
+
+	prepareConn(&stmts.reconcileDirsTx, reconcileDirsSQL)
+
+	prepareConn(&stmts.userAnonCodeByIDTx, `SELECT anon_code FROM users WHERE id = ?`)
+
+	prepareConn(&stmts.updateUserAnonCodeTx, `UPDATE users SET anon_code = ? WHERE id = ?`)
+
 	prepareConn(&stmts.pruneViewCaseAuditLogsTx, `DELETE FROM audit_logs
 		 WHERE id IN (
 		     SELECT id FROM audit_logs
@@ -1552,7 +1589,8 @@ func (ps *preparedStatements) Close() error {
 		ps.caseMessages,
 		ps.caseAttachments,
 		ps.caseAttachmentCount,
-		ps.listStoredAttachmentsRead,
+		ps.reconcileFilesRead,
+		ps.reconcileDirsRead,
 		ps.studentCases,
 		ps.counselorSchools,
 		ps.counselorSchoolRows,
@@ -1567,10 +1605,10 @@ func (ps *preparedStatements) Close() error {
 		ps.counselorCasesSingleStatus,
 		ps.counselorCasesSingleLane,
 		ps.counselorCasesSingleLaneStatus,
-		ps.counselorCaseRowIDsSingleOffset,
-		ps.counselorCaseRowIDsSingleStatusOffset,
-		ps.counselorCaseRowIDsSingleLaneOffset,
-		ps.counselorCaseRowIDsSingleLaneStatusOff,
+		ps.counselorCasesSingleOffset,
+		ps.counselorCasesSingleStatusOffset,
+		ps.counselorCasesSingleLaneOffset,
+		ps.counselorCasesSingleLaneStatusOffset,
 		ps.counselorCasesSingleKeyset,
 		ps.counselorCasesSingleStatusKeyset,
 		ps.counselorCasesSingleLaneKeyset,
@@ -1706,6 +1744,10 @@ func (ps *preparedStatements) Close() error {
 		ps.listCaseStoredAttachmentIDsTx,
 		ps.storedAttachmentExistsTx,
 		ps.caseHasStoredAttachmentsTx,
+		ps.reconcileFilesTx,
+		ps.reconcileDirsTx,
+		ps.userAnonCodeByIDTx,
+		ps.updateUserAnonCodeTx,
 		ps.pruneViewCaseAuditLogsTx,
 		ps.deleteCaseMessagesByCaseTx,
 		ps.deleteCaseAttachmentsByCaseTx,
@@ -1752,6 +1794,190 @@ func (ps *preparedStatements) Close() error {
 				errs = append(errs, closeErr)
 			}
 		}
+	}
+	return errors.Join(errs...)
+}
+
+type pinnedReadConn struct {
+	conn                    *sql.Conn
+	beginDeferred           *sql.Stmt
+	rollback                *sql.Stmt
+	caseDetailReady         bool
+	caseByID                *sql.Stmt
+	counselorCaseByID       *sql.Stmt
+	isCounselorAssigned     *sql.Stmt
+	caseMessages            *sql.Stmt
+	caseAttachments         *sql.Stmt
+	friendMsgReady          bool
+	loadFriendshipForActor  *sql.Stmt
+	listFriendMessages      *sql.Stmt
+	lookupFriendMsgAnchor   *sql.Stmt
+	listFriendMessagesAfter *sql.Stmt
+	listFriendMessagesBef   *sql.Stmt
+	listFriendMsgReactions  *sql.Stmt
+	multiSchoolReady        bool
+	caseKeysetAnchor        *sql.Stmt
+	caseKeysSingle          [4]*sql.Stmt
+	caseKeysKeyset          [4]*sql.Stmt
+	casesByRowIDJSON        *sql.Stmt
+}
+
+func newPinnedReadConn(ctx context.Context, db *sql.DB) (*pinnedReadConn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rc := &pinnedReadConn{conn: conn}
+	if rc.beginDeferred, err = conn.PrepareContext(ctx, `BEGIN DEFERRED`); err != nil {
+		_ = rc.close()
+		return nil, err
+	}
+	if rc.rollback, err = conn.PrepareContext(ctx, `ROLLBACK`); err != nil {
+		_ = rc.close()
+		return nil, err
+	}
+	return rc, nil
+}
+
+func (rc *pinnedReadConn) prepareInto(ctx context.Context, target **sql.Stmt, query string) error {
+	if *target != nil {
+		return nil
+	}
+	stmt, err := rc.conn.PrepareContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	*target = stmt
+	return nil
+}
+
+func (rc *pinnedReadConn) ensureCaseDetailStmts(ctx context.Context) error {
+	if rc.caseDetailReady {
+		return nil
+	}
+	for _, spec := range []struct {
+		target **sql.Stmt
+		query  string
+	}{
+		{&rc.caseByID, caseByIDSQL},
+		{&rc.counselorCaseByID, counselorCaseByIDSQL},
+		{&rc.isCounselorAssigned, isCounselorAssignedSQL},
+		{&rc.caseMessages, caseMessagesSQL},
+		{&rc.caseAttachments, caseAttachmentsSQL},
+	} {
+		if err := rc.prepareInto(ctx, spec.target, spec.query); err != nil {
+			return err
+		}
+	}
+	rc.caseDetailReady = true
+	return nil
+}
+
+func (rc *pinnedReadConn) ensureFriendMsgStmts(ctx context.Context) error {
+	if rc.friendMsgReady {
+		return nil
+	}
+	for _, spec := range []struct {
+		target **sql.Stmt
+		query  string
+	}{
+		{&rc.loadFriendshipForActor, loadFriendshipForActorSQL},
+		{&rc.listFriendMessages, listFriendMessagesSQL},
+		{&rc.lookupFriendMsgAnchor, lookupFriendMessageAnchorSQL},
+		{&rc.listFriendMessagesAfter, listFriendMessagesAfterSQL},
+		{&rc.listFriendMessagesBef, listFriendMessagesBeforeSQL},
+		{&rc.listFriendMsgReactions, listFriendMessageReactionsBatchSQL},
+	} {
+		if err := rc.prepareInto(ctx, spec.target, spec.query); err != nil {
+			return err
+		}
+	}
+	rc.friendMsgReady = true
+	return nil
+}
+
+func (rc *pinnedReadConn) ensureMultiSchoolStmts(ctx context.Context) error {
+	if rc.multiSchoolReady {
+		return nil
+	}
+	for _, spec := range []struct {
+		target **sql.Stmt
+		query  string
+	}{
+		{&rc.caseKeysetAnchor, caseKeysetAnchorQuery},
+		{&rc.caseKeysSingle[0], counselorCaseKeysSingleSQL},
+		{&rc.caseKeysSingle[1], counselorCaseKeysSingleStatusSQL},
+		{&rc.caseKeysSingle[2], counselorCaseKeysSingleLaneSQL},
+		{&rc.caseKeysSingle[3], counselorCaseKeysSingleLaneStatusSQL},
+		{&rc.caseKeysKeyset[0], caseKeysetSingleQuery},
+		{&rc.caseKeysKeyset[1], caseKeysetSingleStatusQuery},
+		{&rc.caseKeysKeyset[2], caseKeysetSingleLaneQuery},
+		{&rc.caseKeysKeyset[3], caseKeysetSingleLaneStatusQuery},
+		{&rc.casesByRowIDJSON, counselorCasesByRowIDJSONSQL},
+	} {
+		if err := rc.prepareInto(ctx, spec.target, spec.query); err != nil {
+			return err
+		}
+	}
+	rc.multiSchoolReady = true
+	return nil
+}
+
+func caseFilterStmtIndex(laneFilter, statusFilter string) int {
+	switch {
+	case laneFilter == "" && statusFilter == "":
+		return 0
+	case laneFilter == "" && statusFilter != "":
+		return 1
+	case laneFilter != "" && statusFilter == "":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (rc *pinnedReadConn) close() error {
+	if rc == nil {
+		return nil
+	}
+	all := []*sql.Stmt{
+		rc.beginDeferred,
+		rc.rollback,
+		rc.caseByID,
+		rc.counselorCaseByID,
+		rc.isCounselorAssigned,
+		rc.caseMessages,
+		rc.caseAttachments,
+		rc.loadFriendshipForActor,
+		rc.listFriendMessages,
+		rc.lookupFriendMsgAnchor,
+		rc.listFriendMessagesAfter,
+		rc.listFriendMessagesBef,
+		rc.listFriendMsgReactions,
+		rc.caseKeysetAnchor,
+		rc.caseKeysSingle[0],
+		rc.caseKeysSingle[1],
+		rc.caseKeysSingle[2],
+		rc.caseKeysSingle[3],
+		rc.caseKeysKeyset[0],
+		rc.caseKeysKeyset[1],
+		rc.caseKeysKeyset[2],
+		rc.caseKeysKeyset[3],
+		rc.casesByRowIDJSON,
+	}
+	var errs []error
+	for _, stmt := range all {
+		if stmt != nil {
+			if err := stmt.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if rc.conn != nil {
+		if err := rc.conn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		rc.conn = nil
 	}
 	return errors.Join(errs...)
 }

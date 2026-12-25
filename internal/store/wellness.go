@@ -114,9 +114,11 @@ func (s *Store) execCreateMoodCheckinConn(ctx context.Context, _ *sql.Conn, op *
 		if err != nil {
 			return err
 		}
+		var row rawRecentMoodRow
+		dest := [3]any{&row.level, &row.tag, &row.tsRaw}
+		destSlice := dest[:]
 		for rows.Next() {
-			var row rawRecentMoodRow
-			if err := rows.Scan(&row.level, &row.tag, &row.tsRaw); err != nil {
+			if err := rows.Scan(destSlice...); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -512,19 +514,23 @@ func (s *Store) listMoodCheckins(ctx context.Context, studentID string, limit in
 	}
 	defer rows.Close()
 
-	checkins := []MoodCheckin{}
+	checkins := make([]MoodCheckin, 0, min(limit, 32))
+	var item MoodCheckin
+	var schoolID sql.NullString
+	dest := [7]any{
+		&item.ID,
+		&item.UserID,
+		&schoolID,
+		&item.MoodLevel,
+		&item.ContextTag,
+		&item.Note,
+		&item.CreatedAt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var item MoodCheckin
-		var schoolID sql.NullString
-		if err := rows.Scan(
-			&item.ID,
-			&item.UserID,
-			&schoolID,
-			&item.MoodLevel,
-			&item.ContextTag,
-			&item.Note,
-			&item.CreatedAt,
-		); err != nil {
+		item = MoodCheckin{}
+		schoolID = sql.NullString{}
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		if schoolID.Valid {
@@ -535,10 +541,16 @@ func (s *Store) listMoodCheckins(ctx context.Context, studentID string, limit in
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if cacheable {
-		s.readCache.putMoodCheckins(cacheKey, snapExt, snapEpoch, snapScoped, checkins, func() bool {
-			return s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, cleanID, &s.readCache.userMoodVer, snapScoped)
-		})
+	if cacheable && s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, cleanID, &s.readCache.userMoodVer, snapScoped) {
+		canCommitLocked := func() bool {
+			return s.canCommitScopedWriteLocked(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, cleanID, &s.readCache.userMoodVer, snapScoped)
+		}
+		if readOnlyView {
+			checkins = trimOwnedSlice(checkins)
+			s.readCache.putMoodCheckinsOwned(cacheKey, snapExt, snapEpoch, snapScoped, checkins, canCommitLocked)
+		} else {
+			s.readCache.putMoodCheckins(cacheKey, snapExt, snapEpoch, snapScoped, checkins, canCommitLocked)
+		}
 	}
 	return checkins, nil
 }
@@ -668,21 +680,23 @@ func (s *Store) GetWHO5AssessmentWithPrevious(ctx context.Context, studentID, as
 	var previous WHO5Assessment
 	hasCurrent := false
 	hasPrevious := false
+	var rowKind int
+	var item WHO5Assessment
+	dest := [10]any{
+		&rowKind,
+		&item.ID,
+		&item.UserID,
+		&item.Q1,
+		&item.Q2,
+		&item.Q3,
+		&item.Q4,
+		&item.Q5,
+		&item.TotalScore,
+		&item.CreatedAt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var rowKind int
-		var item WHO5Assessment
-		if err := rows.Scan(
-			&rowKind,
-			&item.ID,
-			&item.UserID,
-			&item.Q1,
-			&item.Q2,
-			&item.Q3,
-			&item.Q4,
-			&item.Q5,
-			&item.TotalScore,
-			&item.CreatedAt,
-		); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return WHO5Assessment{}, nil, err
 		}
 		if rowKind == 0 {
@@ -824,20 +838,22 @@ func (s *Store) listWHO5Assessments(ctx context.Context, studentID string, limit
 	}
 	defer rows.Close()
 
-	assessments := []WHO5Assessment{}
+	assessments := make([]WHO5Assessment, 0, min(limit, 32))
+	var item WHO5Assessment
+	dest := [9]any{
+		&item.ID,
+		&item.UserID,
+		&item.Q1,
+		&item.Q2,
+		&item.Q3,
+		&item.Q4,
+		&item.Q5,
+		&item.TotalScore,
+		&item.CreatedAt,
+	}
+	destSlice := dest[:]
 	for rows.Next() {
-		var item WHO5Assessment
-		if err := rows.Scan(
-			&item.ID,
-			&item.UserID,
-			&item.Q1,
-			&item.Q2,
-			&item.Q3,
-			&item.Q4,
-			&item.Q5,
-			&item.TotalScore,
-			&item.CreatedAt,
-		); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return nil, err
 		}
 		assessments = append(assessments, item)
@@ -845,10 +861,16 @@ func (s *Store) listWHO5Assessments(ctx context.Context, studentID string, limit
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if cacheable {
-		s.readCache.putWHO5Assessments(cacheKey, snapExt, snapEpoch, snapScoped, assessments, func() bool {
-			return s.canCommitScopedWrite(cacheDomainWHO5, snapExt, snapEpoch, &s.globalWHO5Epoch, cleanID, &s.readCache.userWHO5Ver, snapScoped)
-		})
+	if cacheable && s.canCommitScopedWrite(cacheDomainWHO5, snapExt, snapEpoch, &s.globalWHO5Epoch, cleanID, &s.readCache.userWHO5Ver, snapScoped) {
+		canCommitLocked := func() bool {
+			return s.canCommitScopedWriteLocked(cacheDomainWHO5, snapExt, snapEpoch, &s.globalWHO5Epoch, cleanID, &s.readCache.userWHO5Ver, snapScoped)
+		}
+		if readOnlyView {
+			assessments = trimOwnedSlice(assessments)
+			s.readCache.putWHO5AssessmentsOwned(cacheKey, snapExt, snapEpoch, snapScoped, assessments, canCommitLocked)
+		} else {
+			s.readCache.putWHO5Assessments(cacheKey, snapExt, snapEpoch, snapScoped, assessments, canCommitLocked)
+		}
 	}
 	return assessments, nil
 }
@@ -920,16 +942,19 @@ func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID s
 			if queryErr != nil {
 				return SchoolMoodSummary{}, "", queryErr
 			}
-			s.readCache.putMoodSummary(cacheKey, cachedMoodSummaryEntry{
-				extGen:            snapExt,
-				moodEpoch:         snapEpoch,
-				schoolMoodVer:     snapScoped,
-				cachedCutoff:      cutoff,
-				earliestCreatedAt: earliestCreatedAt,
-				summary:           computed,
-			}, func() bool {
-				return s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
-			})
+			computed = trimOwnedMoodSummary(computed)
+			if s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped) {
+				s.readCache.putMoodSummaryOwned(cacheKey, cachedMoodSummaryEntry{
+					extGen:            snapExt,
+					moodEpoch:         snapEpoch,
+					schoolMoodVer:     snapScoped,
+					cachedCutoff:      cutoff,
+					earliestCreatedAt: earliestCreatedAt,
+					summary:           computed,
+				}, func() bool {
+					return s.canCommitScopedWriteLocked(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
+				})
+			}
 			return computed, earliestCreatedAt, nil
 		})
 		if flightErr != nil {
@@ -945,16 +970,31 @@ func (s *Store) getSchoolMoodSummary(ctx context.Context, actor User, schoolID s
 		if queryErr != nil {
 			return SchoolMoodSummary{}, queryErr
 		}
-		s.readCache.putMoodSummary(cacheKey, cachedMoodSummaryEntry{
-			extGen:            snapExt,
-			moodEpoch:         snapEpoch,
-			schoolMoodVer:     snapScoped,
-			cachedCutoff:      cutoff,
-			earliestCreatedAt: earliestCreatedAt,
-			summary:           computed,
-		}, func() bool {
-			return s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
-		})
+		if s.canCommitScopedWrite(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped) {
+			canCommitLocked := func() bool {
+				return s.canCommitScopedWriteLocked(cacheDomainMood, snapExt, snapEpoch, &s.globalMoodEpoch, targetSchoolID, &s.readCache.schoolMoodVer, snapScoped)
+			}
+			if readOnlyView {
+				computed = trimOwnedMoodSummary(computed)
+				s.readCache.putMoodSummaryOwned(cacheKey, cachedMoodSummaryEntry{
+					extGen:            snapExt,
+					moodEpoch:         snapEpoch,
+					schoolMoodVer:     snapScoped,
+					cachedCutoff:      cutoff,
+					earliestCreatedAt: earliestCreatedAt,
+					summary:           computed,
+				}, canCommitLocked)
+			} else {
+				s.readCache.putMoodSummary(cacheKey, cachedMoodSummaryEntry{
+					extGen:            snapExt,
+					moodEpoch:         snapEpoch,
+					schoolMoodVer:     snapScoped,
+					cachedCutoff:      cutoff,
+					earliestCreatedAt: earliestCreatedAt,
+					summary:           computed,
+				}, canCommitLocked)
+			}
+		}
 		return computed, nil
 	}
 
@@ -1023,10 +1063,12 @@ func (s *Store) querySchoolMoodSummary(ctx context.Context, targetSchoolID, cuto
 
 	var createdAt string
 	var userID string
+	var moodLevel int
+	dest := [3]any{&createdAt, &userID, &moodLevel}
+	destSlice := dest[:]
 
 	for rows.Next() {
-		var moodLevel int
-		if err := rows.Scan(&createdAt, &userID, &moodLevel); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return SchoolMoodSummary{}, "", err
 		}
 		if earliestCreatedAt == "" || createdAt < earliestCreatedAt {
@@ -1141,10 +1183,12 @@ func (s *Store) getSchoolMoodSummaryFallback(ctx context.Context, targetSchoolID
 
 	var createdAt string
 	var userID string
+	var moodLevel int
+	dest := [3]any{&createdAt, &userID, &moodLevel}
+	destSlice := dest[:]
 
 	for rows.Next() {
-		var moodLevel int
-		if err := rows.Scan(&createdAt, &userID, &moodLevel); err != nil {
+		if err := rows.Scan(destSlice...); err != nil {
 			return SchoolMoodSummary{}, "", err
 		}
 		if earliestCreatedAt == "" || createdAt < earliestCreatedAt {
@@ -1356,13 +1400,13 @@ func (s *Store) schoolExistsRead(ctx context.Context, schoolID string) (bool, er
 	} else if err != nil {
 		return false, err
 	}
-	if cacheable {
+	if cacheable && s.canCommitCacheWrite(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen) {
 		s.readCache.putSchoolExists(schoolID, cachedBoolEntry{
 			extGen: snapExt,
 			domGen: snapSchool,
 			value:  found,
 		}, func() bool {
-			return s.canCommitCacheWrite(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen)
+			return s.canCommitCacheWriteLocked(cacheDomainSchool, snapExt, snapSchool, &s.schoolGen)
 		})
 	}
 	return found, nil

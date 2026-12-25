@@ -25,32 +25,33 @@ import (
 )
 
 const (
-	timeLayout                     = "2006-01-02T15:04:05.000000Z"
-	anonAlphabet                   = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-	anonCodePrefix                 = "KB-"
-	anonCodeLength                 = 8
-	friendCodePrefix               = "FR-"
-	friendCodeLength               = 8
-	sessionTTL                     = 30 * 24 * time.Hour
-	sessionPruneInterval           = time.Hour
-	sessionPruneGrace              = time.Hour
-	sqliteMmapBytes                = 64 << 20
-	sqliteJournalLimit             = 64 << 20
-	maxWriteBatchSize              = 32
-	minLeaderBatchClaimHeadroom    = 50 * time.Millisecond
-	maxTimeFloorEntriesPerKind     = 4096
-	passcodeLockStripeCount        = 256
-	evidenceReconcileInterval      = 15 * time.Minute
-	evidenceOrphanMinAge           = 10 * time.Minute
-	viewCaseAuditPruneInterval     = time.Hour
-	viewCaseAuditRetention         = 30 * 24 * time.Hour
-	viewCaseAuditPruneBatch        = 500
-	viewCaseAuditPruneMaxBatches   = 20
-	viewCaseAuditPruneYield        = 50 * time.Millisecond
-	sqliteOptimizeInterval         = 6 * time.Hour
-	walCheckpointInterval          = 5 * time.Minute
-	walPassiveCheckpointThreshold  = 16 << 20
-	walTruncateCheckpointThreshold = 48 << 20
+	timeLayout                      = "2006-01-02T15:04:05.000000Z"
+	anonAlphabet                    = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	anonCodePrefix                  = "KB-"
+	anonCodeLength                  = 8
+	friendCodePrefix                = "FR-"
+	friendCodeLength                = 8
+	sessionTTL                      = 30 * 24 * time.Hour
+	sessionPruneInterval            = time.Hour
+	sessionPruneMaintenanceInterval = 50 * time.Minute
+	sessionPruneGrace               = time.Hour
+	sqliteMmapBytes                 = 64 << 20
+	sqliteJournalLimit              = 64 << 20
+	maxWriteBatchSize               = 32
+	minLeaderBatchClaimHeadroom     = 50 * time.Millisecond
+	maxTimeFloorEntriesPerKind      = 4096
+	passcodeLockStripeCount         = 1024
+	evidenceReconcileInterval       = 15 * time.Minute
+	evidenceOrphanMinAge            = 10 * time.Minute
+	viewCaseAuditPruneInterval      = time.Hour
+	viewCaseAuditRetention          = 30 * 24 * time.Hour
+	viewCaseAuditPruneBatch         = 500
+	viewCaseAuditPruneMaxBatches    = 20
+	viewCaseAuditPruneYield         = 50 * time.Millisecond
+	sqliteOptimizeInterval          = 6 * time.Hour
+	walCheckpointInterval           = 45 * time.Second
+	walPassiveCheckpointThreshold   = 8 << 20
+	walTruncateCheckpointThreshold  = 48 << 20
 )
 
 var testReaderConns int
@@ -95,7 +96,21 @@ func (m *boundedTimeFloorMap) set(key string, floor scopedTimeFloor) {
 	if m.entries == nil {
 		m.entries = make(map[string]scopedTimeFloor, 64)
 	} else if _, exists := m.entries[key]; !exists && len(m.entries) >= maxTimeFloorEntriesPerKind {
-		clear(m.entries)
+		for k, existing := range m.entries {
+			if existing.extGen != floor.extGen {
+				delete(m.entries, k)
+			}
+		}
+		if len(m.entries) >= maxTimeFloorEntriesPerKind {
+			toEvict := max(1, maxTimeFloorEntriesPerKind/4)
+			for k := range m.entries {
+				delete(m.entries, k)
+				toEvict--
+				if toEvict == 0 {
+					break
+				}
+			}
+		}
 	}
 	m.entries[key] = floor
 	m.mu.Unlock()
@@ -300,6 +315,7 @@ type Store struct {
 	db                     *sql.DB
 	writeConn              *sql.Conn
 	readDB                 *sql.DB
+	readSnapPool           *readSnapshotPool
 	stmts                  *preparedStatements
 	dataDir                string
 	realDataDir            string
@@ -332,14 +348,15 @@ type Store struct {
 	txWriteWaiters           atomic.Int32
 	writeSemOwned            atomic.Bool
 
-	writeBatchMu     sync.Mutex
-	writeBatchLeader bool
-	writeBatchQueue  []*writeBatchItem
-	txPrunedSessions bool
-	txWroteAudit     bool
-	txFloorUpdates   []writeTimeFloorUpdate
-	txCaseOverlay    []txCaseOverlayEntry
-	timeFloors       [timeFloorKindsCount]boundedTimeFloorMap
+	writeBatchMu      sync.Mutex
+	writeBatchLeader  bool
+	writeBatchQueue   []*writeBatchItem
+	writeBatchBacking []*writeBatchItem
+	txPrunedSessions  bool
+	txWroteAudit      bool
+	txFloorUpdates    []writeTimeFloorUpdate
+	txCaseOverlay     []txCaseOverlayEntry
+	timeFloors        [timeFloorKindsCount]boundedTimeFloorMap
 
 	pushSubReconcileMu sync.Mutex
 	pushSubHydratedExt atomic.Uint64
@@ -421,6 +438,7 @@ func NewForCLI(dataDir string) (*Store, error) {
 func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 	var writeDSN string
 	var readDSN string
+	var readSnapDSN string
 	var dbPath string
 	var realDataDir string
 	if dataDir != "" {
@@ -445,12 +463,17 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 		if !strings.HasPrefix(uriPath, "/") {
 			uriPath = "/" + uriPath
 		}
+		walAutoCheckpoint := 4000
+		if cleanupOrphanedStages {
+			walAutoCheckpoint = 10000
+		}
 		writeURI := url.URL{
 			Scheme: "file",
 			Path:   uriPath,
 			RawQuery: fmt.Sprintf(
-				"_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(%d)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(%d)&_txlock=immediate",
+				"_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(%d)&_pragma=wal_autocheckpoint(%d)&_pragma=journal_size_limit(%d)&_txlock=immediate",
 				sqliteMmapBytes,
+				walAutoCheckpoint,
 				sqliteJournalLimit,
 			),
 		}
@@ -458,12 +481,21 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 			Scheme: "file",
 			Path:   uriPath,
 			RawQuery: fmt.Sprintf(
-				"_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=mmap_size(%d)",
+				"_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-3000)&_pragma=mmap_size(%d)",
+				sqliteMmapBytes,
+			),
+		}
+		readSnapURI := url.URL{
+			Scheme: "file",
+			Path:   uriPath,
+			RawQuery: fmt.Sprintf(
+				"_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-2000)&_pragma=mmap_size(%d)",
 				sqliteMmapBytes,
 			),
 		}
 		writeDSN = writeURI.String()
 		readDSN = readURI.String()
+		readSnapDSN = readSnapURI.String()
 	} else {
 		memID, err := randomHex(8)
 		if err != nil {
@@ -552,21 +584,28 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 			_ = store.Close()
 			return nil, fmt.Errorf("open sqlite read pool: %w", openErr)
 		}
-		readerConns := max(4, min(runtime.GOMAXPROCS(0)*2, 12))
+		readerConns := max(2, min(runtime.GOMAXPROCS(0), 6))
 		if testReaderConns > 0 {
 			readerConns = testReaderConns
 		}
 		openedReadDB.SetMaxOpenConns(readerConns)
-		openedReadDB.SetMaxIdleConns(readerConns)
+		openedReadDB.SetMaxIdleConns(min(4, readerConns))
 		openedReadDB.SetConnMaxLifetime(0)
-		openedReadDB.SetConnMaxIdleTime(0)
+		openedReadDB.SetConnMaxIdleTime(5 * time.Minute)
 		if pingErr := openedReadDB.PingContext(ctx); pingErr != nil {
 			_ = openedReadDB.Close()
 			_ = store.Close()
 			return nil, fmt.Errorf("ping sqlite read pool: %w", pingErr)
 		}
-		warmReadDBPool(ctx, openedReadDB, readerConns)
+		warmReadDBPool(ctx, openedReadDB, min(2, readerConns))
 		store.readDB = openedReadDB
+
+		snapPool, snapErr := newReadSnapshotPool(readSnapDSN, max(2, min(readerConns, 4)))
+		if snapErr != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("open sqlite read snapshot pool: %w", snapErr)
+		}
+		store.readSnapPool = snapPool
 	}
 
 	writeConn, err := store.db.Conn(ctx)
@@ -640,10 +679,12 @@ func (s *Store) runMaintenanceLoop(ctx context.Context) {
 	defer s.maintenanceWG.Done()
 	evidenceTicker := time.NewTicker(evidenceReconcileInterval)
 	auditTicker := time.NewTicker(viewCaseAuditPruneInterval)
+	sessionTicker := time.NewTicker(sessionPruneMaintenanceInterval)
 	walTicker := time.NewTicker(walCheckpointInterval)
 	optimizeTicker := time.NewTicker(sqliteOptimizeInterval)
 	defer evidenceTicker.Stop()
 	defer auditTicker.Stop()
+	defer sessionTicker.Stop()
 	defer walTicker.Stop()
 	defer optimizeTicker.Stop()
 	for {
@@ -660,6 +701,11 @@ func (s *Store) runMaintenanceLoop(ctx context.Context) {
 				return
 			}
 			_, _ = s.pruneViewCaseAuditLogsMaintenance(ctx)
+		case <-sessionTicker.C:
+			if s.closed.Load() {
+				return
+			}
+			_ = s.pruneExpiredSessionsMaintenance(ctx)
 		case <-walTicker.C:
 			if s.closed.Load() {
 				return
@@ -672,6 +718,39 @@ func (s *Store) runMaintenanceLoop(ctx context.Context) {
 			_ = s.runPeriodicOptimize(ctx)
 		}
 	}
+}
+
+func (s *Store) pruneExpiredSessionsMaintenance(ctx context.Context) error {
+	if s == nil || s.closed.Load() {
+		return nil
+	}
+	var prunedSessions bool
+	var prunedAtNano int64
+	var deletedPushByUser map[string]int64
+	return s.withWriteConnDomains(ctx, cacheDomainPush, 0, func(writeCtx context.Context, _ *sql.Conn) error {
+		prunedSessions = false
+		prunedAtNano = 0
+		deletedPushByUser = nil
+		now := time.Now().UTC()
+		pruned, prunedPush, err := s.pruneExpiredSessionsAndPushConnAt(writeCtx, now, sessionPruneMaintenanceInterval-time.Minute)
+		if err != nil {
+			return err
+		}
+		if !pruned {
+			return errNoOpTx
+		}
+		prunedSessions = true
+		prunedAtNano = now.UnixNano()
+		deletedPushByUser = prunedPush
+		return nil
+	}, func() {
+		if prunedSessions {
+			s.lastSessionPrune.Store(prunedAtNano)
+		}
+		for prunedUserID, deletedCount := range deletedPushByUser {
+			s.decrementUserPushSubCount(prunedUserID, deletedCount)
+		}
+	})
 }
 
 func (s *Store) pruneViewCaseAuditLogsMaintenance(ctx context.Context) (int64, error) {
@@ -928,6 +1007,11 @@ func (s *Store) Close() error {
 				errs = append(errs, err)
 			}
 		}
+		if s.readSnapPool != nil {
+			if err := s.readSnapPool.close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if s.readDB != nil && s.readDB != s.db {
 			if err := s.readDB.Close(); err != nil {
 				errs = append(errs, err)
@@ -997,6 +1081,167 @@ func (s *Store) readerDB() *sql.DB {
 		return s.readDB
 	}
 	return s.db
+}
+
+type readSnapshotPool struct {
+	db     *sql.DB
+	sem    chan struct{}
+	idle   chan *pinnedReadConn
+	inUse  sync.WaitGroup
+	mu     sync.Mutex
+	closed bool
+}
+
+type readSnapshot struct {
+	store  *Store
+	pinned *pinnedReadConn
+	tx     *sql.Tx
+}
+
+func newReadSnapshotPool(dsn string, maxConns int) (*readSnapshotPool, error) {
+	if maxConns < 1 {
+		maxConns = 1
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(maxConns)
+	db.SetMaxIdleConns(0)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+	return &readSnapshotPool{
+		db:   db,
+		sem:  make(chan struct{}, maxConns),
+		idle: make(chan *pinnedReadConn, maxConns),
+	}, nil
+}
+
+func (p *readSnapshotPool) acquire(ctx context.Context) (*pinnedReadConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case p.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		<-p.sem
+		return nil, errors.New("store closed")
+	}
+	p.inUse.Add(1)
+	p.mu.Unlock()
+
+	select {
+	case rc := <-p.idle:
+		return rc, nil
+	default:
+	}
+
+	rc, err := newPinnedReadConn(ctx, p.db)
+	if err != nil {
+		p.inUse.Done()
+		<-p.sem
+		return nil, err
+	}
+	return rc, nil
+}
+
+func (p *readSnapshotPool) release(rc *pinnedReadConn, broken bool) {
+	if broken {
+		_ = rc.close()
+		p.inUse.Done()
+		<-p.sem
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = rc.close()
+		p.inUse.Done()
+		<-p.sem
+		return
+	}
+	p.idle <- rc
+	p.mu.Unlock()
+	p.inUse.Done()
+	<-p.sem
+}
+
+func (p *readSnapshotPool) close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	p.inUse.Wait()
+
+	var errs []error
+	for {
+		select {
+		case rc := <-p.idle:
+			if err := rc.close(); err != nil {
+				errs = append(errs, err)
+			}
+		default:
+			if err := p.db.Close(); err != nil {
+				errs = append(errs, err)
+			}
+			return errors.Join(errs...)
+		}
+	}
+}
+
+func isBenignReadSnapshotErr(err error) bool {
+	return errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrForbidden) ||
+		errors.Is(err, ErrValidation) ||
+		errors.Is(err, ErrInvalidTransition) ||
+		errors.Is(err, ErrConflict)
+}
+
+func (s *Store) withReadSnapshot(ctx context.Context, fn func(*readSnapshot) error) error {
+	if s.readSnapPool == nil {
+		readTx, err := s.readerDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = readTx.Rollback()
+		}()
+		return fn(&readSnapshot{store: s, tx: readTx})
+	}
+
+	rc, err := s.readSnapPool.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := rc.beginDeferred.ExecContext(ctx); err != nil {
+		s.readSnapPool.release(rc, true)
+		return err
+	}
+	panicked := true
+	broken := false
+	defer func() {
+		_, rbErr := rc.rollback.ExecContext(context.Background())
+		s.readSnapPool.release(rc, panicked || broken || rbErr != nil || (ctx != nil && ctx.Err() != nil))
+	}()
+
+	fnErr := fn(&readSnapshot{store: s, pinned: rc})
+	panicked = false
+	if fnErr != nil && !isBenignReadSnapshotErr(fnErr) {
+		broken = true
+	}
+	return fnErr
 }
 
 func (s *Store) WithWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -1131,14 +1376,18 @@ func withoutCancelIfNeeded(ctx context.Context) context.Context {
 func (s *Store) resetTxOverlays() {
 	s.txPrunedSessions = false
 	s.txWroteAudit = false
-	for i := range s.txFloorUpdates {
-		s.txFloorUpdates[i].key = ""
+	clear(s.txFloorUpdates)
+	if cap(s.txFloorUpdates) > 64 {
+		s.txFloorUpdates = nil
+	} else {
+		s.txFloorUpdates = s.txFloorUpdates[:0]
 	}
-	s.txFloorUpdates = s.txFloorUpdates[:0]
-	for i := range s.txCaseOverlay {
-		s.txCaseOverlay[i] = txCaseOverlayEntry{}
+	clear(s.txCaseOverlay)
+	if cap(s.txCaseOverlay) > 64 {
+		s.txCaseOverlay = nil
+	} else {
+		s.txCaseOverlay = s.txCaseOverlay[:0]
 	}
-	s.txCaseOverlay = s.txCaseOverlay[:0]
 }
 
 func (s *Store) publishTxOverlays() {
@@ -1494,6 +1743,39 @@ func (s *Store) handoffOrReleaseWriteLeader() {
 	s.handoffOrReleaseWriteLeaderFrom(false)
 }
 
+func (s *Store) resetWriteBatchQueueLocked() {
+	clear(s.writeBatchQueue)
+	if cap(s.writeBatchBacking) > 256 {
+		clear(s.writeBatchBacking)
+		s.writeBatchBacking = nil
+		s.writeBatchQueue = nil
+		return
+	}
+	if len(s.writeBatchBacking) > 0 {
+		s.writeBatchQueue = s.writeBatchBacking[:0]
+	} else {
+		s.writeBatchQueue = nil
+	}
+}
+
+func (s *Store) enqueueWriteBatchItemLocked(item *writeBatchItem) {
+	if len(s.writeBatchQueue) == cap(s.writeBatchQueue) {
+		if len(s.writeBatchQueue) < cap(s.writeBatchBacking) {
+			copy(s.writeBatchBacking, s.writeBatchQueue)
+			clear(s.writeBatchBacking[len(s.writeBatchQueue):])
+			s.writeBatchQueue = s.writeBatchBacking[:len(s.writeBatchQueue)]
+		} else {
+			newCap := max(16, cap(s.writeBatchBacking)*2)
+			nextBacking := make([]*writeBatchItem, len(s.writeBatchQueue), newCap)
+			copy(nextBacking, s.writeBatchQueue)
+			clear(s.writeBatchBacking)
+			s.writeBatchBacking = nextBacking[:cap(nextBacking)]
+			s.writeBatchQueue = nextBacking
+		}
+	}
+	s.writeBatchQueue = append(s.writeBatchQueue, item)
+}
+
 func (s *Store) handoffOrReleaseWriteLeaderFrom(fromTx bool) {
 	var nextLeader *writeBatchItem
 	var wakeAll []*writeBatchItem
@@ -1510,7 +1792,10 @@ func (s *Store) handoffOrReleaseWriteLeaderFrom(fromTx bool) {
 			pending.retryLeader = true
 			wakeAll = append(wakeAll, pending)
 		}
+		clear(s.writeBatchQueue)
+		clear(s.writeBatchBacking)
 		s.writeBatchQueue = nil
+		s.writeBatchBacking = nil
 		s.releaseWriteSem()
 	} else if !fromTx && s.txWriteWaiters.Load() > 0 {
 		s.writeBatchLeader = false
@@ -1537,16 +1822,15 @@ func (s *Store) handoffOrReleaseWriteLeaderFrom(fromTx bool) {
 			nextLeader.claimed = true
 			nextLeader.handedLeader = true
 			s.writeBatchLeader = true
-			rem := len(s.writeBatchQueue) - (nextIdx + 1)
-			if rem > 0 {
-				copy(s.writeBatchQueue, s.writeBatchQueue[nextIdx+1:])
+			consumed := nextIdx + 1
+			clear(s.writeBatchQueue[:consumed])
+			s.writeBatchQueue = s.writeBatchQueue[consumed:]
+			if len(s.writeBatchQueue) == 0 {
+				s.resetWriteBatchQueueLocked()
 			}
-			clear(s.writeBatchQueue[rem:])
-			s.writeBatchQueue = s.writeBatchQueue[:rem]
 		} else {
 			s.writeBatchLeader = false
-			clear(s.writeBatchQueue)
-			s.writeBatchQueue = s.writeBatchQueue[:0]
+			s.resetWriteBatchQueueLocked()
 			s.releaseWriteSem()
 		}
 	}
@@ -1624,7 +1908,7 @@ func (s *Store) withWriteConnDomains(ctx context.Context, inFlightMask, bumpMask
 			onCommit:     onCommit,
 			done:         make(chan struct{}),
 		}
-		s.writeBatchQueue = append(s.writeBatchQueue, item)
+		s.enqueueWriteBatchItemLocked(item)
 		s.writeBatchMu.Unlock()
 
 		select {
@@ -1688,8 +1972,30 @@ type leaderWriteBatch struct {
 	preInode      uint64
 	preHdr        [6]uint64
 	prevStamp     dbFileStamp
-	batch         []*writeBatchItem
+	batchLen      int
+	batchBuf      [maxWriteBatchSize]*writeBatchItem
+	batchOverflow []*writeBatchItem
 	retErr        error
+}
+
+func (lb *leaderWriteBatch) appendBatch(item *writeBatchItem) {
+	if lb.batchLen < len(lb.batchBuf) {
+		lb.batchBuf[lb.batchLen] = item
+		lb.batchLen++
+		return
+	}
+	lb.batchOverflow = append(lb.batchOverflow, item)
+}
+
+func (lb *leaderWriteBatch) batchCount() int {
+	return lb.batchLen + len(lb.batchOverflow)
+}
+
+func (lb *leaderWriteBatch) batchItem(index int) *writeBatchItem {
+	if index < lb.batchLen {
+		return lb.batchBuf[index]
+	}
+	return lb.batchOverflow[index-lb.batchLen]
 }
 
 func enqueueWriteConnOp[T any](
@@ -1747,6 +2053,8 @@ func (s *Store) beginLeaderWrite(ctx context.Context, lb *leaderWriteBatch, inFl
 		s.localWritingMask.Store(uint32(inFlightMask))
 	}
 	lb.active = true
+	lb.batchLen = 0
+	lb.batchOverflow = nil
 
 	if err := s.execBeginImmediate(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -1797,35 +2105,42 @@ func (s *Store) commitLeaderWrite(ctx context.Context, lb *leaderWriteBatch, bum
 		s.writeBatchMu.Lock()
 		if len(s.writeBatchQueue) > 0 {
 			remaining := maxWriteBatchSize - 1
-			keptIdx := 0
-			for i := 0; i < len(s.writeBatchQueue); i++ {
-				item := s.writeBatchQueue[i]
+			consumed := 0
+			for consumed < len(s.writeBatchQueue) {
+				item := s.writeBatchQueue[consumed]
 				if item.aborted {
+					consumed++
 					continue
 				}
 				if item.ctx != nil && item.ctx.Err() != nil {
 					item.aborted = true
 					item.err = item.ctx.Err()
-					lb.batch = append(lb.batch, item)
+					lb.appendBatch(item)
+					consumed++
 					continue
 				}
-				if remaining > 0 {
-					item.claimed = true
-					lb.batch = append(lb.batch, item)
-					remaining--
-					continue
+				if remaining == 0 {
+					break
 				}
-				s.writeBatchQueue[keptIdx] = item
-				keptIdx++
+				item.claimed = true
+				lb.appendBatch(item)
+				remaining--
+				consumed++
 			}
-			clear(s.writeBatchQueue[keptIdx:])
-			s.writeBatchQueue = s.writeBatchQueue[:keptIdx]
+			clear(s.writeBatchQueue[:consumed])
+			s.writeBatchQueue = s.writeBatchQueue[consumed:]
+			if len(s.writeBatchQueue) == 0 {
+				s.resetWriteBatchQueueLocked()
+			}
 		}
 		s.writeBatchMu.Unlock()
 	}
 
+	commitCtx := withoutCancelIfNeeded(ctx)
 	hasMutatingSucceededFollower := false
-	for _, item := range lb.batch {
+	batchCount := lb.batchCount()
+	for idx := 0; idx < batchCount; idx++ {
+		item := lb.batchItem(idx)
 		if !item.claimed {
 			continue
 		}
@@ -1838,7 +2153,7 @@ func (s *Store) commitLeaderWrite(ctx context.Context, lb *leaderWriteBatch, bum
 			s.localWritingMask.Or(uint32(item.inFlightMask))
 		}
 		followerExecCtx := withoutCancelIfNeeded(item.ctx)
-		if spErr := s.execBatchSavepoint(withoutCancelIfNeeded(ctx)); spErr != nil {
+		if spErr := s.execBatchSavepoint(commitCtx); spErr != nil {
 			abortErr := fmt.Errorf("%w: create savepoint: %w", ErrWriteBatchAborted, spErr)
 			item.err = abortErr
 			item.keepErrOnRollback = true
@@ -1913,7 +2228,7 @@ func (s *Store) commitLeaderWrite(ctx context.Context, lb *leaderWriteBatch, bum
 
 	s.commitPublishSeq.Add(1)
 	lb.publishSeqOdd = true
-	if err := s.execCommitTx(withoutCancelIfNeeded(ctx)); err != nil {
+	if err := s.execCommitTx(commitCtx); err != nil {
 		lb.retErr = err
 		s.finishLeaderWrite(lb)
 		return false, err
@@ -1962,7 +2277,8 @@ func (s *Store) finishLeaderWrite(lb *leaderWriteBatch) {
 
 		s.handoffOrReleaseWriteLeader()
 
-		if !lb.committed {
+		batchCount := lb.batchCount()
+		if !lb.committed && batchCount > 0 {
 			failErr := error(ErrWriteBatchAborted)
 			if lb.retErr != nil && !errors.Is(lb.retErr, context.Canceled) && !errors.Is(lb.retErr, context.DeadlineExceeded) {
 				if errors.Is(lb.retErr, ErrWriteBatchAborted) {
@@ -1971,7 +2287,8 @@ func (s *Store) finishLeaderWrite(lb *leaderWriteBatch) {
 					failErr = fmt.Errorf("%w: %w", ErrWriteBatchAborted, lb.retErr)
 				}
 			}
-			for _, follower := range lb.batch {
+			for idx := 0; idx < batchCount; idx++ {
+				follower := lb.batchItem(idx)
 				if !follower.claimed || follower.recovered != nil || follower.keepErrOnRollback {
 					continue
 				}
@@ -1984,13 +2301,15 @@ func (s *Store) finishLeaderWrite(lb *leaderWriteBatch) {
 				}
 			}
 		}
-		for _, follower := range lb.batch {
-			close(follower.done)
+		for idx := 0; idx < batchCount; idx++ {
+			close(lb.batchItem(idx).done)
 		}
 	}()
 
 	if lb.committed {
-		for _, item := range lb.batch {
+		batchCount := lb.batchCount()
+		for idx := 0; idx < batchCount; idx++ {
+			item := lb.batchItem(idx)
 			if item.claimed && !item.noOp && item.err == nil && item.recovered == nil && item.onCommit != nil {
 				item.onCommit()
 			}
