@@ -163,13 +163,13 @@ func TestMoodCheckinValidationAndIsolation(t *testing.T) {
 func TestMoodCheckinSuggestSupport(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 
 	t.Run("three consecutive low moods", func(t *testing.T) {
-		st, err := New("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
 		student := seedWellnessTestUser(t, st, "usr_low", "stu_low", RoleStudent, "")
 
 		for idx, level := range []int{2, 2, 1} {
@@ -185,11 +185,6 @@ func TestMoodCheckinSuggestSupport(t *testing.T) {
 	})
 
 	t.Run("strictly declining ending <= 3", func(t *testing.T) {
-		st, err := New("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
 		student := seedWellnessTestUser(t, st, "usr_dec", "stu_dec", RoleStudent, "")
 
 		for idx, level := range []int{5, 4, 3} {
@@ -205,11 +200,6 @@ func TestMoodCheckinSuggestSupport(t *testing.T) {
 	})
 
 	t.Run("non-declining or newest >= 4 does not trigger", func(t *testing.T) {
-		st, err := New("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
 		student := seedWellnessTestUser(t, st, "usr_flat", "stu_flat", RoleStudent, "")
 
 		for idx, level := range []int{5, 4, 4, 5, 3, 4} {
@@ -474,13 +464,13 @@ func TestSchoolMoodSummarySuppressesSparseDays(t *testing.T) {
 func TestMoodCheckinAdvancedTrendAndNoteDetection(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 
 	t.Run("distressed_note_triggers_on_first_checkin", func(t *testing.T) {
-		st, err := New("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
 		stu := seedWellnessTestUser(t, st, "usr_note", "stu_note", RoleStudent, "")
 
 		res, err := st.CreateMoodCheckin(ctx, stu, MoodCheckinInput{
@@ -496,11 +486,6 @@ func TestMoodCheckinAdvancedTrendAndNoteDetection(t *testing.T) {
 	})
 
 	t.Run("oscillating_low_density_in_four_window", func(t *testing.T) {
-		st, err := New("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
 		stu := seedWellnessTestUser(t, st, "usr_osc", "stu_osc", RoleStudent, "")
 
 		want := []bool{false, false, false, true}
@@ -516,11 +501,6 @@ func TestMoodCheckinAdvancedTrendAndNoteDetection(t *testing.T) {
 	})
 
 	t.Run("personal_baseline_sharp_drop", func(t *testing.T) {
-		st, err := New("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
 		stu := seedWellnessTestUser(t, st, "usr_drop", "stu_drop", RoleStudent, "")
 
 		want := []bool{false, false, false, true}

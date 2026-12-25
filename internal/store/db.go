@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	sqlite "modernc.org/sqlite"
@@ -54,7 +55,69 @@ const (
 	walTruncateCheckpointThreshold  = 48 << 20
 )
 
-var testReaderConns int
+var (
+	testReaderConns       int
+	fastTemplateDBEnabled atomic.Bool
+	testTemplateDBOnce    sync.Once
+	testTemplateDBBytes   []byte
+	testTemplateDBErr     error
+)
+
+func EnableFastTemplateDBForTesting() {
+	if !testing.Testing() {
+		panic("store: EnableFastTemplateDBForTesting called outside tests")
+	}
+	fastTemplateDBEnabled.Store(true)
+}
+
+func loadTestTemplateDBBytes() ([]byte, error) {
+	testTemplateDBOnce.Do(func() {
+		templateDir, err := os.MkdirTemp("", "keben-template-db-*")
+		if err != nil {
+			testTemplateDBErr = fmt.Errorf("create template db dir: %w", err)
+			return
+		}
+		defer os.RemoveAll(templateDir)
+
+		templateStore, err := newStoreWithOptions(templateDir, false, false)
+		if err != nil {
+			testTemplateDBErr = fmt.Errorf("init template db: %w", err)
+			return
+		}
+		if templateStore.writeConn != nil {
+			_, _ = templateStore.writeConn.ExecContext(context.Background(), "PRAGMA wal_checkpoint(TRUNCATE)")
+		}
+		if err := templateStore.Close(); err != nil {
+			testTemplateDBErr = fmt.Errorf("close template db: %w", err)
+			return
+		}
+		raw, err := os.ReadFile(filepath.Join(templateDir, "keben.db"))
+		if err != nil {
+			testTemplateDBErr = fmt.Errorf("read template db: %w", err)
+			return
+		}
+		testTemplateDBBytes = raw
+	})
+	return testTemplateDBBytes, testTemplateDBErr
+}
+
+func seedTemplateDBIfEmpty(dataDir, dbPath string) error {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return nil
+	}
+	raw, err := loadTestTemplateDBBytes()
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+		return fmt.Errorf("seed template db: %w", err)
+	}
+	return nil
+}
 
 const (
 	floorKindMood uint8 = iota
@@ -428,14 +491,14 @@ type Store struct {
 }
 
 func New(dataDir string) (*Store, error) {
-	return newStore(dataDir, true)
+	return newStoreWithOptions(dataDir, true, true)
 }
 
 func NewForCLI(dataDir string) (*Store, error) {
-	return newStore(dataDir, false)
+	return newStoreWithOptions(dataDir, false, true)
 }
 
-func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
+func newStoreWithOptions(dataDir string, cleanupOrphanedStages, allowTemplate bool) (*Store, error) {
 	var writeDSN string
 	var readDSN string
 	var readSnapDSN string
@@ -458,6 +521,11 @@ func newStore(dataDir string, cleanupOrphanedStages bool) (*Store, error) {
 		dbPath, err = filepath.Abs(filepath.Join(dataDir, "keben.db"))
 		if err != nil {
 			return nil, fmt.Errorf("resolve db path: %w", err)
+		}
+		if allowTemplate && fastTemplateDBEnabled.Load() {
+			if err := seedTemplateDBIfEmpty(dataDir, dbPath); err != nil {
+				return nil, err
+			}
 		}
 		uriPath := filepath.ToSlash(dbPath)
 		if !strings.HasPrefix(uriPath, "/") {

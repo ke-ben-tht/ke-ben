@@ -16,6 +16,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	bcryptPasswordCost.Store(int32(bcrypt.MinCost))
+	fastTemplateDBEnabled.Store(true)
 	benchFlag := flag.Lookup("test.bench")
 	if benchFlag == nil || benchFlag.Value.String() == "" {
 		testReaderConns = 2

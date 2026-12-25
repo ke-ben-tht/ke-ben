@@ -9,5 +9,6 @@ import (
 
 func TestMain(m *testing.M) {
 	store.EnableFastBcryptForTesting()
+	store.EnableFastTemplateDBForTesting()
 	os.Exit(m.Run())
 }
