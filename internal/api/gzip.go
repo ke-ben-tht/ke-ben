@@ -459,9 +459,24 @@ func writeDirectGzipResponse(w http.ResponseWriter, status int, body []byte) boo
 	return true
 }
 
-func shouldBypassGzipPath(path string) bool {
+func isCompressionForbiddenPath(path string) bool {
 	switch path {
-	case "/healthz", "/api/me", "/api/auth/logout", "/api/me/passcode/verify":
+	case "/api/auth/login",
+		"/api/auth/logout",
+		"/api/auth/register-student",
+		"/api/me/passcode/verify",
+		"/api/admin/invites":
+		return true
+	}
+	return false
+}
+
+func shouldBypassGzipPath(path string) bool {
+	if isCompressionForbiddenPath(path) {
+		return true
+	}
+	switch path {
+	case "/healthz", "/api/me":
 		return true
 	}
 	return strings.HasSuffix(path, "/typing")
@@ -492,6 +507,9 @@ func (h *Handler) withGzip(next http.Handler) http.Handler {
 			if completed {
 				gzipWriter.finish()
 			} else {
+				if gzipWriter.gz != nil {
+					releaseGzipWriter(gzipWriter.gz)
+				}
 				gzipWriter.w = nil
 				gzipWriter.gz = nil
 			}

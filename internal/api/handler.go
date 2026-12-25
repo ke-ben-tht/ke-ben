@@ -910,6 +910,9 @@ func (h *Handler) serveWithMiddleware(next http.Handler) http.Handler {
 			if completed {
 				gzipWriter.finish()
 			} else {
+				if gzipWriter.gz != nil {
+					releaseGzipWriter(gzipWriter.gz)
+				}
 				gzipWriter.w = nil
 				gzipWriter.gz = nil
 			}

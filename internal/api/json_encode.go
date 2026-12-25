@@ -110,7 +110,15 @@ func appendErrorJSON(dst []byte, msg string) []byte {
 func appendUserPreferencesJSON(dst []byte, p store.UserPreferences) []byte {
 	dst = append(dst, '{')
 	wrote := false
+	if p.AvatarID != "" {
+		dst = append(dst, `"avatar_id":`...)
+		dst = appendJSONString(dst, p.AvatarID)
+		wrote = true
+	}
 	if p.QuickReportLabel != "" {
+		if wrote {
+			dst = append(dst, ',')
+		}
 		dst = append(dst, `"quick_report_label":`...)
 		dst = appendJSONString(dst, p.QuickReportLabel)
 		wrote = true

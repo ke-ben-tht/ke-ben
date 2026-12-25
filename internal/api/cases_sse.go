@@ -1894,10 +1894,13 @@ func NewRedAlertDispatcher(webhookURL string, log *slog.Logger) *RedAlertDispatc
 			DialContext:         dialer.DialContext,
 			MaxIdleConns:        8,
 			MaxIdleConnsPerHost: 4,
-			IdleConnTimeout:     60 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
 			TLSHandshakeTimeout: 5 * time.Second,
-			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-			ForceAttemptHTTP2:   true,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ClientSessionCache: tls.NewLRUClientSessionCache(16),
+			},
+			ForceAttemptHTTP2: true,
 		}
 		client = &http.Client{
 			Timeout:   redWebhookTimeout,

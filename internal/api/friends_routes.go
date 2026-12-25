@@ -79,6 +79,10 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 
 	rawToken := bearerToken(req)
 	tokenDigest, tokenHash, hasToken := digestAndHashBearerToken(rawToken)
+	if !hasToken {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	rawLastEventID := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
 	if rawLastEventID == "" {
 		rawLastEventID = strings.TrimSpace(queryParam(req.URL.RawQuery, "last_event_id"))
@@ -98,11 +102,6 @@ func (h *Handler) streamFriendEvents(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer sub.Unsubscribe()
-
-	if !hasToken {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	snapExt, snapAuthSeq := h.store.AuthCacheGen()
 	currentUser, authErr := h.store.AuthenticateTokenDigest(req.Context(), tokenDigest)
 	if authErr != nil {

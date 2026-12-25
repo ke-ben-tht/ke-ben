@@ -33,8 +33,9 @@ func newWellnessHandler(st *store.Store, log *slog.Logger, proxy *ai.Proxy) *Wel
 	}
 	if proxy == nil {
 		proxy = ai.NewProxy(
-			ai.NewHTTPGeminiClientFromEnv(),
+			ai.NewCompanionClientFromEnv(),
 			ai.WithUpstreamBulkhead(maxConcurrentGeminiTurns, aiBulkheadWaitTimeout),
+			ai.WithLogger(log),
 		)
 	}
 	return &WellnessHandler{
@@ -225,14 +226,14 @@ func (wh *WellnessHandler) analyzeWHO5(h *Handler) http.HandlerFunc {
 			return
 		}
 
-		assessment, previous, err := wh.store.GetWHO5AssessmentWithPrevious(req.Context(), user.ID, assessmentID)
-		if err != nil {
-			h.writeStoreError(w, err)
+		if cached, hit := wh.proxy.LookupWHO5Analysis(user.ID, assessmentID); hit {
+			writeJSON(w, http.StatusOK, cached)
 			return
 		}
 
-		if cached, hit := wh.proxy.LookupWHO5Analysis(user.ID, assessment.ID); hit {
-			writeJSON(w, http.StatusOK, cached)
+		assessment, previous, err := wh.store.GetWHO5AssessmentWithPrevious(req.Context(), user.ID, assessmentID)
+		if err != nil {
+			h.writeStoreError(w, err)
 			return
 		}
 
@@ -477,7 +478,7 @@ func (wh *WellnessHandler) aiTurn(h *Handler) http.HandlerFunc {
 			in.AINickname = ai.DefaultAINickname
 		}
 		in.WHO5Context = ""
-		if who5ID := strings.TrimSpace(in.WHO5AssessmentID); who5ID != "" && !isRed {
+		if who5ID := strings.TrimSpace(in.WHO5AssessmentID); who5ID != "" && !isRed && !wh.proxy.HasSessionWHO5Context(user.ID, in.SessionID) {
 			if assessment, previous, lookupErr := wh.store.GetWHO5AssessmentWithPrevious(req.Context(), user.ID, who5ID); lookupErr == nil {
 				analysisInput := buildWHO5AnalysisInput(assessment, previous)
 				var cachedPtr *ai.WHO5AnalysisResult

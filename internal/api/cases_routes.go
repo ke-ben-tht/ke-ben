@@ -1505,6 +1505,10 @@ func (ch *CaseHandler) streamCaseEvents(
 
 	rawToken := bearerToken(req)
 	tokenDigest, tokenHash, hasToken := digestAndHashBearerToken(rawToken)
+	if !hasToken {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 
 	rawLastEventID := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
 	if rawLastEventID == "" {
@@ -1525,11 +1529,6 @@ func (ch *CaseHandler) streamCaseEvents(
 		return
 	}
 	defer sub.Unsubscribe()
-
-	if !hasToken {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	snapExt, snapAuthSeq := ch.store.AuthCacheGen()
 	var snapAssignExt, snapAssignVer uint64
 	snapAssignOK := false
@@ -1692,8 +1691,8 @@ func (ch *CaseHandler) streamCaseEvents(
 				snapAssignExt = curAssignExt
 				snapAssignVer = curAssignVer
 				snapAssignOK = curAssignOK
-				return true
 			}
+			return true
 		}
 		if checkAccessOnFresh && verifyAccess != nil {
 			if accessOK, accessErr := verifyAccess(cachedUser); accessErr != nil || !accessOK {

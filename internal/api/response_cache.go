@@ -646,6 +646,9 @@ func shouldServeGzipped(w http.ResponseWriter, req *http.Request) bool {
 	if req == nil || req.Method == http.MethodHead {
 		return false
 	}
+	if req.URL != nil && isCompressionForbiddenPath(req.URL.Path) {
+		return false
+	}
 	if _, ok := w.(*gzipResponseWriter); ok {
 		return true
 	}
@@ -666,7 +669,9 @@ func writeUncachedJSONBytesWithETag(w http.ResponseWriter, req *http.Request, bo
 		headers["X-Content-Type-Options"] = headerNoSniff
 	}
 	if req != nil && ifNoneMatchMatches(req.Header["If-None-Match"], etag) {
-		addVaryAcceptEncoding(headers)
+		if len(body) >= gzipMinBytes {
+			addVaryAcceptEncoding(headers)
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -992,7 +997,9 @@ func (h *Handler) writeCachedHTTPResponse(
 		headers["X-Content-Type-Options"] = headerNoSniff
 	}
 	if notModified {
-		addVaryAcceptEncoding(headers)
+		if len(entry.rawJSON) >= gzipMinBytes {
+			addVaryAcceptEncoding(headers)
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
