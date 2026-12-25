@@ -3719,11 +3719,7 @@ private fun FriendTranscriptList(
                     } else {
                         Modifier.animateItem(
                             fadeInSpec = AppMotion.feedbackTween(),
-                            placementSpec = spring(
-                                dampingRatio = 0.90f,
-                                stiffness = 440f,
-                                visibilityThreshold = IntOffset.VisibilityThreshold,
-                            ),
+                            placementSpec = AppMotion.placementIntOffsetSpring,
                             fadeOutSpec = AppMotion.feedbackTween(),
                         )
                     }
@@ -4595,7 +4591,7 @@ private fun FriendQuickReactionBar(
                 val isSelected = selectedEmoji == emoji
                 val interactionSource = remember { MutableInteractionSource() }
                 val isPressed by interactionSource.collectIsPressedAsState()
-                val scale by animateFloatAsState(
+                val scaleState = animateFloatAsState(
                     targetValue = if (isPressed && !reduceMotion) 0.84f else 1f,
                     animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
                     label = "reactionOptionScale",
@@ -4606,8 +4602,9 @@ private fun FriendQuickReactionBar(
                     modifier = Modifier
                         .size(AppLayout.minTouchTarget)
                         .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
+                            val currentScale = scaleState.value
+                            scaleX = currentScale
+                            scaleY = currentScale
                         }
                         .clip(CircleShape)
                         .background(

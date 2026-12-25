@@ -344,13 +344,11 @@ fun WellnessScreen(
     val isHistoryUnlocked by appState.isPasscodeUnlocked.collectAsStateWithLifecycle()
     val passcodeLockEpoch by appState.passcodeLockEpoch.collectAsStateWithLifecycle()
     val vaultHasSharedPasscode by vault.hasSharedPasscode.collectAsStateWithLifecycle()
+    val canUseBiometrics by biometrics.canAuthenticateState.collectAsStateWithLifecycle()
 
     val isStudentAccount = (session?.role ?: AppState.STUDENT_ROLE) == AppState.STUDENT_ROLE
     val hasSharedPasscode = (session?.hasPasscode == true) || vaultHasSharedPasscode
 
-    var canUseBiometrics by remember(biometrics) {
-        mutableStateOf(biometrics.canAuthenticate())
-    }
     var isSubmittingCheckin by remember { mutableStateOf(false) }
     var lastCheckinResult by remember { mutableStateOf<MoodCheckinResult?>(null) }
     var checkinResetToken by remember { mutableIntStateOf(0) }
@@ -631,7 +629,7 @@ fun WellnessScreen(
                     }
                     BiometricOutcome.CANCELLED -> return
                     BiometricOutcome.UNAVAILABLE -> {
-                        canUseBiometrics = biometrics.canAuthenticate()
+                        biometrics.refreshCanAuthenticate()
                         biometricErrorMessage = biometrics.lastErrorMessage()
                     }
                     BiometricOutcome.FAILED -> {
@@ -720,10 +718,9 @@ fun WellnessScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner, biometrics) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                canUseBiometrics = biometrics.canAuthenticate()
                 val today = LocalDate.now()
                 val currentZoneId = ZoneId.systemDefault().id
                 if (today != observedDate || currentZoneId != observedZoneId) {
@@ -951,6 +948,7 @@ fun WellnessScreen(
                                 isSubmitting = isSubmittingCheckin,
                                 resetToken = checkinResetToken,
                                 isAccessibilityFontScale = isAccessibilityFontScale,
+                                isVisible = isTabVisible,
                                 onSelectedMoodChange = { updatedMood -> selectedMood = updatedMood },
                                 onSelectedTagChange = { updatedTag -> selectedTag = updatedTag },
                                 onNoteChange = { updatedNote -> checkinNote = updatedNote },
@@ -1810,6 +1808,7 @@ private fun WellnessCheckinCard(
     isSubmitting: Boolean,
     resetToken: Int,
     isAccessibilityFontScale: Boolean,
+    isVisible: Boolean,
     onSelectedMoodChange: (Int?) -> Unit,
     onSelectedTagChange: (String?) -> Unit,
     onNoteChange: (String) -> Unit,
@@ -2066,6 +2065,7 @@ private fun WellnessCheckinCard(
             ReactionShield(
                 kind = ReactionShieldKind.Mood(displayedMood),
                 size = if (density.fontScale >= COMPACT_SHIELD_FONT_SCALE_THRESHOLD) 44.dp else 50.dp,
+                isVisible = isVisible,
             )
             Text(
                 text = "Hôm nay bạn thế nào?",
@@ -2710,7 +2710,7 @@ private fun ContextTagPill(
     val reduceMotion = LocalReduceMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (isPressed && enabled && !reduceMotion) 0.96f else 1f,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "contextTagPressScale",
@@ -2727,8 +2727,9 @@ private fun ContextTagPill(
         modifier = modifier
             .defaultMinSize(minHeight = AppLayout.minTouchTarget)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val currentScale = scaleState.value
+                scaleX = currentScale
+                scaleY = currentScale
             }
             .clip(CircleShape)
             .background(backgroundColor, CircleShape)
@@ -2949,7 +2950,7 @@ private fun Who5EntrySection(
     val reduceMotion = LocalReduceMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (isPressed && !reduceMotion) 0.985f else 1f,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "who5CardPressScale",
@@ -2972,8 +2973,9 @@ private fun Who5EntrySection(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 54.dp)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val currentScale = scaleState.value
+                scaleX = currentScale
+                scaleY = currentScale
             }
             .clip(RoundedCornerShape(12.dp))
             .clickable(
@@ -3141,7 +3143,7 @@ private fun LockedWellnessHistoryCard(
     val reduceMotion = LocalReduceMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (isPressed && !isAuthenticating && !reduceMotion) 0.985f else 1f,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "lockedHistoryPressScale",
@@ -3161,8 +3163,9 @@ private fun LockedWellnessHistoryCard(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 54.dp)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val currentScale = scaleState.value
+                scaleX = currentScale
+                scaleY = currentScale
             }
             .clip(RoundedCornerShape(12.dp))
             .clickable(

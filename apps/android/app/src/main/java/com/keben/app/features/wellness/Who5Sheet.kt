@@ -76,8 +76,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -922,7 +924,7 @@ private fun Who5QuestionStage(
                         isReached -> colors.statusWarning.copy(alpha = 0.55f)
                         else -> colors.pillTrackBackground
                     }
-                    val segmentColor by animateColorAsState(
+                    val segmentColorState = animateColorAsState(
                         targetValue = targetColor,
                         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
                         label = "who5SegmentColor",
@@ -950,8 +952,13 @@ private fun Who5QuestionStage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(5.dp)
-                                .clip(CircleShape)
-                                .background(segmentColor, CircleShape),
+                                .drawBehind {
+                                    val radius = size.height * 0.5f
+                                    drawRoundRect(
+                                        color = segmentColorState.value,
+                                        cornerRadius = CornerRadius(radius, radius),
+                                    )
+                                },
                         )
                     }
                 }

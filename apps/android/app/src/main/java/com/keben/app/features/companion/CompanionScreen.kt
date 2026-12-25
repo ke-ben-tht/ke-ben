@@ -348,7 +348,7 @@ data class CompanionRateLimitNotice(
 
 @Immutable
 data class CompanionSessionSnapshot(
-    val messages: List<CompanionMessage> = emptyList(),
+    val messages: StableList<CompanionMessage> = StableList(emptyList()),
     val sessionId: String? = null,
     val draftFlow: CompanionFlow? = null,
     val draftReplaceText: String = "",
@@ -599,7 +599,9 @@ class CompanionSessionState(
         val restoredText = attempt.message.text
         synchronized(stateLock) {
             val current = _uiState.value
-            val remainingMessages = current.messages.filterNot { item -> item.id == attempt.message.id }
+            val remainingMessages = StableList(
+                current.messages.filterNot { item -> item.id == attempt.message.id },
+            )
             persistedDraftText = restoredText
             _uiState.value = current.copy(
                 messages = remainingMessages,
@@ -617,7 +619,9 @@ class CompanionSessionState(
     fun removeFailedMessage(attempt: FailedSendAttempt) {
         synchronized(stateLock) {
             val current = _uiState.value
-            val remainingMessages = current.messages.filterNot { item -> item.id == attempt.message.id }
+            val remainingMessages = StableList(
+                current.messages.filterNot { item -> item.id == attempt.message.id },
+            )
             _uiState.value = current.copy(
                 messages = remainingMessages,
                 failedSendAttempt = null,
@@ -664,7 +668,7 @@ class CompanionSessionState(
                 current.sessionId ?: UUID.randomUUID().toString()
             }
             val updatedMessages = if (appendMessage) {
-                current.messages + message
+                StableList(current.messages + message)
             } else {
                 current.messages
             }
@@ -800,7 +804,7 @@ class CompanionSessionState(
                     text = replyText,
                 )
                 _uiState.value = current.copy(
-                    messages = current.messages + replyMessage,
+                    messages = StableList(current.messages + replyMessage),
                     sessionId = if (isCrisis) null else response.sessionId,
                     pendingMessageId = null,
                     latestResponse = response,
@@ -1334,12 +1338,9 @@ fun CompanionScreen(
                             Spacer(modifier = Modifier.height(16.dp))
                         }
                     } else {
-                        val stableMessages = remember(sessionUiState.messages) {
-                            StableList(sessionUiState.messages)
-                        }
                         CompanionTranscriptList(
                             listState = listState,
-                            messages = stableMessages,
+                            messages = sessionUiState.messages,
                             nickname = nickname,
                             pendingMessageId = sessionUiState.pendingMessageId,
                             failedSendAttempt = sessionUiState.failedSendAttempt,

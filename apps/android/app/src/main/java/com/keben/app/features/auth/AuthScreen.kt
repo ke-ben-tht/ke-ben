@@ -75,13 +75,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -1305,23 +1310,41 @@ private fun AuthInputCard(
 ) {
     val colors = KeBenTheme.colors
     val reduceMotion = LocalReduceMotion.current
-    val animatedStrokeColor by animateColorAsState(
+    val animatedStrokeColorState = animateColorAsState(
         targetValue = strokeColor,
         animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
         label = "authCardStrokeColor",
     )
-    val animatedStrokeWidth by animateDpAsState(
+    val animatedStrokeWidthState = animateDpAsState(
         targetValue = strokeWidth,
         animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
         label = "authCardStrokeWidth",
     )
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .drawWithContent {
+                drawContent()
+                val strokeWidthPx = animatedStrokeWidthState.value.toPx()
+                if (strokeWidthPx > 0f) {
+                    val inset = strokeWidthPx * 0.5f
+                    val radiusPx = (authCardCornerRadius.toPx() - inset).coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = animatedStrokeColorState.value,
+                        topLeft = Offset(inset, inset),
+                        size = Size(
+                            width = (size.width - strokeWidthPx).coerceAtLeast(0f),
+                            height = (size.height - strokeWidthPx).coerceAtLeast(0f),
+                        ),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        style = Stroke(width = strokeWidthPx),
+                    )
+                }
+            },
         shape = RoundedCornerShape(authCardCornerRadius),
         color = colors.inputBackground,
         contentColor = colors.textPrimary,
-        border = BorderStroke(animatedStrokeWidth, animatedStrokeColor),
         shadowElevation = 0.dp,
         tonalElevation = 0.dp,
     ) {

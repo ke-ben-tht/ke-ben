@@ -49,9 +49,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
@@ -61,6 +63,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -77,6 +80,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.keben.app.R
 import com.keben.app.core.design.AppHaptics
@@ -390,12 +394,12 @@ internal fun Who5AnalyzingStage(
             who5AnalyzingSteps.indices.forEach { dotIndex ->
                 val isActive = dotIndex == clampedStepIndex
                 val isCompleted = dotIndex < clampedStepIndex
-                val dotWidth by animateDpAsState(
+                val dotWidthState = animateDpAsState(
                     targetValue = if (isActive) 24.dp else 6.dp,
                     animationSpec = AppMotion.motionSpec(AppMotion.gentleSpring(), reduceMotion),
                     label = "who5AnalyzingDotWidth",
                 )
-                val dotColor by animateColorAsState(
+                val dotColorState = animateColorAsState(
                     targetValue = when {
                         isActive -> colors.accentText
                         isCompleted -> colors.accentText.copy(alpha = 0.45f)
@@ -406,9 +410,21 @@ internal fun Who5AnalyzingStage(
                 )
                 Box(
                     modifier = Modifier
-                        .size(width = dotWidth, height = 6.dp)
-                        .clip(CircleShape)
-                        .background(dotColor, CircleShape),
+                        .layout { measurable, _ ->
+                            val dotWidthPx = dotWidthState.value.roundToPx().coerceAtLeast(0)
+                            val dotHeightPx = 6.dp.roundToPx().coerceAtLeast(0)
+                            val placeable = measurable.measure(Constraints.fixed(dotWidthPx, dotHeightPx))
+                            layout(dotWidthPx, dotHeightPx) {
+                                placeable.place(0, 0)
+                            }
+                        }
+                        .drawBehind {
+                            val cornerRadius = size.height * 0.5f
+                            drawRoundRect(
+                                color = dotColorState.value,
+                                cornerRadius = CornerRadius(cornerRadius, cornerRadius),
+                            )
+                        },
                 )
             }
         }
@@ -495,7 +511,7 @@ internal fun Who5AnalysisResultStage(
         }
     }
 
-    val chevronRotation by animateFloatAsState(
+    val chevronRotationState = animateFloatAsState(
         targetValue = if (isBreakdownExpanded) 180f else 0f,
         animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
         label = "who5BreakdownChevronRotation",
@@ -550,7 +566,7 @@ internal fun Who5AnalysisResultStage(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = null,
                 tint = colors.textSecondary,
-                modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = chevronRotation },
+                modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = chevronRotationState.value },
             )
         }
 

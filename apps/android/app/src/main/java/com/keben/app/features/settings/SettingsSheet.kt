@@ -489,7 +489,7 @@ fun SettingsSheet(
         val hostActivity = context.findHostFragmentActivity()
         val effectiveHasSharedPasscode =
             (appState.currentSession?.hasPasscode == true) || vault.hasSharedPasscode.value
-        if (effectiveHasSharedPasscode && biometrics.canAuthenticate() && hostActivity != null) {
+        if (effectiveHasSharedPasscode && biometrics.canAuthenticateState.value && hostActivity != null) {
             val expectedUserId = appState.currentSession?.userId
             profileAuthJob?.cancel()
             isAuthenticatingProfile = true
@@ -548,7 +548,7 @@ fun SettingsSheet(
         val hostActivity = context.findHostFragmentActivity()
         val effectiveHasSharedPasscode =
             (appState.currentSession?.hasPasscode == true) || vault.hasSharedPasscode.value
-        if (effectiveHasSharedPasscode && biometrics.canAuthenticate() && hostActivity != null) {
+        if (effectiveHasSharedPasscode && biometrics.canAuthenticateState.value && hostActivity != null) {
             val expectedUserId = appState.currentSession?.userId
             settingsGateAuthJob?.cancel()
             isAuthenticatingSettingsGate = true

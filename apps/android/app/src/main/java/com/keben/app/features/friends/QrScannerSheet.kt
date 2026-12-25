@@ -83,8 +83,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -364,15 +367,24 @@ private class ZxingQrImageAnalyzer(
     private val reticleRoiProvider: () -> Rect?,
     private val previewBoundsProvider: () -> Rect?,
     private val onPayloadDetected: (String) -> Unit,
+    private val minAnalyzeIntervalMs: Long = MIN_LIVE_ANALYZE_INTERVAL_MS,
 ) : ImageAnalysis.Analyzer {
     private val reader = QRCodeReader()
     private val hints = buildQrDecodeHints()
     private var luminanceScratch: ByteArray = ByteArray(0)
-    private var fullFrameCounter: Int = 0
+    private var frameCounter: Int = 0
+    private var lastAnalyzedAtElapsedMs: Long = Long.MIN_VALUE
 
     override fun analyze(imageProxy: ImageProxy) {
         try {
             if (isDisposed() || !canAcceptLiveScan()) {
+                return
+            }
+            val nowElapsedMs = SystemClock.elapsedRealtime()
+            if (
+                lastAnalyzedAtElapsedMs != Long.MIN_VALUE &&
+                nowElapsedMs - lastAnalyzedAtElapsedMs < minAnalyzeIntervalMs
+            ) {
                 return
             }
             val width = imageProxy.width
@@ -380,6 +392,7 @@ private class ZxingQrImageAnalyzer(
             if (width <= 0 || height <= 0 || imageProxy.planes.isEmpty()) {
                 return
             }
+            lastAnalyzedAtElapsedMs = nowElapsedMs
             val yPlane = imageProxy.planes[0]
             val yPlaneBytes = unpackYuvLuminancePlane(
                 buffer = yPlane.buffer,
@@ -399,29 +412,105 @@ private class ZxingQrImageAnalyzer(
                 roiRect = reticleRoiProvider(),
                 previewBounds = previewBoundsProvider(),
             )
-            val centerPayload = if (crop != null) {
-                val croppedSource = PlanarYUVLuminanceSource(
-                    yPlaneBytes,
-                    width,
-                    height,
-                    crop.left,
-                    crop.top,
-                    crop.width,
-                    crop.height,
-                    false,
-                )
-                decodeQrFromLuminanceSource(
-                    reader = reader,
-                    hints = hints,
-                    source = croppedSource,
-                    tryInverted = true,
-                )
+            val cadencePhase = frameCounter and 3
+            frameCounter = (frameCounter + 1) and 0x7FFFFFFF
+
+            val resolvedPayload = if (crop != null) {
+                when (cadencePhase) {
+                    0 -> {
+                        val croppedSource = PlanarYUVLuminanceSource(
+                            yPlaneBytes,
+                            width,
+                            height,
+                            crop.left,
+                            crop.top,
+                            crop.width,
+                            crop.height,
+                            false,
+                        )
+                        decodeQrFromLuminanceSource(
+                            reader = reader,
+                            hints = hints,
+                            source = croppedSource,
+                            tryInverted = false,
+                        )
+                    }
+
+                    1 -> {
+                        val croppedSource = PlanarYUVLuminanceSource(
+                            yPlaneBytes,
+                            width,
+                            height,
+                            crop.left,
+                            crop.top,
+                            crop.width,
+                            crop.height,
+                            false,
+                        )
+                        decodeQrFromLuminanceSource(
+                            reader = reader,
+                            hints = hints,
+                            source = croppedSource.invert(),
+                            tryInverted = false,
+                        )
+                    }
+
+                    2 -> {
+                        val fullSource = PlanarYUVLuminanceSource(
+                            yPlaneBytes,
+                            width,
+                            height,
+                            0,
+                            0,
+                            width,
+                            height,
+                            false,
+                        )
+                        decodeQrFromLuminanceSource(
+                            reader = reader,
+                            hints = hints,
+                            source = fullSource,
+                            tryInverted = false,
+                        )
+                    }
+
+                    else -> {
+                        val croppedSource = PlanarYUVLuminanceSource(
+                            yPlaneBytes,
+                            width,
+                            height,
+                            crop.left,
+                            crop.top,
+                            crop.width,
+                            crop.height,
+                            false,
+                        )
+                        decodeQrFromLuminanceSource(
+                            reader = reader,
+                            hints = hints,
+                            source = croppedSource,
+                            tryInverted = false,
+                        ) ?: run {
+                            val fullSource = PlanarYUVLuminanceSource(
+                                yPlaneBytes,
+                                width,
+                                height,
+                                0,
+                                0,
+                                width,
+                                height,
+                                false,
+                            )
+                            decodeQrFromLuminanceSource(
+                                reader = reader,
+                                hints = hints,
+                                source = fullSource.invert(),
+                                tryInverted = false,
+                            )
+                        }
+                    }
+                }
             } else {
-                null
-            }
-            val resolvedPayload = centerPayload ?: run {
-                val tryInvertedFullFrame = (fullFrameCounter and 1) == 1
-                fullFrameCounter = (fullFrameCounter + 1) and 0x7FFFFFFF
                 val fullSource = PlanarYUVLuminanceSource(
                     yPlaneBytes,
                     width,
@@ -432,11 +521,12 @@ private class ZxingQrImageAnalyzer(
                     height,
                     false,
                 )
+                val targetSource = if ((cadencePhase and 1) == 1) fullSource.invert() else fullSource
                 decodeQrFromLuminanceSource(
                     reader = reader,
                     hints = hints,
-                    source = fullSource,
-                    tryInverted = tryInvertedFullFrame,
+                    source = targetSource,
+                    tryInverted = false,
                 )
             }
             if (!resolvedPayload.isNullOrBlank()) {
@@ -446,6 +536,10 @@ private class ZxingQrImageAnalyzer(
         } finally {
             imageProxy.close()
         }
+    }
+
+    companion object {
+        private const val MIN_LIVE_ANALYZE_INTERVAL_MS: Long = 80L
     }
 }
 
@@ -501,11 +595,35 @@ internal fun computeCenterReticleCrop(
         val normRight = (visibleOffsetX + previewNormRight * visibleFractionX).coerceIn(0f, 1f)
         val normBottom = (visibleOffsetY + previewNormBottom * visibleFractionY).coerceIn(0f, 1f)
 
-        val (sensorLeftNorm, sensorTopNorm, sensorRightNorm, sensorBottomNorm) = when (normalizedRotation) {
-            90 -> floatArrayOf(normTop, 1f - normRight, normBottom, 1f - normLeft)
-            180 -> floatArrayOf(1f - normRight, 1f - normBottom, 1f - normLeft, 1f - normTop)
-            270 -> floatArrayOf(1f - normBottom, normLeft, 1f - normTop, normRight)
-            else -> floatArrayOf(normLeft, normTop, normRight, normBottom)
+        val sensorLeftNorm: Float
+        val sensorTopNorm: Float
+        val sensorRightNorm: Float
+        val sensorBottomNorm: Float
+        when (normalizedRotation) {
+            90 -> {
+                sensorLeftNorm = normTop
+                sensorTopNorm = 1f - normRight
+                sensorRightNorm = normBottom
+                sensorBottomNorm = 1f - normLeft
+            }
+            180 -> {
+                sensorLeftNorm = 1f - normRight
+                sensorTopNorm = 1f - normBottom
+                sensorRightNorm = 1f - normLeft
+                sensorBottomNorm = 1f - normTop
+            }
+            270 -> {
+                sensorLeftNorm = 1f - normBottom
+                sensorTopNorm = normLeft
+                sensorRightNorm = 1f - normTop
+                sensorBottomNorm = normRight
+            }
+            else -> {
+                sensorLeftNorm = normLeft
+                sensorTopNorm = normTop
+                sensorRightNorm = normRight
+                sensorBottomNorm = normBottom
+            }
         }
 
         val left = (sensorLeftNorm * imageWidth).roundToInt().coerceIn(0, imageWidth - 1)
@@ -984,43 +1102,58 @@ private fun QrScannerTopBar(
                 isTorchEnabled -> TORCH_ON_BORDER_COLOR
                 else -> Color.White.copy(alpha = 0.28f)
             }
-            val torchBackgroundColor by animateColorAsState(
+            val torchBackgroundColorState = animateColorAsState(
                 targetValue = targetBackgroundColor,
                 animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
                 label = "qrTorchBackground",
             )
-            val torchIconColor by animateColorAsState(
+            val torchIconColorState = animateColorAsState(
                 targetValue = targetIconColor,
                 animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
                 label = "qrTorchIconTint",
             )
-            val torchBorderColor by animateColorAsState(
+            val torchBorderColorState = animateColorAsState(
                 targetValue = targetBorderColor,
                 animationSpec = AppMotion.motionSpec(AppMotion.feedbackTween(), reduceMotion),
                 label = "qrTorchBorder",
             )
+            val flashlightPainter = painterResource(id = R.drawable.ic_keben_flashlight)
             IconButton(
                 onClick = onToggleTorch,
                 enabled = isTorchActionEnabled,
                 modifier = Modifier
                     .size(AppLayout.minTouchTarget)
                     .semantics {
+                        contentDescription = torchLabel
                         stateDescription = torchStateLabel
                     },
             ) {
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .clip(CircleShape)
-                        .background(torchBackgroundColor, CircleShape)
-                        .border(BorderStroke(1.dp, torchBorderColor), CircleShape),
+                        .drawBehind {
+                            val strokeWidthPx = 1.dp.toPx()
+                            val radius = (size.minDimension - strokeWidthPx) * 0.5f
+                            drawCircle(color = torchBackgroundColorState.value)
+                            drawCircle(
+                                color = torchBorderColorState.value,
+                                radius = radius,
+                                style = Stroke(width = strokeWidthPx),
+                            )
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_keben_flashlight),
-                        contentDescription = torchLabel,
-                        tint = torchIconColor,
-                        modifier = Modifier.size(20.dp),
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .drawBehind {
+                                with(flashlightPainter) {
+                                    draw(
+                                        size = size,
+                                        colorFilter = ColorFilter.tint(torchIconColorState.value),
+                                    )
+                                }
+                            },
                     )
                 }
             }

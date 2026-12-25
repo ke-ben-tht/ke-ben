@@ -9,7 +9,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -19,8 +18,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -129,6 +126,7 @@ import com.keben.app.core.design.ShieldConfettiOverlay
 import com.keben.app.core.design.ShieldHighFive
 import com.keben.app.core.design.ShieldPose
 import com.keben.app.core.design.ShieldPoseKind
+import com.keben.app.core.design.pressScaleAlpha
 import com.keben.app.core.models.CaseTextFormat
 import com.keben.app.core.models.FriendCodeParser
 import com.keben.app.core.models.FriendEntry
@@ -322,8 +320,8 @@ fun FriendsScreen(
     val pullToRefreshState = rememberPullToRefreshState()
     val friendChatDrafts = appState.friendChatDrafts
     val inlineSearchState = remember { FriendsInlineSearchState() }
+    val canUseBiometrics by biometrics.canAuthenticateState.collectAsStateWithLifecycle()
 
-    var canUseBiometrics by remember(biometrics) { mutableStateOf(biometrics.canAuthenticate()) }
     var showsPasscodeSheet by remember { mutableStateOf(false) }
     var hasAutoPromptedCurrentVisit by remember { mutableStateOf(false) }
     var isAuthenticatingBiometrics by remember { mutableStateOf(false) }
@@ -701,7 +699,7 @@ fun FriendsScreen(
 
             BiometricOutcome.CANCELLED -> Unit
             BiometricOutcome.UNAVAILABLE -> {
-                canUseBiometrics = biometrics.canAuthenticate()
+                biometrics.refreshCanAuthenticate()
                 biometricUnlockError = biometrics.lastErrorMessage()
                 showsPasscodeSheet = true
             }
@@ -1175,10 +1173,9 @@ fun FriendsScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner, biometrics) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                canUseBiometrics = biometrics.canAuthenticate()
                 refreshFriendRelativeTimes()
             }
         }
@@ -3076,27 +3073,19 @@ private fun CompanionConversationRow(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val reduceMotion = LocalReduceMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (isPressed && !reduceMotion) 0.985f else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "companionRowScale",
-    )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 68.dp)
-            .graphicsLayer {
-                val currentScale = scaleState.value
-                scaleX = currentScale
-                scaleY = currentScale
-            }
+            .pressScaleAlpha(
+                enabled = true,
+                pressedScale = 0.985f,
+                pressedAlpha = 1f,
+            )
             .clip(RoundedCornerShape(12.dp))
             .clickable(
-                interactionSource = interactionSource,
+                interactionSource = null,
                 indication = null,
                 role = Role.Button,
                 onClick = onClick,
@@ -3195,14 +3184,6 @@ private fun FriendConversationRow(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val reduceMotion = LocalReduceMotion.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (isPressed && !reduceMotion) 0.985f else 1f,
-        animationSpec = AppMotion.motionSpec(AppMotion.snappySpring(), reduceMotion),
-        label = "friendRowScale",
-    )
     val isUnread by remember(notifications, friend.friendshipId) {
         notifications.isFriendUnreadFlow(friend.friendshipId)
     }.collectAsStateWithLifecycle(initialValue = false)
@@ -3219,14 +3200,14 @@ private fun FriendConversationRow(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 62.dp)
-            .graphicsLayer {
-                val currentScale = scaleState.value
-                scaleX = currentScale
-                scaleY = currentScale
-            }
+            .pressScaleAlpha(
+                enabled = true,
+                pressedScale = 0.985f,
+                pressedAlpha = 1f,
+            )
             .clip(RoundedCornerShape(12.dp))
             .clickable(
-                interactionSource = interactionSource,
+                interactionSource = null,
                 indication = null,
                 role = Role.Button,
                 onClick = onClick,
