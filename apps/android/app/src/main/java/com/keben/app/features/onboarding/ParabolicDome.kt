@@ -63,10 +63,8 @@ private const val parabolicBevelMinDp = 8f
 private const val parabolicBevelMaxDp = 50f
 private const val parabolicRefractionMinDp = 12f
 private const val parabolicRefractionMaxDp = 82f
-private const val parabolicBaseAberrationMinDp = 4f
-private const val parabolicBaseAberrationMaxDp = 7f
-private const val parabolicPullAberrationMinDp = 16f
-private const val parabolicPullAberrationMaxDp = 23f
+private const val parabolicPullAberrationMinDp = 40f
+private const val parabolicPullAberrationMaxDp = 58f
 private const val parabolicMinDomeHeightDp = 96f
 private const val parabolicHalfWidthHeightFactor = 2.35f
 private const val parabolicHalfWidthViewportRatio = 0.495f
@@ -207,34 +205,31 @@ private val parabolicDomeAgslSource = """
         return centerRgb * half(0.105497) + axial * half(0.090186) + diagonal * half(0.077098) + farTaps * half(0.056341);
     }
 
-    half3 sampleChromaticAberration(float2 centerPx, float2 stepPx) {
-        float2 stepQuarter = stepPx * 0.25;
+    half3 sampleChromaticAberration(float2 centerPx, float2 stepPx, half chromaBoost) {
         float2 stepHalf = stepPx * 0.5;
-        float2 stepThreeQuarters = stepPx * 0.75;
 
         half posFullR = backdrop.eval(clampSampleCoord(centerPx + stepPx)).r;
-        half2 posThreeQuarters = backdrop.eval(clampSampleCoord(centerPx + stepThreeQuarters)).rg;
         half2 posHalf = backdrop.eval(clampSampleCoord(centerPx + stepHalf)).rg;
-        half2 posQuarter = backdrop.eval(clampSampleCoord(centerPx + stepQuarter)).rg;
-        half centerG = backdrop.eval(clampSampleCoord(centerPx)).g;
-        half2 negQuarter = backdrop.eval(clampSampleCoord(centerPx - stepQuarter)).gb;
+        half3 centerTap = backdrop.eval(clampSampleCoord(centerPx)).rgb;
         half2 negHalf = backdrop.eval(clampSampleCoord(centerPx - stepHalf)).gb;
-        half2 negThreeQuarters = backdrop.eval(clampSampleCoord(centerPx - stepThreeQuarters)).gb;
         half negFullB = backdrop.eval(clampSampleCoord(centerPx - stepPx)).b;
 
-        half redChannel = posFullR * half(0.4)
-            + posThreeQuarters.x * half(0.3)
-            + posHalf.x * half(0.2)
-            + posQuarter.x * half(0.1);
-        half greenChannel = centerG * half(0.25)
-            + (posQuarter.y + negQuarter.x) * half(0.1875)
-            + (posHalf.y + negHalf.x) * half(0.125)
-            + (posThreeQuarters.y + negThreeQuarters.x) * half(0.0625);
-        half blueChannel = negQuarter.y * half(0.1)
-            + negHalf.y * half(0.2)
-            + negThreeQuarters.y * half(0.3)
-            + negFullB * half(0.4);
-        return half3(redChannel, greenChannel, blueChannel);
+        half redChannel = posFullR * half(0.78) + posHalf.x * half(0.22);
+        half greenChannel = centerTap.g * half(0.76) + (posHalf.y + negHalf.x) * half(0.12);
+        half blueChannel = negFullB * half(0.78) + negHalf.y * half(0.22);
+
+        half3 dispersedRgb = half3(redChannel, greenChannel, blueChannel);
+        if (chromaBoost > half(0.0)) {
+            half3 dispersionDelta = dispersedRgb - centerTap;
+            half dispersionLuma = dot(dispersionDelta, half3(0.2126, 0.7152, 0.0722));
+            half chromaGain = half(1.0) + chromaBoost;
+            dispersedRgb = clamp(
+                centerTap + half3(dispersionLuma) + (dispersionDelta - half3(dispersionLuma)) * chromaGain,
+                half3(0.0),
+                half3(1.0)
+            );
+        }
+        return dispersedRgb;
     }
 
     half3 applyClearSurfaceTone(half3 rgb) {
@@ -453,22 +448,17 @@ private val parabolicDomeAgslSource = """
 
         float aberrationProfile = 0.0;
         if (aberrationParams.x > 0.05 && inward < aberrationParams.z) {
-            float aberrationRatio = inward * aberrationParams.y;
-            aberrationProfile = 1.0 - sqrt(max(0.0, (2.0 - aberrationRatio) * aberrationRatio));
+            float invAberrationRatio = clamp(1.0 - inward * aberrationParams.y, 0.0, 1.0);
+            aberrationProfile = invAberrationRatio * invAberrationRatio;
         }
 
         half3 innerRgb;
         if (aberrationProfile > 0.015) {
-            innerRgb = sampleChromaticAberration(innerCoord, outward2D * (aberrationParams.x * aberrationProfile));
-            if (blendStyle.w > half(0.0)) {
-                half aberrationLuma = dot(innerRgb, half3(0.2126, 0.7152, 0.0722));
-                half chromaDelta = blendStyle.w * half(aberrationProfile);
-                innerRgb = clamp(
-                    innerRgb + (innerRgb - half3(aberrationLuma)) * chromaDelta,
-                    half3(0.0),
-                    half3(1.0)
-                );
-            }
+            innerRgb = sampleChromaticAberration(
+                innerCoord,
+                outward2D * (aberrationParams.x * aberrationProfile),
+                blendStyle.w * half(aberrationProfile)
+            );
         } else {
             innerRgb = backdrop.eval(clampSampleCoord(innerCoord)).rgb;
         }
@@ -742,24 +732,14 @@ private fun computeParabolicDomeMetricsInto(
         parabolicRefractionMaxDp * safeDensity,
     )
 
-    val pullLiftBell = parabolicSmootherStep(0.02f, 0.16f, progress) *
-        (1f - parabolicSmootherStep(0.58f, 0.88f, progress))
-    val motionFade = 1f - parabolicSmootherStep(0.70f, 0.90f, progress)
-    val pullMotionEnergy = (
-        (abs(frame.offsetYDp) * 0.030f + abs(frame.domeApexOffsetDp) * 0.042f + abs(frame.domeRippleOffsetDp) * 0.052f) *
-            motionFade
-        ).coerceIn(0f, 1f)
-    val aberrationBoost = max(pullLiftBell, pullMotionEnergy)
-    val stage1RestWeight = 1f - parabolicSmootherStep(0.60f, 0.88f, progress)
-    val stage1BaseAberrationPx = min(
-        max(effectiveSizePx * 0.030f, parabolicBaseAberrationMinDp * safeDensity),
-        parabolicBaseAberrationMaxDp * safeDensity,
-    ) * stage1RestWeight
-    val pullMaxAberrationPx = min(
-        max(effectiveSizePx * 0.105f, parabolicPullAberrationMinDp * safeDensity),
+    val ringsReveal = frame.ringsReveal.coerceIn(0f, 1f)
+    val pullRampIn = parabolicSmootherStep(0.01f, 0.12f, progress)
+    val settleFadeOut = 1f - parabolicSmootherStep(0.22f, 1f, ringsReveal)
+    val aberrationBoost = pullRampIn * settleFadeOut
+    val aberrationPx = min(
+        max(effectiveSizePx * 0.26f, parabolicPullAberrationMinDp * safeDensity),
         parabolicPullAberrationMaxDp * safeDensity,
     ) * aberrationBoost
-    val aberrationPx = max(stage1BaseAberrationPx, pullMaxAberrationPx)
 
     val glowOpacity = (
         if (isHighContrast) frame.innerGlowIntensity * 0.35f else frame.innerGlowIntensity
@@ -907,6 +887,7 @@ private class ParabolicDomeEffectCache(
     private var lastIsHighContrast: Boolean = false
     private var lastGlowColorBits: Long = 0L
     private var lastFrameProgress: Float = 0f
+    private var lastFrameRingsReveal: Float = 0f
     private var lastFrameInnerGlowIntensity: Float = 0f
     private var lastFrameOffsetXDp: Float = 0f
     private var lastFrameOffsetYDp: Float = 0f
@@ -948,6 +929,7 @@ private class ParabolicDomeEffectCache(
             lastIsHighContrast == isHighContrast &&
             lastGlowColorBits == glowColorBits &&
             lastFrameProgress == frame.progress &&
+            lastFrameRingsReveal == frame.ringsReveal &&
             lastFrameInnerGlowIntensity == frame.innerGlowIntensity &&
             lastFrameOffsetXDp == frame.offsetXDp &&
             lastFrameOffsetYDp == frame.offsetYDp &&
@@ -1076,11 +1058,11 @@ private class ParabolicDomeEffectCache(
         val clampedAberrationBoost = scratchMetrics.aberrationBoost.coerceIn(0f, 1f)
         val aberrationActive = rawAberrationPx > 0.05f
         val effectiveAberrationPx = if (aberrationActive) rawAberrationPx else 0f
-        val aberrationHeightPx = max(innerHeightPx * (0.85f + 0.40f * clampedAberrationBoost), 16f * safeDensity)
+        val aberrationHeightPx = max(innerHeightPx * (1.25f + 0.95f * clampedAberrationBoost), 28f * safeDensity)
         val inverseAberrationHeightPx = if (aberrationActive) 1f / aberrationHeightPx else 0f
-        val aberrationCutoffPx = if (aberrationActive) aberrationHeightPx * 0.82744566f else 0f
+        val aberrationCutoffPx = if (aberrationActive) aberrationHeightPx * 0.8775255f else 0f
         val aberrationChromaScale = if (aberrationActive && clampedAberrationBoost > 0.01f) {
-            0.36f * clampedAberrationBoost
+            3.2f * clampedAberrationBoost
         } else {
             0f
         }
@@ -1369,6 +1351,7 @@ private class ParabolicDomeEffectCache(
         lastIsHighContrast = isHighContrast
         lastGlowColorBits = glowColorBits
         lastFrameProgress = frame.progress
+        lastFrameRingsReveal = frame.ringsReveal
         lastFrameInnerGlowIntensity = frame.innerGlowIntensity
         lastFrameOffsetXDp = frame.offsetXDp
         lastFrameOffsetYDp = frame.offsetYDp

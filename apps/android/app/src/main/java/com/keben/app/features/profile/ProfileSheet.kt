@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.provider.Settings
 import android.view.View
 import android.view.Window
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -36,6 +39,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -117,6 +122,7 @@ import com.keben.app.core.design.SecondaryCapsuleButton
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.models.AuthSession
 import com.keben.app.core.models.FriendCodeParser
+import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.security.PrivateClipboard
 import com.keben.app.features.friends.QrCodeGenerator
 import com.keben.app.features.friends.QrScannerSheet
@@ -138,6 +144,25 @@ private const val COMPACT_STACK_FONT_SCALE: Float = 1.3f
 private val PROFILE_AVATAR_SIZE: Dp = 74.dp
 private val QR_PREVIEW_SIZE: Dp = 204.dp
 private val COMPACT_CODE_STACK_WIDTH: Dp = 340.dp
+
+private data class ProfileAvatarPreset(
+    val id: String,
+    val label: String,
+    @DrawableRes val image: Int? = null,
+)
+
+private val profileAvatarPresets = listOf(
+    ProfileAvatarPreset("", "Mặc định"),
+    ProfileAvatarPreset("cat", "Mèo", R.drawable.profile_avatar_cat),
+    ProfileAvatarPreset("fox", "Cáo", R.drawable.profile_avatar_fox),
+    ProfileAvatarPreset("panda", "Gấu trúc", R.drawable.profile_avatar_panda),
+    ProfileAvatarPreset("sprout", "Mầm cây", R.drawable.profile_avatar_sprout),
+    ProfileAvatarPreset("moon", "Mặt trăng", R.drawable.profile_avatar_moon),
+    ProfileAvatarPreset("rainbow", "Cầu vồng", R.drawable.profile_avatar_rainbow),
+)
+
+private fun profileAvatarPreset(id: String?): ProfileAvatarPreset =
+    profileAvatarPresets.firstOrNull { it.id == id } ?: profileAvatarPresets.first()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -181,6 +206,9 @@ fun ProfileSheet(
     var refreshCodeError by remember { mutableStateOf<String?>(null) }
     var refreshCodeJob by remember { mutableStateOf<Job?>(null) }
     var hadSession by remember { mutableStateOf(session != null) }
+    var avatarDraft by remember(session?.userId) { mutableStateOf<String?>(null) }
+    var avatarSaving by remember(session?.userId) { mutableStateOf(false) }
+    var avatarSaveFailed by remember(session?.userId) { mutableStateOf(false) }
 
     val shouldBoostBrightness = showsQrCode && cleanFriendCode != null && !showsQrScanner
 
@@ -371,7 +399,54 @@ fun ProfileSheet(
                     ) {
                         val activeSession = session
                         if (activeSession != null) {
-                            ProfileIdentityHeader(session = activeSession)
+                            val savedAvatar = profileAvatarPreset(activeSession.prefs.avatarId)
+                            val draft = avatarDraft
+                            ProfileIdentityHeader(
+                                session = activeSession,
+                                avatar = profileAvatarPreset(draft ?: savedAvatar.id),
+                                editingAvatar = draft != null,
+                                avatarSaving = avatarSaving,
+                                onToggleAvatar = {
+                                    avatarSaveFailed = false
+                                    avatarDraft = if (draft == null) savedAvatar.id else null
+                                },
+                            )
+                            if (draft != null) {
+                                ProfileAvatarPicker(
+                                    displayName = activeSession.displayName,
+                                    draft = draft,
+                                    savedId = savedAvatar.id,
+                                    saving = avatarSaving,
+                                    saveFailed = avatarSaveFailed,
+                                    onSelect = { id ->
+                                        avatarDraft = id
+                                        avatarSaveFailed = false
+                                    },
+                                    onSave = {
+                                        if (!avatarSaving) {
+                                            avatarSaving = true
+                                            avatarSaveFailed = false
+                                            coroutineScope.launch {
+                                                try {
+                                                    val updated = appState.updatePreferences(UserPreferences(avatarId = draft))
+                                                    if (appState.currentSession?.token == activeSession.token &&
+                                                        updated.id == activeSession.userId
+                                                    ) {
+                                                        avatarSaveFailed = updated.prefs?.avatarId.orEmpty() != draft
+                                                        if (!avatarSaveFailed) avatarDraft = null
+                                                    }
+                                                } catch (cancellation: CancellationException) {
+                                                    throw cancellation
+                                                } catch (_: Exception) {
+                                                    avatarSaveFailed = true
+                                                } finally {
+                                                    avatarSaving = false
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            }
 
                             if (isStudentAccount) {
                                 ProfileFriendCodeSection(
@@ -460,6 +535,10 @@ fun ProfileSheet(
 @Composable
 private fun ProfileIdentityHeader(
     session: AuthSession,
+    avatar: ProfileAvatarPreset,
+    editingAvatar: Boolean,
+    avatarSaving: Boolean,
+    onToggleAvatar: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = KeBenTheme.colors
@@ -475,6 +554,7 @@ private fun ProfileIdentityHeader(
         ProfileMonogramAvatar(
             displayName = session.displayName,
             size = PROFILE_AVATAR_SIZE,
+            avatarImage = avatar.image,
         )
 
         Column(
@@ -494,6 +574,90 @@ private fun ProfileIdentityHeader(
                 textAlign = TextAlign.Center,
             )
         }
+        TextButton(
+            onClick = onToggleAvatar,
+            enabled = !avatarSaving,
+            modifier = Modifier.defaultMinSize(minHeight = AppLayout.minTouchTarget),
+        ) {
+            Text(
+                text = if (editingAvatar) "Hủy đổi ảnh" else "Đổi ảnh đại diện",
+                style = typography.detailSemibold,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileAvatarPicker(
+    displayName: String,
+    draft: String,
+    savedId: String,
+    saving: Boolean,
+    saveFailed: Boolean,
+    onSelect: (String) -> Unit,
+    onSave: () -> Unit,
+) {
+    val colors = KeBenTheme.colors
+    val typography = KeBenTheme.typography
+    val shape = RoundedCornerShape(12.dp)
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (option in profileAvatarPresets) {
+                val selected = option.id == draft
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = 78.dp, max = 110.dp)
+                        .defaultMinSize(minHeight = 78.dp)
+                        .clip(shape)
+                        .background(colors.accentText.copy(alpha = if (selected) 0.14f else 0.04f))
+                        .selectable(selected = selected, enabled = !saving, role = Role.RadioButton) { onSelect(option.id) }
+                        .padding(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box {
+                        ProfileMonogramAvatar(displayName = displayName, size = 42.dp, avatarImage = option.image)
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = colors.accentText,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .size(17.dp)
+                                    .background(colors.cardBackground, CircleShape),
+                            )
+                        }
+                    }
+                    Text(
+                        text = option.label,
+                        style = typography.detail,
+                        color = colors.textPrimary,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+        ProminentCapsuleButton(
+            text = if (saving) "Đang lưu…" else "Lưu ảnh đại diện",
+            onClick = onSave,
+            enabled = !saving && draft != savedId,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (saveFailed) {
+            Text(
+                text = "Không lưu được ảnh đại diện. Thử lại nhé.",
+                style = typography.detail,
+                color = colors.textPrimary,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
     }
 }
 
@@ -502,6 +666,7 @@ private fun ProfileMonogramAvatar(
     displayName: String,
     size: Dp,
     modifier: Modifier = Modifier,
+    @DrawableRes avatarImage: Int? = null,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -519,7 +684,13 @@ private fun ProfileMonogramAvatar(
             .clearAndSetSemantics { hideFromAccessibility() },
         contentAlignment = Alignment.Center,
     ) {
-        if (initial != null) {
+        if (avatarImage != null) {
+            Image(
+                painter = painterResource(avatarImage),
+                contentDescription = null,
+                modifier = Modifier.size(size * 0.68f),
+            )
+        } else if (initial != null) {
             Text(
                 text = initial,
                 style = typography.title.copy(fontSize = monogramFontSize),

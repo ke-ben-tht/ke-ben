@@ -1408,6 +1408,7 @@ private fun SettingsMainContent(
                             )
                         }
 
+                        val isPermissionWarning = notificationStatusMessage.isNullOrBlank() && permissionDenied
                         val resolvedStatusMessage = when {
                             !notificationStatusMessage.isNullOrBlank() -> notificationStatusMessage
                             permissionDenied -> NOTIFICATION_PERMISSION_DENIED_MESSAGE
@@ -1421,7 +1422,7 @@ private fun SettingsMainContent(
                             Text(
                                 text = resolvedStatusMessage,
                                 style = typography.detail,
-                                color = if (permissionDenied) {
+                                color = if (isPermissionWarning) {
                                     colors.statusWarning
                                 } else {
                                     colors.textSecondary
@@ -1652,12 +1653,6 @@ private fun QuickReportLabelEditorContent(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text(
-                    text = "Nút báo nhanh",
-                    style = typography.caption,
-                    color = colors.textSecondary,
-                    textAlign = TextAlign.Center,
-                )
             }
         }
 

@@ -352,14 +352,16 @@ private fun AuthCredentialsView(
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
-                    Text(
-                        text = if (mode == AuthMode.LOGIN) "Đăng nhập" else "Tạo tài khoản",
-                        style = typography.action,
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.semantics { heading() },
-                    )
+                    if (mode == AuthMode.LOGIN) {
+                        Text(
+                            text = "Đăng nhập",
+                            style = typography.action,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                    }
                 },
                 navigationIcon = {
                     if (!signingIn) {
@@ -957,6 +959,7 @@ private fun RegisterForm(
                 isPasswordFocused = badgeIsPasswordFocused,
                 showsPassword = anyPasswordRevealed,
                 isNetworkError = isNetworkError,
+                isTitleHeading = true,
             )
 
             AuthInputCard(
@@ -1250,6 +1253,7 @@ private fun AuthHeader(
     showsPassword: Boolean,
     isNetworkError: Boolean,
     modifier: Modifier = Modifier,
+    isTitleHeading: Boolean = false,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -1276,6 +1280,11 @@ private fun AuthHeader(
                 ),
                 color = colors.textPrimary,
                 textAlign = TextAlign.Center,
+                modifier = if (isTitleHeading) {
+                    Modifier.semantics { heading() }
+                } else {
+                    Modifier
+                },
             )
             Text(
                 text = subtitle,

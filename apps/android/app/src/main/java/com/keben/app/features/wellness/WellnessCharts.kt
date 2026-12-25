@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -34,9 +35,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -125,7 +128,6 @@ private val MOOD_BAR_MIN_HEIGHT = 14.dp
 private val MOOD_BAR_WIDTH = 20.dp
 private val WHO5_CHART_HEIGHT = 140.dp
 private val WHO5_CHART_VERTICAL_INSET = 8.dp
-private val WHO5_SELECTED_DOT_DARK_CENTER = Color(0xFF14171F)
 
 @Immutable
 internal data class WellnessFormattedDates(
@@ -218,6 +220,7 @@ fun Who5RingGauge(
     suggestCounselor: Boolean,
     modifier: Modifier = Modifier,
     size: Dp = 76.dp,
+    showCompactPercentage: Boolean = false,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -331,7 +334,7 @@ fun Who5RingGauge(
         CompositionLocalProvider(LocalDensity provides clampedDensity) {
             if (isCompact) {
                 Text(
-                    text = score.toString(),
+                    text = if (showCompactPercentage) "$percentage%" else score.toString(),
                     style = typography.captionBold.copy(fontFeatureSettings = "tnum"),
                     color = tint,
                     maxLines = 1,
@@ -398,11 +401,14 @@ fun MoodTrendStrip(
 
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
+    val isDark = KeBenTheme.isDark
     val reduceMotion = LocalReduceMotion.current
     val fontScale = LocalDensity.current.fontScale
     val isAccessibilityFontScale = fontScale >= ACCESSIBILITY_FONT_SCALE_THRESHOLD
     val view = LocalView.current
     val horizontalScrollState = rememberScrollState()
+    val cardShape = RoundedCornerShape(AppLayout.cardCornerRadius)
+    val cardBackground = if (isDark) colors.cardBackground else colors.surfaceBackground
 
     var selectedBucketId by remember { mutableStateOf<String?>(null) }
 
@@ -424,7 +430,14 @@ fun MoodTrendStrip(
         buildMoodTrendSummaryDescription(buckets = buckets, recordedBuckets = recordedBuckets)
     }
 
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(cardBackground, cardShape)
+            .border(1.dp, colors.cardStroke, cardShape)
+            .padding(AppLayout.compactCardPadding),
+    ) {
         val requiredNonScrollWidth = MOOD_TREND_SCROLL_ITEM_MIN_WIDTH * buckets.size +
             MOOD_TREND_BAR_SPACING * (buckets.size - 1).coerceAtLeast(0)
         val usesHorizontalScroll = buckets.size > MOOD_TREND_COMPACT_MAX_DAYS ||
@@ -440,9 +453,7 @@ fun MoodTrendStrip(
         }
 
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
         if (selectedDays != null && onSelectDays != null) {
@@ -919,16 +930,28 @@ internal fun Who5HistoryChartContent(
             shrinkVertically(animationSpec = AppMotion.gentleSpring())
     }
 
+    val cardShape = RoundedCornerShape(AppLayout.cardCornerRadius)
+    val cardBackground = if (isDark) colors.cardBackground else colors.surfaceBackground
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .clip(cardShape)
+            .background(cardBackground, cardShape)
+            .border(1.dp, colors.cardStroke, cardShape)
+            .padding(
+                start = AppLayout.compactCardPadding,
+                top = AppLayout.compactCardPadding,
+                end = AppLayout.compactCardPadding,
+                bottom = if (showsBreakdown) 14.dp else 4.dp,
+            ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Who5HistoryHeader(
             activePoint = activePoint,
             zoneLabel = activeZoneLabel,
             tintState = animatedActiveTintState,
+            isDark = isDark,
             isAccessibilityFontScale = isAccessibilityFontScale,
         )
 
@@ -986,51 +1009,57 @@ internal fun Who5HistoryChartContent(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = AppLayout.minTouchTarget)
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel = if (showsBreakdown) "Ẩn chi tiết 5 mục" else "Mở chi tiết 5 mục",
-                ) {
-                    showsBreakdown = !showsBreakdown
-                }
-                .semantics(mergeDescendants = true) {
-                    role = Role.Button
-                    stateDescription = if (showsBreakdown) "Đang mở" else "Đang đóng"
-                },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = if (showsBreakdown) "Ẩn chi tiết 5 mục" else "Chi tiết 5 mục",
-                style = typography.captionMedium,
-                color = colors.textSecondary,
-            )
-            Icon(
-                imageVector = if (showsBreakdown) {
-                    Icons.Rounded.KeyboardArrowUp
-                } else {
-                    Icons.Rounded.KeyboardArrowDown
-                },
-                contentDescription = null,
-                tint = colors.textSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.weight(1f))
-        }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = colors.cardStroke)
 
-        AnimatedVisibility(
-            visible = showsBreakdown,
-            enter = enterTransition,
-            exit = exitTransition,
-        ) {
-            Who5PillarBreakdownList(
-                assessment = activePoint.assessment,
-                tint = activeTint,
-                isAccessibilityFontScale = isAccessibilityFontScale,
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = AppLayout.minTouchTarget)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (showsBreakdown) "Ẩn chi tiết 5 mục" else "Mở chi tiết 5 mục",
+                    ) {
+                        showsBreakdown = !showsBreakdown
+                    }
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        stateDescription = if (showsBreakdown) "Đang mở" else "Đang đóng"
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (showsBreakdown) "Ẩn chi tiết 5 mục" else "Chi tiết 5 mục",
+                    style = typography.detailMedium,
+                    color = colors.textSecondary,
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Icon(
+                    imageVector = if (showsBreakdown) {
+                        Icons.Rounded.KeyboardArrowUp
+                    } else {
+                        Icons.Rounded.KeyboardArrowDown
+                    },
+                    contentDescription = null,
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = showsBreakdown,
+                enter = enterTransition,
+                exit = exitTransition,
+            ) {
+                Box(modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)) {
+                    Who5PillarBreakdownList(
+                        assessment = activePoint.assessment,
+                        tint = activeTint,
+                        isAccessibilityFontScale = isAccessibilityFontScale,
+                    )
+                }
+            }
         }
     }
 }
@@ -1040,19 +1069,34 @@ private fun Who5HistoryHeader(
     activePoint: Who5ChartPoint,
     zoneLabel: String,
     tintState: State<Color>,
+    isDark: Boolean,
     isAccessibilityFontScale: Boolean,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
 
-    if (isAccessibilityFontScale) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .semantics { hideFromAccessibility() },
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { hideFromAccessibility() },
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (isAccessibilityFontScale) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Nhìn lại 2 tuần",
+                    style = typography.detailSemibold,
+                    color = colors.textSecondary,
+                )
+                Text(
+                    text = activePoint.shortDate,
+                    style = typography.caption.copy(fontFeatureSettings = "tnum"),
+                    color = colors.textSecondary,
+                )
+            }
+        } else {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -1060,21 +1104,6 @@ private fun Who5HistoryHeader(
                     text = "Nhìn lại 2 tuần",
                     style = typography.detailSemibold,
                     color = colors.textSecondary,
-                )
-                Text(
-                    text = "${activePoint.score}/25",
-                    style = typography.title3.copy(fontFeatureSettings = "tnum"),
-                    color = colors.textPrimary,
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Who5ZoneLabelText(
-                    zoneLabel = zoneLabel,
-                    tintState = tintState,
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
@@ -1084,48 +1113,46 @@ private fun Who5HistoryHeader(
                 )
             }
         }
-    } else {
+
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .semantics { hideFromAccessibility() },
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Nhìn lại 2 tuần",
-                style = typography.detailSemibold,
-                color = colors.textSecondary,
-            )
-            Text(
                 text = "${activePoint.score}/25",
-                style = typography.title3.copy(fontFeatureSettings = "tnum"),
+                style = typography.title2.copy(fontFeatureSettings = "tnum"),
                 color = colors.textPrimary,
             )
-            Who5ZoneLabelText(
+            Who5ZoneBadge(
                 zoneLabel = zoneLabel,
                 tintState = tintState,
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = activePoint.shortDate,
-                style = typography.caption.copy(fontFeatureSettings = "tnum"),
-                color = colors.textSecondary,
+                isDark = isDark,
             )
         }
     }
 }
 
 @Composable
-private fun Who5ZoneLabelText(
+private fun Who5ZoneBadge(
     zoneLabel: String,
     tintState: State<Color>,
+    isDark: Boolean,
 ) {
-    Text(
-        text = zoneLabel,
-        style = KeBenTheme.typography.captionSemibold,
-        color = tintState.value,
-    )
+    val tint = tintState.value
+    val backgroundAlpha = if (isDark) 0.18f else 0.11f
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(tint.copy(alpha = backgroundAlpha), CircleShape)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = zoneLabel,
+            style = KeBenTheme.typography.captionSemibold,
+            color = tint,
+        )
+    }
 }
 
 @Composable
@@ -1253,7 +1280,7 @@ private fun Who5TrendCanvasChart(
             val selectedOuterRadiusPx = 5.5.dp.toPx()
             val selectedInnerRadiusPx = 2.5.dp.toPx()
             val selectedRingRadiusPx = 9.5.dp.toPx()
-            val selectedCenterColor = if (isDark) WHO5_SELECTED_DOT_DARK_CENTER else Color.White
+            val selectedCenterColor = if (isDark) colors.cardBackground else colors.surfaceBackground
 
             onDrawBehind {
                 val currentActiveTint = animatedActiveTintStateRef.value.value
@@ -1362,6 +1389,11 @@ private fun Who5TrendCanvasChart(
             Who5TrailingYAxisLabels()
         }
 
+        val firstDate = points.first().shortDate
+        val lastDate = points.last().shortDate
+        val startAxisLabel = if (firstDate == lastDate) "Lần 1" else firstDate
+        val endAxisLabel = if (firstDate == lastDate) "Lần ${points.size}" else lastDate
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1370,14 +1402,14 @@ private fun Who5TrendCanvasChart(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = points.first().shortDate,
+                text = startAxisLabel,
                 style = typography.caption.copy(fontFeatureSettings = "tnum"),
                 color = colors.textSecondary,
                 maxLines = 1,
             )
             Spacer(modifier = Modifier.weight(1f))
             Text(
-                text = points.last().shortDate,
+                text = endAxisLabel,
                 style = typography.caption.copy(fontFeatureSettings = "tnum"),
                 color = colors.textSecondary,
                 maxLines = 1,
@@ -1500,13 +1532,15 @@ private fun Who5SingleScoreBar(
                 cornerRadius = cornerRadius,
             )
 
-            val fillWidth = min(size.width, max(barHeightPx, size.width * scoreRatio))
-            drawRoundRect(
-                color = tint,
-                topLeft = Offset(0f, barTop),
-                size = Size(fillWidth, barHeightPx),
-                cornerRadius = cornerRadius,
-            )
+            if (scoreRatio > 0f) {
+                val fillWidth = min(size.width, max(barHeightPx, size.width * scoreRatio))
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(0f, barTop),
+                    size = Size(fillWidth, barHeightPx),
+                    cornerRadius = cornerRadius,
+                )
+            }
 
             val markerWidthPx = 1.5.dp.toPx()
             val markerX = (size.width * thresholdRatio).coerceIn(0f, size.width - markerWidthPx)
@@ -1653,13 +1687,15 @@ private fun Who5PillarBar(
             size = size,
             cornerRadius = cornerRadius,
         )
-        val fillWidth = min(size.width, max(size.height, size.width * ratio.coerceIn(0f, 1f)))
-        drawRoundRect(
-            color = barTint,
-            topLeft = Offset.Zero,
-            size = Size(fillWidth, size.height),
-            cornerRadius = cornerRadius,
-        )
+        if (ratio > 0f) {
+            val fillWidth = min(size.width, max(size.height, size.width * ratio.coerceIn(0f, 1f)))
+            drawRoundRect(
+                color = barTint,
+                topLeft = Offset.Zero,
+                size = Size(fillWidth, size.height),
+                cornerRadius = cornerRadius,
+            )
+        }
     }
 }
 

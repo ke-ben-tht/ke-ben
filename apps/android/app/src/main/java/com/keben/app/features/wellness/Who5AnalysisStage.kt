@@ -13,7 +13,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +29,6 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -54,10 +52,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -80,7 +76,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.keben.app.R
@@ -122,38 +117,40 @@ internal data class Who5AnalyzingStepSpec(
     val orbConfig: StrandsOrbConfig,
 )
 
+private val who5WhitespaceRegex = Regex("\\s+")
+
 internal val who5AnalyzingSteps: List<Who5AnalyzingStepSpec> = listOf(
     Who5AnalyzingStepSpec(
-        title = "Đang thu thập thông tin…",
-        detail = "Ghi nhận 5 khía cạnh tinh thần trong hai tuần qua",
+        title = "Đang đọc câu trả lời…",
+        detail = "Tổng hợp 5 mục bạn vừa chọn",
         orbConfig = StrandsOrbConfig(
-            energy = 0.48f,
-            speed = 0.85f,
+            energy = 0.44f,
+            speed = 0.9f,
             flowSpeed = 1.05f,
-            waviness = 0.90f,
-            spread = 0.86f,
+            waviness = 0.94f,
+            spread = 0.9f,
         ),
     ),
     Who5AnalyzingStepSpec(
-        title = "Đang xử lý thông tin…",
-        detail = "Đối chiếu cảm xúc, giấc ngủ và mức năng lượng",
+        title = "Đang đối chiếu nhịp cảm xúc…",
+        detail = "Xem cùng giấc ngủ và mức năng lượng",
         orbConfig = StrandsOrbConfig(
-            energy = 0.74f,
-            speed = 1.15f,
-            flowSpeed = 1.50f,
+            energy = 0.68f,
+            speed = 1.18f,
+            flowSpeed = 1.48f,
             waviness = 1.12f,
-            spread = 1.02f,
+            spread = 1.04f,
         ),
     ),
     Who5AnalyzingStepSpec(
-        title = "Đang phân tích…",
-        detail = "Hoàn thiện nhận xét sơ bộ ngắn gọn cho bạn",
+        title = "Đang viết nhận xét…",
+        detail = "Tóm tắt hai tuần qua của bạn",
         orbConfig = StrandsOrbConfig(
-            energy = 0.90f,
-            speed = 1.38f,
-            flowSpeed = 1.90f,
+            energy = 0.88f,
+            speed = 1.4f,
+            flowSpeed = 1.85f,
             waviness = 1.24f,
-            spread = 1.12f,
+            spread = 1.14f,
         ),
     ),
 )
@@ -213,36 +210,36 @@ object Who5AnalysisFallback {
         when (tone) {
             "positive" -> {
                 if (hasPrevious && resolvedDelta >= 4) {
-                    headline = "Nhịp tinh thần cải thiện và duy trì tích cực"
-                    summary = "Mức điểm ${assessment.totalScore}/25 tăng $resolvedDelta điểm so với lần trước, ghi nhận sự khởi sắc rõ rệt ở $highestDomain. Tiếp tục duy trì nhịp sinh hoạt ổn định hiện tại sẽ giúp bạn giữ vững nguồn năng lượng tích cực này."
+                    headline = "Tinh thần bạn khởi sắc hơn trước"
+                    summary = "Điểm ${assessment.totalScore}/25 tăng $resolvedDelta điểm so với lần trước, nổi bật ở $highestDomain. Cứ giữ nhịp sinh hoạt hiện tại nếu bạn thấy hợp."
                     chatOpener = "Hai tuần gần đây mình thấy tinh thần khởi sắc hơn trước khá rõ, mình muốn kể thêm một chút."
                 } else {
-                    headline = "Trạng thái tinh thần và năng lượng duy trì ổn định"
-                    summary = "Tổng điểm ${assessment.totalScore}/25 cho thấy bạn đang duy trì sự cân bằng tốt trong hai tuần qua, nổi bật ở $highestDomain. Những thói quen lành mạnh hiện tại đang tạo nền tảng vững vàng cho nhịp học tập và nghỉ ngơi của bạn."
+                    headline = "Tinh thần và năng lượng đang khá ổn"
+                    summary = "Điểm ${assessment.totalScore}/25 cho thấy hai tuần qua của bạn khá cân bằng, nổi bật ở $highestDomain. Những thói quen hiện tại đang giúp bạn giữ nhịp học tập và nghỉ ngơi tốt."
                     chatOpener = "Hai tuần nay tâm trạng mình khá ổn, mình muốn chia sẻ thêm vài điều giúp mình giữ nhịp này."
                 }
             }
 
             "balanced" -> {
                 if (hasPrevious && resolvedDelta >= 4) {
-                    headline = "Mức độ thoải mái và năng lượng đang dần phục hồi"
-                    summary = "Kết quả ${assessment.totalScore}/25 tăng $resolvedDelta điểm so với lần trước, cho thấy trạng thái tinh thần đã nhẹ nhàng hơn dù $lowestDomain vẫn cần thêm chú ý. Duy trì nhịp nghỉ ngơi điều độ sẽ giúp quá trình phục hồi này bền vững hơn."
+                    headline = "Năng lượng đang dần hồi lại"
+                    summary = "Điểm ${assessment.totalScore}/25 tăng $resolvedDelta điểm so với lần trước, nhưng $lowestDomain vẫn thấp hơn các mặt còn lại. Cứ nghỉ ngơi đều đặn thêm chút nữa."
                     chatOpener = "Dạo này mình thấy tinh thần đỡ hơn trước rồi, nhưng vẫn muốn trò chuyện thêm một chút cho nhẹ đầu."
                 } else {
-                    headline = "Nhịp tinh thần ở mức cân bằng và cần thêm hồi phục"
-                    summary = "Tổng điểm ${assessment.totalScore}/25 phản ánh trạng thái tương đối ổn định trong hai tuần qua, song $lowestDomain đang thấp hơn các khía cạnh còn lại. Dành thêm khoảng lặng để nghỉ ngơi và điều chỉnh nhịp học tập sẽ giúp bạn thấy dễ chịu hơn."
+                    headline = "Tinh thần tạm ổn nhưng cần nghỉ thêm"
+                    summary = "Điểm ${assessment.totalScore}/25 khá ổn định trong hai tuần qua, riêng $lowestDomain đang hơi thấp. Thử bớt chút áp lực và dành thêm thời gian nghỉ cho mình."
                     chatOpener = "Hai tuần nay mình nhìn chung tạm ổn nhưng vẫn có vài lúc thấy hơi đuối, mình muốn tâm sự một chút."
                 }
             }
 
             else -> {
                 if (result.deteriorated && hasPrevious && resolvedDelta < 0) {
-                    headline = "Mức năng lượng giảm đáng kể so với lần ghi nhận trước"
-                    summary = "Tổng điểm ${assessment.totalScore}/25 giảm ${-resolvedDelta} điểm so với lần trước, tập trung rõ nhất ở $lowestDomain. Bạn có thể chia sẻ thêm cùng trợ lý AI hoặc trao đổi với chuyên viên tham vấn của trường khi cảm thấy sẵn sàng."
+                    headline = "Năng lượng giảm nhiều so với lần trước"
+                    summary = "Điểm ${assessment.totalScore}/25 giảm ${-resolvedDelta} điểm so với lần trước, rõ nhất ở $lowestDomain. Khi sẵn sàng, bạn có thể nhắn với trợ lý AI hoặc trao đổi với chuyên viên tham vấn của trường."
                     chatOpener = "Gần đây tinh thần mình tụt xuống khá nhanh so với trước, mình muốn gỡ rối một vài áp lực đang gặp."
                 } else {
-                    headline = "Mức năng lượng hai tuần qua đang ở ngưỡng cần quan tâm"
-                    summary = "Kết quả ${assessment.totalScore}/25 cho thấy cảm giác thoải mái đang suy giảm, đáng chú ý nhất là ở $lowestDomain. Khi thấy phù hợp, bạn có thể trò chuyện thêm với trợ lý AI hoặc liên hệ chuyên viên tham vấn của trường để được lắng nghe."
+                    headline = "Hai tuần qua bạn có vẻ khá mệt"
+                    summary = "Điểm ${assessment.totalScore}/25 cho thấy cảm giác thoải mái đang xuống thấp, nhất là ở $lowestDomain. Khi thấy phù hợp, bạn có thể trò chuyện với trợ lý AI hoặc liên hệ chuyên viên tham vấn của trường."
                     chatOpener = "Hai tuần vừa rồi mình thấy khá mệt và ít năng lượng, mình muốn tâm sự một chút cho nhẹ lòng."
                 }
             }
@@ -329,59 +326,23 @@ internal fun Who5AnalyzingStage(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
-    val isDark = KeBenTheme.isDark
     val reduceMotion = LocalReduceMotion.current
 
     val clampedStepIndex = stepIndex.coerceIn(0, who5AnalyzingSteps.lastIndex)
     val activeStep = who5AnalyzingSteps[clampedStepIndex]
 
-    val auraInnerColor = if (isDark) {
-        Color(0xFF3B82F6).copy(alpha = 0.24f)
-    } else {
-        Color(0xFF6D4AFF).copy(alpha = 0.14f)
-    }
-    val auraMidColor = if (isDark) {
-        Color(0xFF8B6CFF).copy(alpha = 0.10f)
-    } else {
-        Color(0xFF22B8CF).copy(alpha = 0.08f)
-    }
-
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 18.dp),
+            .padding(vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(224.dp)
-                .drawWithCache {
-                    val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                    val radius = size.minDimension * 0.5f
-                    val auraBrush = Brush.radialGradient(
-                        0.0f to auraInnerColor,
-                        0.56f to auraMidColor,
-                        1.0f to Color.Transparent,
-                        center = center,
-                        radius = radius,
-                    )
-                    onDrawBehind {
-                        drawCircle(
-                            brush = auraBrush,
-                            radius = radius,
-                            center = center,
-                        )
-                    }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            StrandsOrb(
-                size = 200.dp,
-                config = activeStep.orbConfig,
-                pulseTrigger = clampedStepIndex,
-            )
-        }
+        StrandsOrb(
+            size = if (LocalDensity.current.fontScale >= WHO5_RESULT_ACCESSIBILITY_FONT_SCALE) 160.dp else 196.dp,
+            config = activeStep.orbConfig,
+            pulseTrigger = clampedStepIndex,
+        )
 
         AnimatedContent(
             targetState = clampedStepIndex,
@@ -465,11 +426,8 @@ internal fun Who5AnalysisResultStage(
     modifier: Modifier = Modifier,
 ) {
     val colors = KeBenTheme.colors
-    val typography = KeBenTheme.typography
     val reduceMotion = LocalReduceMotion.current
-    val density = LocalDensity.current
     val view = LocalView.current
-    val isCompactAccessibilityScale = density.fontScale >= WHO5_RESULT_ACCESSIBILITY_FONT_SCALE
 
     val effectiveSuggestCounselor = analysis.suggestCounselor || result.suggestCounselor
     val shieldTone = remember(analysis.tone) { ReactionShieldTone.fromRaw(analysis.tone) }
@@ -478,25 +436,24 @@ internal fun Who5AnalysisResultStage(
         suggestCounselor = effectiveSuggestCounselor,
         colors = colors,
     )
-    val percentage = (result.assessment.totalScore * 4).coerceIn(0, 100)
-    val deltaLabel = remember(analysis.scoreDelta, analysis.previousCreatedAt, result.scoreDelta, result.previousCreatedAt) {
-        Who5AnalysisFallback.formatDeltaLabel(
-            scoreDelta = analysis.scoreDelta ?: result.scoreDelta,
-            previousCreatedAt = analysis.previousCreatedAt ?: result.previousCreatedAt,
-        )
+    val previousScore = analysis.previousTotalScore ?: result.previousTotalScore
+    val scoreDelta = analysis.scoreDelta ?: result.scoreDelta ?: previousScore?.let { result.assessment.totalScore - it }
+    val previousDate = analysis.previousCreatedAt ?: result.previousCreatedAt
+    val deltaLabel = remember(scoreDelta, previousDate) {
+        Who5AnalysisFallback.formatDeltaLabel(scoreDelta, previousDate)
     }
 
     val summaryWords = remember(analysis.summary) {
         analysis.summary
             .trim()
-            .split(Regex("\\s+"))
+            .split(who5WhitespaceRegex)
             .filter { token -> token.isNotEmpty() }
     }
 
-    var revealedWordCount by remember(analysis.assessmentId, analysis.summary, reduceMotion) {
+    var revealedWordCount by remember(analysis.assessmentId, analysis.summary) {
         mutableIntStateOf(if (reduceMotion) summaryWords.size else 0)
     }
-    var isSpeaking by remember(analysis.assessmentId, analysis.summary, reduceMotion) {
+    var isSpeaking by remember(analysis.assessmentId, analysis.summary) {
         mutableStateOf(!reduceMotion && summaryWords.isNotEmpty())
     }
     var isBreakdownExpanded by remember(analysis.assessmentId) { mutableStateOf(false) }
@@ -516,11 +473,11 @@ internal fun Who5AnalysisResultStage(
             isSpeaking = false
             return@LaunchedEffect
         }
-        revealedWordCount = 0
+        if (revealedWordCount >= summaryWords.size) return@LaunchedEffect
         isSpeaking = true
         val stepDelayMillis = (WHO5_WORD_REVEAL_TARGET_MS / summaryWords.size.toLong())
             .coerceIn(WHO5_WORD_REVEAL_MIN_STEP_MS, WHO5_WORD_REVEAL_MAX_STEP_MS)
-        for (index in 1..summaryWords.size) {
+        for (index in (revealedWordCount + 1)..summaryWords.size) {
             delay(stepDelayMillis)
             if (revealedWordCount >= summaryWords.size) {
                 break
@@ -552,19 +509,11 @@ internal fun Who5AnalysisResultStage(
     ) {
         Who5ResultTopBar(
             assessment = result.assessment,
-            percentage = percentage,
             deltaLabel = deltaLabel,
             suggestCounselor = effectiveSuggestCounselor,
             shieldTone = shieldTone,
             toneAccent = toneAccent,
             isSpeaking = isSpeaking,
-            isBreakdownExpanded = isBreakdownExpanded,
-            chevronRotation = chevronRotation,
-            isCompactAccessibilityScale = isCompactAccessibilityScale,
-            onToggleBreakdown = {
-                AppHaptics.selection(view)
-                isBreakdownExpanded = !isBreakdownExpanded
-            },
         )
 
         Who5SpeechCard(
@@ -572,12 +521,46 @@ internal fun Who5AnalysisResultStage(
             summary = analysis.summary,
             summaryWords = summaryWords,
             revealedWordCount = revealedWordCount,
-            assessment = result.assessment,
-            isBreakdownExpanded = isBreakdownExpanded,
-            reduceMotion = reduceMotion,
             focusRequester = resultFocusRequester,
             onTapSpeech = ::revealAllSummaryImmediately,
         )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = AppLayout.minTouchTarget)
+                .clickable(role = Role.Button) {
+                    AppHaptics.selection(view)
+                    isBreakdownExpanded = !isBreakdownExpanded
+                }
+                .semantics {
+                    stateDescription = if (isBreakdownExpanded) "Đang mở" else "Đang đóng"
+                }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Chi tiết 5 câu",
+                style = KeBenTheme.typography.bodySemibold,
+                color = colors.textPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = colors.textSecondary,
+                modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = chevronRotation },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = isBreakdownExpanded,
+            enter = if (reduceMotion) EnterTransition.None else fadeIn() + expandVertically(animationSpec = AppMotion.gentleSpring()),
+            exit = if (reduceMotion) ExitTransition.None else fadeOut() + shrinkVertically(animationSpec = AppMotion.gentleSpring()),
+        ) {
+            Who5CompactBreakdownBars(assessment = result.assessment)
+        }
 
         if (showInlineActions) {
             Spacer(modifier = Modifier.height(4.dp))
@@ -601,21 +584,20 @@ internal fun Who5AnalysisResultStage(
 @Composable
 private fun Who5ResultTopBar(
     assessment: Who5Assessment,
-    percentage: Int,
     deltaLabel: String?,
     suggestCounselor: Boolean,
     shieldTone: ReactionShieldTone,
     toneAccent: Color,
     isSpeaking: Boolean,
-    isBreakdownExpanded: Boolean,
-    chevronRotation: Float,
-    isCompactAccessibilityScale: Boolean,
-    onToggleBreakdown: () -> Unit,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
 
-    val shieldNode: @Composable () -> Unit = {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Box(
             modifier = Modifier
                 .size(56.dp)
@@ -646,131 +628,32 @@ private fun Who5ResultTopBar(
                 size = 54.dp,
             )
         }
-    }
 
-    val scoreMetaNode: @Composable (Modifier) -> Unit = { metaModifier ->
         Column(
-            modifier = metaModifier,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
+            Text(
+                text = "${assessment.totalScore}/25 điểm",
+                style = typography.bodySemibold.copy(fontFeatureSettings = "tnum"),
+                color = colors.textPrimary,
+                modifier = Modifier.clearAndSetSemantics {},
+            )
+            if (!deltaLabel.isNullOrBlank()) {
                 Text(
-                    text = "${assessment.totalScore}/25 điểm",
-                    style = typography.detailSemibold.copy(fontFeatureSettings = "tnum"),
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "· $percentage%",
+                    text = deltaLabel,
                     style = typography.detailMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.textSecondary,
-                    maxLines = 1,
-                    softWrap = false,
                 )
             }
-            if (!deltaLabel.isNullOrBlank()) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(colors.pillTrackBackground, CircleShape)
-                        .border(1.dp, colors.cardStroke, CircleShape)
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = deltaLabel,
-                        style = typography.captionMedium.copy(fontFeatureSettings = "tnum"),
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
         }
-    }
 
-    val breakdownToggleNode: @Composable () -> Unit = {
-        Box(
-            modifier = Modifier
-                .defaultMinSize(minHeight = AppLayout.minTouchTarget)
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel = if (isBreakdownExpanded) "Ẩn chi tiết 5 câu" else "Xem chi tiết 5 câu",
-                    onClick = onToggleBreakdown,
-                )
-                .semantics(mergeDescendants = true) {
-                    stateDescription = if (isBreakdownExpanded) "Đang mở" else "Đang đóng"
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(colors.pillTrackBackground, CircleShape)
-                    .border(1.dp, colors.cardStroke, CircleShape)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = "5 câu",
-                    style = typography.captionSemibold,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = colors.textSecondary,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .graphicsLayer {
-                            rotationZ = chevronRotation
-                        },
-                )
-            }
-        }
-    }
-
-    if (isCompactAccessibilityScale) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                shieldNode()
-                Who5RingGauge(
-                    score = assessment.totalScore,
-                    suggestCounselor = suggestCounselor,
-                    size = 42.dp,
-                )
-                scoreMetaNode(Modifier.weight(1f))
-            }
-            breakdownToggleNode()
-        }
-    } else {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            shieldNode()
-            Who5RingGauge(
-                score = assessment.totalScore,
-                suggestCounselor = suggestCounselor,
-                size = 42.dp,
-            )
-            scoreMetaNode(Modifier.weight(1f))
-            breakdownToggleNode()
-        }
+        Who5RingGauge(
+            score = assessment.totalScore,
+            suggestCounselor = suggestCounselor,
+            size = 56.dp,
+            showCompactPercentage = true,
+        )
     }
 }
 
@@ -780,9 +663,6 @@ private fun Who5SpeechCard(
     summary: String,
     summaryWords: List<String>,
     revealedWordCount: Int,
-    assessment: Who5Assessment,
-    isBreakdownExpanded: Boolean,
-    reduceMotion: Boolean,
     focusRequester: FocusRequester,
     onTapSpeech: () -> Unit,
 ) {
@@ -809,19 +689,6 @@ private fun Who5SpeechCard(
                 }
             }
         }
-    }
-
-    val breakdownEnter = if (reduceMotion) {
-        EnterTransition.None
-    } else {
-        fadeIn(animationSpec = AppMotion.feedbackTween()) +
-            expandVertically(animationSpec = AppMotion.gentleSpring())
-    }
-    val breakdownExit = if (reduceMotion) {
-        ExitTransition.None
-    } else {
-        fadeOut(animationSpec = AppMotion.feedbackTween()) +
-            shrinkVertically(animationSpec = AppMotion.gentleSpring())
     }
 
     Column(
@@ -914,11 +781,6 @@ private fun Who5SpeechCard(
                     )
                 }
             }
-            .clickable(
-                enabled = revealedWordCount < summaryWords.size,
-                onClickLabel = "Hiển thị toàn bộ nhận xét",
-                onClick = onTapSpeech,
-            )
             .padding(
                 start = 16.dp,
                 top = tailHeight + 16.dp,
@@ -927,20 +789,6 @@ private fun Who5SpeechCard(
             ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        AnimatedVisibility(
-            visible = isBreakdownExpanded,
-            enter = breakdownEnter,
-            exit = breakdownExit,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Who5CompactBreakdownBars(assessment = assessment)
-                HorizontalDivider(color = colors.cardStroke)
-            }
-        }
-
         Text(
             text = headline,
             style = typography.bodySemibold,
@@ -964,6 +812,19 @@ private fun Who5SpeechCard(
                 },
         )
 
+        if (revealedWordCount < summaryWords.size) {
+            Text(
+                text = "Đọc toàn bộ",
+                style = typography.detailSemibold,
+                color = colors.accentText,
+                modifier = Modifier
+                    .clickable(role = Role.Button, onClick = onTapSpeech)
+                    .defaultMinSize(minHeight = AppLayout.minTouchTarget)
+                    .padding(vertical = 12.dp),
+            )
+        }
+
+        HorizontalDivider(color = colors.cardStroke)
         Text(
             text = WHO5_DISCLAIMER_TEXT,
             style = typography.caption,
@@ -983,9 +844,10 @@ private fun Who5CompactBreakdownBars(
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        HorizontalDivider(color = colors.cardStroke)
         who5CompactBreakdownLabels.forEachIndexed { index, label ->
             val score = scores[index].coerceIn(0, 5)
             val fillRatio = score / 5f
@@ -995,57 +857,48 @@ private fun Who5CompactBreakdownBars(
                 else -> colors.accentText
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .semantics(mergeDescendants = true) {
+                    .clearAndSetSemantics {
                         contentDescription = "$label: $score trên 5 điểm"
                     },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Text(
-                    text = label,
-                    style = typography.captionMedium,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = label,
+                        style = typography.detailMedium,
+                        color = colors.textSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "$score/5",
+                        style = typography.detailSemibold.copy(fontFeatureSettings = "tnum"),
+                        color = colors.textPrimary,
+                        softWrap = false,
+                    )
+                }
                 Box(
                     modifier = Modifier
-                        .width(88.dp)
+                        .fillMaxWidth()
                         .height(6.dp)
-                        .drawWithCache {
-                            val radius = CornerRadius(size.height * 0.5f, size.height * 0.5f)
-                            val trackColor = colors.pillTrackBackground
-                            onDrawBehind {
-                                drawRoundRect(
-                                    color = trackColor,
-                                    topLeft = Offset.Zero,
-                                    size = size,
-                                    cornerRadius = radius,
-                                )
-                                if (fillRatio > 0f) {
-                                    drawRoundRect(
-                                        color = barColor,
-                                        topLeft = Offset.Zero,
-                                        size = Size(size.width * fillRatio, size.height),
-                                        cornerRadius = radius,
-                                    )
-                                }
-                            }
-                        },
-                )
-                Text(
-                    text = "$score/5",
-                    style = typography.captionSemibold.copy(fontFeatureSettings = "tnum"),
-                    color = colors.textPrimary,
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.width(26.dp),
-                )
+                        .clip(CircleShape)
+                        .background(colors.pillTrackBackground),
+                ) {
+                    if (score > 0) {
+                        Spacer(
+                            modifier = Modifier
+                                .fillMaxWidth(fillRatio)
+                                .height(6.dp)
+                                .background(barColor, CircleShape),
+                        )
+                    }
+                }
             }
         }
     }

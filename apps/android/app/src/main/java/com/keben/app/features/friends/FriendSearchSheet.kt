@@ -599,6 +599,7 @@ fun FriendSearchSheet(
     initialQuery: String = "",
     autoOpenScanner: Boolean = false,
     preflightLookup: FriendLookupPreflight? = null,
+    autoSubmitInitialQuery: Boolean = true,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -808,8 +809,6 @@ fun FriendSearchSheet(
                     "Hai bạn đã là bạn bè rồi."
                 }
 
-                FRIEND_RELATION_OUTGOING_PENDING -> "Lời mời kết bạn đang chờ phản hồi."
-                FRIEND_RELATION_INCOMING_PENDING -> "Người này đã gửi lời mời kết bạn cho bạn."
                 else -> null
             }
         } catch (cancellation: CancellationException) {
@@ -1013,10 +1012,12 @@ fun FriendSearchSheet(
         }
     }
 
-    LaunchedEffect(initialQuery, autoOpenScanner, preflightLookup, supportsQrScanning) {
+    LaunchedEffect(initialQuery, autoOpenScanner, preflightLookup, autoSubmitInitialQuery, supportsQrScanning) {
         val trimmed = initialQuery.trim()
         if (trimmed.isNotEmpty()) {
-            startLookup(rawInput = trimmed, preflight = preflightLookup)
+            if (autoSubmitInitialQuery) {
+                startLookup(rawInput = trimmed, preflight = preflightLookup)
+            }
         } else if (autoOpenScanner && !didAutoOpenScanner && supportsQrScanning) {
             didAutoOpenScanner = true
             showsQrScanner = true
@@ -1214,7 +1215,6 @@ fun FriendSearchSheet(
                                         },
                                         onClear = {
                                             cancelActiveLookup()
-                                            cancelActiveMutation()
                                             query = ""
                                             lookupResult = null
                                             errorMessage = null
@@ -1229,13 +1229,11 @@ fun FriendSearchSheet(
                                         canLookup = canLookup,
                                         isLookingUp = isLookingUp,
                                         showsInlineSubmit = true,
-                                        showsQrAction = supportsQrScanning,
-                                        isQrEnabled = supportsQrScanning && !isLookingUp && !isMutating,
-                                        onOpenQrScanner = {
-                                            dismissKeyboard()
-                                            showsQrScanner = true
-                                        },
+                                        showsQrAction = false,
+                                        isQrEnabled = false,
+                                        onOpenQrScanner = {},
                                         accessibilityFieldLabel = "Nhập mã kết bạn",
+                                        enabled = !isMutating,
                                     )
                                 }
                             }
@@ -1434,6 +1432,7 @@ internal fun FriendCodeSearchInputRow(
     onOpenQrScanner: () -> Unit,
     accessibilityFieldLabel: String,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
@@ -1501,6 +1500,7 @@ internal fun FriendCodeSearchInputRow(
         BasicTextField(
             value = query,
             onValueChange = onQueryChange,
+            enabled = enabled,
             modifier = Modifier
                 .weight(1f)
                 .padding(vertical = 8.dp)
@@ -1554,6 +1554,7 @@ internal fun FriendCodeSearchInputRow(
         } else {
             IconButton(
                 onClick = onClear,
+                enabled = enabled,
                 modifier = Modifier.size(AppLayout.minTouchTarget),
             ) {
                 Icon(

@@ -64,8 +64,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Search
@@ -139,7 +137,6 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -2328,6 +2325,11 @@ private fun WellnessCheckinCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                Text(
+                    text = "Bối cảnh",
+                    style = typography.detailSemibold,
+                    color = colors.textSecondary,
+                )
                 ContextTagSelector(
                     selectedTag = selectedTag,
                     enabled = !isSubmitting,
@@ -2339,22 +2341,35 @@ private fun WellnessCheckinCard(
                     },
                 )
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Ghi chú",
+                        style = typography.detailSemibold,
+                        color = colors.textSecondary,
+                    )
+                    val noteCount = CaseTextFormat.unicodeScalarCount(note)
+                    if (noteCount >= 350) {
+                        Text(
+                            text = "$noteCount/$MAX_CHECKIN_NOTE_SCALARS",
+                            style = typography.detailMedium.copy(fontFeatureSettings = "tnum"),
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
                 AppInputField(
                     value = note,
                     onValueChange = { updated ->
                         onClearError()
                         onNoteChange(CaseTextFormat.truncateUnicodeScalars(updated, MAX_CHECKIN_NOTE_SCALARS))
                     },
-                    placeholder = "Ghi chú ngắn (tùy chọn)",
-                    singleLine = true,
+                    placeholder = "Ghi chú (tùy chọn)",
+                    singleLine = false,
+                    minLines = 2,
+                    maxLines = 5,
                     enabled = !isSubmitting,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
-                        },
-                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -3339,7 +3354,23 @@ private fun LazyListScope.unlockedWellnessHistoryItems(
                 buckets = stableTrendBuckets,
                 selectedDays = selectedTrendDays,
                 onSelectDays = onSelectTrendDays,
-                modifier = wellnessSectionModifier.padding(top = 12.dp, bottom = 12.dp),
+                modifier = wellnessSectionModifier.padding(top = 14.dp),
+            )
+        }
+
+        item(
+            key = "checkin_list_header",
+            contentType = "checkin_list_header",
+        ) {
+            val colors = KeBenTheme.colors
+            val typography = KeBenTheme.typography
+            Text(
+                text = "Ghi nhận cảm xúc",
+                style = typography.captionSemibold,
+                color = colors.textSecondary,
+                modifier = wellnessSectionModifier
+                    .padding(top = 18.dp, bottom = 2.dp)
+                    .semantics { heading() },
             )
         }
 
@@ -3359,7 +3390,7 @@ private fun LazyListScope.unlockedWellnessHistoryItems(
                 if (item.id != lastCheckinId) {
                     HorizontalDivider(
                         color = colors.cardStroke,
-                        modifier = Modifier.padding(start = 38.dp),
+                        modifier = Modifier.padding(start = 46.dp),
                     )
                 }
             }
@@ -3376,7 +3407,7 @@ private fun LazyListScope.unlockedWellnessHistoryItems(
                 assessments = stableAssessments,
                 suggestedCounselorAssessmentId = suggestedCounselorAssessmentId,
                 timeVersion = timeVersion,
-                modifier = wellnessSectionModifier.padding(top = 20.dp),
+                modifier = wellnessSectionModifier.padding(top = 16.dp),
             )
         }
     }
@@ -3390,31 +3421,36 @@ private fun CheckinHistoryRow(
 ) {
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
+    val isDark = KeBenTheme.isDark
     val formattedDate = remember(item.createdAt, timeVersion) {
         WellnessDateFormat.fullDate(item.createdAt)
     }
     val moodLabel = KeBenTheme.moodLabel(item.moodLevel)
     val moodTint = KeBenTheme.moodColor(item.moodLevel, colors)
+    val hasNote = !item.note.isNullOrEmpty()
+    val badgeShape = RoundedCornerShape(10.dp)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp)
+            .padding(vertical = 11.dp)
             .semantics(mergeDescendants = true) {},
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = if (hasNote) Alignment.Top else Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(
             modifier = Modifier
-                .width(26.dp)
-                .padding(top = 2.dp),
+                .padding(top = if (hasNote) 1.dp else 0.dp)
+                .size(34.dp)
+                .clip(badgeShape)
+                .background(moodTint.copy(alpha = if (isDark) 0.18f else 0.11f), badgeShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 painter = painterResource(id = moodIconRes(item.moodLevel)),
                 contentDescription = null,
                 tint = moodTint,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
 

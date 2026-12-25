@@ -1066,14 +1066,14 @@ private fun QrCameraScannerSurface(
     val cameraProviderRef = remember(context) { mutableStateOf<ProcessCameraProvider?>(null) }
     val boundCameraRef = remember(context) { mutableStateOf<Camera?>(null) }
     val activeAnalysisRef = remember(context) { mutableStateOf<ImageAnalysis?>(null) }
-    val analyzerExecutor = remember(lifecycleOwner) {
+    val analyzerExecutor = remember(context, lifecycleOwner) {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "keben-qr-analyzer").apply {
                 isDaemon = true
             }
         }
     }
-    val isDisposedRef = remember(lifecycleOwner) { AtomicBoolean(false) }
+    val isDisposedRef = remember(context, lifecycleOwner) { AtomicBoolean(false) }
     val qrAnalyzer = remember(mainExecutor, isDisposedRef) {
         ZxingQrImageAnalyzer(
             isDisposed = { isDisposedRef.get() },
@@ -1172,7 +1172,7 @@ private fun QrCameraScannerSurface(
         }
     }
 
-    DisposableEffect(context, lifecycleOwner, analyzerExecutor, isDisposedRef, cameraInfoObserverBridge) {
+    DisposableEffect(context, lifecycleOwner, analyzerExecutor, isDisposedRef) {
         isDisposedRef.set(false)
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener(

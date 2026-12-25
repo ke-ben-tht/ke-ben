@@ -2700,7 +2700,6 @@ private fun FriendsInlineSearchSection(
                     },
                     onClear = {
                         state.cancelLookup()
-                        state.cancelMutation()
                         state.searchQuery = ""
                         state.lookupResult = null
                         state.lookupError = null
@@ -2721,6 +2720,7 @@ private fun FriendsInlineSearchSection(
                         state.showsQrScanner = true
                     },
                     accessibilityFieldLabel = "Tìm bằng mã kết bạn",
+                    enabled = !state.isMutatingLookup,
                 )
                 FriendSearchSubmitPill(
                     canLookup = canLookupInline,
@@ -2743,7 +2743,6 @@ private fun FriendsInlineSearchSection(
                 },
                 onClear = {
                     state.cancelLookup()
-                    state.cancelMutation()
                     state.searchQuery = ""
                     state.lookupResult = null
                     state.lookupError = null
@@ -2764,6 +2763,7 @@ private fun FriendsInlineSearchSection(
                     state.showsQrScanner = true
                 },
                 accessibilityFieldLabel = "Tìm bằng mã kết bạn",
+                enabled = !state.isMutatingLookup,
             )
         }
 
@@ -3415,7 +3415,7 @@ private fun FriendshipAcceptedToastCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 ShieldHighFive(
-                    size = 128.dp,
+                    size = 64.dp,
                     onImpactPosition = onHighFiveImpact,
                 )
                 Text(
@@ -3432,7 +3432,7 @@ private fun FriendshipAcceptedToastCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 ShieldHighFive(
-                    size = 128.dp,
+                    size = 64.dp,
                     onImpactPosition = onHighFiveImpact,
                 )
                 Text(

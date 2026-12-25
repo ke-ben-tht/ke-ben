@@ -85,7 +85,6 @@ import com.keben.app.core.design.RateLimitCountdownBanner
 import com.keben.app.core.design.SecondaryCapsuleButton
 import com.keben.app.core.design.keBenColors
 import com.keben.app.core.security.BiometricAuthenticator
-import com.keben.app.core.security.BiometricGateDomain
 import com.keben.app.core.security.BiometricOutcome
 import com.keben.app.features.vault.EvidenceVaultStore
 import com.keben.app.features.vault.VaultError
@@ -237,17 +236,13 @@ fun VaultPinSettingsSheet(
         biometricAuthJob = coroutineScope.launch {
             try {
                 var biometricOutcome: BiometricOutcome? = null
-                val unlockResult = vault.unlockWithBiometrics {
-                    val outcome = biometrics.authenticate(
-                        activity = hostActivity,
-                        title = "Mở khóa Két bằng chứng",
-                        subtitle = "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng.",
-                        requireUnchangedEnrollment = hasPin,
-                        domain = BiometricGateDomain.VAULT,
-                    )
-                    biometricOutcome = outcome
-                    outcome
-                }
+                val unlockResult = vault.unlockWithBiometrics(
+                    activity = hostActivity,
+                    biometrics = biometrics,
+                    title = "Mở khóa Két bằng chứng",
+                    subtitle = "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng.",
+                    onOutcome = { outcome -> biometricOutcome = outcome },
+                )
                 when {
                     unlockResult is VaultUnlockResult.Unlocked -> {
                         AppHaptics.success(view)
@@ -316,17 +311,13 @@ fun VaultPinSettingsSheet(
                     isAuthenticatingVault = true
                     var biometricOutcome: BiometricOutcome? = null
                     val unlockResult = try {
-                        vault.unlockWithBiometrics {
-                            val outcome = biometrics.authenticate(
-                                activity = hostActivity,
-                                title = "Mở khóa Két bằng chứng",
-                                subtitle = "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng.",
-                                requireUnchangedEnrollment = hasPin,
-                                domain = BiometricGateDomain.VAULT,
-                            )
-                            biometricOutcome = outcome
-                            outcome
-                        }
+                        vault.unlockWithBiometrics(
+                            activity = hostActivity,
+                            biometrics = biometrics,
+                            title = "Mở khóa Két bằng chứng",
+                            subtitle = "Xác thực sinh trắc học để đặt mã PIN cho Két bằng chứng.",
+                            onOutcome = { outcome -> biometricOutcome = outcome },
+                        )
                     } finally {
                         isAuthenticatingVault = false
                     }
@@ -472,13 +463,38 @@ fun VaultPinSettingsSheet(
                     }
                     return@launch
                 }
-                withContext(NonCancellable) {
-                    if (pendingToken != null) {
-                        withContext(Dispatchers.IO) {
-                            vault.completePinRemoval(pendingToken)
+                val activeToken = pendingToken ?: vault.verifyPinForRemoval(submittedCurrentPin)
+                val hasSlot = withContext(Dispatchers.IO) {
+                    vault.hasBiometricKeySlot()
+                }
+                if (!hasSlot && vault.hasExistingVaultData.value) {
+                    val hostActivity = context.findHostFragmentActivity()
+                    if (hostActivity == null) {
+                        vault.invalidatePendingPinRemoval()
+                        if (!isSheetDisposed.get()) {
+                            pinError = "Không thể mở xác thực sinh trắc học trên thiết bị này."
                         }
-                    } else {
-                        vault.removePin(submittedCurrentPin)
+                        return@launch
+                    }
+                    val bound = vault.bindBiometricKeySlotForPinRemoval(
+                        activity = hostActivity,
+                        biometrics = biometrics,
+                        token = activeToken,
+                        title = "Xác thực sinh trắc học",
+                        subtitle = "Xác thực sinh trắc học trước khi xóa mã PIN Két.",
+                    )
+                    if (!bound) {
+                        vault.invalidatePendingPinRemoval()
+                        if (!isSheetDisposed.get()) {
+                            pinError = biometrics.lastErrorMessage()?.takeIf { text -> text.isNotBlank() }
+                                ?: "Cần xác thực sinh trắc học trước khi xóa mã PIN Két."
+                        }
+                        return@launch
+                    }
+                }
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) {
+                        vault.completePinRemoval(activeToken)
                     }
                 }
                 if (!isSheetDisposed.get()) {

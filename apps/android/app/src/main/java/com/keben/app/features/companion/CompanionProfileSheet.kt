@@ -303,17 +303,25 @@ fun CompanionProfileSheet(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {
-                AppHaptics.error(view)
-                nicknameError = error.message
+                if (appState.currentSession?.userId == expectedUserId) {
+                    AppHaptics.error(view)
+                    nicknameError = error.message
+                }
             } catch (error: IOException) {
-                AppHaptics.error(view)
-                nicknameError = appState.networkErrorMessage(error)
+                if (appState.currentSession?.userId == expectedUserId) {
+                    AppHaptics.error(view)
+                    nicknameError = appState.networkErrorMessage(error)
+                }
             } catch (error: Exception) {
-                AppHaptics.error(view)
-                nicknameError = error.message?.takeIf { text -> text.isNotBlank() }
-                    ?: "Đã có lỗi xảy ra. Vui lòng thử lại."
+                if (appState.currentSession?.userId == expectedUserId) {
+                    AppHaptics.error(view)
+                    nicknameError = error.message?.takeIf { text -> text.isNotBlank() }
+                        ?: "Đã có lỗi xảy ra. Vui lòng thử lại."
+                }
             } finally {
-                isSavingNickname = false
+                if (appState.currentSession?.userId == expectedUserId) {
+                    isSavingNickname = false
+                }
             }
         }
     }

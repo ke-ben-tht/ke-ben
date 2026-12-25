@@ -1146,12 +1146,15 @@ internal fun FriendChatScreenContent(
         }
         val auth = appState.currentSession ?: return
         appState.launchSessionTask {
-            runCatching {
+            try {
                 appState.api.sendFriendTyping(
                     friendshipId = activeTarget,
                     isTyping = false,
                     auth = auth,
                 )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
             }
         }
     }
@@ -1186,12 +1189,15 @@ internal fun FriendChatScreenContent(
             outgoingTypingTracker.lastTypingTrueSentElapsedMs = nowElapsedMs
             val targetId = friendshipId
             coroutineScope.launch {
-                runCatching {
+                try {
                     appState.api.sendFriendTyping(
                         friendshipId = targetId,
                         isTyping = true,
                         auth = auth,
                     )
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
                 }
             }
         }
@@ -1761,6 +1767,9 @@ internal fun FriendChatScreenContent(
                             }
                             if (isScreenActive.get()) {
                                 triggerRateLimitShake()
+                            }
+                            if (remainingPending.isNotEmpty()) {
+                                continue
                             }
                             break
                         }
