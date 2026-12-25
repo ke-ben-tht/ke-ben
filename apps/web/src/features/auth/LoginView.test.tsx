@@ -236,6 +236,43 @@ describe('LoginView', () => {
         });
     });
 
+    it('keeps unsupported role message even when logout fails', async () => {
+        const storage = new MemoryTokenStorage();
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.includes('/logout')) {
+                return new Response(JSON.stringify({ error: 'boom' }), { status: 500 });
+            }
+            return new Response(
+                JSON.stringify({
+                    user: {
+                        id: 'ext_1',
+                        username: 'external',
+                        name: 'Khác',
+                        role: 'parent',
+                        prefs: {},
+                        status: 'active',
+                    },
+                    token: 'ext_tok',
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        });
+        const client = new ApiClient({ fetch: fetchMock, storage });
+        const onAuthenticated = vi.fn();
+
+        render(<LoginView client={client} onAuthenticated={onAuthenticated} />);
+
+        fireEvent.change(screen.getByLabelText('Tên đăng nhập'), { target: { value: 'external' } });
+        fireEvent.change(screen.getByLabelText('Mật khẩu'), { target: { value: 'secret123' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Đăng nhập' }));
+
+        await waitFor(() => {
+            expect(screen.getByRole('alert')).toHaveTextContent('Tài khoản không hỗ trợ trên web.');
+        });
+        expect(onAuthenticated).not.toHaveBeenCalled();
+    });
+
     it('peeks while typing password, looks away on pause or hover, and closes eyes when revealed', () => {
         const originalMatchMedia = window.matchMedia;
         Object.defineProperty(window, 'matchMedia', {

@@ -1659,14 +1659,22 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
             },
         });
         window.sessionStorage.setItem('keben:restorative:cou_sess', '{"cas_2":{"step2":true}}');
+        window.sessionStorage.setItem('keben:sound-muted:cou_sess', '1');
         const syncPushSpy = vi.spyOn(webPush, 'syncExistingWebPushSubscription').mockResolvedValue(false);
+        const unsubscribeWebPushSpy = vi.spyOn(webPush, 'unsubscribeWebPush').mockResolvedValue(undefined);
         const unsubscribeLocalSpy = vi.spyOn(webPush, 'unsubscribeLocalWebPush').mockResolvedValue(undefined);
 
+        const logoutAuthHeaders: string[] = [];
         apiClient.setToken('err_logout_tok');
-        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
             const url = typeof input === 'string' ? input : input.toString();
             if (url === '/api/me') {
                 return jsonResponse({ error: 'service unavailable' }, 503);
+            }
+            if (url === '/api/auth/logout' && init?.method === 'POST') {
+                const headers = new Headers(init.headers);
+                logoutAuthHeaders.push(headers.get('Authorization') ?? '');
+                return jsonResponse({ status: 'ok' });
             }
             return jsonResponse({});
         });
@@ -1676,9 +1684,14 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
         fireEvent.click(logoutBtn);
 
         expect(await screen.findByRole('button', { name: 'Đăng nhập' })).toBeInTheDocument();
+        await waitFor(() => {
+            expect(unsubscribeWebPushSpy).toHaveBeenCalledTimes(1);
+            expect(logoutAuthHeaders).toEqual(['Bearer err_logout_tok']);
+        });
         expect(storageBacking.has('keben:restorative:cou_old')).toBe(false);
         expect(window.sessionStorage.getItem('keben:restorative:cou_sess')).toBeNull();
         expect(storageBacking.has('keben:sound-muted:cou_old')).toBe(false);
+        expect(window.sessionStorage.getItem('keben:sound-muted:cou_sess')).toBeNull();
         expect(storageBacking.get('keben:theme')).toBe('dark');
         expect(unsubscribeLocalSpy).toHaveBeenCalledTimes(1);
         errorView.unmount();
@@ -2394,26 +2407,26 @@ describe('App session, SSE stability, race safety, and checklist persistence', (
             });
             expect(logoutCalled).toBe(0);
             expect(
-                screen.getByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+                screen.getByText(/Sắp tự đăng xuất sau dưới 1 phút/),
             ).toBeInTheDocument();
 
             act(() => {
                 window.dispatchEvent(new Event('scroll'));
             });
             expect(
-                screen.queryByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+                screen.queryByText(/Sắp tự đăng xuất sau dưới 1 phút/),
             ).not.toBeInTheDocument();
 
             act(() => {
                 vi.advanceTimersByTime(14 * 60_000);
             });
             expect(
-                screen.getByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+                screen.getByText(/Sắp tự đăng xuất sau dưới 1 phút/),
             ).toBeInTheDocument();
 
             fireEvent.click(screen.getByRole('button', { name: 'Tiếp tục làm việc' }));
             expect(
-                screen.queryByText(/Phiên làm việc sắp tự động đăng xuất sau dưới 1 phút/),
+                screen.queryByText(/Sắp tự đăng xuất sau dưới 1 phút/),
             ).not.toBeInTheDocument();
             expect(logoutCalled).toBe(0);
         } finally {

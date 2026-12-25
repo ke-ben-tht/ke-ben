@@ -202,10 +202,20 @@
     .error-copy-btn {
         min-height: 44px;
     }
+
+    .section-error-retry,
+    .section-error-secondary {
+        min-height: 44px;
+    }
 }
 
 @media (pointer: coarse) {
     .error-copy-btn {
+        min-height: 44px;
+    }
+
+    .section-error-retry,
+    .section-error-secondary {
         min-height: 44px;
     }
 }

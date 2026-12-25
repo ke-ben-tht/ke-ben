@@ -144,7 +144,7 @@ export function LoginView({
             const auth = await client.login(normalizedUsername, password);
 
             if (auth.user.role !== 'student' && !isWebPortalRole(auth.user.role)) {
-                await client.logout();
+                await client.logout().catch(() => {});
                 setErrorMessage('Tài khoản không hỗ trợ trên web.');
                 return;
             }

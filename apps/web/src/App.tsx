@@ -320,7 +320,7 @@ export function App() {
     }, []);
 
     const handleErrorLogout = useCallback(() => {
-        apiClient.clearToken();
+        void apiClient.logout();
         setRuntimeErrorStatus(null);
         setRuntimeErrorIsNetwork(false);
         resetSessionState(null);
