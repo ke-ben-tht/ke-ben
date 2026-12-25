@@ -1543,7 +1543,7 @@ const AdminCreateSchoolCard = memo(function AdminCreateSchoolCard({
     );
 });
 
-export function AdminSchoolsView({
+export const AdminSchoolsView = memo(function AdminSchoolsView({
     user,
     schools,
     schoolsLoading = false,
@@ -2773,4 +2773,4 @@ export function AdminSchoolsView({
             </div>
         </section>
     );
-}
+});

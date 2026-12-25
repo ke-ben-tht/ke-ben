@@ -1446,7 +1446,7 @@ const AdminCreateUserCard = memo(function AdminCreateUserCard({
     );
 });
 
-export function AdminUsersView({
+export const AdminUsersView = memo(function AdminUsersView({
     user,
     schools,
     schoolsLoading = false,
@@ -2906,4 +2906,4 @@ export function AdminUsersView({
             </div>
         </section>
     );
-}
+});

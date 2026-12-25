@@ -1,5 +1,5 @@
 import { ShieldPose } from '../../../shared/components/ShieldPose';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSlidingIndicator } from '../../../shared/components/ui/useSlidingIndicator';
 import {
     AlertCircle,
@@ -101,7 +101,7 @@ function formatSSEEventSummary(event: CaseSSEEvent): string {
     }
 }
 
-export function AppShell({
+export const AppShell = memo(function AppShell({
     user,
     activeTab,
     onTabChange,
@@ -140,7 +140,7 @@ export function AppShell({
     const sidebarRef = useRef<HTMLElement | null>(null);
     const sidebarNavRef = useRef<HTMLElement | null>(null);
     const mainWorkspaceRef = useRef<HTMLElement | null>(null);
-    const navIndicator = useSlidingIndicator(sidebarNavRef, activeTab, `${user.role}:${mobileMenuOpen}`);
+    const navIndicatorRef = useSlidingIndicator(sidebarNavRef, activeTab, `${user.role}:${mobileMenuOpen}`);
     const pendingFocusTargetRef = useRef<'menuButton' | 'main' | null>(null);
     const tabHistoryRef = useRef<{
         current: WorkspaceTab;
@@ -517,10 +517,8 @@ export function AppShell({
                         className="sidebar-nav"
                     >
                         <span
+                            ref={navIndicatorRef}
                             className="sliding-indicator nav-item-indicator"
-                            style={navIndicator.style}
-                            data-ready={navIndicator.ready ? 'true' : undefined}
-                            data-animated={navIndicator.animated ? 'true' : undefined}
                             aria-hidden="true"
                         />
                         {isAdmin ? (
@@ -775,4 +773,4 @@ export function AppShell({
             </div>
         </div>
     );
-}
+});

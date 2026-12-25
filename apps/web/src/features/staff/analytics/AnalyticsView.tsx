@@ -444,7 +444,10 @@ interface MoodTrendChartProps {
     active?: boolean;
 }
 
-function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
+const EMPTY_SCHOOLS: School[] = [];
+const EMPTY_HEATMAP_BUCKETS: HeatmapBucket[] = [];
+
+const MoodTrendChart = memo(function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
     const [hoveredDate, setHoveredDate] = useState<string | null>(null);
     const [focusedDate, setFocusedDate] = useState<string | null>(null);
     const [pinnedDate, setPinnedDate] = useState<string | null>(null);
@@ -876,7 +879,7 @@ function MoodTrendChart({ daily, active = true }: MoodTrendChartProps) {
             ) : null}
         </div>
     );
-}
+});
 
 interface HeatmapDimensionProps {
     title: string;
@@ -887,7 +890,7 @@ interface HeatmapDimensionProps {
     emptyText: string;
 }
 
-function HeatmapDimension({
+const HeatmapDimension = memo(function HeatmapDimension({
     title,
     icon: Icon,
     buckets,
@@ -944,11 +947,11 @@ function HeatmapDimension({
             </div>
         </article>
     );
-}
+});
 
-export function AnalyticsView({
+export const AnalyticsView = memo(function AnalyticsView({
     user,
-    schools = [],
+    schools = EMPTY_SCHOOLS,
     selectedSchoolId = '',
     onSelectSchool,
     schoolSelectorInHeader = false,
@@ -1504,7 +1507,7 @@ export function AnalyticsView({
                                         <HeatmapDimension
                                             title="Theo địa điểm"
                                             icon={MapPin}
-                                            buckets={heatmap.by_location ?? []}
+                                            buckets={heatmap.by_location ?? EMPTY_HEATMAP_BUCKETS}
                                             totalCases={heatmap.total_cases}
                                             formatLabel={formatLocationLabel}
                                             emptyText="Chưa có địa điểm đạt ngưỡng hiển thị."
@@ -1513,7 +1516,7 @@ export function AnalyticsView({
                                         <HeatmapDimension
                                             title="Theo khung giờ"
                                             icon={Clock3}
-                                            buckets={heatmap.by_time_bucket ?? []}
+                                            buckets={heatmap.by_time_bucket ?? EMPTY_HEATMAP_BUCKETS}
                                             totalCases={heatmap.total_cases}
                                             formatLabel={formatTimeBucketLabel}
                                             emptyText="Chưa có khung giờ đạt ngưỡng hiển thị."
@@ -1522,7 +1525,7 @@ export function AnalyticsView({
                                         <HeatmapDimension
                                             title="Theo loại sự việc"
                                             icon={Tag}
-                                            buckets={heatmap.by_category ?? []}
+                                            buckets={heatmap.by_category ?? EMPTY_HEATMAP_BUCKETS}
                                             totalCases={heatmap.total_cases}
                                             formatLabel={getCaseCategoryLabel}
                                             emptyText="Chưa có loại sự việc đạt ngưỡng hiển thị."
@@ -1536,4 +1539,4 @@ export function AnalyticsView({
             </div>
         </section>
     );
-}
+});
