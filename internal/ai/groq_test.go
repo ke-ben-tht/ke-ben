@@ -219,7 +219,7 @@ func TestAIMonitorTracksProvidersFallbackRepeatedJailbreakWithoutLeakingText(t *
 
 	var geminiCalls atomic.Int32
 	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if geminiCalls.Add(1) <= 2 {
+		if geminiCalls.Add(1) <= 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":"down"}`))
 			return
@@ -289,5 +289,87 @@ func TestAIMonitorTracksProvidersFallbackRepeatedJailbreakWithoutLeakingText(t *
 		if !strings.Contains(logged, required) {
 			t.Fatalf("monitor log missing %q:\n%s", required, logged)
 		}
+	}
+}
+
+func TestFallbackClientSkipsRetryWhenHealthyAndCapsPrimaryDeadline(t *testing.T) {
+	t.Parallel()
+
+	var geminiCalls atomic.Int32
+	var geminiStall atomic.Bool
+	var geminiFailCount atomic.Int32
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callNum := geminiCalls.Add(1)
+		if geminiStall.Load() {
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		if callNum <= geminiFailCount.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Gemini phản hồi nè"}]}}]}`))
+	}))
+	defer geminiSrv.Close()
+
+	var groqCalls atomic.Int32
+	var lastGroqReq groqChatRequest
+	groqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		groqCalls.Add(1)
+		var decoded groqChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&decoded); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		lastGroqReq = decoded
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"Groq dự phòng nè"}}]}`))
+	}))
+	defer groqSrv.Close()
+
+	geminiClient := NewHTTPGeminiClientWithBaseURL("gem-key", DefaultModel, geminiSrv.URL)
+	geminiClient.httpClient = geminiSrv.Client()
+	geminiClient.retryBaseBackoff = time.Millisecond
+
+	groqClient := NewHTTPGroqClientWithBaseURL("gsk-key", DefaultGroqModel, groqSrv.URL)
+	groqClient.httpClient = groqSrv.Client()
+
+	fallback := NewFallbackClient(geminiClient, groqClient).(*FallbackClient)
+
+	geminiFailCount.Store(1)
+	reply, err := fallback.Generate(context.Background(), "sys prompt", nil, "Chào")
+	if err != nil || reply != "Groq dự phòng nè" {
+		t.Fatalf("healthy fallback Generate = (%q, %v), want Groq reply", reply, err)
+	}
+	if geminiCalls.Load() != 1 || groqCalls.Load() != 1 {
+		t.Fatalf("expected 1 gemini attempt (no retry) and 1 groq call, got gemini=%d groq=%d", geminiCalls.Load(), groqCalls.Load())
+	}
+
+	groqClient.openUntilNano.Store(time.Now().Add(time.Minute).UnixNano())
+	geminiCalls.Store(0)
+	geminiFailCount.Store(1)
+	reply, err = fallback.Generate(context.Background(), "sys prompt", nil, "Chào")
+	if err != nil || reply != "Gemini phản hồi nè" {
+		t.Fatalf("unhealthy fallback should allow primary retry, got (%q, %v)", reply, err)
+	}
+	if geminiCalls.Load() != 2 || groqCalls.Load() != 1 {
+		t.Fatalf("expected 2 gemini attempts (1 retry) when fallback breaker open, got gemini=%d groq=%d", geminiCalls.Load(), groqCalls.Load())
+	}
+
+	groqClient.openUntilNano.Store(0)
+	geminiStall.Store(true)
+	tightCtx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+	defer cancel()
+	reply, err = fallback.generateWithPromptTemplate(tightCtx, &promptTemplates[0][0], encodeNicknameJSONBody("Nắng"), nil, "Mình hơi lo")
+	if err != nil || reply != "Groq dự phòng nè" {
+		t.Fatalf("tight deadline fallback = (%q, %v), want Groq reply", reply, err)
+	}
+	if len(lastGroqReq.Messages) != 2 || !strings.Contains(lastGroqReq.Messages[0].Content, `Tên của bạn là "Nắng"`) {
+		t.Fatalf("preencoded groq fallback messages mismatch: %+v", lastGroqReq.Messages)
 	}
 }

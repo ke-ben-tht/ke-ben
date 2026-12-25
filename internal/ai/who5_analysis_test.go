@@ -3,6 +3,8 @@ package ai
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -234,5 +236,123 @@ func TestHandleTurnPreservesWHO5HandoffContextAcrossTurns(t *testing.T) {
 	}
 	if !strings.Contains(stub.lastSystem, "10/25") || stub.lastHistoryN != 2 {
 		t.Fatalf("expected session to retain WHO-5 context on follow-up turn, history=%d", stub.lastHistoryN)
+	}
+}
+
+type coordinatedWHO5Client struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+	reply   string
+}
+
+func (c *coordinatedWHO5Client) Generate(ctx context.Context, _ string, _ []Message, _ string) (string, error) {
+	callIdx := c.calls.Add(1)
+	if callIdx == 1 {
+		close(c.started)
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return c.reply, nil
+}
+
+func TestAnalyzeWHO5SingleflightWaiterCancelLeaderRecoveryAndPerUserClear(t *testing.T) {
+	t.Parallel()
+	validReply := `{"tone":"balanced","headline":"Nhịp tinh thần ổn định nhưng cần thêm nghỉ ngơi","summary":"Tổng điểm 15/25 giữ mức cân bằng trong hai tuần qua, song cảm giác sau giấc ngủ còn thấp. Dành thêm giờ nghỉ sẽ giúp bạn phục hồi tốt hơn.","chat_opener":"Dạo này mình tạm ổn nhưng ngủ dậy hay thấy hơi đuối, mình muốn trò chuyện thêm."}`
+	input := WHO5AnalysisInput{
+		Assessment: WHO5AnalysisAssessment{ID: "who5_sf_1", Q1: 4, Q2: 3, Q3: 3, Q4: 1, Q5: 4, TotalScore: 15},
+	}
+
+	sfClient := &coordinatedWHO5Client{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		reply:   validReply,
+	}
+	sfProxy := NewProxy(sfClient)
+
+	var wg sync.WaitGroup
+	results := make([]WHO5AnalysisResult, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		res, err := sfProxy.AnalyzeWHO5(context.Background(), "stu_sf", input)
+		if err != nil {
+			t.Errorf("leader AnalyzeWHO5 err = %v", err)
+			return
+		}
+		results[0] = res
+	}()
+	<-sfClient.started
+
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	waiterDone := make(chan WHO5AnalysisResult, 1)
+	go func() {
+		res, _ := sfProxy.AnalyzeWHO5(waiterCtx, "stu_sf", input)
+		waiterDone <- res
+	}()
+	go func() {
+		defer wg.Done()
+		res, err := sfProxy.AnalyzeWHO5(context.Background(), "stu_sf", input)
+		if err != nil {
+			t.Errorf("live waiter AnalyzeWHO5 err = %v", err)
+			return
+		}
+		results[1] = res
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	cancelWaiter()
+	canceledRes := <-waiterDone
+	if canceledRes.Source != WHO5SourceFallback {
+		t.Fatalf("canceled waiter source = %q, want fallback", canceledRes.Source)
+	}
+
+	sfProxy.ClearUserSessions("stu_unrelated_other_user")
+	close(sfClient.release)
+	wg.Wait()
+
+	if sfClient.calls.Load() != 1 {
+		t.Fatalf("expected singleflight to issue 1 upstream call, got %d", sfClient.calls.Load())
+	}
+	if results[0].Source != WHO5SourceAI || results[1].Source != WHO5SourceAI {
+		t.Fatalf("expected both leader and live waiter to receive AI result, got %+v and %+v", results[0], results[1])
+	}
+	if _, hit := sfProxy.LookupWHO5Analysis("stu_sf", "who5_sf_1"); !hit {
+		t.Fatal("clearing an unrelated user must not prevent caching stu_sf WHO-5 result")
+	}
+
+	recoveryClient := &coordinatedWHO5Client{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		reply:   validReply,
+	}
+	recoveryProxy := NewProxy(recoveryClient)
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+
+	leaderDone := make(chan WHO5AnalysisResult, 1)
+	go func() {
+		res, _ := recoveryProxy.AnalyzeWHO5(leaderCtx, "stu_rec", input)
+		leaderDone <- res
+	}()
+	<-recoveryClient.started
+
+	liveWaiterDone := make(chan WHO5AnalysisResult, 1)
+	go func() {
+		res, _ := recoveryProxy.AnalyzeWHO5(context.Background(), "stu_rec", input)
+		liveWaiterDone <- res
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancelLeader()
+
+	leaderRes := <-leaderDone
+	waiterRes := <-liveWaiterDone
+	if leaderRes.Source != WHO5SourceFallback {
+		t.Fatalf("canceled leader source = %q, want fallback", leaderRes.Source)
+	}
+	if waiterRes.Source != WHO5SourceAI || recoveryClient.calls.Load() != 2 {
+		t.Fatalf("expected live waiter to recover after leader cancel, source=%q calls=%d", waiterRes.Source, recoveryClient.calls.Load())
 	}
 }
