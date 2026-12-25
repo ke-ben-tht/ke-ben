@@ -49,37 +49,69 @@ function makeMessage(
     };
 }
 
+const REACTION_EMOJI_RANK = new Map<string, number>(
+    FRIEND_REACTION_EMOJIS.map((emoji, index) => [emoji, index]),
+);
+
+function isReactionPairCanonical(
+    left: FriendMessageReaction,
+    right: FriendMessageReaction,
+): boolean {
+    if (left.count !== right.count) {
+        return left.count > right.count;
+    }
+    const leftRank = REACTION_EMOJI_RANK.get(left.emoji) ?? 999;
+    const rightRank = REACTION_EMOJI_RANK.get(right.emoji) ?? 999;
+    if (leftRank !== rightRank) {
+        return leftRank <= rightRank;
+    }
+    return left.emoji.localeCompare(right.emoji) <= 0;
+}
+
 function assertMessageListInvariants(messages: readonly FriendMessage[]): void {
     const seenIds = new Set<string>();
     const recalledIds = new Set<string>();
     for (const msg of messages) {
-        expect(seenIds.has(msg.id)).toBe(false);
+        if (seenIds.has(msg.id)) {
+            expect.fail(`duplicate message id: ${msg.id}`);
+        }
         seenIds.add(msg.id);
         if (msg.recalled || msg.recalled_at) {
             recalledIds.add(msg.id);
-            expect(msg.body).toBe('');
-            expect(msg.reactions).toBeUndefined();
-            expect(msg.reply_to).toBeUndefined();
+            if (msg.body !== '' || msg.reactions !== undefined || msg.reply_to !== undefined) {
+                expect.fail(`recalled message ${msg.id} retained sensitive fields`);
+            }
         }
         if (msg.reactions) {
+            const reactions: readonly FriendMessageReaction[] = msg.reactions;
             const seenEmojis = new Set<string>();
             let myCount = 0;
-            for (const reaction of msg.reactions) {
-                expect(reaction.count).toBeGreaterThan(0);
-                expect(seenEmojis.has(reaction.emoji)).toBe(false);
+            for (let idx = 0; idx < reactions.length; idx += 1) {
+                const reaction = reactions[idx];
+                if (reaction.count <= 0) {
+                    expect.fail(`non-positive reaction count on ${msg.id}: ${reaction.count}`);
+                }
+                if (seenEmojis.has(reaction.emoji)) {
+                    expect.fail(`duplicate reaction emoji ${reaction.emoji} on ${msg.id}`);
+                }
                 seenEmojis.add(reaction.emoji);
                 if (reaction.reacted_by_me) {
                     myCount += 1;
                 }
+                if (idx > 0 && !isReactionPairCanonical(reactions[idx - 1], reaction)) {
+                    expect(reactions).toEqual(sortReactionsCanonically(reactions));
+                }
             }
-            expect(myCount).toBeLessThanOrEqual(1);
-            expect(msg.reactions).toEqual(sortReactionsCanonically(msg.reactions));
+            if (myCount > 1) {
+                expect.fail(`multiple reacted_by_me entries on ${msg.id}: ${myCount}`);
+            }
         }
     }
     for (const msg of messages) {
         if (msg.reply_to && recalledIds.has(msg.reply_to.message_id)) {
-            expect(msg.reply_to.recalled).toBe(true);
-            expect(msg.reply_to.body).toBe('');
+            if (msg.reply_to.recalled !== true || msg.reply_to.body !== '') {
+                expect.fail(`reply_to on ${msg.id} did not mask recalled target ${msg.reply_to.message_id}`);
+            }
         }
     }
 }

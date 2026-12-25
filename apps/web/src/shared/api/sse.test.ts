@@ -1,4 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+
+const waitForFast: typeof vi.waitFor = (callback, options) =>
+    vi.waitFor(
+        callback,
+        typeof options === 'number'
+            ? { timeout: options, interval: 5 }
+            : { interval: 5, ...options },
+    );
 import {
     SSEFrameParser,
     computeReconnectDelayMs,
@@ -161,7 +169,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(events).toHaveLength(2);
         });
 
@@ -200,7 +208,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock401, baseDelayMs: 5, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(statuses401).toContain('unauthorized');
         });
 
@@ -226,7 +234,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock403, baseDelayMs: 5, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(statuses403).toContain('forbidden');
         });
         await new Promise((resolve) => setTimeout(resolve, 25));
@@ -261,7 +269,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(attempts).toBe(2);
             expect(statuses).toContain('connected');
         });
@@ -270,7 +278,7 @@ describe('connectCounselorEvents', () => {
             'event: red_case_escalated\ndata: {"case_id":"cas_2","case_code":"KB-ESC001","school_id":"sch_2","lane":"red","created_at":"2026-12-03T09:05:00Z"}\n\n',
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(events).toHaveLength(1);
         });
 
@@ -315,7 +323,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(calls).toBe(2);
             expect(statuses).toEqual(['connecting', 'connected', 'reconnecting', 'connected']);
         });
@@ -355,7 +363,7 @@ describe('connectCounselorEvents', () => {
                 { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0, offlineAfterAttempts: 2 },
             );
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(statuses).toEqual(['disconnected']);
             });
             expect(fetchMock).toHaveBeenCalledTimes(0);
@@ -363,7 +371,7 @@ describe('connectCounselorEvents', () => {
             onlineValue = true;
             window.dispatchEvent(new Event('online'));
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(attempts).toBe(4);
                 expect(statuses).toContain('reconnecting');
                 expect(statuses).toContain('disconnected');
@@ -372,13 +380,13 @@ describe('connectCounselorEvents', () => {
 
             onlineValue = false;
             window.dispatchEvent(new Event('offline'));
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(statuses[statuses.length - 1]).toBe('disconnected');
             });
 
             onlineValue = true;
             window.dispatchEvent(new Event('online'));
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(attempts).toBe(5);
                 expect(statuses[statuses.length - 1]).toBe('connected');
             });
@@ -429,7 +437,7 @@ describe('connectCounselorEvents', () => {
                 { fetch: fetchMock, baseDelayMs: 5000, maxDelayMs: 10000, jitterRatio: 0 },
             );
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(calls).toBe(1);
             });
 
@@ -438,7 +446,7 @@ describe('connectCounselorEvents', () => {
             onlineValue = true;
             window.dispatchEvent(new Event('online'));
 
-            await vi.waitFor(
+            await waitForFast(
                 () => {
                     expect(calls).toBe(2);
                     expect(statuses[statuses.length - 1]).toBe('connected');
@@ -511,7 +519,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(calls).toBe(2);
         });
         expect(events).toHaveLength(1);
@@ -560,7 +568,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(calls).toBe(2);
         });
         expect(seenLastIds).toEqual([null, '42']);
@@ -584,7 +592,7 @@ describe('connectCounselorEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(statuses).toContain('unauthorized');
         });
         expect(statuses).toEqual(['connecting', 'unauthorized']);
@@ -857,7 +865,7 @@ describe('connectFriendEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(calls).toBe(2);
             expect(events).toHaveLength(6);
         });
@@ -925,7 +933,7 @@ describe('connectFriendEvents', () => {
                 },
             );
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(calls).toBe(1);
                 expect(statuses[statuses.length - 1]).toBe('connected');
             });
@@ -933,7 +941,7 @@ describe('connectFriendEvents', () => {
             isHidden = true;
             document.dispatchEvent(new Event('visibilitychange'));
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(abortedCalls[0]).toBe(true);
             });
             await new Promise((resolve) => setTimeout(resolve, 40));
@@ -942,7 +950,7 @@ describe('connectFriendEvents', () => {
             isHidden = false;
             document.dispatchEvent(new Event('visibilitychange'));
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(calls).toBe(2);
                 expect(statuses[statuses.length - 1]).toBe('connected');
             });
@@ -982,7 +990,7 @@ describe('connectFriendEvents', () => {
         );
 
         try {
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(calls).toBeGreaterThanOrEqual(2);
                 expect(statuses).toContain('reconnecting');
             });
@@ -1046,7 +1054,7 @@ describe('connectFriendEvents', () => {
             { fetch: fetchMock, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
         );
 
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(calls).toBe(4);
             expect(statuses[statuses.length - 1]).toBe('connected');
         });
@@ -1062,7 +1070,7 @@ describe('connectFriendEvents', () => {
             'event: case_updated\ndata: {"type":"case_updated","case_id":"cas_stop","lane":"red"}\n\n' +
                 'event: case_updated\ndata: {"type":"case_updated","case_id":"cas_after_stop","lane":"orange"}\n\n',
         );
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(events).toHaveLength(1);
         });
         expect(events[0].case_id).toBe('cas_stop');
@@ -1081,7 +1089,7 @@ describe('connectFriendEvents', () => {
             (_status, reason) => disabledReasons.push(reason),
             { fetch: disabledFetch, baseDelayMs: 5, jitterRatio: 0 },
         );
-        await vi.waitFor(() => {
+        await waitForFast(() => {
             expect(disabledReasons).toContain('account_disabled');
         });
         disconnectDisabled();
@@ -1126,7 +1134,7 @@ describe('connectFriendEvents', () => {
                 },
             );
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(statuses).toEqual(['disconnected']);
             });
 
@@ -1142,7 +1150,7 @@ describe('connectFriendEvents', () => {
             isHidden = false;
             document.dispatchEvent(new Event('visibilitychange'));
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(calls).toBe(1);
                 expect(statuses[statuses.length - 1]).toBe('connected');
             });
@@ -1200,7 +1208,7 @@ describe('connectFriendEvents', () => {
                 (status) => statusesA.push(status),
                 { fetch: fetchA, baseDelayMs: 5, jitterRatio: 0 },
             );
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(callsA).toBe(1);
             });
             disconnectA();
@@ -1225,7 +1233,7 @@ describe('connectFriendEvents', () => {
                 (status) => statusesB.push(status),
                 { fetch: fetchB, baseDelayMs: 5, jitterRatio: 0 },
             );
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(callsB).toBe(1);
             });
 
@@ -1236,7 +1244,7 @@ describe('connectFriendEvents', () => {
 
             onlineValue = true;
             window.dispatchEvent(new Event('online'));
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(callsB).toBe(2);
                 expect(statusesB[statusesB.length - 1]).toBe('connected');
             });
@@ -1293,7 +1301,7 @@ describe('connectFriendEvents', () => {
             },
         );
         try {
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(connectCalls).toBe(3);
                 expect(statuses[statuses.length - 1]).toBe('connected');
             });
@@ -1334,7 +1342,7 @@ describe('connectFriendEvents', () => {
                     visibilityJitterMaxMs: 45,
                 },
             );
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(jitterCalls).toBe(1);
             });
 
@@ -1347,7 +1355,7 @@ describe('connectFriendEvents', () => {
             await new Promise((resolve) => setTimeout(resolve, 15));
             expect(jitterCalls).toBe(1);
 
-            await vi.waitFor(() => {
+            await waitForFast(() => {
                 expect(jitterCalls).toBe(2);
             });
         } finally {

@@ -2267,14 +2267,16 @@ describe('CaseWorkbenchView', () => {
             />,
         );
 
-        const loadMoreButton = screen.getByRole('button', { name: 'Tải thêm vụ việc' });
+        const loadMoreButton = screen.getByText('Tải thêm vụ việc', { selector: 'button' });
         fireEvent.click(loadMoreButton);
 
         expect(await screen.findByText('KB-9999')).toBeInTheDocument();
         expect(requests).toContain(
             '/api/counselor/cases?school_id=sch_1&limit=200&after_id=cas_page1_199',
         );
-        expect(screen.queryByRole('button', { name: 'Tải thêm vụ việc' })).not.toBeInTheDocument();
+        expect(
+            screen.queryByText('Tải thêm vụ việc', { selector: 'button' }),
+        ).not.toBeInTheDocument();
     }, 15_000);
 
     it('delivers onCaseUpdated to parent when switching cases or unmounting before assign or triage patches resolve', async () => {
@@ -2435,11 +2437,16 @@ describe('CaseWorkbenchView', () => {
             />,
         );
 
-        expect(await screen.findByText('Xử lý vụ việc')).toBeInTheDocument();
+        const actionsHeading = await screen.findByText('Xử lý vụ việc');
+        const actionsSection = actionsHeading.closest('section') as HTMLElement;
 
-        fireEvent.change(screen.getByLabelText('Trạng thái'), { target: { value: 'closed' } });
-        fireEvent.change(screen.getByLabelText(/Kết quả xử lý/), { target: { value: 'Đã hỗ trợ xong' } });
-        fireEvent.click(screen.getByText('Lưu cập nhật'));
+        fireEvent.change(within(actionsSection).getByLabelText('Trạng thái'), {
+            target: { value: 'closed' },
+        });
+        fireEvent.change(within(actionsSection).getByLabelText(/Kết quả xử lý/), {
+            target: { value: 'Đã hỗ trợ xong' },
+        });
+        fireEvent.click(within(actionsSection).getByText('Lưu cập nhật'));
         expect(await screen.findByText('Đã lưu cập nhật.')).toBeInTheDocument();
 
         rerender(
@@ -2538,10 +2545,12 @@ describe('CaseWorkbenchView', () => {
             />,
         );
 
-        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        fireEvent.click(screen.getByText('Tải thêm vụ việc', { selector: 'button' }));
         expect(await screen.findByText('KB-GHOSTA')).toBeInTheDocument();
         expect(screen.getByText('KB-GHOSTB')).toBeInTheDocument();
-        expect(screen.queryByRole('button', { name: 'Tải thêm vụ việc' })).not.toBeInTheDocument();
+        expect(
+            screen.queryByText('Tải thêm vụ việc', { selector: 'button' }),
+        ).not.toBeInTheDocument();
 
         const batchedDeletes = [
             { caseId: 'cas_p2_ghost_a', sequence: 1 },
@@ -2583,7 +2592,7 @@ describe('CaseWorkbenchView', () => {
                 client={client}
             />,
         );
-        const reopenedLoadMore = screen.getByRole('button', { name: 'Tải thêm vụ việc' });
+        const reopenedLoadMore = screen.getByText('Tải thêm vụ việc', { selector: 'button' });
         fireEvent.click(reopenedLoadMore);
         expect(await screen.findByText('KB-0200')).toBeInTheDocument();
         expect(requests).toContain(
@@ -2602,7 +2611,7 @@ describe('CaseWorkbenchView', () => {
             />,
         );
         expect(screen.queryByText('KB-0200')).not.toBeInTheDocument();
-        expect(screen.getByRole('button', { name: 'Tải thêm vụ việc' })).toBeInTheDocument();
+        expect(screen.getByText('Tải thêm vụ việc', { selector: 'button' })).toBeInTheDocument();
 
         cleanup();
         vi.useFakeTimers();
@@ -3153,14 +3162,14 @@ describe('CaseWorkbenchView', () => {
             />,
         );
 
-        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        fireEvent.click(screen.getByText('Tải thêm vụ việc', { selector: 'button' }));
         expect(
             await screen.findByText(/Thứ tự ưu tiên vừa thay đổi/),
         ).toBeInTheDocument();
-        expect(screen.getByRole('button', { name: 'Tải thêm vụ việc' })).toBeInTheDocument();
+        expect(screen.getByText('Tải thêm vụ việc', { selector: 'button' })).toBeInTheDocument();
 
         mode = 'recover';
-        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        fireEvent.click(screen.getByText('Tải thêm vụ việc', { selector: 'button' }));
         expect(await screen.findByText('KB-RECOV')).toBeInTheDocument();
         expect(
             screen.getByText(/đã tự động đồng bộ lại vị trí tải trang/),
@@ -3178,7 +3187,7 @@ describe('CaseWorkbenchView', () => {
                 client={client}
             />,
         );
-        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        fireEvent.click(screen.getByText('Tải thêm vụ việc', { selector: 'button' }));
         expect(
             await screen.findByText(/đã đặt lại về trang đầu/),
         ).toBeInTheDocument();
@@ -3592,7 +3601,7 @@ describe('CaseWorkbenchView', () => {
             />,
         );
 
-        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        fireEvent.click(screen.getByText('Tải thêm vụ việc', { selector: 'button' }));
         expect(
             await screen.findByText('Vị trí tải trang trước đã thay đổi, đã đặt lại về trang đầu.'),
         ).toBeInTheDocument();
@@ -3608,7 +3617,7 @@ describe('CaseWorkbenchView', () => {
                 client={client}
             />,
         );
-        fireEvent.click(screen.getByRole('button', { name: 'Tải thêm vụ việc' }));
+        fireEvent.click(screen.getByText('Tải thêm vụ việc', { selector: 'button' }));
         expect(
             await screen.findByText('Thứ tự ưu tiên vừa thay đổi. Bấm tải thêm lần nữa để tiếp tục.'),
         ).toBeInTheDocument();

@@ -772,7 +772,10 @@ describe('AdminUsersView', () => {
         expect(await screen.findByText('staff_0')).toBeInTheDocument();
 
         resolveSlowRefresh = null;
-        fireEvent.click(screen.getByRole('button', { name: 'Làm mới' }));
+        const workspaceHeader = screen
+            .getByRole('heading', { name: 'Tài khoản' })
+            .closest('.workspace-header') as HTMLElement;
+        fireEvent.click(within(workspaceHeader).getByRole('button', { name: 'Làm mới' }));
         await waitFor(() => expect(resolveSlowRefresh).not.toBeNull());
 
         const firstGroup = screen

@@ -39,6 +39,16 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+function getFriendThreadButton(threadList: HTMLElement, displayName: string): HTMLButtonElement {
+    const threadButton = within(threadList)
+        .getByText(displayName, { selector: '.st-friends-thread-name' })
+        .closest('button');
+    if (!threadButton) {
+        throw new Error(`Expected thread button for ${displayName}`);
+    }
+    return threadButton;
+}
+
 const studentUser: UserProfile = {
     id: 'stu_1',
     username: 'meo_xanh',
@@ -2571,7 +2581,9 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
             fireEvent.click(screen.getByRole('button', { name: 'Tiếp tục quét' }));
 
             const torchButton = await screen.findByRole('button', { name: 'Bật đèn pin' });
-            expect(requestWakeLock).toHaveBeenCalledWith('screen');
+            await waitFor(() => {
+                expect(requestWakeLock).toHaveBeenCalledWith('screen');
+            });
 
             fireEvent.click(torchButton);
             await waitFor(() => {
@@ -3073,9 +3085,10 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
             });
             expect(listFriendsSpy).toHaveBeenCalledTimes(2);
 
+            const threadList = screen.getByRole('region', { name: 'Danh sách trò chuyện' });
             for (let index = 2; index <= 21; index += 1) {
                 const label = `Bạn ${String(index).padStart(2, '0')}`;
-                fireEvent.click(screen.getByRole('button', { name: new RegExp(label) }));
+                fireEvent.click(getFriendThreadButton(threadList, label));
                 await act(async () => {
                     await Promise.resolve();
                     await Promise.resolve();
@@ -3085,7 +3098,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
             const callsForThreadOneBeforeReturn = listMessagesSpy.mock.calls.filter(
                 (call) => call[0] === 'fr_lru_1',
             ).length;
-            fireEvent.click(screen.getByRole('button', { name: /Bạn 01/ }));
+            fireEvent.click(getFriendThreadButton(threadList, 'Bạn 01'));
             await act(async () => {
                 await Promise.resolve();
                 await Promise.resolve();
@@ -4878,21 +4891,22 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
 
         expect(await screen.findByText('Xin chào từ Bạn 0')).toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Yêu thích' }));
+        const chatPane = screen.getByRole('region', { name: 'Khung chat với bạn bè' });
+        fireEvent.click(within(chatPane).getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(within(chatPane).getByRole('button', { name: 'Thả biểu cảm Yêu thích' }));
         await waitFor(() => expect(toggleSpy).toHaveBeenCalledTimes(1));
 
         const threadList = screen.getByRole('region', { name: 'Danh sách trò chuyện' });
         for (let idx = 1; idx <= 20; idx += 1) {
-            fireEvent.click(within(threadList).getByRole('button', { name: new RegExp(`Bạn ${idx}\\b`) }));
+            fireEvent.click(getFriendThreadButton(threadList, `Bạn ${idx}`));
             expect(await screen.findByText(`Xin chào từ Bạn ${idx}`)).toBeInTheDocument();
         }
 
-        fireEvent.click(within(threadList).getByRole('button', { name: /Bạn 0\b/ }));
+        fireEvent.click(getFriendThreadButton(threadList, 'Bạn 0'));
         expect(await screen.findByText('Xin chào từ Bạn 0')).toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Thích' }));
+        fireEvent.click(within(chatPane).getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(within(chatPane).getByRole('button', { name: 'Thả biểu cảm Thích' }));
         await waitFor(() => expect(toggleSpy).toHaveBeenCalledTimes(2));
 
         await act(async () => {
@@ -4912,7 +4926,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
             await Promise.resolve();
         });
 
-        const log = screen.getByRole('log', { name: 'Trò chuyện với Bạn 0' });
+        const log = within(chatPane).getByRole('log', { name: 'Trò chuyện với Bạn 0' });
         await waitFor(() => {
             expect(within(log).getByRole('button', { name: /^Thích/ })).toBeInTheDocument();
         });
@@ -4931,8 +4945,8 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         });
         expect(await within(log).findByRole('button', { name: /^Haha/ })).toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Thả biểu cảm Ngạc nhiên' }));
+        fireEvent.click(within(chatPane).getByRole('button', { name: 'Thả biểu cảm' }));
+        fireEvent.click(within(chatPane).getByRole('button', { name: 'Thả biểu cảm Ngạc nhiên' }));
         await waitFor(() => expect(toggleSpy).toHaveBeenCalledTimes(3));
         await act(async () => {
             deferredResolvers[2]?.({

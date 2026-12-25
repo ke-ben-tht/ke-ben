@@ -353,8 +353,11 @@ describe('Shield motion & native reaction invariants', () => {
             const maxSteps = Math.ceil(65 / dt);
             for (let step = 0; step < maxSteps; step += 1) {
                 settled = stepSpring(channel, response, dampingRatio, dt, 0.01, 0.05);
-                expect(Number.isFinite(channel.value)).toBe(true);
-                expect(Number.isFinite(channel.velocity)).toBe(true);
+                if (!Number.isFinite(channel.value) || !Number.isFinite(channel.velocity)) {
+                    expect.fail(
+                        `non-finite spring state at trial=${trial} step=${step}: value=${channel.value} velocity=${channel.velocity}`,
+                    );
+                }
                 if (settled) {
                     break;
                 }
@@ -369,8 +372,9 @@ describe('Shield motion & native reaction invariants', () => {
         overdamped.velocity = 0;
         for (let step = 0; step < 600; step += 1) {
             const done = stepSpring(overdamped, 0.3, 1.5, 0.016, 0.01, 0.05);
-            expect(overdamped.value).toBeGreaterThanOrEqual(-1e-6);
-            expect(overdamped.value).toBeLessThanOrEqual(100 + 1e-6);
+            if (overdamped.value < -1e-6 || overdamped.value > 100 + 1e-6) {
+                expect.fail(`overdamped spring out of bounds at step=${step}: ${overdamped.value}`);
+            }
             if (done) {
                 break;
             }

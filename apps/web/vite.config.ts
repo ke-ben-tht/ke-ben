@@ -466,12 +466,14 @@ export default defineConfig(({ mode }) => {
             },
         },
         test: {
+            pool: 'threads',
             projects: [
                 {
                     extends: true,
                     test: {
                         name: 'dom',
                         environment: 'jsdom',
+                        setupFiles: ['./src/test/setup.ts'],
                         include: ['src/**/*.test.{ts,tsx}'],
                         exclude: ['src/viteConfig.test.ts'],
                     },
