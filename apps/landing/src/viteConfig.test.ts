@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,6 +8,7 @@ import {
     COMMON_SECURITY_HEADERS,
     compactGlslTemplates,
     createLandingHtmlPlugin,
+    createPreviewCacheHeadersPlugin,
     DEFAULT_LANDING_ORIGIN,
     PREVIEW_CONTENT_SECURITY_POLICY,
     resolveCacheControlHeader,
@@ -71,6 +73,8 @@ describe('Landing Vite HTML Plugin & Security Headers', () => {
             'bad host.com',
             'https://evil.com',
             'keben.vn:443',
+            '.example.com',
+            'keben.vn\r\n',
             'keben.vn\r\nX-Injected: 1',
             'keben.vn\0.com',
             'keben\tvn.com',
@@ -256,7 +260,11 @@ describe('Landing Vite HTML Plugin & Security Headers', () => {
         expect(heroCss).not.toContain('.hero-backdrop::before');
         expect(heroCss).not.toContain('--hero-fallback-');
 
-        for (const grainAsset of ['src/styles/grain-light.png', 'src/styles/grain-dark.png']) {
+        for (const grainAsset of [
+            'src/styles/grain-light.png',
+            'src/styles/grain-dark.png',
+            'src/styles/grain-wordmark.png',
+        ]) {
             const bytes = readFileSync(join(landingRootDir, grainAsset));
             expect(bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
             const width = bytes.readUInt32BE(16);
@@ -264,5 +272,114 @@ describe('Landing Vite HTML Plugin & Security Headers', () => {
             expect(width).toBeGreaterThanOrEqual(256);
             expect(height).toBeGreaterThanOrEqual(256);
         }
+    });
+
+    it('emits no-cache for HTML SPA fallbacks under /assets/ and no-store with full security headers on 404 responses', () => {
+        expect(resolveCacheControlHeader('/assets/missing', 200, 'text/html; charset=utf-8')).toBe(
+            'no-cache',
+        );
+        expect(resolveCacheControlHeader('/assets/missing.js', 404, 'text/plain')).toBe('no-store');
+
+        type MiddlewareFn = (
+            request: IncomingMessage,
+            response: ServerResponse,
+            next: () => void,
+        ) => void;
+        const plugin = createPreviewCacheHeadersPlugin();
+        const middlewares: MiddlewareFn[] = [];
+        const configurePreviewServer = plugin.configurePreviewServer as (server: {
+            middlewares: { use: (handler: MiddlewareFn) => void };
+        }) => void;
+        configurePreviewServer({
+            middlewares: {
+                use: (handler) => {
+                    middlewares.push(handler);
+                },
+            },
+        });
+        expect(middlewares).toHaveLength(1);
+        const middleware = middlewares[0];
+
+        const runRequest = (url: string, respond: (response: ServerResponse) => void) => {
+            const headers = new Map<string, string>();
+            const mockResponse = {
+                statusCode: 200,
+                headersSent: false,
+                setHeader(name: string, value: number | string | readonly string[]) {
+                    headers.set(
+                        name.toLowerCase(),
+                        Array.isArray(value) ? value.join(', ') : String(value),
+                    );
+                    return mockResponse;
+                },
+                getHeader(name: string) {
+                    return headers.get(name.toLowerCase());
+                },
+                writeHead(
+                    statusCode: number,
+                    reasonOrHeaders?: string | OutgoingHttpHeaders | readonly string[],
+                    maybeHeaders?: OutgoingHttpHeaders | readonly string[],
+                ) {
+                    mockResponse.statusCode = statusCode;
+                    const passed =
+                        typeof reasonOrHeaders === 'string' ? maybeHeaders : reasonOrHeaders;
+                    if (passed && !Array.isArray(passed)) {
+                        for (const [key, value] of Object.entries(passed)) {
+                            if (value !== undefined) {
+                                headers.set(
+                                    key.toLowerCase(),
+                                    Array.isArray(value) ? value.join(', ') : String(value),
+                                );
+                            }
+                        }
+                    }
+                    mockResponse.headersSent = true;
+                    return mockResponse;
+                },
+                end() {
+                    mockResponse.headersSent = true;
+                    return mockResponse;
+                },
+            };
+            const response = mockResponse as unknown as ServerResponse;
+
+            middleware({ url } as IncomingMessage, response, () => {
+                respond(response);
+            });
+            return headers;
+        };
+
+        const assetHeaders = runRequest('/assets/index-abc.js', (res) => {
+            res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+            res.end();
+        });
+        expect(assetHeaders.get('cache-control')).toBe('public, max-age=31536000, immutable');
+
+        const htmlFallbackHeaders = runRequest('/assets/missing', (res) => {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end();
+        });
+        expect(htmlFallbackHeaders.get('cache-control')).toBe('no-cache');
+
+        const traversalHeaders = runRequest('/assets/%2e%2e/index.html', (res) => {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end();
+        });
+        expect(traversalHeaders.get('cache-control')).toBe('no-cache');
+
+        const notFoundHeaders = runRequest('/assets/missing.js', (res) => {
+            res.statusCode = 404;
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.end('Not Found');
+        });
+        expect(notFoundHeaders.get('cache-control')).toBe('no-store');
+        expect(notFoundHeaders.get('content-security-policy')).toBe(
+            PREVIEW_CONTENT_SECURITY_POLICY,
+        );
+        expect(notFoundHeaders.get('x-frame-options')).toBe('DENY');
+        expect(notFoundHeaders.get('x-content-type-options')).toBe('nosniff');
+        expect(notFoundHeaders.get('referrer-policy')).toBe('no-referrer');
+        expect(notFoundHeaders.get('cross-origin-opener-policy')).toBe('same-origin');
+        expect(notFoundHeaders.get('cross-origin-resource-policy')).toBe('same-origin');
     });
 });

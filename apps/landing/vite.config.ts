@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transformSync } from 'esbuild';
@@ -102,6 +103,9 @@ export function validateLandingHost(rawHost: string | undefined): string | null 
     if (!rawHost) {
         return null;
     }
+    if (/[\r\n\0]/.test(rawHost)) {
+        throw new Error(`Invalid KEBEN_LANDING_HOST: ${JSON.stringify(rawHost)}`);
+    }
     const trimmed = rawHost.trim();
     if (trimmed.length === 0) {
         return null;
@@ -135,7 +139,77 @@ export function resolveCrossOriginResourcePolicyHeader(
     return 'same-origin';
 }
 
-export function resolveCacheControlHeader(rawUrl: string | undefined): string | null {
+type HeaderValue = number | string | readonly string[];
+
+function isHtmlContentType(contentType: HeaderValue | undefined): boolean {
+    if (contentType === undefined) {
+        return false;
+    }
+    const raw = Array.isArray(contentType) ? String(contentType[0] ?? '') : String(contentType);
+    return raw.trim().toLowerCase().startsWith('text/html');
+}
+
+function extractHeaderCaseInsensitive(
+    headers: OutgoingHttpHeaders | readonly string[] | undefined,
+    targetName: string,
+): HeaderValue | undefined {
+    if (!headers) {
+        return undefined;
+    }
+    const lowerTarget = targetName.toLowerCase();
+    if (Array.isArray(headers)) {
+        for (let index = 0; index + 1 < headers.length; index += 2) {
+            if (String(headers[index]).toLowerCase() === lowerTarget) {
+                return headers[index + 1];
+            }
+        }
+        return undefined;
+    }
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === lowerTarget) {
+            return value as HeaderValue | undefined;
+        }
+    }
+    return undefined;
+}
+
+function stripHeaderCaseInsensitive(
+    headers: OutgoingHttpHeaders | readonly string[] | undefined,
+    targetName: string,
+): OutgoingHttpHeaders | string[] | undefined {
+    if (!headers) {
+        return undefined;
+    }
+    const lowerTarget = targetName.toLowerCase();
+    if (Array.isArray(headers)) {
+        const filtered: string[] = [];
+        for (let index = 0; index + 1 < headers.length; index += 2) {
+            if (String(headers[index]).toLowerCase() !== lowerTarget) {
+                filtered.push(String(headers[index]), String(headers[index + 1]));
+            }
+        }
+        return filtered;
+    }
+    const cloned: OutgoingHttpHeaders = {};
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() !== lowerTarget) {
+            cloned[key] = value;
+        }
+    }
+    return cloned;
+}
+
+export function resolveCacheControlHeader(
+    rawUrl: string | undefined,
+    statusCode = 200,
+    contentType?: HeaderValue,
+): string | null {
+    if (statusCode >= 400) {
+        return 'no-store';
+    }
+    if (isHtmlContentType(contentType)) {
+        return 'no-cache';
+    }
     const normalized = normalizeRequestPath(rawUrl);
     if (normalized.kind === 'traversal') {
         return 'no-cache';
@@ -145,10 +219,10 @@ export function resolveCacheControlHeader(rawUrl: string | undefined): string | 
     }
     const urlPath = normalized.path;
     if (urlPath.startsWith('/assets/')) {
-        return 'public, max-age=31536000, immutable';
+        return statusCode === 200 ? 'public, max-age=31536000, immutable' : null;
     }
     if (urlPath.startsWith('/media/')) {
-        return 'public, max-age=604800, stale-while-revalidate=86400';
+        return statusCode === 200 ? 'public, max-age=604800, stale-while-revalidate=86400' : null;
     }
     if (
         urlPath === '/robots.txt' ||
@@ -157,7 +231,7 @@ export function resolveCacheControlHeader(rawUrl: string | undefined): string | 
         urlPath === '/apple-touch-icon.png' ||
         urlPath.startsWith('/favicon')
     ) {
-        return 'public, max-age=3600, stale-while-revalidate=86400';
+        return statusCode === 200 ? 'public, max-age=3600, stale-while-revalidate=86400' : null;
     }
     if (urlPath === '/' || urlPath.endsWith('.html') || !urlPath.includes('.')) {
         return 'no-cache';
@@ -244,9 +318,82 @@ function buildSitemapXml(origin: string): string {
         `        <xhtml:link rel="alternate" hreflang="en" href="${origin}/?lang=en" />`,
         `        <xhtml:link rel="alternate" hreflang="x-default" href="${origin}/" />`,
         '    </url>',
+        '    <url>',
+        `        <loc>${origin}/devlogs</loc>`,
+        `        <xhtml:link rel="alternate" hreflang="vi" href="${origin}/devlogs" />`,
+        `        <xhtml:link rel="alternate" hreflang="en" href="${origin}/devlogs?lang=en" />`,
+        `        <xhtml:link rel="alternate" hreflang="x-default" href="${origin}/devlogs" />`,
+        '    </url>',
+        '    <url>',
+        `        <loc>${origin}/devlogs?lang=en</loc>`,
+        `        <xhtml:link rel="alternate" hreflang="vi" href="${origin}/devlogs" />`,
+        `        <xhtml:link rel="alternate" hreflang="en" href="${origin}/devlogs?lang=en" />`,
+        `        <xhtml:link rel="alternate" hreflang="x-default" href="${origin}/devlogs" />`,
+        '    </url>',
         '</urlset>',
         '',
     ].join('\n');
+}
+
+function applyLandingPreviewHeaders(request: IncomingMessage, response: ServerResponse): void {
+    for (const [headerName, headerValue] of Object.entries(COMMON_SECURITY_HEADERS)) {
+        response.setHeader(headerName, headerValue);
+    }
+    response.setHeader('Content-Security-Policy', PREVIEW_CONTENT_SECURITY_POLICY);
+    response.setHeader(
+        'Cross-Origin-Resource-Policy',
+        resolveCrossOriginResourcePolicyHeader(request.url),
+    );
+
+    let cacheControlApplied = false;
+    const originalWriteHead = response.writeHead.bind(response);
+    const originalEnd = response.end.bind(response);
+
+    const applyCacheControl = (
+        statusCode: number,
+        passedHeaders?: OutgoingHttpHeaders | readonly string[],
+    ): OutgoingHttpHeaders | string[] | undefined => {
+        if (cacheControlApplied || response.headersSent) {
+            return passedHeaders as OutgoingHttpHeaders | string[] | undefined;
+        }
+        cacheControlApplied = true;
+        if (statusCode >= 400) {
+            response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        }
+        const contentType =
+            extractHeaderCaseInsensitive(passedHeaders, 'content-type') ??
+            response.getHeader('content-type');
+        const cacheControl = resolveCacheControlHeader(request.url, statusCode, contentType);
+        if (cacheControl !== null) {
+            response.setHeader('Cache-Control', cacheControl);
+            return stripHeaderCaseInsensitive(passedHeaders, 'cache-control');
+        }
+        return passedHeaders as OutgoingHttpHeaders | string[] | undefined;
+    };
+
+    response.writeHead = ((
+        statusCode: number,
+        reasonOrHeaders?: string | OutgoingHttpHeaders | readonly string[],
+        maybeHeaders?: OutgoingHttpHeaders | readonly string[],
+    ) => {
+        if (typeof reasonOrHeaders === 'string') {
+            const nextHeaders = applyCacheControl(statusCode, maybeHeaders);
+            if (nextHeaders !== undefined) {
+                return originalWriteHead(statusCode, reasonOrHeaders, nextHeaders);
+            }
+            return originalWriteHead(statusCode, reasonOrHeaders);
+        }
+        const nextHeaders = applyCacheControl(statusCode, reasonOrHeaders);
+        if (nextHeaders !== undefined) {
+            return originalWriteHead(statusCode, nextHeaders);
+        }
+        return originalWriteHead(statusCode);
+    }) as typeof response.writeHead;
+
+    response.end = ((...args: Parameters<typeof response.end>) => {
+        applyCacheControl(response.statusCode);
+        return originalEnd(...args);
+    }) as typeof response.end;
 }
 
 export function createPreviewCacheHeadersPlugin(): Plugin {
@@ -263,14 +410,7 @@ export function createPreviewCacheHeadersPlugin(): Plugin {
         },
         configurePreviewServer(server) {
             server.middlewares.use((request, response, next) => {
-                response.setHeader(
-                    'Cross-Origin-Resource-Policy',
-                    resolveCrossOriginResourcePolicyHeader(request.url),
-                );
-                const headerValue = resolveCacheControlHeader(request.url);
-                if (headerValue) {
-                    response.setHeader('Cache-Control', headerValue);
-                }
+                applyLandingPreviewHeaders(request, response);
                 next();
             });
         },
