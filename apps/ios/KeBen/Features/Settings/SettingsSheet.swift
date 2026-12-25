@@ -673,8 +673,9 @@ struct SettingsSheet: View {
                 return
             }
             guard isStudentAccount else { return }
-            Task {
+            scheduleReminderUpdate {
                 await app.notifications.refreshAuthorizationState(for: app.session?.userID)
+                guard !Task.isCancelled else { return }
                 if !app.notifications.isPermissionDenied {
                     messageNotificationStatusMessage = nil
                 }
@@ -805,6 +806,10 @@ struct SettingsSheet: View {
         (app.session?.hasPasscode ?? false) || vault.hasSharedPasscode
     }
 
+    private var canUnlockProfileWithBiometrics: Bool {
+        vault.hasSharedPasscode && vault.canUseBiometrics
+    }
+
     private var vaultSecuritySection: some View {
         Section {
             NavigationLink {
@@ -838,7 +843,7 @@ struct SettingsSheet: View {
         } header: {
             Text("Bảo mật")
         } footer: {
-            Text("Mã 4 số dùng cho Hồ sơ, Lịch sử và Bạn bè. Két dùng sinh trắc học hoặc PIN riêng.")
+            Text("Mã 4 số dùng cho tài khoản, Lịch sử và Bạn bè. Két dùng sinh trắc học hoặc PIN riêng.")
         }
     }
 
@@ -962,7 +967,7 @@ struct SettingsSheet: View {
             onOpenProfile(nil)
             return
         }
-        if hasSharedPasscode && vault.canUseBiometrics {
+        if canUnlockProfileWithBiometrics {
             let expectedUserID = app.session?.userID
             isAuthenticatingProfile = true
             profileAuthTask?.cancel()
@@ -1885,6 +1890,10 @@ struct PasscodeSheet: View {
         }
     }
 
+    private var canUnlockWithBiometrics: Bool {
+        step == .unlock && vault.hasSharedPasscode && vault.canUseBiometrics
+    }
+
     private var headerTitle: String {
         switch step {
         case .unlock:
@@ -1970,7 +1979,7 @@ struct PasscodeSheet: View {
             Button("Đã hiểu", role: .cancel) {}
         } message: {
             Text(
-                (step == .unlock && vault.canUseBiometrics)
+                canUnlockWithBiometrics
                     ? "Bạn có thể dùng \(vault.biometryLabel) để mở khóa ngay, hoặc liên hệ tư vấn viên trường để đặt lại mã."
                     : "Liên hệ tư vấn viên hoặc quản trị viên trường để được hỗ trợ đặt lại mã."
             )
@@ -2077,7 +2086,7 @@ struct PasscodeSheet: View {
                         }
 
                         HStack(spacing: 22) {
-                            if step == .unlock && vault.canUseBiometrics {
+                            if canUnlockWithBiometrics {
                                 Button {
                                     startBiometrics()
                                 } label: {
@@ -2228,7 +2237,7 @@ struct PasscodeSheet: View {
     }
 
     private func startBiometrics() {
-        guard !isAuthenticatingBiometrics, !isSubmitting, activeAuthTask == nil else { return }
+        guard canUnlockWithBiometrics, !isAuthenticatingBiometrics, !isSubmitting, activeAuthTask == nil else { return }
         activeAuthTask?.cancel()
         authGeneration += 1
         let generation = authGeneration
@@ -2271,7 +2280,8 @@ struct PasscodeSheet: View {
     }
 
     private func triggerBiometrics(generation: Int) async {
-        guard !isAuthenticatingBiometrics,
+        guard canUnlockWithBiometrics,
+              !isAuthenticatingBiometrics,
               !isSubmitting,
               let expectedUserID = app.session?.userID else { return }
         isAuthenticatingBiometrics = true
@@ -2330,34 +2340,8 @@ struct PasscodeSheet: View {
                     }
                     return (false, true, nil)
                 }
-                let canFallbackLocally: Bool
-                if apiError.isNetworkError {
-                    canFallbackLocally = true
-                } else if case .server(let status, _) = apiError, status >= 500 {
-                    canFallbackLocally = true
-                } else {
-                    canFallbackLocally = false
-                }
-                if canFallbackLocally, vault.hasSharedPasscode {
-                    if await vault.verifySharedPasscodeAsync(code) {
-                        return (true, false, nil)
-                    }
-                    let remaining = vault.sharedPasscodeLockoutRemainingSeconds
-                    if remaining > 0 {
-                        return (false, false, VaultError.pinLockedOut(retryAfterSeconds: remaining).localizedDescription)
-                    }
-                }
                 return (false, false, apiError.localizedDescription)
             } catch let error where APIErr.isNetworkFailure(error) {
-                if vault.hasSharedPasscode {
-                    if await vault.verifySharedPasscodeAsync(code) {
-                        return (true, false, nil)
-                    }
-                    let remaining = vault.sharedPasscodeLockoutRemainingSeconds
-                    if remaining > 0 {
-                        return (false, false, VaultError.pinLockedOut(retryAfterSeconds: remaining).localizedDescription)
-                    }
-                }
                 return (false, false, "Không thể kết nối tới máy chủ để kiểm tra mã khóa.")
             } catch {
                 return (false, false, "Không kiểm tra được mã khóa. Thử lại.")
@@ -2438,7 +2422,9 @@ struct PasscodeSheet: View {
                     currentPasscode: submittedCurrent,
                     newPasscode: code
                 )
-                try? await vault.syncSharedPasscodeAsync(code)
+                if (try? await vault.syncSharedPasscodeAsync(code)) == nil {
+                    vault.clearSharedPasscode()
+                }
                 guard !Task.isCancelled,
                       authGeneration == generation,
                       isViewActive,

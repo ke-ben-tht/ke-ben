@@ -74,6 +74,10 @@ struct FriendsView: View {
         (app.session?.hasPasscode ?? false) || vault.hasSharedPasscode
     }
 
+    private var canUnlockWithBiometrics: Bool {
+        vault.hasSharedPasscode && vault.canUseBiometrics
+    }
+
     private var companionNickname: String {
         app.session?.prefs.effectiveAINickname ?? UserPreferences().effectiveAINickname
     }
@@ -452,7 +456,7 @@ struct FriendsView: View {
                             increasedContrast: contrast == .increased
                         )
 
-                        if hasSharedPasscode && vault.canUseBiometrics {
+                        if canUnlockWithBiometrics {
                             Button {
                                 Task { await unlockWithBiometrics() }
                             } label: {
@@ -942,7 +946,7 @@ struct FriendsView: View {
               !isAuthenticatingBiometrics else {
             return
         }
-        if hasSharedPasscode && vault.canUseBiometrics {
+        if canUnlockWithBiometrics {
             await unlockWithBiometrics()
             return
         }
@@ -950,7 +954,7 @@ struct FriendsView: View {
     }
 
     private func unlockWithBiometrics() async {
-        guard !isAuthenticatingBiometrics, !isUnlocked else { return }
+        guard canUnlockWithBiometrics, !isAuthenticatingBiometrics, !isUnlocked else { return }
         let expectedUserID = app.session?.userID
         isAuthenticatingBiometrics = true
         let result = await vault.authenticateBiometrics(
@@ -1532,7 +1536,12 @@ struct FriendsView: View {
                let local = currentByID[friendshipID] {
                 let loadedDate = Self.resolveSortDate(for: entry, cache: &dateCache)
                 let localDate = Self.resolveSortDate(for: local, cache: &dateCache)
-                let preferLoaded = loadedDate > localDate
+                let loadedUpdatedDate = Self.parseCachedDate(entry.updated_at, cache: &dateCache) ?? loadedDate
+                let localUpdatedDate = Self.parseCachedDate(local.updated_at, cache: &dateCache) ?? localDate
+                let isNewerOrFreshRecall = loadedDate > localDate
+                    || (loadedDate == localDate && loadedUpdatedDate > localUpdatedDate)
+                    || (loadedDate == localDate && entry.last_message_recalled == true && local.last_message_recalled != true)
+                let preferLoaded = isNewerOrFreshRecall
                     && !(local.status == "accepted" && entry.status == "pending")
                 merged.append(preferLoaded ? entry : local)
             } else {
@@ -1555,24 +1564,23 @@ struct FriendsView: View {
         return merged
     }
 
-    nonisolated private static func resolveSortDate(for entry: FriendEntry, cache: inout [String: Date]) -> Date {
-        if let lastMessageAt = entry.last_message_at {
-            if let cached = cache[lastMessageAt] {
-                return cached
-            }
-            if let parsed = CaseTextFormat.parseTimestamp(lastMessageAt) {
-                cache[lastMessageAt] = parsed
-                return parsed
-            }
-        }
-        if let cached = cache[entry.updated_at] {
+    nonisolated private static func parseCachedDate(_ raw: String, cache: inout [String: Date]) -> Date? {
+        if let cached = cache[raw] {
             return cached
         }
-        if let parsed = CaseTextFormat.parseTimestamp(entry.updated_at) {
-            cache[entry.updated_at] = parsed
+        guard let parsed = CaseTextFormat.parseTimestamp(raw) else {
+            return nil
+        }
+        cache[raw] = parsed
+        return parsed
+    }
+
+    nonisolated private static func resolveSortDate(for entry: FriendEntry, cache: inout [String: Date]) -> Date {
+        if let lastMessageAt = entry.last_message_at,
+           let parsed = parseCachedDate(lastMessageAt, cache: &cache) {
             return parsed
         }
-        return .distantPast
+        return parseCachedDate(entry.updated_at, cache: &cache) ?? .distantPast
     }
 }
 
@@ -2706,7 +2714,7 @@ struct FriendChatView: View {
                             .font(.caption)
                             .foregroundStyle(AppTheme.statusWarning)
                             .accessibilityHidden(true)
-                        Text("Tin nhắn lỗi. Gửi lại, sửa hoặc bỏ ở trên.")
+                        Text("Chưa gửi được. Chọn gửi lại, sửa hoặc bỏ.")
                             .font(AppTheme.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -3368,6 +3376,7 @@ struct FriendChatView: View {
                                 if opening {
                                     Task {
                                         try? await Task.sleep(for: .milliseconds(60))
+                                        guard !Task.isCancelled, activeReactionMessageID == serverID else { return }
                                         withAnimation(AppTheme.motion(AppTheme.feedbackAnimation, reduceMotion: reduceMotion)) {
                                             proxy.scrollTo(item.id, anchor: .center)
                                         }
@@ -4292,6 +4301,8 @@ struct FriendChatView: View {
                 }
                 if reactionTasksByMessageID[messageID] == nil {
                     let ordered = FriendReactionPalette.ordered(event.reactions ?? [])
+                    mutationEpoch += 1
+                    reactionMutationEpochByMessageID[messageID] = mutationEpoch
                     confirmedReactionsByMessageID[messageID] = ordered
                     patchReactionsInPlace(messageID: messageID, reactions: ordered)
                 }
@@ -5074,7 +5085,7 @@ struct FriendChatView: View {
                     if isNearLatest {
                         scrollRequest += 1
                     }
-                    if let current = friendship {
+                    if let current = friendship, messages.last?.id == sent.id {
                         let updated = FriendEntry(
                             friendship_id: current.friendship_id,
                             friend_code: current.friend_code,
@@ -5970,7 +5981,6 @@ private struct FriendMessageBubble: View, Equatable {
             } else {
                 baseBubble
                     .contentShape(.contextMenuPreview, bubbleShape)
-                    .textSelection(.enabled)
                     .contextMenu {
                         Button(action: onCopy) {
                             Label("Sao chép", systemImage: "doc.on.doc")
@@ -6088,10 +6098,12 @@ private struct FriendProfileSheet: View {
                                 .multilineTextAlignment(.center)
                                 .accessibilityAddTraits(.isHeader)
 
-                            Text(friendCode.isEmpty ? "Bạn bè" : friendCode)
-                                .font(AppTheme.detail.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                            if friendCode.isEmpty {
+                                Text("Bạn bè")
+                                    .font(AppTheme.detail)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity)

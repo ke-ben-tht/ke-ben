@@ -15,9 +15,9 @@ enum WHO5AnalyzingPhase: Int, CaseIterable, Equatable, Sendable {
 
     var detail: String {
         switch self {
-        case .collecting: "Ghi nhận 5 khía cạnh tinh thần trong hai tuần qua"
+        case .collecting: "Ghi nhận 5 câu trả lời của bạn"
         case .processing: "Đối chiếu cảm xúc, giấc ngủ và mức năng lượng"
-        case .analyzing: "Hoàn thiện nhận xét sơ bộ ngắn gọn cho bạn"
+        case .analyzing: "Tổng hợp nhận xét về hai tuần qua"
         }
     }
 
@@ -33,27 +33,27 @@ enum WHO5AnalyzingPhase: Int, CaseIterable, Equatable, Sendable {
         switch self {
         case .collecting:
             return StrandsOrbParameters(
-                energy: 0.48,
-                speed: 0.85,
+                energy: 0.44,
+                speed: 0.9,
                 flowSpeed: 1.05,
-                waviness: 0.90,
-                spread: 0.86
+                waviness: 0.94,
+                spread: 0.9
             )
         case .processing:
             return StrandsOrbParameters(
-                energy: 0.74,
-                speed: 1.15,
-                flowSpeed: 1.50,
+                energy: 0.68,
+                speed: 1.18,
+                flowSpeed: 1.48,
                 waviness: 1.12,
-                spread: 1.02
+                spread: 1.04
             )
         case .analyzing:
             return StrandsOrbParameters(
-                energy: 0.90,
-                speed: 1.38,
-                flowSpeed: 1.90,
+                energy: 0.88,
+                speed: 1.4,
+                flowSpeed: 1.85,
                 waviness: 1.24,
-                spread: 1.12
+                spread: 1.14
             )
         }
     }
@@ -78,7 +78,10 @@ enum WHO5LocalFallbackBuilder {
         return "Mình vừa làm xong phần Nhìn lại 2 tuần được \(totalScore)/25 và muốn trò chuyện thêm một chút."
     }
 
-    static func build(from result: WHO5Result) -> WHO5AnalysisResult {
+    static func build(
+        from result: WHO5Result,
+        includeHistoricalComparison: Bool = true
+    ) -> WHO5AnalysisResult {
         let assessment = result.assessment
         let scores = [assessment.q1, assessment.q2, assessment.q3, assessment.q4, assessment.q5]
         var minIndex = 0
@@ -103,8 +106,10 @@ enum WHO5LocalFallbackBuilder {
             .balanced
         }
 
-        let delta = result.score_delta ?? result.previous_total_score.map { totalScore - $0 }
-        let deteriorated = result.deteriorated == true
+        let delta: Int? = includeHistoricalComparison
+            ? (result.score_delta ?? result.previous_total_score.map { totalScore - $0 })
+            : nil
+        let deteriorated = includeHistoricalComparison && result.deteriorated == true
 
         let headline: String
         let summary: String
@@ -151,8 +156,8 @@ enum WHO5LocalFallbackBuilder {
             summary: summary,
             chat_opener: chatOpener,
             suggest_counselor: result.suggest_counselor,
-            previous_total_score: result.previous_total_score,
-            previous_created_at: result.previous_created_at,
+            previous_total_score: includeHistoricalComparison ? result.previous_total_score : nil,
+            previous_created_at: includeHistoricalComparison ? result.previous_created_at : nil,
             score_delta: delta
         )
     }
@@ -164,53 +169,21 @@ struct WHO5AnalyzingStageView: View {
     let pulseStrength: Double
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var orbDimension: CGFloat {
-        dynamicTypeSize.isAccessibilitySize ? 176 : 200
-    }
-
-    private var auraColors: [Color] {
-        if colorScheme == .dark {
-            return [
-                Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.24),
-                Color(red: 0.545, green: 0.424, blue: 1.0).opacity(0.14),
-                .clear
-            ]
-        }
-        return [
-            Color(red: 0.059, green: 0.420, blue: 0.961).opacity(0.16),
-            Color(red: 0.427, green: 0.290, blue: 1.0).opacity(0.09),
-            .clear
-        ]
+        dynamicTypeSize.isAccessibilitySize ? 160 : 196
     }
 
     var body: some View {
-        VStack(spacing: 22) {
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: auraColors,
-                            center: .center,
-                            startRadius: 8,
-                            endRadius: orbDimension * 0.68
-                        )
-                    )
-                    .frame(width: orbDimension + 52, height: orbDimension + 52)
-                    .blur(radius: 14)
-                    .accessibilityHidden(true)
-
-                StrandsOrbView(
-                    parameters: phase.orbParameters,
-                    pulseTrigger: pulseTrigger,
-                    pulseStrength: pulseStrength,
-                    enableIntro: true
-                )
-                .frame(width: orbDimension, height: orbDimension)
-            }
-            .frame(width: orbDimension + 20, height: orbDimension + 20)
+        VStack(spacing: 14) {
+            StrandsOrbView(
+                parameters: phase.orbParameters,
+                pulseTrigger: pulseTrigger,
+                pulseStrength: pulseStrength,
+                enableIntro: true
+            )
+            .frame(width: orbDimension, height: orbDimension)
 
             VStack(spacing: 6) {
                 Text(phase.title)
@@ -258,11 +231,11 @@ struct WHO5AnalyzingStageView: View {
 struct WHO5ResultStageView: View {
     let result: WHO5Result
     let analysis: WHO5AnalysisResult
+    var showsHistoricalComparison: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var isSpeaking = false
     @State private var showsBreakdown = false
@@ -285,11 +258,8 @@ struct WHO5ResultStageView: View {
         min(max(result.assessment.total_score, 0), 25)
     }
 
-    private var percentage: Int {
-        clampedScore * 4
-    }
-
     private var resolvedDelta: Int? {
+        guard showsHistoricalComparison else { return nil }
         if let delta = analysis.score_delta ?? result.score_delta {
             return delta
         }
@@ -299,13 +269,13 @@ struct WHO5ResultStageView: View {
         return nil
     }
 
-    private var deltaPillText: String? {
+    private var deltaText: String? {
         guard let delta = resolvedDelta else { return nil }
         if delta > 0 {
-            return "+\(delta) so với lần trước"
+            return "+\(delta) điểm so với lần trước"
         }
         if delta < 0 {
-            return "\(delta) so với lần trước"
+            return "\(delta) điểm so với lần trước"
         }
         return "Bằng lần trước"
     }
@@ -322,13 +292,18 @@ struct WHO5ResultStageView: View {
     }
 
     private var shieldSize: CGFloat {
-        dynamicTypeSize.isAccessibilitySize ? 54 : 62
+        56
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             headerRow
             speechCard
+            breakdownToggleButton
+            if showsBreakdown {
+                breakdownSection
+                    .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
@@ -351,42 +326,20 @@ struct WHO5ResultStageView: View {
         }
     }
 
-    @ViewBuilder
     private var headerRow: some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    speakingShieldBadge
-                    WHO5CompactScoreRing(
-                        score: clampedScore,
-                        tint: toneColor,
-                        size: 42,
-                        lineWidth: 4
-                    )
-                    scoreSummaryText
-                }
-                breakdownToggleButton
-            }
-            .padding(.bottom, 4)
-        } else {
-            HStack(alignment: .center, spacing: 12) {
-                speakingShieldBadge
-
-                HStack(alignment: .center, spacing: 10) {
-                    WHO5CompactScoreRing(
-                        score: clampedScore,
-                        tint: toneColor,
-                        size: 42,
-                        lineWidth: 4
-                    )
-                    scoreSummaryText
-                }
-
-                Spacer(minLength: 4)
-
-                breakdownToggleButton
-            }
+        HStack(alignment: .center, spacing: 12) {
+            speakingShieldBadge
+            scoreSummaryText
+                .frame(maxWidth: .infinity, alignment: .leading)
+            WHO5CompactScoreRing(
+                score: clampedScore,
+                tint: toneColor,
+                size: 56,
+                lineWidth: 4
+            )
+            .accessibilityHidden(true)
         }
+        .padding(.bottom, 2)
     }
 
     private var speakingShieldBadge: some View {
@@ -418,22 +371,18 @@ struct WHO5ResultStageView: View {
 
     private var scoreSummaryText: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(clampedScore)/25 điểm · \(percentage)%")
-                .font(AppTheme.detailSemibold.monospacedDigit())
+            Text("\(clampedScore)/25 điểm")
+                .font(AppTheme.bodySemibold.monospacedDigit())
                 .foregroundStyle(.primary)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                .minimumScaleFactor(0.88)
+                .accessibilityLabel("\(clampedScore) trên 25 điểm, tương đương \(clampedScore * 4) phần trăm")
 
-            if let deltaPillText {
-                Text(deltaPillText)
-                    .font(AppTheme.captionMedium.monospacedDigit())
+            if let deltaText {
+                Text(deltaText)
+                    .font(AppTheme.detailMedium.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(AppTheme.pillTrackBackground, in: Capsule())
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
     }
 
@@ -443,22 +392,18 @@ struct WHO5ResultStageView: View {
                 showsBreakdown.toggle()
             }
         } label: {
-            HStack(spacing: 4) {
-                Text("5 câu")
-                    .font(AppTheme.captionSemibold)
+            HStack(spacing: 8) {
+                Text("Chi tiết 5 câu")
+                    .font(AppTheme.font(.subheadline, weight: .semibold))
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
                 Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(showsBreakdown ? 180 : 0))
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background(AppTheme.cardBackground, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(AppTheme.cardStroke, lineWidth: contrast == .increased ? 1.4 : 1)
-            }
+            .padding(.horizontal, 12)
             .frame(minHeight: AppLayout.minTouchTarget)
             .contentShape(Rectangle())
         }
@@ -476,11 +421,6 @@ struct WHO5ResultStageView: View {
         )
 
         return VStack(alignment: .leading, spacing: 12) {
-            if showsBreakdown {
-                breakdownSection
-                    .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
-            }
-
             Text(analysis.headline)
                 .font(AppTheme.font(.headline, weight: .semibold))
                 .foregroundStyle(.primary)
@@ -498,11 +438,16 @@ struct WHO5ResultStageView: View {
             .foregroundStyle(.primary.opacity(0.88))
             .fixedSize(horizontal: false, vertical: true)
             .contentShape(Rectangle())
-            .onTapGesture {
-                if isSpeaking {
-                    revealSkipNonce += 1
-                    isSpeaking = false
+            .onTapGesture(perform: revealSummary)
+
+            if isSpeaking {
+                Button(action: revealSummary) {
+                    Text("Đọc toàn bộ")
+                        .font(AppTheme.detailSemibold)
+                        .frame(minHeight: AppLayout.minTouchTarget)
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
             }
 
             Divider()
@@ -532,55 +477,35 @@ struct WHO5ResultStageView: View {
         }
     }
 
+    private func revealSummary() {
+        guard isSpeaking else { return }
+        revealSkipNonce += 1
+        isSpeaking = false
+    }
+
     private var breakdownSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
+            Divider()
             ForEach(domainItems, id: \.id) { item in
-                let barColor = breakdownBarColor(for: item.score)
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(item.label)
-                                .font(AppTheme.captionMedium)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 6)
-                            Text("\(item.score)/5")
-                                .font(AppTheme.captionSemibold.monospacedDigit())
-                                .foregroundStyle(.primary)
-                        }
-                        breakdownBar(score: item.score, color: barColor)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(item.label): \(item.score) trên 5")
-                } else {
-                    HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 12) {
                         Text(item.label)
-                            .font(AppTheme.captionMedium)
+                            .font(AppTheme.detailMedium)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 6)
-                        breakdownBar(score: item.score, color: barColor)
-                            .frame(width: 72)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
                         Text("\(item.score)/5")
-                            .font(AppTheme.captionSemibold.monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, alignment: .trailing)
+                            .font(AppTheme.detailSemibold.monospacedDigit())
+                            .fixedSize()
                     }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(item.label): \(item.score) trên 5")
+                    breakdownBar(score: item.score, color: breakdownBarColor(for: item.score))
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(item.label): \(item.score) trên 5")
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            AppTheme.surfaceBackground,
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(AppTheme.cardStroke, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
     private func breakdownBar(score: Int, color: Color) -> some View {
@@ -700,12 +625,13 @@ private struct WHO5CompactScoreRing: View {
                 )
                 .rotationEffect(.degrees(-90))
 
-            Text("\(score)")
+            Text("\(percentage)%")
                 .font(AppTheme.detailBold.monospacedDigit())
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .padding(.horizontal, 6)
         }
         .frame(width: size, height: size)
         .onAppear {

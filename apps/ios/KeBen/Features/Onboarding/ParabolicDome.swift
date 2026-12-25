@@ -40,6 +40,7 @@ struct ParabolicRectsUniforms: Equatable, Sendable {
 struct ParabolicDomeInput: Equatable, Sendable {
     var enabled: Bool = false
     var progress: Float = 0
+    var ringsReveal: Float = 0
     var innerGlowIntensity: Float = 0.62
     var offsetX: Float = 0
     var offsetY: Float = 0
@@ -341,16 +342,16 @@ struct ParabolicDomeShaderUniforms: Equatable, Sendable {
         let innerAmountPx = max(metrics.thicknessPx, 1.0)
         let aberrationBoost = min(max(metrics.aberrationBoost, 0.0), 1.0)
         let rawAberrationPx = max(metrics.aberrationPx, 0.0)
-        let aberrationHeightPx = max(innerHeightPx * (0.85 + 0.40 * aberrationBoost), 16.0 * safeScale)
+        let aberrationHeightPx = max(innerHeightPx * (1.25 + 0.95 * aberrationBoost), 28.0 * safeScale)
         let aberrationPx: Float
         let aberrationChromaScale: Float
         let inverseAberrationHeightPx: Float
         let aberrationCutoffPx: Float
         if rawAberrationPx > 0.05 {
             aberrationPx = rawAberrationPx
-            aberrationChromaScale = aberrationBoost > 0.01 ? 0.36 * aberrationBoost : 0.0
+            aberrationChromaScale = aberrationBoost > 0.01 ? 3.2 * aberrationBoost : 0.0
             inverseAberrationHeightPx = 1.0 / aberrationHeightPx
-            aberrationCutoffPx = aberrationHeightPx * 0.8274457
+            aberrationCutoffPx = aberrationHeightPx * 0.8775255
         } else {
             aberrationPx = 0.0
             aberrationChromaScale = 0.0
@@ -791,7 +792,7 @@ struct ParabolicDomeShaderUniforms: Equatable, Sendable {
             return (emptyRect, emptyRect)
         }
 
-        let aberrationMargin = opticsParams2.x > 0.05 ? 0.75 * opticsParams2.x : 0.0
+        let aberrationMargin = opticsParams2.x > 0.05 ? opticsParams2.x : 0.0
         let absCircleLensScale = abs(lensParams.x)
         let circleReachX: Float
         let circleReachY: Float
@@ -851,10 +852,8 @@ private let parabolicBevelMinPt: Float = 8.0
 private let parabolicBevelMaxPt: Float = 50.0
 private let parabolicRefractionMinPt: Float = 12.0
 private let parabolicRefractionMaxPt: Float = 82.0
-private let parabolicBaseAberrationMinPt: Float = 4.0
-private let parabolicBaseAberrationMaxPt: Float = 7.0
-private let parabolicPullAberrationMinPt: Float = 16.0
-private let parabolicPullAberrationMaxPt: Float = 23.0
+private let parabolicPullAberrationMinPt: Float = 40.0
+private let parabolicPullAberrationMaxPt: Float = 58.0
 private let parabolicMinDomeHeightPt: Float = 96.0
 private let parabolicHalfWidthHeightFactor: Float = 2.35
 private let parabolicHalfWidthViewportRatio: Float = 0.495
@@ -980,28 +979,14 @@ func computeParabolicDomeMetrics(
         parabolicRefractionMaxPt * safeScale
     )
 
-    let pullLiftBell = parabolicSmootherStep(0.02, 0.16, progress)
-        * (1.0 - parabolicSmootherStep(0.58, 0.88, progress))
-    let motionFade = 1.0 - parabolicSmootherStep(0.70, 0.90, progress)
-    let pullMotionEnergy = min(
-        max(
-            (abs(input.offsetY) * 0.030 + abs(input.apexBounce) * 0.042 + abs(input.rippleOffset) * 0.052)
-                * motionFade,
-            0.0
-        ),
-        1.0
-    )
-    let aberrationBoost = max(pullLiftBell, pullMotionEnergy)
-    let domeRestWeight = 1.0 - parabolicSmootherStep(0.60, 0.88, progress)
-    let domeBaseAberrationPx = min(
-        max(effectiveSizePx * 0.030, parabolicBaseAberrationMinPt * safeScale),
-        parabolicBaseAberrationMaxPt * safeScale
-    ) * domeRestWeight
-    let pullMaxAberrationPx = min(
-        max(effectiveSizePx * 0.105, parabolicPullAberrationMinPt * safeScale),
+    let clampedRingsReveal = min(max(input.ringsReveal, 0.0), 1.0)
+    let pullRampIn = parabolicSmootherStep(0.01, 0.12, progress)
+    let settleFadeOut = 1.0 - parabolicSmootherStep(0.22, 1.0, clampedRingsReveal)
+    let aberrationBoost = pullRampIn * settleFadeOut
+    let aberrationPx = min(
+        max(effectiveSizePx * 0.26, parabolicPullAberrationMinPt * safeScale),
         parabolicPullAberrationMaxPt * safeScale
     ) * aberrationBoost
-    let aberrationPx = max(domeBaseAberrationPx, pullMaxAberrationPx)
 
     let glowOpacity = min(
         max(isHighContrast ? input.innerGlowIntensity * 0.35 : input.innerGlowIntensity, 0.0),

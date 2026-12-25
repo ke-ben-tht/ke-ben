@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
+import os
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -838,6 +839,10 @@ struct QRScannerView: View {
         guard current == .notDetermined else { return }
         isRequestingPermission = true
         let granted = await AVCaptureDevice.requestAccess(for: .video)
+        guard !Task.isCancelled else {
+            isRequestingPermission = false
+            return
+        }
         isRequestingPermission = false
         authorizationStatus = granted ? .authorized : .denied
     }
@@ -993,6 +998,19 @@ private final class QRCameraSessionController: NSObject, AVCaptureMetadataOutput
         }
     }
 
+    private let lifecycleLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    private func beginLifecycleRun() -> UInt64 {
+        lifecycleLock.withLock { token in
+            token &+= 1
+            return token
+        }
+    }
+
+    private func isLifecycleRunCurrent(_ token: UInt64) -> Bool {
+        lifecycleLock.withLock { $0 == token }
+    }
+
     func start(
         onPayloadDetected: @escaping @Sendable (String) -> Void,
         onCameraError: @escaping @Sendable (String) -> Void,
@@ -1001,8 +1019,9 @@ private final class QRCameraSessionController: NSObject, AVCaptureMetadataOutput
         onTorchStateChanged: @escaping @Sendable (Bool) -> Void,
         onInterruptionChanged: @escaping @Sendable (String?) -> Void
     ) {
+        let startToken = beginLifecycleRun()
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.isLifecycleRunCurrent(startToken) else { return }
             self.onPayloadDetected = onPayloadDetected
             self.onCameraError = onCameraError
             self.onSessionRunning = onSessionRunning
@@ -1083,8 +1102,20 @@ private final class QRCameraSessionController: NSObject, AVCaptureMetadataOutput
                 self.onTorchAvailabilityChanged?(false)
             }
 
+            guard self.isLifecycleRunCurrent(startToken) else {
+                self.shouldBeRunning = false
+                return
+            }
             if !self.session.isRunning {
                 self.session.startRunning()
+            }
+            guard self.isLifecycleRunCurrent(startToken) else {
+                self.shouldBeRunning = false
+                self.setTorchEnabledLocked(false)
+                if self.session.isRunning {
+                    self.session.stopRunning()
+                }
+                return
             }
             if self.session.isRunning {
                 self.onInterruptionChanged?(nil)
@@ -1099,12 +1130,21 @@ private final class QRCameraSessionController: NSObject, AVCaptureMetadataOutput
     }
 
     func resume() {
+        let resumeToken = beginLifecycleRun()
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured else { return }
+            guard let self, self.isConfigured, self.isLifecycleRunCurrent(resumeToken) else { return }
             self.shouldBeRunning = true
             self.hasDetectedCode = false
             if !self.session.isRunning {
                 self.session.startRunning()
+                guard self.isLifecycleRunCurrent(resumeToken) else {
+                    self.shouldBeRunning = false
+                    self.setTorchEnabledLocked(false)
+                    if self.session.isRunning {
+                        self.session.stopRunning()
+                    }
+                    return
+                }
                 if self.session.isRunning {
                     self.onInterruptionChanged?(nil)
                     self.onSessionRunning?()
@@ -1119,7 +1159,9 @@ private final class QRCameraSessionController: NSObject, AVCaptureMetadataOutput
     }
 
     func stop() {
-        sessionQueue.async {
+        _ = beginLifecycleRun()
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
             self.shouldBeRunning = false
             self.setTorchEnabledLocked(false)
             if self.session.isRunning {

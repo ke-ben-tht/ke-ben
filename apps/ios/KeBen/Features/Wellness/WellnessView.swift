@@ -27,7 +27,7 @@ struct WellnessView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .title3) private var cardIconBadgeSize: CGFloat = 40
-    @ScaledMetric(relativeTo: .title3) private var moodRowIconWidth: CGFloat = 26
+    @ScaledMetric(relativeTo: .body) private var checkinBadgeSize: CGFloat = 34
 
     @State private var isSubmittingCheckin = false
     @State private var lastCheckinResult: MoodCheckinResult?
@@ -88,6 +88,10 @@ struct WellnessView: View {
 
     private var hasSharedPasscode: Bool {
         (app.session?.hasPasscode ?? false) || vault.hasSharedPasscode
+    }
+
+    private var canUnlockHistoryWithBiometrics: Bool {
+        vault.hasSharedPasscode && vault.canUseBiometrics
     }
 
     var body: some View {
@@ -257,6 +261,7 @@ struct WellnessView: View {
             case .who5:
                 WHO5ReflectionSheet(
                     app: app,
+                    showsHistoricalComparison: isHistoryUnlocked,
                     onSubmitted: { result in
                         mutationEpoch += 1
                         lastWHO5Result = result
@@ -433,7 +438,10 @@ struct WellnessView: View {
                                                       cached.assessment_id == result.assessment.id {
             cached
         } else {
-            WHO5LocalFallbackBuilder.build(from: result)
+            WHO5LocalFallbackBuilder.build(
+                from: result,
+                includeHistoricalComparison: isHistoryUnlocked
+            )
         }
         let suggestCounselor = resolvedAnalysis.suggest_counselor || result.suggest_counselor
         let tint = who5ScoreColor(result.assessment.total_score, suggestCounselor: suggestCounselor)
@@ -496,7 +504,7 @@ struct WellnessView: View {
                     .font(.title3)
                     .foregroundStyle(AppTheme.statusInfo)
                     .accessibilityHidden(true)
-                Text("Tài khoản điều phối: \(CaseTextFormat.roleDisplayName(role))")
+                Text(CaseTextFormat.roleDisplayName(role))
                     .font(AppTheme.action)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -521,7 +529,7 @@ struct WellnessView: View {
                         ProgressView()
                             .frame(width: cardIconBadgeSize, height: cardIconBadgeSize)
                     } else {
-                        Image(systemName: (hasSharedPasscode && vault.canUseBiometrics) ? vault.biometrySymbol : "lock.fill")
+                        Image(systemName: canUnlockHistoryWithBiometrics ? vault.biometrySymbol : "lock.fill")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(AppTheme.accentText)
                             .frame(width: cardIconBadgeSize, height: cardIconBadgeSize)
@@ -562,7 +570,7 @@ struct WellnessView: View {
     }
 
     private var lockedHistorySubtitle: String {
-        if hasSharedPasscode && vault.canUseBiometrics {
+        if canUnlockHistoryWithBiometrics {
             return "Mở bằng \(vault.biometryLabel)"
         }
         if hasSharedPasscode {
@@ -595,7 +603,7 @@ struct WellnessView: View {
 
     private func requestUnlockHistory() async {
         guard !isAuthenticatingHistory else { return }
-        if hasSharedPasscode && vault.canUseBiometrics {
+        if canUnlockHistoryWithBiometrics {
             let expectedUserID = app.session?.userID
             isAuthenticatingHistory = true
             let result = await vault.authenticateBiometrics(
@@ -623,7 +631,7 @@ struct WellnessView: View {
 
     private var historySection: some View {
         let _ = calendarTimeVersion
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("Lịch sử")
                     .font(AppTheme.title3)
@@ -670,22 +678,48 @@ struct WellnessView: View {
 
             if !checkins.isEmpty {
                 let lastCheckinID = checkins.last?.id
-                LazyVStack(spacing: 0) {
-                    ForEach(checkins) { item in
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: AppTheme.moodSymbol(item.mood_level))
-                                .font(.title3)
-                                .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(AppTheme.moodColor(item.mood_level))
-                                .frame(minWidth: moodRowIconWidth)
-                                .padding(.top, 1)
-                                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Ghi nhận cảm xúc")
+                        .font(AppTheme.captionSemibold)
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
 
+                    LazyVStack(spacing: 0) {
+                        ForEach(checkins) { item in
+                            let moodTint = AppTheme.moodColor(item.mood_level)
+                            let hasNote = !(item.note?.isEmpty ?? true)
                             let formattedDate = WellnessDates.format(item.created_at)
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                if dynamicTypeSize.isAccessibilitySize {
-                                    VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: hasNote ? .top : .center, spacing: 12) {
+                                Image(systemName: AppTheme.moodSymbol(item.mood_level))
+                                    .font(.callout.weight(.semibold))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(moodTint)
+                                    .frame(width: checkinBadgeSize, height: checkinBadgeSize)
+                                    .background(
+                                        moodTint.opacity(colorScheme == .dark ? 0.18 : 0.11),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .padding(.top, hasNote ? 1 : 0)
+                                    .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if dynamicTypeSize.isAccessibilitySize {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                                Text(AppTheme.moodLabel(item.mood_level))
+                                                    .font(AppTheme.bodyMedium)
+                                                if let tag = item.context_tag, !tag.isEmpty {
+                                                    Text("· \(tag)")
+                                                        .font(AppTheme.detail)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            Text(formattedDate)
+                                                .font(AppTheme.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else {
                                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                                             Text(AppTheme.moodLabel(item.mood_level))
                                                 .font(AppTheme.bodyMedium)
@@ -694,43 +728,31 @@ struct WellnessView: View {
                                                     .font(AppTheme.detail)
                                                     .foregroundStyle(.secondary)
                                             }
-                                        }
-                                        Text(formattedDate)
-                                            .font(AppTheme.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                } else {
-                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Text(AppTheme.moodLabel(item.mood_level))
-                                            .font(AppTheme.bodyMedium)
-                                        if let tag = item.context_tag, !tag.isEmpty {
-                                            Text("· \(tag)")
-                                                .font(AppTheme.detail)
+                                            Spacer(minLength: 4)
+                                            Text(formattedDate)
+                                                .font(AppTheme.caption.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Spacer(minLength: 4)
-                                        Text(formattedDate)
-                                            .font(AppTheme.caption.monospacedDigit())
+                                    }
+
+                                    if let itemNote = item.note, !itemNote.isEmpty {
+                                        Text(itemNote)
+                                            .font(AppTheme.detail)
                                             .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
-
-                                if let itemNote = item.note, !itemNote.isEmpty {
-                                    Text(itemNote)
-                                        .font(AppTheme.detail)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
                             }
-                        }
-                        .padding(.vertical, 12)
-                        .accessibilityElement(children: .combine)
+                            .padding(.vertical, 11)
+                            .accessibilityElement(children: .combine)
 
-                        if item.id != lastCheckinID {
-                            Divider().padding(.leading, 38)
+                            if item.id != lastCheckinID {
+                                Divider().padding(.leading, checkinBadgeSize + 12)
+                            }
                         }
                     }
                 }
+                .padding(.top, 2)
             }
 
             if !assessments.isEmpty {
@@ -741,7 +763,6 @@ struct WellnessView: View {
                         : nil,
                     timeVersion: calendarTimeVersion
                 )
-                .padding(.top, 8)
             }
         }
         .padding(.top, 4)
@@ -1476,6 +1497,9 @@ private struct WellnessCheckinCard: View {
 
             if selectedMood != nil {
                 VStack(alignment: .leading, spacing: 14) {
+                    Text("Bối cảnh")
+                        .font(AppTheme.detailSemibold)
+                        .foregroundStyle(.secondary)
                     LazyVGrid(columns: contextColumns, spacing: 8) {
                         ForEach(contextTags, id: \.label) { tag in
                             let isSelected = selectedTag == tag.label
@@ -1503,13 +1527,20 @@ private struct WellnessCheckinCard: View {
                         }
                     }
 
-                    TextField("Ghi chú (tùy chọn)", text: $note)
-                        .focused($noteFocused)
-                        .submitLabel(.done)
-                        .onSubmit {
-                            noteFocused = false
-                            AppTheme.dismissKeyboard()
+                    HStack {
+                        Text("Ghi chú")
+                        Spacer()
+                        if note.unicodeScalars.count >= 350 {
+                            Text("\(note.unicodeScalars.count)/500")
+                                .monospacedDigit()
                         }
+                    }
+                    .font(AppTheme.detailSemibold)
+                    .foregroundStyle(.secondary)
+
+                    TextField("Ghi chú (tùy chọn)", text: $note, axis: .vertical)
+                        .lineLimit(2...5)
+                        .focused($noteFocused)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .appInputField(isFocused: noteFocused, cornerRadius: 14)
@@ -1554,6 +1585,7 @@ private struct WellnessCheckinCard: View {
                     )
                     .disabled(selectedMood == nil || isSubmitting)
                 }
+                .disabled(isSubmitting)
                 .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
             }
         }
@@ -1845,7 +1877,7 @@ private struct WellnessCheckinCard: View {
             selectedMood.map { "\(AppTheme.moodLabel($0)), mức \($0) trên \(MoodSpectrumScale.maxLevel)" } ?? "Chưa chọn"
         )
         .accessibilityHint("Vuốt lên hoặc xuống để thay đổi mức cảm xúc từ Rất tệ đến Vui vẻ")
-        .accessibilityAction {
+        .accessibilityAction(named: "Chọn mức Bình thường") {
             if selectedMood == nil && !isSubmitting {
                 commitMood(MoodSpectrumScale.defaultInitialLevel)
             }
@@ -2061,6 +2093,7 @@ private struct WHO5ReflectionSheet: View {
     }
 
     var app: AppState
+    let showsHistoricalComparison: Bool
     let onSubmitted: (WHO5Result) -> Void
     let onAnalysisReady: (WHO5Result, WHO5AnalysisResult) -> Void
     let onOpenCompanion: (WHO5ChatHandoff) -> Void
@@ -2079,7 +2112,6 @@ private struct WHO5ReflectionSheet: View {
     @State private var stage: Stage = .questions
     @State private var analyzingPhase: WHO5AnalyzingPhase = .collecting
     @State private var orbPulseTrigger = 0
-    @State private var orbPulseStrength: Double = 0.5
     @State private var errorMessage: String?
     @State private var cooldownRemainingSeconds = 0
     @State private var cooldownTask: Task<Void, Never>?
@@ -2164,14 +2196,15 @@ private struct WHO5ReflectionSheet: View {
                                 WHO5AnalyzingStageView(
                                     phase: analyzingPhase,
                                     pulseTrigger: orbPulseTrigger,
-                                    pulseStrength: orbPulseStrength
+                                    pulseStrength: 0.62
                                 )
                                 .frame(minHeight: max(0, viewport.size.height - 40), alignment: .center)
                                 .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
                             case .result(let submittedResult, let resolvedAnalysis):
                                 WHO5ResultStageView(
                                     result: submittedResult,
-                                    analysis: resolvedAnalysis
+                                    analysis: resolvedAnalysis,
+                                    showsHistoricalComparison: showsHistoricalComparison
                                 )
                                 .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
                             }
@@ -2225,23 +2258,25 @@ private struct WHO5ReflectionSheet: View {
             .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !isAnalyzingStage {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button {
-                            if hasUnsavedAnswers {
-                                showsDiscardConfirm = true
-                            } else {
-                                dismiss()
-                            }
-                        } label: {
-                            Label("Đóng", systemImage: "xmark")
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        if isAnalyzingStage {
+                            analysisTask?.cancel()
+                            analysisTask = nil
+                            dismiss()
+                        } else if hasUnsavedAnswers {
+                            showsDiscardConfirm = true
+                        } else {
+                            dismiss()
                         }
-                        .disabled(isSubmitting)
+                    } label: {
+                        Label("Đóng", systemImage: "xmark")
                     }
+                    .disabled(isSubmitting)
                 }
             }
         }
-        .interactiveDismissDisabled(isSubmitting || isAnalyzingStage || hasUnsavedAnswers)
+        .interactiveDismissDisabled(isSubmitting || hasUnsavedAnswers)
         .confirmationDialog(
             "Bỏ câu trả lời Nhìn lại 2 tuần?",
             isPresented: $showsDiscardConfirm,
@@ -2254,7 +2289,7 @@ private struct WHO5ReflectionSheet: View {
         } message: {
             Text("Các câu bạn đã chọn chưa được lưu lại.")
         }
-        .presentationDragIndicator(isAnalyzingStage ? .hidden : .visible)
+        .presentationDragIndicator(.visible)
         .sensoryFeedback(.selection, trigger: currentAnswer)
         .sensoryFeedback(.error, trigger: submitErrorPulse)
         .onDisappear {
@@ -2564,7 +2599,6 @@ private struct WHO5ReflectionSheet: View {
             }
             onSubmitted(submittedResult)
             analyzingPhase = .collecting
-            orbPulseStrength = 0.5
             withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
                 stage = .analyzing(submittedResult)
             }
@@ -2600,12 +2634,30 @@ private struct WHO5ReflectionSheet: View {
     }
 
     private func runAnalysisPipeline(for submittedResult: WHO5Result, expectedUserID: String?) async {
-        async let minimumWaitTask: Void = runAnalyzingPhases()
         async let fetchedAnalysisTask: WHO5AnalysisResult = fetchOrBuildAnalysis(
             for: submittedResult,
             expectedUserID: expectedUserID
         )
-        let (_, resolvedAnalysis) = await (minimumWaitTask, fetchedAnalysisTask)
+        let clock = ContinuousClock()
+        let startedAt = clock.now
+        let phaseTask = Task { @MainActor in
+            for (index, phase) in WHO5AnalyzingPhase.allCases.enumerated() {
+                guard !Task.isCancelled else { return }
+                analyzingPhase = phase
+                if index > 0 {
+                    orbPulseTrigger += 1
+                }
+                AccessibilityNotification.Announcement(phase.title).post()
+                try? await Task.sleep(for: .milliseconds(phase.durationMilliseconds))
+            }
+        }
+        defer { phaseTask.cancel() }
+        let resolvedAnalysis = await fetchedAnalysisTask
+        let elapsed = startedAt.duration(to: clock.now)
+        let minDisplay = Duration.milliseconds(1800)
+        if elapsed < minDisplay && !Task.isCancelled {
+            try? await Task.sleep(for: minDisplay - elapsed)
+        }
 
         guard !Task.isCancelled,
               app.session?.userID == expectedUserID,
@@ -2619,36 +2671,14 @@ private struct WHO5ReflectionSheet: View {
         }
     }
 
-    private func runAnalyzingPhases() async {
-        let clock = ContinuousClock()
-        let startedAt = clock.now
-        let phases = WHO5AnalyzingPhase.allCases
-        for (index, phase) in phases.enumerated() {
-            guard !Task.isCancelled else { return }
-            analyzingPhase = phase
-            if index > 0 {
-                orbPulseStrength = 0.5
-                orbPulseTrigger += 1
-            }
-            AccessibilityNotification.Announcement(phase.title).post()
-            try? await Task.sleep(for: .milliseconds(phase.durationMilliseconds))
-        }
-        guard !Task.isCancelled else { return }
-        let elapsed = startedAt.duration(to: clock.now)
-        let minimumDuration = Duration.seconds(10)
-        if elapsed < minimumDuration {
-            try? await Task.sleep(for: minimumDuration - elapsed)
-        }
-        guard !Task.isCancelled else { return }
-        orbPulseStrength = 0.75
-        orbPulseTrigger += 1
-    }
-
     private func fetchOrBuildAnalysis(
         for submittedResult: WHO5Result,
         expectedUserID: String?
     ) async -> WHO5AnalysisResult {
-        let fallback = WHO5LocalFallbackBuilder.build(from: submittedResult)
+        let fallback = WHO5LocalFallbackBuilder.build(
+            from: submittedResult,
+            includeHistoricalComparison: showsHistoricalComparison
+        )
         guard app.session?.userID == expectedUserID,
               (app.session?.role ?? "student") == "student" else {
             return fallback
@@ -2674,9 +2704,15 @@ private struct WHO5ReflectionSheet: View {
                 summary: cleanSummary,
                 chat_opener: resolvedOpener,
                 suggest_counselor: remote.suggest_counselor,
-                previous_total_score: remote.previous_total_score ?? submittedResult.previous_total_score,
-                previous_created_at: remote.previous_created_at ?? submittedResult.previous_created_at,
-                score_delta: remote.score_delta ?? submittedResult.score_delta
+                previous_total_score: showsHistoricalComparison
+                    ? (remote.previous_total_score ?? submittedResult.previous_total_score)
+                    : nil,
+                previous_created_at: showsHistoricalComparison
+                    ? (remote.previous_created_at ?? submittedResult.previous_created_at)
+                    : nil,
+                score_delta: showsHistoricalComparison
+                    ? (remote.score_delta ?? submittedResult.score_delta)
+                    : nil
             )
         } catch {
             return fallback
@@ -2787,10 +2823,19 @@ private struct WHO5HistoryChartSection: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedID: String?
     @State private var showsBreakdown = false
     @State private var cachedPoints: [WHO5ChartPoint]
+
+    private var containerBackground: Color {
+        colorScheme == .dark ? AppTheme.cardBackground : AppTheme.surfaceBackground
+    }
+
+    private var containerBorderWidth: CGFloat {
+        contrast == .increased ? 1.5 : 1
+    }
 
     init(
         assessments: [WHO5Assessment],
@@ -2870,47 +2915,42 @@ private struct WHO5HistoryChartSection: View {
                 let activeTint = who5ScoreColor(active.score, suggestCounselor: activeSuggestsCounselor)
                 let activeZoneLabel = zoneLabel(for: active.score, suggestCounselor: activeSuggestsCounselor)
 
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     Group {
                         if dynamicTypeSize.isAccessibilitySize {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text("Nhìn lại 2 tuần")
                                         .font(AppTheme.detailSemibold)
                                         .foregroundStyle(.secondary)
-                                    Text("\(active.score)/25")
-                                        .font(AppTheme.title3.monospacedDigit())
-                                        .foregroundStyle(.primary)
-                                }
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(activeZoneLabel)
-                                        .font(AppTheme.captionSemibold)
-                                        .foregroundStyle(activeTint)
-                                    Spacer(minLength: 4)
                                     Text(active.shortDate)
                                         .font(AppTheme.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
+                                HStack(alignment: .center, spacing: 10) {
+                                    Text("\(active.score)/25")
+                                        .font(AppTheme.title2.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                    zoneBadge(label: activeZoneLabel, tint: activeTint)
+                                }
                             }
                         } else {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text("Nhìn lại 2 tuần")
-                                    .font(AppTheme.detailSemibold)
-                                    .foregroundStyle(.secondary)
-
-                                Text("\(active.score)/25")
-                                    .font(AppTheme.title3.monospacedDigit())
-                                    .foregroundStyle(.primary)
-
-                                Text(activeZoneLabel)
-                                    .font(AppTheme.captionSemibold)
-                                    .foregroundStyle(activeTint)
-
-                                Spacer(minLength: 4)
-
-                                Text(active.shortDate)
-                                    .font(AppTheme.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("Nhìn lại 2 tuần")
+                                        .font(AppTheme.detailSemibold)
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 8)
+                                    Text(active.shortDate)
+                                        .font(AppTheme.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                HStack(alignment: .center, spacing: 10) {
+                                    Text("\(active.score)/25")
+                                        .font(AppTheme.title2.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                    zoneBadge(label: activeZoneLabel, tint: activeTint)
+                                }
                             }
                         }
                     }
@@ -2941,33 +2981,49 @@ private struct WHO5HistoryChartSection: View {
                         selectedID = points[nextIndex].id
                     }
 
-                    Button {
-                        withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
-                            showsBreakdown.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(showsBreakdown ? "Ẩn chi tiết 5 mục" : "Chi tiết 5 mục")
-                                .font(AppTheme.captionMedium)
-                                .foregroundStyle(.secondary)
-                            Image(systemName: showsBreakdown ? "chevron.up" : "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .accessibilityHidden(true)
-                            Spacer(minLength: 0)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Divider()
 
-                    if showsBreakdown {
-                        pillarList(for: active.assessment, tint: activeTint)
-                            .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
+                        Button {
+                            withAnimation(AppTheme.motion(AppTheme.gentleSpring, reduceMotion: reduceMotion)) {
+                                showsBreakdown.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(showsBreakdown ? "Ẩn chi tiết 5 mục" : "Chi tiết 5 mục")
+                                    .font(AppTheme.detailMedium)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 8)
+                                Image(systemName: showsBreakdown ? "chevron.up" : "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: AppLayout.minTouchTarget)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if showsBreakdown {
+                            pillarList(for: active.assessment, tint: activeTint)
+                                .padding(.top, 4)
+                                .padding(.bottom, 4)
+                                .transition(AppTheme.gentleAppearance(reduceMotion: reduceMotion))
+                        }
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.horizontal, AppLayout.compactCardPadding)
+                .padding(.top, AppLayout.compactCardPadding)
+                .padding(.bottom, showsBreakdown ? 12 : 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    containerBackground,
+                    in: RoundedRectangle(cornerRadius: AppLayout.cardCornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppLayout.cardCornerRadius, style: .continuous)
+                        .strokeBorder(AppTheme.cardStroke, lineWidth: containerBorderWidth)
+                )
             }
         }
         .onChange(of: assessments) { _, nextAssessments in
@@ -3026,125 +3082,126 @@ private struct WHO5HistoryChartSection: View {
         }
     }
 
+    private func zoneBadge(label: String, tint: Color) -> some View {
+        let fillAlpha = colorScheme == .dark ? 0.18 : (contrast == .increased ? 0.09 : 0.11)
+        return Text(label)
+            .font(AppTheme.captionSemibold)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(tint.opacity(fillAlpha), in: Capsule())
+    }
+
+    private func xAxisLabels(for points: [WHO5ChartPoint]) -> (start: String, end: String) {
+        let firstDate = points.first?.shortDate ?? ""
+        let lastDate = points.last?.shortDate ?? ""
+        if firstDate == lastDate {
+            return ("Lần 1", "Lần \(points.count)")
+        }
+        return (firstDate, lastDate)
+    }
+
     private func trendChart(points: [WHO5ChartPoint], active: WHO5ChartPoint, activeTint: Color) -> some View {
         let lastIndex = max(1, points.count - 1)
-        let xTicks = [0, lastIndex]
+        let axisLabels = xAxisLabels(for: points)
 
-        return Chart {
-            RuleMark(y: .value("Ngưỡng", 13))
-                .foregroundStyle(Color.secondary.opacity(0.32))
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
+        return VStack(alignment: .leading, spacing: 6) {
+            Chart {
+                RuleMark(y: .value("Ngưỡng", 13))
+                    .foregroundStyle(Color.secondary.opacity(0.32))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
 
-            ForEach(points) { point in
-                AreaMark(
-                    x: .value("Lần", point.index),
-                    yStart: .value("Đáy", 0),
-                    yEnd: .value("Điểm", point.score)
-                )
-                .interpolationMethod(.catmullRom)
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [activeTint.opacity(colorScheme == .dark ? 0.24 : 0.16), activeTint.opacity(0.0)],
-                        startPoint: .top,
-                        endPoint: .bottom
+                ForEach(points) { point in
+                    AreaMark(
+                        x: .value("Lần", point.index),
+                        yStart: .value("Đáy", 0),
+                        yEnd: .value("Điểm", point.score)
                     )
-                )
+                    .interpolationMethod(.catmullRom)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [activeTint.opacity(colorScheme == .dark ? 0.24 : 0.16), activeTint.opacity(0.0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
 
-                LineMark(
-                    x: .value("Lần", point.index),
-                    y: .value("Điểm", point.score)
-                )
-                .interpolationMethod(.catmullRom)
-                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                .foregroundStyle(activeTint)
-            }
+                    LineMark(
+                        x: .value("Lần", point.index),
+                        y: .value("Điểm", point.score)
+                    )
+                    .interpolationMethod(.catmullRom)
+                    .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                    .foregroundStyle(activeTint)
+                }
 
-            ForEach(points) { point in
-                let isSelected = point.id == active.id
-                let pointTint = who5ScoreColor(point.score, suggestCounselor: suggestsCounselor(for: point))
+                ForEach(points) { point in
+                    let isSelected = point.id == active.id
+                    let pointTint = who5ScoreColor(point.score, suggestCounselor: suggestsCounselor(for: point))
 
-                PointMark(
-                    x: .value("Lần", point.index),
-                    y: .value("Điểm", point.score)
-                )
-                .symbolSize(isSelected ? 76 : 32)
-                .foregroundStyle(pointTint)
-
-                if isSelected {
                     PointMark(
                         x: .value("Lần", point.index),
                         y: .value("Điểm", point.score)
                     )
-                    .symbolSize(18)
-                    .foregroundStyle(colorScheme == .dark ? Color(red: 0.08, green: 0.09, blue: 0.12) : .white)
-                }
-            }
-        }
-        .chartYScale(domain: 0...25)
-        .chartXScale(domain: -0.2...(Double(lastIndex) + 0.2))
-        .chartYAxis {
-            AxisMarks(position: .trailing, values: [0, 13, 25]) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(Color.secondary.opacity(0.14))
-                AxisValueLabel {
-                    if let scoreValue = value.as(Int.self) {
-                        Text("\(scoreValue)")
-                            .font(AppTheme.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    .symbolSize(isSelected ? 76 : 32)
+                    .foregroundStyle(pointTint)
+
+                    if isSelected {
+                        PointMark(
+                            x: .value("Lần", point.index),
+                            y: .value("Điểm", point.score)
+                        )
+                        .symbolSize(18)
+                        .foregroundStyle(containerBackground)
                     }
                 }
             }
-        }
-        .chartXAxis {
-            AxisMarks(values: xTicks) { value in
-                AxisValueLabel {
-                    if let index = value.as(Int.self), points.indices.contains(index) {
-                        Text(points[index].shortDate)
-                            .font(AppTheme.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-        .chartOverlay { proxy in
-            GeometryReader { geometry in
-                Rectangle()
-                    .fill(Color.clear)
-                    .contentShape(Rectangle())
-                    .onTapGesture { location in
-                        guard let plotFrame = proxy.plotFrame else { return }
-                        let origin = geometry[plotFrame].origin
-                        let relativeX = location.x - origin.x
-                        guard let tappedValue: Double = proxy.value(atX: relativeX) else { return }
-                        let nearest = points.min { abs(Double($0.index) - tappedValue) < abs(Double($1.index) - tappedValue) }
-                        if let nearest {
-                            withAnimation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion)) {
-                                selectedID = nearest.id
-                            }
+            .chartYScale(domain: 0...25)
+            .chartXScale(domain: -0.2...(Double(lastIndex) + 0.2))
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: [0, 13, 25]) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(Color.secondary.opacity(0.14))
+                    AxisValueLabel {
+                        if let scoreValue = value.as(Int.self) {
+                            Text("\(scoreValue)")
+                                .font(AppTheme.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
+                }
             }
-        }
-        .frame(height: 140)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Biểu đồ xu hướng Nhìn lại 2 tuần")
-        .accessibilityValue("Lần \(active.index + 1) trên \(points.count), \(active.fullDate), \(active.score) trên 25 điểm")
-        .accessibilityHint("Vuốt lên hoặc xuống để xem từng lần ghi nhận.")
-        .accessibilityAdjustableAction { direction in
-            guard let currentIdx = points.firstIndex(where: { $0.id == active.id }) else { return }
-            let nextIdx: Int
-            switch direction {
-            case .increment:
-                nextIdx = min(points.count - 1, currentIdx + 1)
-            case .decrement:
-                nextIdx = max(0, currentIdx - 1)
-            @unknown default:
-                return
+            .chartXAxis(.hidden)
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    Rectangle()
+                        .fill(Color.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { location in
+                            guard let plotFrame = proxy.plotFrame else { return }
+                            let origin = geometry[plotFrame].origin
+                            let relativeX = location.x - origin.x
+                            guard let tappedValue: Double = proxy.value(atX: relativeX) else { return }
+                            let nearest = points.min { abs(Double($0.index) - tappedValue) < abs(Double($1.index) - tappedValue) }
+                            if let nearest {
+                                withAnimation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion)) {
+                                    selectedID = nearest.id
+                                }
+                            }
+                        }
+                }
             }
-            guard nextIdx != currentIdx else { return }
-            withAnimation(AppTheme.motion(AppTheme.snappySpring, reduceMotion: reduceMotion)) {
-                selectedID = points[nextIdx].id
+            .frame(height: 132)
+
+            HStack {
+                Text(axisLabels.start)
+                Spacer(minLength: 8)
+                Text(axisLabels.end)
             }
+            .font(AppTheme.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.trailing, 26)
+            .accessibilityHidden(true)
         }
     }
 
@@ -3288,14 +3345,22 @@ private struct MoodTrendStrip: View {
     let timeVersion: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
-    @ScaledMetric(relativeTo: .title3) private var cardIconBadgeSize: CGFloat = 40
-    @ScaledMetric(relativeTo: .title3) private var moodRowIconWidth: CGFloat = 26
     @State private var selectedBucketID: String?
     @State private var cachedBuckets: [MoodDayBucket]
     @State private var cachedDayStart: Date
     @State private var cachedTimeZoneID: String
+
+    private var containerBackground: Color {
+        colorScheme == .dark ? AppTheme.cardBackground : AppTheme.surfaceBackground
+    }
+
+    private var containerBorderWidth: CGFloat {
+        contrast == .increased ? 1.5 : 1
+    }
 
     private static let dayCount = 7
     private let maxBarHeight: CGFloat = 68
@@ -3436,8 +3501,16 @@ private struct MoodTrendStrip: View {
                 barsContent
             }
         }
-        .padding(.vertical, 6)
+        .padding(AppLayout.compactCardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            containerBackground,
+            in: RoundedRectangle(cornerRadius: AppLayout.cardCornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppLayout.cardCornerRadius, style: .continuous)
+                .strokeBorder(AppTheme.cardStroke, lineWidth: containerBorderWidth)
+        )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilitySummary(for: activeBuckets))
         .accessibilityValue(accessibilitySelectedValue(selectedBucket: selectedBucket, recordedBuckets: recordedBuckets))

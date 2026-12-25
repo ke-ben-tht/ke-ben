@@ -4,6 +4,7 @@ struct FriendAvatarBadge: View {
     let displayName: String
     var size: CGFloat = 44
     var tint: Color = AppTheme.accentText
+    var avatarImage: String? = nil
 
     private var initialLetter: String? {
         let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,7 +22,12 @@ struct FriendAvatarBadge: View {
                         .allowsHitTesting(false)
                 }
 
-            if let initialLetter {
+            if let avatarImage {
+                Image(avatarImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size * 0.68, height: size * 0.68)
+            } else if let initialLetter {
                 Text(initialLetter)
                     .font(AppTheme.font(size: max(14, size * 0.42), weight: .bold))
                     .foregroundStyle(tint)
@@ -529,10 +535,6 @@ struct FriendSearchSheet: View {
 
     private var searchBarSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Tìm theo mã kết bạn")
-                .font(AppTheme.detailSemibold)
-                .foregroundStyle(.secondary)
-
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 10) {
                     searchInputRow(showsInlineSearchButton: false)

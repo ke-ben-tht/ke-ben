@@ -1,6 +1,29 @@
 import SwiftUI
 import UIKit
 
+private struct ProfileAvatarPreset: Identifiable {
+    let id: String
+    let label: String
+
+    var imageName: String? {
+        id.isEmpty ? nil : "ProfileAvatar-\(id)"
+    }
+
+    static let options = [
+        Self(id: "", label: "Mặc định"),
+        Self(id: "cat", label: "Mèo"),
+        Self(id: "fox", label: "Cáo"),
+        Self(id: "panda", label: "Gấu trúc"),
+        Self(id: "sprout", label: "Mầm cây"),
+        Self(id: "moon", label: "Mặt trăng"),
+        Self(id: "rainbow", label: "Cầu vồng")
+    ]
+
+    static func resolve(_ id: String?) -> Self {
+        options.first { $0.id == id } ?? options[0]
+    }
+}
+
 struct ProfileSheet: View {
     var app: AppState
     var onOpenFriendSearch: (_ initialQuery: String) -> Void = { _ in }
@@ -28,6 +51,9 @@ struct ProfileSheet: View {
     @State private var isRefreshingCode = false
     @State private var refreshCodeError: String?
     @State private var refreshCodeTask: Task<Void, Never>?
+    @State private var avatarDraft: String?
+    @State private var isSavingAvatar = false
+    @State private var avatarSaveFailed = false
 
     private struct QRRenderKey: Equatable {
         let showsQRCode: Bool
@@ -65,6 +91,9 @@ struct ProfileSheet: View {
                 VStack(spacing: 18) {
                     if let session = app.session {
                         identityHeader(session)
+                        if let avatarDraft {
+                            avatarPicker(session, draft: avatarDraft)
+                        }
 
                         if isStudentAccount {
                             friendCodeCard
@@ -134,8 +163,9 @@ struct ProfileSheet: View {
     }
 
     private func identityHeader(_ session: AuthSession) -> some View {
-        VStack(spacing: 10) {
-            FriendAvatarBadge(displayName: session.displayName, size: 74)
+        let avatar = ProfileAvatarPreset.resolve(avatarDraft ?? session.prefs.avatar_id)
+        return VStack(spacing: 10) {
+            FriendAvatarBadge(displayName: session.displayName, size: 74, avatarImage: avatar.imageName)
 
             VStack(spacing: 3) {
                 Text(session.displayName)
@@ -148,10 +178,91 @@ struct ProfileSheet: View {
                     .font(AppTheme.detail)
                     .foregroundStyle(.secondary)
             }
+            Button(avatarDraft == nil ? "Đổi ảnh đại diện" : "Hủy đổi ảnh") {
+                avatarSaveFailed = false
+                avatarDraft = avatarDraft == nil ? ProfileAvatarPreset.resolve(session.prefs.avatar_id).id : nil
+            }
+            .font(AppTheme.detailSemibold)
+            .foregroundStyle(AppTheme.accentText)
+            .frame(minHeight: AppLayout.minTouchTarget)
+            .disabled(isSavingAvatar)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
         .padding(.bottom, 4)
+    }
+
+    private func avatarPicker(_ session: AuthSession, draft: String) -> some View {
+        VStack(spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 82), spacing: 8)], spacing: 8) {
+                ForEach(ProfileAvatarPreset.options) { option in
+                    let selected = option.id == draft
+                    Button {
+                        avatarDraft = option.id
+                        avatarSaveFailed = false
+                    } label: {
+                        VStack(spacing: 6) {
+                            FriendAvatarBadge(displayName: session.displayName, size: 42, avatarImage: option.imageName)
+                                .overlay(alignment: .bottomTrailing) {
+                                    if selected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(AppTheme.accentText)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                            Text(option.label)
+                                .font(AppTheme.detail)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 78)
+                        .padding(.vertical, 4)
+                        .background(AppTheme.accentText.opacity(selected ? 0.12 : 0.04), in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .disabled(isSavingAvatar)
+
+            Button(isSavingAvatar ? "Đang lưu…" : "Lưu ảnh đại diện") {
+                saveAvatar(draft, session: session)
+            }
+            .font(AppTheme.detailSemibold)
+            .buttonStyle(.borderedProminent)
+            .disabled(isSavingAvatar || draft == ProfileAvatarPreset.resolve(session.prefs.avatar_id).id)
+
+            if avatarSaveFailed {
+                Text("Không lưu được ảnh đại diện. Thử lại nhé.")
+                    .font(AppTheme.detail)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func saveAvatar(_ id: String, session: AuthSession) {
+        guard !isSavingAvatar else { return }
+        isSavingAvatar = true
+        avatarSaveFailed = false
+        Task {
+            defer { isSavingAvatar = false }
+            do {
+                let updated = try await app.updatePreferences(UserPreferences(avatar_id: id))
+                guard app.session?.token == session.token, updated.id == session.userID else { return }
+                guard (updated.prefs?.avatar_id ?? "") == id else {
+                    avatarSaveFailed = true
+                    return
+                }
+                avatarDraft = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, app.session?.token == session.token else { return }
+                avatarSaveFailed = true
+            }
+        }
     }
 
     private var friendCodeCard: some View {
@@ -235,12 +346,15 @@ struct ProfileSheet: View {
     }
 
     private func friendCodeText(_ friendCode: String) -> some View {
-        Text(friendCode)
+        var spelled = AttributedString("Mã kết bạn \(friendCode)")
+        if let codeRange = spelled.range(of: friendCode) {
+            spelled[codeRange].accessibilitySpeechSpellsOutCharacters = true
+        }
+        return Text(friendCode)
             .font(AppTheme.font(.title3, weight: .bold).monospacedDigit())
             .tracking(0.8)
             .foregroundStyle(.primary)
-            .textSelection(.enabled)
-            .accessibilityLabel("Mã kết bạn \(friendCode)")
+            .accessibilityLabel(Text(spelled))
     }
 
     private func copyFriendCodeButton(_ friendCode: String) -> some View {
@@ -372,7 +486,7 @@ struct ProfileSheet: View {
                 .frame(minWidth: desktopNoticeIconWidth)
                 .accessibilityHidden(true)
 
-            Text("Máy tính không hỗ trợ quét QR; chỉ hiển thị mã để điện thoại quét.")
+            Text("Máy tính chỉ hiện mã để bạn quét bằng điện thoại.")
                 .font(AppTheme.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

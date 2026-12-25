@@ -94,6 +94,7 @@ private struct IntroMotionFrame: Equatable {
         ParabolicDomeInput(
             enabled: enabled,
             progress: Float(progress),
+            ringsReveal: Float(ringsReveal),
             innerGlowIntensity: Float(innerGlowIntensity),
             offsetX: Float(offset.x),
             offsetY: Float(offset.y),

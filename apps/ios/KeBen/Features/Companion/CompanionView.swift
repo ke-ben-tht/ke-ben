@@ -255,6 +255,7 @@ struct CompanionView: View {
     @State private var confirmsNewSession = false
     @State private var hasAnnouncedCrisisCard = false
     @State private var pendingGuidedFlow: CompanionFlow?
+    @State private var pendingWHO5Confirmation: WHO5ChatHandoff?
     @State private var pendingEditFailedAttempt: FailedSendAttempt?
     @State private var pendingDiscardFailedAttempt: FailedSendAttempt?
     @State private var aiReplyHapticTrigger = 0
@@ -338,22 +339,6 @@ struct CompanionView: View {
                                 .frame(maxWidth: AppLayout.readingMaxWidth)
                                 .frame(maxWidth: .infinity)
                         }
-                        if sessionState.failedSendAttempt != nil {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.circle.fill")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(AppTheme.statusWarning)
-                                    .accessibilityHidden(true)
-                                Text("Tin nhắn lỗi. Gửi lại, sửa hoặc bỏ ở trên.")
-                                    .font(AppTheme.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.horizontal, AppLayout.pageHorizontal)
-                            .padding(.top, 8)
-                            .frame(maxWidth: AppLayout.readingMaxWidth, alignment: .leading)
-                            .frame(maxWidth: .infinity)
-                        }
                         CompanionComposerBar(
                             initialDraft: sessionState.draftText,
                             canSend: canSend,
@@ -436,6 +421,26 @@ struct CompanionView: View {
             Button("Hủy", role: .cancel) {}
         } message: {
             Text("Cuộc trò chuyện hiện tại và bản nháp sẽ được xóa.")
+        }
+        .confirmationDialog(
+            "Bắt đầu phiên chia sẻ mới?",
+            isPresented: Binding(
+                get: { pendingWHO5Confirmation != nil },
+                set: { if !$0 { pendingWHO5Confirmation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let handoff = pendingWHO5Confirmation {
+                Button("Bắt đầu phiên mới") {
+                    pendingWHO5Confirmation = nil
+                    startWHO5HandoffSession(handoff)
+                }
+            }
+            Button("Giữ cuộc trò chuyện cũ", role: .cancel) {
+                pendingWHO5Confirmation = nil
+            }
+        } message: {
+            Text("Cuộc trò chuyện hoặc bản nháp hiện tại sẽ bị thay bằng kết quả Nhìn lại 2 tuần.")
         }
         .confirmationDialog(
             "Thay thế bản nháp hiện tại?",
@@ -903,7 +908,7 @@ struct CompanionView: View {
             increasedContrast: contrast == .increased
         )
         .accessibilityLabel(hasUnseenReply ? "Đọc tin nhắn mới" : "Đến tin nhắn mới nhất")
-        .frame(maxWidth: 640, alignment: .trailing)
+        .frame(maxWidth: AppLayout.readingMaxWidth, alignment: .trailing)
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
     }
@@ -1228,7 +1233,11 @@ struct CompanionView: View {
             return
         }
         pendingWHO5Handoff = nil
-        startWHO5HandoffSession(handoff)
+        if hasConversation {
+            pendingWHO5Confirmation = handoff
+        } else {
+            startWHO5HandoffSession(handoff)
+        }
     }
 
     private func startWHO5HandoffSession(_ handoff: WHO5ChatHandoff) {
@@ -1628,7 +1637,6 @@ private struct CompanionBubble: View, Equatable {
                 .lineSpacing(3)
                 .foregroundStyle(isOutgoing ? .white : .primary)
                 .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
                 .background {
