@@ -431,5 +431,14 @@ export function useSmoothScroll(loadLenis: LenisModuleLoader = defaultLoadLenis)
         window.scrollTo({ top, behavior: immediate ? 'auto' : 'smooth' });
     }, []);
 
-    return { scrollToTarget };
+    const resizeScroll = useCallback(() => {
+        if (typeof window === 'undefined') {
+            return;
+        }
+        const lenis = lenisRef.current as (Lenis & { resize?: () => void }) | null;
+        lenis?.resize?.();
+        emitScroll(window.scrollY, true);
+    }, []);
+
+    return { scrollToTarget, resizeScroll };
 }

@@ -1,4 +1,5 @@
 export type Locale = 'vi' | 'en';
+export type LandingRoute = 'home' | 'devlogs';
 export type LaneId = 'red' | 'orange' | 'yellow' | 'green';
 export type ShowcaseOrientation = 'portrait' | 'landscape';
 export type PlatformId = 'ios' | 'android' | 'web';
@@ -30,6 +31,8 @@ export interface WorkflowStep {
     stepNumber: string;
     title: string;
     body: string;
+    startSeconds: number;
+    endSeconds: number;
 }
 
 export interface BoundaryItem {
@@ -73,6 +76,8 @@ export interface HeroMessages {
     nav: {
         skipToMain: string;
         homeAriaLabel: string;
+        devlogsLabel: string;
+        backHomeLabel: string;
         languageLabel: string;
         themeToDark: string;
         themeToLight: string;
@@ -86,8 +91,47 @@ export interface HeroMessages {
     recovery: {
         sectionsMessage: string;
         footerMessage: string;
+        devlogsMessage: string;
         retryLabel: string;
         hotlineLabel: string;
+    };
+}
+
+export type IconGridStageId = 'grid' | 'shield' | 'cutout' | 'final';
+
+export interface IconGridStage {
+    id: IconGridStageId;
+    stepNumber: string;
+    label: string;
+    caption: string;
+}
+
+export interface IconGridCopy {
+    ariaLabel: string;
+    stagesNavLabel: string;
+    gridToggleLabel: string;
+    specSummary: string;
+    stages: readonly IconGridStage[];
+}
+
+export interface DevlogEntryCopy {
+    id: string;
+    number: string;
+    title: string;
+    paragraphs: readonly string[];
+}
+
+export interface DevlogsBundleCopy {
+    meta: {
+        title: string;
+        description: string;
+    };
+    title: string;
+    backToHome: string;
+    backToTop: string;
+    entryOne: DevlogEntryCopy;
+    entryTwo: DevlogEntryCopy & {
+        iconGrid: IconGridCopy;
     };
 }
 
@@ -115,6 +159,10 @@ export interface SectionMessages {
     };
     workflow: {
         heading: string;
+        src: string;
+        poster: string;
+        alt: string;
+        stepsNavLabel: string;
         items: readonly WorkflowStep[];
     };
     boundaries: {

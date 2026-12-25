@@ -1,8 +1,9 @@
 import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { ChunkLoadFallback } from './ChunkErrorBoundary';
-import { GlobeIcon } from './Icons';
+import { GlobeIcon, LayersIcon, LockIcon, MessageSquareIcon } from './Icons';
 import { RestingShieldIllustration } from './RestingShieldIllustration';
 import { ShowcaseVideo } from './ShowcaseVideo';
+import { WorkflowShowcase } from './WorkflowShowcase';
 import { readPrefersReducedMotion, subscribeReducedMotion } from '../hooks/usePrefersReducedMotion';
 import { subscribeScroll } from '../hooks/useSmoothScroll';
 import { HERO_MESSAGES } from '../i18n/hero';
@@ -11,7 +12,7 @@ import {
     loadSectionMessages,
     tryReloadAfterPreloadError,
 } from '../i18n/loaders';
-import type { Locale, PlatformId, SectionMessages } from '../i18n/types';
+import type { FaqItem, Locale, PlatformId, SectionMessages } from '../i18n/types';
 import './LandingSections.css';
 
 function PlatformIcon({ id }: { id: PlatformId }) {
@@ -30,6 +31,16 @@ function PlatformIcon({ id }: { id: PlatformId }) {
         );
     }
     return <GlobeIcon size={19} />;
+}
+
+function RoleIcon({ id }: { id: 'student' | 'counselor' | 'school' }) {
+    if (id === 'student') {
+        return <LockIcon size={16} />;
+    }
+    if (id === 'counselor') {
+        return <MessageSquareIcon size={16} />;
+    }
+    return <LayersIcon size={16} />;
 }
 
 interface LandingSectionsProps {
@@ -54,6 +65,7 @@ export const LandingSections = memo(function LandingSections({
     const downloadGroupRef = useRef<HTMLDivElement | null>(null);
     const [activeTooltipId, setActiveTooltipId] = useState<PlatformId | null>(null);
     const [dismissedTooltipId, setDismissedTooltipId] = useState<PlatformId | null>(null);
+    const [openFaqIds, setOpenFaqIds] = useState<ReadonlySet<FaqItem['id']>>(() => new Set());
     const [messages, setMessages] = useState<SectionMessages | null>(() => getCachedSectionMessages(locale));
     const [hasLoadError, setHasLoadError] = useState(false);
     const [retryAttempt, setRetryAttempt] = useState(0);
@@ -173,8 +185,8 @@ export const LandingSections = memo(function LandingSections({
                 const centerRatio = (state.baseTop + state.height * 0.5) / viewportHeight;
                 const offset = Math.max(-1, Math.min(1, centerRatio - 0.5)) * 14;
                 const roundedOffset = Math.round(offset * 10) / 10;
-                const nextTransform = `translateY(${roundedOffset.toFixed(1)}px)`;
-                if (nextTransform !== state.lastTransform) {
+                if (roundedOffset !== state.appliedOffset || state.lastTransform === '') {
+                    const nextTransform = `translateY(${roundedOffset.toFixed(1)}px)`;
                     state.element.style.transform = nextTransform;
                     state.lastTransform = nextTransform;
                     state.appliedOffset = roundedOffset;
@@ -317,6 +329,18 @@ export const LandingSections = memo(function LandingSections({
         };
     }, [isContentReady]);
 
+    const handleToggleFaq = useCallback((id: FaqItem['id']) => {
+        setOpenFaqIds((previous) => {
+            const next = new Set(previous);
+            if (next.has(id)) {
+                next.delete(id);
+            } else {
+                next.add(id);
+            }
+            return next;
+        });
+    }, []);
+
     const handleDisabledDownloadClick = (id: PlatformId) => (event: MouseEvent<HTMLButtonElement>) => {
         event.preventDefault();
         setDismissedTooltipId(null);
@@ -440,6 +464,9 @@ export const LandingSections = memo(function LandingSections({
                     <div className="roles-grid" data-scroll-reveal>
                         {messages.roles.items.map((role) => (
                             <article key={role.id} className="role-card">
+                                <span className="role-icon" aria-hidden="true">
+                                    <RoleIcon id={role.id} />
+                                </span>
                                 <h3 className="role-title">{role.title}</h3>
                                 <p className="role-body">{role.body}</p>
                             </article>
@@ -498,17 +525,12 @@ export const LandingSections = memo(function LandingSections({
                         {messages.workflow.heading}
                     </h2>
 
-                    <ol className="workflow-grid" data-scroll-reveal>
-                        {messages.workflow.items.map((item) => (
-                            <li key={item.stepNumber} className="workflow-step">
-                                <span className="workflow-step-number font-tabular" aria-hidden="true">
-                                    {item.stepNumber}
-                                </span>
-                                <h3 className="workflow-step-title">{item.title}</h3>
-                                <p className="workflow-step-body">{item.body}</p>
-                            </li>
-                        ))}
-                    </ol>
+                    <WorkflowShowcase
+                        workflow={messages.workflow}
+                        playLabel={messages.showcase.playVideo}
+                        pauseLabel={messages.showcase.pauseVideo}
+                        replayLabel={messages.showcase.replayVideo}
+                    />
                 </div>
             </section>
 
@@ -536,15 +558,40 @@ export const LandingSections = memo(function LandingSections({
                     </h2>
 
                     <div className="faq-list" data-scroll-reveal>
-                        {messages.faq.items.map((item) => (
-                            <details key={item.id} className="faq-item">
-                                <summary className="faq-question">
-                                    <span>{item.question}</span>
-                                    <span className="faq-toggle-icon" aria-hidden="true" />
-                                </summary>
-                                <p className="faq-answer">{item.answer}</p>
-                            </details>
-                        ))}
+                        {messages.faq.items.map((item) => {
+                            const isOpen = openFaqIds.has(item.id);
+                            const questionId = `faq-question-${item.id}`;
+                            const panelId = `faq-answer-${item.id}`;
+                            return (
+                                <div key={item.id} className={isOpen ? 'faq-item faq-item--open' : 'faq-item'}>
+                                    <h3 className="faq-item-heading">
+                                        <button
+                                            type="button"
+                                            id={questionId}
+                                            className="faq-question"
+                                            aria-expanded={isOpen}
+                                            aria-controls={panelId}
+                                            onClick={() => handleToggleFaq(item.id)}
+                                        >
+                                            <span>{item.question}</span>
+                                            <span className="faq-toggle-icon" aria-hidden="true" />
+                                        </button>
+                                    </h3>
+                                    <div
+                                        id={panelId}
+                                        role="region"
+                                        aria-labelledby={questionId}
+                                        className="faq-answer-panel"
+                                        aria-hidden={!isOpen}
+                                        inert={!isOpen || undefined}
+                                    >
+                                        <div className="faq-answer-inner">
+                                            <p className="faq-answer">{item.answer}</p>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })}
                     </div>
                 </div>
             </section>
@@ -552,7 +599,11 @@ export const LandingSections = memo(function LandingSections({
             <section id="download" className="landing-section download-section" aria-labelledby="download-heading">
                 <div className="section-container">
                     <div className="download-cta" data-scroll-reveal>
-                        <RestingShieldIllustration size={80} />
+                        <div className="download-shield-stage">
+                            <span className="download-shield-ring download-shield-ring--outer" aria-hidden="true" />
+                            <span className="download-shield-ring download-shield-ring--inner" aria-hidden="true" />
+                            <RestingShieldIllustration size={80} />
+                        </div>
                         <h2 id="download-heading" className="download-heading">
                             {downloadCopy.headline}
                         </h2>

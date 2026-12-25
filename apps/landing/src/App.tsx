@@ -3,21 +3,29 @@ import { ChunkErrorBoundary, ChunkLoadFallback } from './components/ChunkErrorBo
 import { HeroSection } from './components/HeroSection';
 import { TopBar } from './components/TopBar';
 import { readPrefersReducedMotion } from './hooks/usePrefersReducedMotion';
+import { useRoute } from './hooks/useRoute';
+import { useRouteTransition } from './hooks/useRouteTransition';
 import { subscribeScroll, useSmoothScroll } from './hooks/useSmoothScroll';
 import { useTheme } from './hooks/useTheme';
 import {
+    evictDevlogsCaches,
+    evictLandingCaches,
     markPreloadErrorObserved,
+    prefetchDevlogsCopy,
     prefetchFooterCopy,
     prefetchLocaleBundles,
     prefetchSectionMessages,
     tryReloadAfterPreloadError,
 } from './i18n/loaders';
+import type { LandingRoute } from './i18n/types';
 import { useLocale } from './i18n/useLocale';
+import './styles/routeTransition.css';
 
 const INTRO_REVEAL_DURATION_MS = 600;
 
 const loadLandingSections = () => import('./components/LandingSections');
 const loadLandingFooter = () => import('./components/LandingFooter');
+const loadDevlogsPage = () => import('./components/DevlogsPage');
 
 export type IntroPhase = 'playing' | 'revealing' | 'done';
 
@@ -35,7 +43,10 @@ function hasDeepLinkHash(): boolean {
     return hash.length > 1 && hash !== '#top';
 }
 
-function readInitialIntroPhase(): IntroPhase {
+function readInitialIntroPhase(initialRoute: LandingRoute): IntroPhase {
+    if (initialRoute !== 'home') {
+        return 'done';
+    }
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
         return 'done';
     }
@@ -60,19 +71,36 @@ function decodeHashElementId(rawHash: string): string | null {
 }
 
 export function App() {
-    const { locale, messages, setLocale } = useLocale();
+    const { route, navigate } = useRoute();
+    const { locale, messages, setLocale } = useLocale(route);
     const { isDark, toggleTheme } = useTheme();
-    const { scrollToTarget } = useSmoothScroll();
+    const { scrollToTarget, resizeScroll } = useSmoothScroll();
     const [isScrolled, setIsScrolled] = useState(false);
-    const [introPhase, setIntroPhase] = useState<IntroPhase>(readInitialIntroPhase);
+    const [introPhase, setIntroPhase] = useState<IntroPhase>(() => readInitialIntroPhase(route));
     const [SectionsComponent, setSectionsComponent] = useState(() => {
-        prefetchSectionMessages(locale);
+        if (route === 'home') {
+            prefetchSectionMessages(locale);
+        }
         return lazy(loadLandingSections);
     });
     const [FooterComponent, setFooterComponent] = useState(() => {
-        prefetchFooterCopy(locale);
+        if (route === 'home') {
+            prefetchFooterCopy(locale);
+        }
         return lazy(loadLandingFooter);
     });
+    const [DevlogsComponent, setDevlogsComponent] = useState(() => {
+        if (route === 'devlogs') {
+            prefetchDevlogsCopy(locale);
+        }
+        return lazy(loadDevlogsPage);
+    });
+    const previousRouteRef = useRef<LandingRoute>(route);
+    const headerRef = useRef<HTMLElement | null>(null);
+    const stageRef = useRef<HTMLDivElement | null>(null);
+    const overlayRef = useRef<HTMLDivElement | null>(null);
+    const vignetteRef = useRef<HTMLDivElement | null>(null);
+    const flashRef = useRef<HTMLDivElement | null>(null);
     const pendingNavigationRef = useRef<PendingHashNavigation | null>(
         hasDeepLinkHash()
             ? { hash: window.location.hash, immediate: true, focusTarget: false }
@@ -80,8 +108,30 @@ export function App() {
     );
 
     useEffect(() => {
+        if (route === 'devlogs') {
+            prefetchDevlogsCopy(locale);
+            return;
+        }
         prefetchLocaleBundles(locale);
-    }, [locale]);
+    }, [locale, route]);
+
+    useEffect(() => {
+        if (previousRouteRef.current === route) {
+            return;
+        }
+        previousRouteRef.current = route;
+        if (route === 'devlogs') {
+            setIntroPhase('done');
+            evictLandingCaches();
+        } else {
+            setIntroPhase('done');
+            evictDevlogsCaches();
+        }
+        if (!pendingNavigationRef.current) {
+            scrollToTarget(0, { immediate: true });
+        }
+        resizeScroll();
+    }, [resizeScroll, route, scrollToTarget]);
 
     useEffect(() => {
         if (typeof window === 'undefined') {
@@ -108,6 +158,14 @@ export function App() {
         }
         prefetchFooterCopy(locale);
         setFooterComponent(() => lazy(loadLandingFooter));
+    }, [locale]);
+
+    const handleRetryDevlogsChunk = useCallback(() => {
+        if (tryReloadAfterPreloadError()) {
+            return;
+        }
+        prefetchDevlogsCopy(locale);
+        setDevlogsComponent(() => lazy(loadDevlogsPage));
     }, [locale]);
 
     useEffect(() => {
@@ -165,6 +223,11 @@ export function App() {
         }
     }, [focusResolvedTarget, scrollToTarget]);
 
+    const handleViewMounted = useCallback(() => {
+        resizeScroll();
+        flushPendingNavigation();
+    }, [flushPendingNavigation, resizeScroll]);
+
     useEffect(() => {
         flushPendingNavigation();
         const handleHashChange = () => {
@@ -198,6 +261,42 @@ export function App() {
         return subscribeScroll(updateScrolled);
     }, []);
 
+    const commitRouteNavigation = useCallback(
+        (nextRoute: LandingRoute) => {
+            pendingNavigationRef.current = null;
+            navigate(nextRoute, locale);
+        },
+        [locale, navigate],
+    );
+
+    const { startRouteTransition } = useRouteTransition({
+        currentRoute: route,
+        headerRef,
+        stageRef,
+        overlayRef,
+        vignetteRef,
+        flashRef,
+        onCommitRoute: commitRouteNavigation,
+    });
+
+    const handleNavigateRoute = useCallback(
+        (nextRoute: LandingRoute) => {
+            if (nextRoute === route) {
+                return;
+            }
+            if (nextRoute === 'devlogs') {
+                void loadDevlogsPage();
+                prefetchDevlogsCopy(locale);
+            } else {
+                void loadLandingSections();
+                void loadLandingFooter();
+                prefetchLocaleBundles(locale);
+            }
+            startRouteTransition(nextRoute);
+        },
+        [locale, route, startRouteTransition],
+    );
+
     const handleExplore = useCallback(() => {
         if (document.getElementById('showcase')) {
             scrollToTarget('#showcase');
@@ -215,26 +314,29 @@ export function App() {
         scrollToTarget(0);
     }, [scrollToTarget]);
 
-    const isIntroPlaying = introPhase === 'playing';
+    const isDevlogsRoute = route === 'devlogs';
+    const isIntroPlaying = !isDevlogsRoute && introPhase === 'playing';
+    const skipTargetHash = isDevlogsRoute ? '#devlogs-main' : '#showcase';
 
     return (
-        <div className="app-shell" data-intro-phase={introPhase}>
+        <div className="app-shell" data-intro-phase={isDevlogsRoute ? 'done' : introPhase}>
             <a
-                href="#showcase"
+                href={skipTargetHash}
                 className="skip-link"
                 onClick={(event) => {
                     event.preventDefault();
                     if (introPhase !== 'done') {
                         handleIntroReveal(true);
                     }
-                    const target = document.getElementById('showcase');
+                    const targetId = skipTargetHash.slice(1);
+                    const target = document.getElementById(targetId);
                     if (target) {
-                        scrollToTarget('#showcase');
+                        scrollToTarget(skipTargetHash);
                         focusResolvedTarget(target);
                         return;
                     }
                     pendingNavigationRef.current = {
-                        hash: '#showcase',
+                        hash: skipTargetHash,
                         immediate: false,
                         focusTarget: true,
                     };
@@ -244,66 +346,105 @@ export function App() {
             </a>
 
             <TopBar
+                route={route}
                 locale={locale}
                 messages={messages.nav}
                 isDark={isDark}
                 isIntroPlaying={isIntroPlaying}
+                headerRef={headerRef}
                 onLocaleChange={setLocale}
                 onToggleTheme={toggleTheme}
+                onNavigate={handleNavigateRoute}
                 onBackToTop={handleBackToTop}
             />
 
-            <main>
-                <HeroSection
-                    messages={messages.hero}
-                    isDark={isDark}
-                    isScrolled={isScrolled}
-                    introPhase={introPhase}
-                    onIntroReveal={handleIntroReveal}
-                    onExplore={handleExplore}
-                />
-
-                <div className="landing-content" inert={isIntroPlaying || undefined}>
-                    <ChunkErrorBoundary
-                        onRetry={handleRetrySectionsChunk}
-                        fallback={(retry) => (
-                            <ChunkLoadFallback
-                                message={messages.recovery.sectionsMessage}
-                                retryLabel={messages.recovery.retryLabel}
-                                hotlineLabel={messages.recovery.hotlineLabel}
-                                onRetry={retry}
+            <div ref={stageRef} className="app-route-stage">
+                {isDevlogsRoute ? (
+                    <main>
+                        <ChunkErrorBoundary
+                            onRetry={handleRetryDevlogsChunk}
+                            fallback={(retry) => (
+                                <div className="devlogs-fallback-wrap">
+                                    <ChunkLoadFallback
+                                        message={messages.recovery.devlogsMessage}
+                                        retryLabel={messages.recovery.retryLabel}
+                                        hotlineLabel={messages.recovery.hotlineLabel}
+                                        onRetry={retry}
+                                    />
+                                </div>
+                            )}
+                        >
+                            <Suspense fallback={<div className="landing-sections-fallback" aria-hidden="true" />}>
+                                <DevlogsComponent
+                                    locale={locale}
+                                    onNavigateHome={() => handleNavigateRoute('home')}
+                                    onScrollToTarget={scrollToTarget}
+                                    onPageMounted={handleViewMounted}
+                                />
+                            </Suspense>
+                        </ChunkErrorBoundary>
+                    </main>
+                ) : (
+                    <>
+                        <main>
+                            <HeroSection
+                                messages={messages.hero}
+                                isDark={isDark}
+                                isScrolled={isScrolled}
+                                introPhase={introPhase}
+                                onIntroReveal={handleIntroReveal}
+                                onExplore={handleExplore}
                             />
-                        )}
-                    >
-                        <Suspense fallback={<div className="landing-sections-fallback" aria-hidden="true" />}>
-                            <SectionsComponent
-                                locale={locale}
-                                onSectionsMounted={flushPendingNavigation}
-                            />
-                        </Suspense>
-                    </ChunkErrorBoundary>
-                </div>
-            </main>
 
-            <div className="landing-bottom" inert={isIntroPlaying || undefined}>
-                <ChunkErrorBoundary
-                    onRetry={handleRetryFooterChunk}
-                    fallback={(retry) => (
-                        <ChunkLoadFallback
-                            message={messages.recovery.footerMessage}
-                            retryLabel={messages.recovery.retryLabel}
-                            hotlineLabel={messages.recovery.hotlineLabel}
-                            onRetry={retry}
-                        />
-                    )}
-                >
-                    <Suspense fallback={null}>
-                        <FooterComponent
-                            locale={locale}
-                            onBackToTop={handleBackToTop}
-                        />
-                    </Suspense>
-                </ChunkErrorBoundary>
+                            <div className="landing-content" inert={isIntroPlaying || undefined}>
+                                <ChunkErrorBoundary
+                                    onRetry={handleRetrySectionsChunk}
+                                    fallback={(retry) => (
+                                        <ChunkLoadFallback
+                                            message={messages.recovery.sectionsMessage}
+                                            retryLabel={messages.recovery.retryLabel}
+                                            hotlineLabel={messages.recovery.hotlineLabel}
+                                            onRetry={retry}
+                                        />
+                                    )}
+                                >
+                                    <Suspense fallback={<div className="landing-sections-fallback" aria-hidden="true" />}>
+                                        <SectionsComponent
+                                            locale={locale}
+                                            onSectionsMounted={handleViewMounted}
+                                        />
+                                    </Suspense>
+                                </ChunkErrorBoundary>
+                            </div>
+                        </main>
+
+                        <div className="landing-bottom" inert={isIntroPlaying || undefined}>
+                            <ChunkErrorBoundary
+                                onRetry={handleRetryFooterChunk}
+                                fallback={(retry) => (
+                                    <ChunkLoadFallback
+                                        message={messages.recovery.footerMessage}
+                                        retryLabel={messages.recovery.retryLabel}
+                                        hotlineLabel={messages.recovery.hotlineLabel}
+                                        onRetry={retry}
+                                    />
+                                )}
+                            >
+                                <Suspense fallback={null}>
+                                    <FooterComponent
+                                        locale={locale}
+                                        onBackToTop={handleBackToTop}
+                                    />
+                                </Suspense>
+                            </ChunkErrorBoundary>
+                        </div>
+                    </>
+                )}
+            </div>
+
+            <div ref={overlayRef} className="route-switch-overlay" aria-hidden="true">
+                <div ref={vignetteRef} className="route-switch-vignette" />
+                <div ref={flashRef} className="route-switch-flash" />
             </div>
         </div>
     );

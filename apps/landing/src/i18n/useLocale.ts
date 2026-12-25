@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { HERO_MESSAGES } from './hero';
-import type { HeroMessages, Locale } from './types';
+import type { HeroMessages, LandingRoute, Locale } from './types';
 
 const LOCALE_KEY = 'keben_landing_locale';
 
@@ -36,19 +36,41 @@ function syncLinkTag(selector: string, href: string): void {
     }
 }
 
-function resolveCanonicalUrl(locale: Locale): string {
-    const alternateLink = document.querySelector<HTMLLinkElement>(
-        `link[rel="alternate"][hreflang="${locale}"]`,
-    );
-    const alternateHref = alternateLink?.getAttribute('href');
-    if (alternateHref) {
-        return alternateHref;
+const DEVLOGS_META: Record<Locale, { title: string; description: string }> = {
+    vi: {
+        title: 'Devlogs · Kề Bên',
+        description: 'Ghi chép quá trình làm ứng dụng Kề Bên và cách thiết kế biểu tượng chiếc khiên 01.',
+    },
+    en: {
+        title: 'Devlogs · Kề Bên',
+        description: 'Build notes on why we created Kề Bên and how we constructed the 01 shield app icon.',
+    },
+};
+
+function resolveCanonicalUrl(locale: Locale, route: LandingRoute): string {
+    if (route === 'home') {
+        const alternateLink = document.querySelector<HTMLLinkElement>(
+            `link[rel="alternate"][hreflang="${locale}"]`,
+        );
+        const alternateHref = alternateLink?.getAttribute('href');
+        if (alternateHref) {
+            return alternateHref;
+        }
     }
-    const origin =
+    const alternateBase = document
+        .querySelector<HTMLLinkElement>('link[rel="alternate"][hreflang="vi"]')
+        ?.getAttribute('href');
+    let origin =
         typeof window !== 'undefined' && window.location.origin && window.location.origin !== 'null'
             ? window.location.origin
             : '';
-    return locale === 'en' ? `${origin}/?lang=en` : `${origin}/`;
+    if (alternateBase) {
+        try {
+            origin = new URL(alternateBase).origin;
+        } catch {}
+    }
+    const basePath = route === 'devlogs' ? '/devlogs' : '/';
+    return locale === 'en' ? `${origin}${basePath}?lang=en` : `${origin}${basePath}`;
 }
 
 function syncLocaleQueryParam(nextLocale: Locale): void {
@@ -75,7 +97,7 @@ function syncLocaleQueryParam(nextLocale: Locale): void {
     }
 }
 
-export function useLocale(): {
+export function useLocale(route: LandingRoute = 'home'): {
     locale: Locale;
     messages: HeroMessages;
     setLocale: (nextLocale: Locale) => void;
@@ -93,22 +115,23 @@ export function useLocale(): {
     }, []);
 
     const messages = HERO_MESSAGES[locale];
+    const activeMeta = route === 'devlogs' ? DEVLOGS_META[locale] : messages.meta;
 
     useEffect(() => {
-        const canonicalUrl = resolveCanonicalUrl(locale);
+        const canonicalUrl = resolveCanonicalUrl(locale, route);
         document.documentElement.lang = locale;
-        document.title = messages.meta.title;
+        document.title = activeMeta.title;
         syncLinkTag('link[rel="canonical"]', canonicalUrl);
-        syncMetaTag('meta[name="description"]', messages.meta.description);
-        syncMetaTag('meta[property="og:title"]', messages.meta.title);
-        syncMetaTag('meta[property="og:description"]', messages.meta.description);
+        syncMetaTag('meta[name="description"]', activeMeta.description);
+        syncMetaTag('meta[property="og:title"]', activeMeta.title);
+        syncMetaTag('meta[property="og:description"]', activeMeta.description);
         syncMetaTag('meta[property="og:url"]', canonicalUrl);
-        syncMetaTag('meta[property="og:image:alt"]', messages.meta.title);
+        syncMetaTag('meta[property="og:image:alt"]', activeMeta.title);
         syncMetaTag('meta[property="og:locale"]', locale === 'en' ? 'en_US' : 'vi_VN');
         syncMetaTag('meta[property="og:locale:alternate"]', locale === 'en' ? 'vi_VN' : 'en_US');
-        syncMetaTag('meta[name="twitter:title"]', messages.meta.title);
-        syncMetaTag('meta[name="twitter:description"]', messages.meta.description);
-    }, [locale, messages.meta.description, messages.meta.title]);
+        syncMetaTag('meta[name="twitter:title"]', activeMeta.title);
+        syncMetaTag('meta[name="twitter:description"]', activeMeta.description);
+    }, [activeMeta.description, activeMeta.title, locale, route]);
 
     return { locale, messages, setLocale };
 }

@@ -93,26 +93,38 @@ export const SECTION_MESSAGES_EN: SectionMessages = {
     },
     workflow: {
         heading: 'What happens after a report',
+        src: '/media/web-workflow.mp4',
+        poster: '/media/web-workflow-poster.webp',
+        alt: 'Screen recording of what happens after a report is submitted on Kề Bên',
+        stepsNavLabel: 'Steps after submitting a report',
         items: [
             {
                 stepNumber: '01',
                 title: 'Receive a case code',
                 body: 'The app assigns a private KB code and places the report into a priority lane from three short risk questions.',
+                startSeconds: 0,
+                endSeconds: 4.5,
             },
             {
                 stepNumber: '02',
                 title: 'Reply two-way',
                 body: 'A counselor responds directly inside the case thread. Students stay anonymous and only meet in person when they choose to.',
+                startSeconds: 4.5,
+                endSeconds: 9,
             },
             {
                 stepNumber: '03',
                 title: 'Verify and coordinate',
                 body: 'Reports never trigger automatic punishment. When on-campus support or family contact is needed, the counselor shares only the necessary details with the school contact.',
+                startSeconds: 9,
+                endSeconds: 13.5,
             },
             {
                 stepNumber: '04',
                 title: 'Close with a recorded outcome',
                 body: 'A case closes only with a written outcome. Students can also close or permanently delete their own reports at any time.',
+                startSeconds: 13.5,
+                endSeconds: 18,
             },
         ],
     },

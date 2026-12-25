@@ -1,6 +1,13 @@
 import { readPrefersReducedMotion, subscribeReducedMotion } from '../../hooks/usePrefersReducedMotion';
 import { parseHexColor, rasterizeGlyphAtlasBitmap, rgbToOklab } from './colorAndAtlas';
-import { advancePointerSamples, createPointerSamplePool, pushPointerSampleFront } from './pointerPool';
+import {
+    advancePointerSamples,
+    createPointerSamplePool,
+    getPointerHeadAge,
+    getPointerHeadX,
+    getPointerHeadY,
+    pushPointerSampleFront,
+} from './pointerPool';
 import {
     ATLAS_CELL_HEIGHT,
     ATLAS_CELL_WIDTH,
@@ -968,23 +975,26 @@ export function createAsciiBackdropEngine(
             return;
         }
         const hasHead = trail.count > 0;
-        const head = hasHead ? trail.items[0] : null;
+        let headX = 0;
+        let headY = 0;
+        let headAge = 0;
         let distanceSquared = Infinity;
-        if (head) {
-            const deltaX = pointer.coordX - head.coordX;
-            const deltaY = pointer.coordY - head.coordY;
+        if (hasHead) {
+            headX = getPointerHeadX(trail);
+            headY = getPointerHeadY(trail);
+            headAge = getPointerHeadAge(trail);
+            const deltaX = pointer.coordX - headX;
+            const deltaY = pointer.coordY - headY;
             distanceSquared = deltaX * deltaX + deltaY * deltaY;
             if (distanceSquared < TRAIL_STEP_SQUARED) {
                 return;
             }
         }
         lastPointerSampleAt = now;
-        if (head && head.age < 0.1) {
+        if (hasHead && headAge < 0.1) {
             const distance = Math.sqrt(distanceSquared);
             const steps = Math.min(2, Math.floor(distance / (TRAIL_STEP * 2)));
             if (steps > 0) {
-                const headX = head.coordX;
-                const headY = head.coordY;
                 const spanX = pointer.coordX - headX;
                 const spanY = pointer.coordY - headY;
                 for (let stepIndex = 1; stepIndex <= steps; stepIndex += 1) {

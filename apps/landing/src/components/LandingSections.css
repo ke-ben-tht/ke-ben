@@ -91,7 +91,15 @@
 
 .showcase-item {
     padding: clamp(44px, 6vw, 76px) 0;
-    border-bottom: 1px solid var(--divider-line);
+    border-bottom: 1px solid transparent;
+    border-image: linear-gradient(
+            90deg,
+            transparent 0%,
+            var(--divider-line) 12%,
+            var(--divider-line) 88%,
+            transparent 100%
+        )
+        1;
 }
 
 .showcase-item:first-child {
@@ -162,21 +170,36 @@
     border: 1px solid var(--divider-line);
     background: var(--bg-elevated);
     box-shadow:
-        0 16px 36px -18px rgba(17, 22, 34, 0.14),
-        0 2px 6px rgba(17, 22, 34, 0.05);
+        0 18px 40px -20px rgba(17, 22, 34, 0.16),
+        0 4px 10px -4px rgba(17, 22, 34, 0.06),
+        0 0 0 1px rgba(255, 255, 255, 0.65) inset;
 }
 
 :root[data-theme='dark'] .showcase-frame {
     border-color: rgba(255, 255, 255, 0.14);
     box-shadow:
-        0 24px 54px -18px rgba(0, 0, 0, 0.56),
-        0 1px 4px rgba(0, 0, 0, 0.34);
+        0 26px 56px -18px rgba(0, 0, 0, 0.6),
+        0 1px 4px rgba(0, 0, 0, 0.36),
+        0 1px 0 rgba(255, 255, 255, 0.08) inset;
 }
 
 .showcase-frame--portrait {
     width: 100%;
     max-width: 304px;
-    border-radius: 28px;
+    border-radius: 30px;
+    box-shadow:
+        0 24px 48px -22px rgba(17, 22, 34, 0.2),
+        0 4px 12px -4px rgba(17, 22, 34, 0.08),
+        0 0 0 5px rgba(20, 24, 31, 0.045),
+        0 0 0 1px rgba(255, 255, 255, 0.7) inset;
+}
+
+:root[data-theme='dark'] .showcase-frame--portrait {
+    box-shadow:
+        0 28px 60px -20px rgba(0, 0, 0, 0.66),
+        0 1px 4px rgba(0, 0, 0, 0.38),
+        0 0 0 5px rgba(255, 255, 255, 0.05),
+        0 1px 0 rgba(255, 255, 255, 0.1) inset;
 }
 
 .showcase-frame--landscape {
@@ -203,6 +226,14 @@
 .boundaries-section,
 .faq-section {
     border-top: 1px solid var(--divider-line);
+}
+
+.download-section {
+    background-color: rgba(20, 24, 31, 0.022);
+}
+
+:root[data-theme='dark'] .download-section {
+    background-color: rgba(255, 255, 255, 0.022);
 }
 
 .section-heading {
@@ -239,15 +270,34 @@
     border: 1px solid var(--divider-line);
     border-radius: 16px;
     background: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(17, 22, 34, 0.04), 0 10px 28px -22px rgba(17, 22, 34, 0.18);
     overflow: hidden;
 }
 
+:root[data-theme='dark'] .roles-grid,
+:root[data-theme='dark'] .lanes-table-wrap,
+:root[data-theme='dark'] .faq-list {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
 .role-card {
-    padding: clamp(20px, 2.8vw, 28px);
+    padding: clamp(22px, 2.8vw, 30px);
     border-right: 1px solid var(--divider-line);
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--space-3);
+}
+
+.role-icon {
+    display: inline-grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    margin-bottom: var(--space-1);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    color: var(--ink-muted);
 }
 
 .role-card:last-child {
@@ -255,7 +305,6 @@
 }
 
 .role-title,
-.workflow-step-title,
 .boundary-title {
     margin: 0;
     font-family: var(--font-display);
@@ -267,7 +316,6 @@
 }
 
 .role-body,
-.workflow-step-body,
 .boundary-body {
     margin: 0;
     font-size: var(--text-base);
@@ -276,81 +324,58 @@
     color: var(--ink-secondary);
 }
 
-.workflow-grid {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    border: 1px solid var(--divider-line);
-    border-radius: 16px;
-    background: var(--bg-surface);
-    overflow: hidden;
-}
-
-.workflow-step {
-    padding: clamp(20px, 2.8vw, 28px);
-    border-right: 1px solid var(--divider-line);
-    border-bottom: 1px solid var(--divider-line);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-}
-
-.workflow-step-number {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: var(--accent-ink);
-}
-
 .boundaries-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    border: 1px solid var(--divider-line);
-    border-radius: 16px;
-    background: var(--bg-surface);
-    overflow: hidden;
+    column-gap: clamp(28px, 5vw, 64px);
+    row-gap: clamp(24px, 3.6vw, 40px);
 }
 
 .boundary-card {
-    padding: clamp(20px, 2.8vw, 28px);
-    border-right: 1px solid var(--divider-line);
-    border-bottom: 1px solid var(--divider-line);
+    padding: 20px 0 4px;
+    border-top: 1px solid var(--border-strong);
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-}
-
-@media (min-width: 769px) {
-    .workflow-step:nth-child(2n),
-    .boundary-card:nth-child(2n) {
-        border-right: 0;
-    }
-
-    .workflow-step:nth-last-child(-n + 2),
-    .boundary-card:nth-last-child(-n + 2) {
-        border-bottom: 0;
-    }
 }
 
 .faq-list {
     border: 1px solid var(--divider-line);
     border-radius: 16px;
     background: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(17, 22, 34, 0.04), 0 10px 28px -22px rgba(17, 22, 34, 0.18);
     overflow: hidden;
 }
 
 .faq-item {
     border-bottom: 1px solid var(--divider-line);
+    transition:
+        box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
+        background-color 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.faq-item--open {
+    box-shadow: inset 2px 0 0 var(--accent);
+    background: rgba(15, 107, 245, 0.022);
+}
+
+:root[data-theme='dark'] .faq-item--open {
+    background: rgba(107, 184, 255, 0.042);
 }
 
 .faq-item:last-child {
     border-bottom: 0;
 }
 
+.faq-item-heading {
+    margin: 0;
+}
+
 .faq-question {
-    list-style: none;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    text-align: left;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -367,6 +392,7 @@
 }
 
 .faq-question:focus-visible {
+    outline: 2px solid var(--focus-outline);
     outline-offset: -3px;
 }
 
@@ -375,13 +401,9 @@
     border-top-right-radius: 15px;
 }
 
-.faq-item:last-child:not([open]) .faq-question {
+.faq-item:last-child:not(.faq-item--open) .faq-question {
     border-bottom-left-radius: 15px;
     border-bottom-right-radius: 15px;
-}
-
-.faq-question::-webkit-details-marker {
-    display: none;
 }
 
 @media (hover: hover) {
@@ -396,6 +418,13 @@
     height: 14px;
     flex-shrink: 0;
     color: var(--ink-muted);
+    transition:
+        color 240ms cubic-bezier(0.22, 1, 0.36, 1),
+        transform 100ms ease-out;
+}
+
+.faq-question:active .faq-toggle-icon {
+    transform: scale(0.86);
 }
 
 .faq-toggle-icon::before,
@@ -409,16 +438,43 @@
     border-radius: 1px;
     background: currentColor;
     transform: translate(-50%, -50%);
-    transition: transform 200ms var(--ease-out-standard), opacity 200ms var(--ease-out-standard);
+    transition:
+        transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .faq-toggle-icon::after {
     transform: translate(-50%, -50%) rotate(90deg);
 }
 
-.faq-item[open] .faq-toggle-icon::after {
-    transform: translate(-50%, -50%) rotate(0deg);
+.faq-item--open .faq-toggle-icon {
+    color: var(--accent-ink);
+}
+
+.faq-item--open .faq-toggle-icon::after {
+    transform: translate(-50%, -50%) rotate(0deg) scaleX(0.45);
     opacity: 0;
+}
+
+.faq-answer-panel {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition:
+        grid-template-rows 340ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.faq-item--open .faq-answer-panel {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition:
+        grid-template-rows 380ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 320ms cubic-bezier(0.22, 1, 0.36, 1) 45ms;
+}
+
+.faq-answer-inner {
+    overflow: hidden;
 }
 
 .faq-answer {
@@ -429,6 +485,12 @@
     line-height: 1.65;
     text-wrap: pretty;
     color: var(--ink-secondary);
+    transform: translateY(-6px);
+    transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.faq-item--open .faq-answer {
+    transform: translateY(0);
 }
 
 .lanes-table-wrap {
@@ -436,6 +498,7 @@
     border: 1px solid var(--divider-line);
     border-radius: 16px;
     background: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(17, 22, 34, 0.04), 0 10px 28px -22px rgba(17, 22, 34, 0.18);
     overflow: hidden;
 }
 
@@ -546,7 +609,7 @@
 
 .download-section {
     border-top: 1px solid var(--divider-line);
-    padding-bottom: 0;
+    padding-bottom: clamp(56px, 7vw, 84px);
 }
 
 .download-cta {
@@ -557,6 +620,36 @@
     align-items: center;
     text-align: center;
     gap: var(--space-4);
+}
+
+.download-shield-stage {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 184px;
+    height: 152px;
+}
+
+.download-shield-ring {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    border: 1px solid var(--divider-line);
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+}
+
+.download-shield-ring--inner {
+    width: 124px;
+    height: 124px;
+    opacity: 0.72;
+}
+
+.download-shield-ring--outer {
+    width: 168px;
+    height: 168px;
+    opacity: 0.36;
 }
 
 .resting-shield-svg {
@@ -634,7 +727,9 @@
     color: var(--ink-on-accent);
     text-align: left;
     cursor: not-allowed;
-    box-shadow: 0 12px 26px -14px rgba(11, 94, 215, 0.56);
+    box-shadow:
+        0 12px 26px -14px rgba(11, 94, 215, 0.56),
+        inset 0 1px 0 rgba(255, 255, 255, 0.22);
     transition:
         background-color 180ms var(--ease-out-standard),
         border-color 180ms var(--ease-out-standard),
@@ -744,22 +839,23 @@
     }
 
     .roles-grid,
-    .workflow-grid,
     .boundaries-grid {
         grid-template-columns: 1fr;
     }
 
-    .role-card,
-    .workflow-step,
-    .boundary-card {
+    .role-card {
         border-right: 0;
         border-bottom: 1px solid var(--divider-line);
     }
 
-    .role-card:last-child,
-    .workflow-step:last-child,
-    .boundary-card:last-child {
+    .role-card:last-child {
         border-bottom: 0;
+    }
+
+    .boundary-card {
+        border-top: 1px solid var(--border-strong);
+        border-bottom: 0;
+        padding: 18px 0 2px;
     }
 }
 
@@ -838,10 +934,19 @@
         transition: none;
     }
 
+    .faq-item,
     .faq-question,
+    .faq-toggle-icon,
     .faq-toggle-icon::before,
-    .faq-toggle-icon::after {
+    .faq-toggle-icon::after,
+    .faq-answer-panel,
+    .faq-answer {
         transition: none;
+    }
+
+    .faq-question:active .faq-toggle-icon,
+    .faq-answer {
+        transform: none;
     }
 
     .download-cta.is-revealed .resting-shield-legs {
@@ -881,11 +986,17 @@
         display: none;
     }
 
-    details.faq-item::details-content {
-        content-visibility: visible;
+    .faq-answer-panel {
+        grid-template-rows: 1fr;
+        opacity: 1;
     }
 
-    .faq-toggle-icon {
+    .faq-answer {
+        transform: none;
+    }
+
+    .faq-toggle-icon,
+    .download-shield-ring {
         display: none;
     }
 }

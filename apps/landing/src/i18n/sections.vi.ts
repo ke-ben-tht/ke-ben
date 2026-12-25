@@ -93,26 +93,38 @@ export const SECTION_MESSAGES_VI: SectionMessages = {
     },
     workflow: {
         heading: 'Sau khi gửi báo cáo',
+        src: '/media/web-workflow.mp4',
+        poster: '/media/web-workflow-poster.webp',
+        alt: 'Bản ghi màn hình quy trình xử lý sau khi gửi báo cáo trên Kề Bên',
+        stepsNavLabel: 'Các bước sau khi gửi báo cáo',
         items: [
             {
                 stepNumber: '01',
                 title: 'Nhận mã vụ việc',
                 body: 'Hệ thống cấp một mã KB riêng và xếp vào làn ưu tiên dựa trên ba câu hỏi ngắn về mức độ rủi ro.',
+                startSeconds: 0,
+                endSeconds: 4.5,
             },
             {
                 stepNumber: '02',
                 title: 'Trao đổi hai chiều',
                 body: 'Tư vấn viên phản hồi trực tiếp trong khung chat của vụ việc. Học sinh giữ ẩn danh và chỉ chọn gặp trực tiếp khi sẵn sàng.',
+                startSeconds: 4.5,
+                endSeconds: 9,
             },
             {
                 stepNumber: '03',
                 title: 'Xác minh và phối hợp',
                 body: 'Báo cáo không tự động chuyển thành hình thức kỷ luật. Khi cần can thiệp tại trường hoặc gặp gia đình, tư vấn viên chuyển phần thông tin cần thiết sang đầu mối nhà trường.',
+                startSeconds: 9,
+                endSeconds: 13.5,
             },
             {
                 stepNumber: '04',
                 title: 'Đóng hồ sơ có kết quả',
                 body: 'Vụ việc chỉ đóng khi đã ghi rõ kết quả xử lý. Học sinh cũng có quyền tự đóng hoặc xóa vĩnh viễn hồ sơ mình đã gửi.',
+                startSeconds: 13.5,
+                endSeconds: 18,
             },
         ],
     },

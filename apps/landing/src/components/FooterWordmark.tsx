@@ -118,6 +118,7 @@ export const FooterWordmark = memo(function FooterWordmark({
 }: FooterWordmarkProps) {
     const wordmarkWrapRef = useRef<HTMLDivElement | null>(null);
     const glyphRefs = useRef<(HTMLSpanElement | null)[]>([]);
+    const glyphFillRefs = useRef<(HTMLSpanElement | null)[]>([]);
     const springsRef = useRef<GlyphSpring[]>(createSprings());
     const scrambleSlotsRef = useRef<GlyphScrambleSlot[]>(createScrambleSlots());
     const widthsLockedRef = useRef<boolean>(false);
@@ -152,8 +153,8 @@ export const FooterWordmark = memo(function FooterWordmark({
             if (GLYPHS[index] === ' ') {
                 continue;
             }
-            const node = glyphRefs.current[index];
-            setGlyphText(node, GLYPHS[index]);
+            const fillNode = glyphFillRefs.current[index];
+            setGlyphText(fillNode, GLYPHS[index]);
         }
         unlockGlyphWidths();
     }, [unlockGlyphWidths]);
@@ -218,21 +219,22 @@ export const FooterWordmark = memo(function FooterWordmark({
                     continue;
                 }
                 const node = glyphRefs.current[index];
+                const fillNode = glyphFillRefs.current[index];
                 const slot = slots[index];
                 if (slot.active) {
                     const elapsedMs = now - slot.startMs;
                     if (slot.phase === 0 && elapsedMs >= 0) {
                         springs[index].velocityY = -380;
                         springs[index].rotationVelocity = index % 2 === 0 ? -95 : 95;
-                        setGlyphText(node, slot.firstDigit);
+                        setGlyphText(fillNode, slot.firstDigit);
                         slot.phase = 1;
                     }
                     if (slot.phase === 1 && elapsedMs >= 95) {
-                        setGlyphText(node, slot.secondDigit);
+                        setGlyphText(fillNode, slot.secondDigit);
                         slot.phase = 2;
                     }
                     if (slot.phase === 2 && elapsedMs >= 200) {
-                        setGlyphText(node, GLYPHS[index]);
+                        setGlyphText(fillNode, GLYPHS[index]);
                         slot.active = false;
                         slot.phase = 0;
                     } else {
@@ -616,7 +618,18 @@ export const FooterWordmark = memo(function FooterWordmark({
                                         : 'footer-glyph'
                                 }
                             >
-                                {glyph === ' ' ? '\u00A0' : glyph}
+                                {glyph === ' ' ? (
+                                    '\u00A0'
+                                ) : (
+                                    <span
+                                        ref={(node) => {
+                                            glyphFillRefs.current[index] = node;
+                                        }}
+                                        className="footer-glyph-fill"
+                                    >
+                                        {glyph}
+                                    </span>
+                                )}
                             </span>
                         ))}
                     </span>

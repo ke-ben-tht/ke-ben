@@ -5,32 +5,51 @@ export interface CachedGlyphAtlasBitmap {
     count: number;
 }
 
-const MAX_CACHED_ATLASES = 4;
+const MAX_CACHED_ATLASES = 2;
+const MAX_CACHED_COLORS = 32;
 const FONT_SCALE = 0.68;
 const DEFAULT_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
-const parsedColorCache = new Map<string, [number, number, number]>();
+const parsedColorCache = new Map<string, readonly [number, number, number]>();
+const oklabColorCache = new Map<string, readonly [number, number, number]>();
 const glyphAtlasBitmapCache = new Map<string, CachedGlyphAtlasBitmap>();
+
+function setBoundedEntry<V>(cache: Map<string, V>, key: string, value: V, limit: number): void {
+    if (cache.size >= limit && !cache.has(key)) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+            cache.delete(oldestKey);
+        }
+    }
+    cache.set(key, value);
+}
 
 function toLinearChannel(channel: number): number {
     return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
 }
 
-export function rgbToOklab([red, green, blue]: readonly [number, number, number]): [number, number, number] {
+export function rgbToOklab([red, green, blue]: readonly [number, number, number]): readonly [number, number, number] {
+    const cacheKey = `${red},${green},${blue}`;
+    const cached = oklabColorCache.get(cacheKey);
+    if (cached) {
+        return cached;
+    }
     const linearRed = toLinearChannel(red);
     const linearGreen = toLinearChannel(green);
     const linearBlue = toLinearChannel(blue);
     const longCone = Math.cbrt(0.4122214708 * linearRed + 0.5363325363 * linearGreen + 0.0514459929 * linearBlue);
     const mediumCone = Math.cbrt(0.2119034982 * linearRed + 0.6806995451 * linearGreen + 0.1073969566 * linearBlue);
     const shortCone = Math.cbrt(0.0883024619 * linearRed + 0.2817188376 * linearGreen + 0.6299787005 * linearBlue);
-    return [
+    const result: readonly [number, number, number] = [
         0.2104542553 * longCone + 0.793617785 * mediumCone - 0.0040720468 * shortCone,
         1.9779984951 * longCone - 2.428592205 * mediumCone + 0.4505937099 * shortCone,
         0.0259040371 * longCone + 0.7827717662 * mediumCone - 0.808675766 * shortCone,
     ];
+    setBoundedEntry(oklabColorCache, cacheKey, result, MAX_CACHED_COLORS);
+    return result;
 }
 
-export function parseHexColor(rawColor: string): [number, number, number] {
+export function parseHexColor(rawColor: string): readonly [number, number, number] {
     const cached = parsedColorCache.get(rawColor);
     if (cached) {
         return cached;
@@ -53,7 +72,7 @@ export function parseHexColor(rawColor: string): [number, number, number] {
             ];
         }
     }
-    parsedColorCache.set(rawColor, parsed);
+    setBoundedEntry(parsedColorCache, rawColor, parsed, MAX_CACHED_COLORS);
     return parsed;
 }
 
@@ -102,12 +121,6 @@ export function rasterizeGlyphAtlasBitmap(characters: string): CachedGlyphAtlasB
         data: atlasData,
         count: glyphs.length,
     };
-    if (glyphAtlasBitmapCache.size >= MAX_CACHED_ATLASES) {
-        const oldestKey = glyphAtlasBitmapCache.keys().next().value;
-        if (oldestKey !== undefined) {
-            glyphAtlasBitmapCache.delete(oldestKey);
-        }
-    }
-    glyphAtlasBitmapCache.set(characters, entry);
+    setBoundedEntry(glyphAtlasBitmapCache, characters, entry, MAX_CACHED_ATLASES);
     return entry;
 }

@@ -126,6 +126,62 @@ export function PauseIcon({ size = 14 }: IconProps) {
     );
 }
 
+export function LockIcon({ size = 16 }: IconProps) {
+    return (
+        <svg
+            viewBox="0 0 24 24"
+            width={size}
+            height={size}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+        >
+            <rect x="4" y="11" width="16" height="9" rx="2.5" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+    );
+}
+
+export function MessageSquareIcon({ size = 16 }: IconProps) {
+    return (
+        <svg
+            viewBox="0 0 24 24"
+            width={size}
+            height={size}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+        >
+            <path d="M21 14a3 3 0 0 1-3 3H8l-5 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3Z" />
+        </svg>
+    );
+}
+
+export function LayersIcon({ size = 16 }: IconProps) {
+    return (
+        <svg
+            viewBox="0 0 24 24"
+            width={size}
+            height={size}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+        >
+            <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+            <path d="m3 13 9 5 9-5" />
+        </svg>
+    );
+}
+
 export function ReplayIcon({ size = 14 }: IconProps) {
     return (
         <svg

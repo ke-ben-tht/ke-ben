@@ -120,9 +120,16 @@ const matchMediaState = vi.hoisted(() => {
 import { App } from './App';
 import { AsciiBackdrop } from './components/AsciiBackdrop';
 import { rasterizeGlyphAtlasBitmap } from './components/asciiBackdrop/colorAndAtlas';
+import {
+    advancePointerSamples,
+    createPointerSamplePool,
+    getPointerHeadX,
+    pushPointerSampleFront,
+} from './components/asciiBackdrop/pointerPool';
 import { OFFSCREEN_SUSPEND_MS } from './components/asciiBackdrop/webglEngine';
 import { FooterWordmark } from './components/FooterWordmark';
 import { ShowcaseVideo } from './components/ShowcaseVideo';
+import { ROUTE_TRANSITION_CHARGE_MS, ROUTE_TRANSITION_TOTAL_MS } from './hooks/useRouteTransition';
 import { useSmoothScroll, type LenisModuleLoader } from './hooks/useSmoothScroll';
 
 interface MockWebGLFixture {
@@ -388,6 +395,7 @@ describe('Kề Bên Landing Page', () => {
             '/media/ios-intro.mp4',
             '/media/web-student.mp4',
             '/media/web-report.mp4',
+            '/media/web-workflow.mp4',
         ]);
 
         expect(screen.getByRole('heading', { name: 'Sau khi gửi báo cáo' })).toBeInTheDocument();
@@ -544,13 +552,13 @@ describe('Kề Bên Landing Page', () => {
         await screen.findByRole('heading', { name: 'Ai thấy gì' });
 
         const videos = Array.from(container.querySelectorAll('video'));
-        expect(videos).toHaveLength(3);
+        expect(videos).toHaveLength(4);
         expect(videos.every((video) => !video.getAttribute('src') && !video.getAttribute('poster'))).toBe(true);
 
         const playObservers = observers.filter(
             (record) => record.options?.rootMargin === '0px' && Array.isArray(record.options?.threshold),
         );
-        expect(playObservers).toHaveLength(3);
+        expect(playObservers).toHaveLength(4);
 
         const triggerPlay = (index: number, ratio: number) => {
             const target = videos[index];
@@ -1131,7 +1139,7 @@ describe('Kề Bên Landing Page', () => {
         }
     });
 
-    it('completes FooterWordmark scroll reveal and clears inline transform at page bottom on tall desktop viewports', () => {
+    it('completes FooterWordmark scroll reveal, clears inline transform, and preserves glyph fill spans through binary scramble', () => {
         matchMediaState.reducedMotion = false;
         let wordmarkObserverCallback: IntersectionObserverCallback | null = null;
         class ControlledIntersectionObserver {
@@ -1145,34 +1153,70 @@ describe('Kề Bên Landing Page', () => {
         vi.stubGlobal('IntersectionObserver', ControlledIntersectionObserver);
         Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
 
-        const { container } = render(
-            <FooterWordmark
-                ariaLabel="Kề Bên — chuyển chế độ hiển thị nhị phân"
-                binaryCaption="01001011 01000010 · Kề Bên"
-            />,
+        const animationFrameCallbacks: FrameRequestCallback[] = [];
+        vi.stubGlobal(
+            'requestAnimationFrame',
+            vi.fn((callback: FrameRequestCallback) => {
+                animationFrameCallbacks.push(callback);
+                return animationFrameCallbacks.length;
+            }),
         );
-        const wordmarkWrap = container.querySelector<HTMLElement>('[data-footer-wordmark]')!;
-        vi.spyOn(wordmarkWrap, 'getBoundingClientRect').mockReturnValue({
-            top: 591,
-            bottom: 878,
-            left: 0,
-            right: 1440,
-            width: 1440,
-            height: 287,
-            x: 0,
-            y: 591,
-            toJSON: () => ({}),
-        });
+        vi.stubGlobal('cancelAnimationFrame', vi.fn());
+        const performanceNowSpy = vi.spyOn(performance, 'now').mockReturnValue(1000);
 
-        act(() => {
-            wordmarkObserverCallback?.(
-                [{ target: wordmarkWrap, isIntersecting: true } as unknown as IntersectionObserverEntry],
-                {} as IntersectionObserver,
+        try {
+            const { container } = render(
+                <FooterWordmark
+                    ariaLabel="Kề Bên — chuyển chế độ hiển thị nhị phân"
+                    binaryCaption="01001011 01000010 · Kề Bên"
+                />,
             );
-        });
+            const wordmarkWrap = container.querySelector<HTMLElement>('[data-footer-wordmark]')!;
+            vi.spyOn(wordmarkWrap, 'getBoundingClientRect').mockReturnValue({
+                top: 591,
+                bottom: 878,
+                left: 0,
+                right: 1440,
+                width: 1440,
+                height: 287,
+                x: 0,
+                y: 591,
+                toJSON: () => ({}),
+            });
 
-        expect(wordmarkWrap.style.transform).toBe('');
-        expect(wordmarkWrap.style.opacity).toBe('');
+            act(() => {
+                wordmarkObserverCallback?.(
+                    [{ target: wordmarkWrap, isIntersecting: true } as unknown as IntersectionObserverEntry],
+                    {} as IntersectionObserver,
+                );
+            });
+
+            expect(wordmarkWrap.style.transform).toBe('');
+            expect(wordmarkWrap.style.opacity).toBe('');
+
+            const trigger = container.querySelector<HTMLButtonElement>('.footer-wordmark-trigger')!;
+            fireEvent.click(trigger);
+
+            act(() => {
+                animationFrameCallbacks.shift()?.(1060);
+            });
+            const duringScramble = Array.from(container.querySelectorAll('.footer-glyph-fill')).map(
+                (node) => node.textContent,
+            );
+            expect(duringScramble).toHaveLength(5);
+            expect(duringScramble.some((text) => text === '0' || text === '1')).toBe(true);
+
+            act(() => {
+                animationFrameCallbacks.shift()?.(1500);
+            });
+            const afterScramble = Array.from(container.querySelectorAll('.footer-glyph-fill')).map(
+                (node) => node.textContent,
+            );
+            expect(afterScramble).toEqual(['K', 'ề', 'B', 'ê', 'n']);
+        } finally {
+            performanceNowSpy.mockRestore();
+            vi.unstubAllGlobals();
+        }
     });
 
     it('keeps AsciiBackdrop shaders across quick tab switches, suspends after grace period, and never caches blank 2D atlases', () => {
@@ -1252,6 +1296,7 @@ describe('Kề Bên Landing Page', () => {
             Object.defineProperty(document, 'hidden', { configurable: true, value: false });
             unmount();
         } finally {
+            vi.unstubAllGlobals();
             vi.useRealTimers();
             getContextSpy.mockRestore();
         }
@@ -1466,5 +1511,217 @@ describe('Kề Bên Landing Page', () => {
         }
         expect(permanentAttempts).toBe(3);
         capRender.unmount();
+    });
+
+    it('seeks workflow video to selected chapter timestamp and updates active step state', async () => {
+        const { container } = render(<App />);
+
+        expect(await screen.findByRole('heading', { name: 'Sau khi gửi báo cáo' })).toBeInTheDocument();
+
+        const workflowVideo = container.querySelector<HTMLVideoElement>(
+            '#workflow video[data-media-src="/media/web-workflow.mp4"]',
+        );
+        expect(workflowVideo).not.toBeNull();
+        Object.defineProperty(workflowVideo!, 'duration', { configurable: true, value: 18 });
+
+        const step1Button = screen.getByRole('button', { name: /Nhận mã vụ việc/i });
+        const step3Button = screen.getByRole('button', { name: /Xác minh và phối hợp/i });
+        expect(step1Button).toHaveAttribute('aria-current', 'step');
+        expect(step3Button).not.toHaveAttribute('aria-current');
+
+        fireEvent.click(step3Button);
+
+        expect(step3Button).toHaveAttribute('aria-current', 'step');
+        expect(step1Button).not.toHaveAttribute('aria-current');
+        expect(workflowVideo!.getAttribute('src')).toBe('/media/web-workflow.mp4');
+
+        fireEvent(workflowVideo!, new Event('loadedmetadata'));
+        expect(workflowVideo!.currentTime).toBe(9);
+
+        const faqButton = screen.getByRole('button', {
+            name: 'Em chỉ chứng kiến bạn bị bắt nạt thì có báo được không?',
+        });
+        const faqPanel = document.getElementById(faqButton.getAttribute('aria-controls') ?? '');
+        expect(faqButton).toHaveAttribute('aria-expanded', 'false');
+        expect(faqPanel).toHaveAttribute('inert');
+
+        fireEvent.click(faqButton);
+        expect(faqButton).toHaveAttribute('aria-expanded', 'true');
+        expect(faqPanel).not.toHaveAttribute('inert');
+
+        fireEvent.click(faqButton);
+        expect(faqButton).toHaveAttribute('aria-expanded', 'false');
+        expect(faqPanel).toHaveAttribute('inert');
+    });
+
+    it('routes to separate Devlogs page with Lenis, interactive icon grid, locale switching, and releases home media', async () => {
+        matchMediaState.reducedMotion = false;
+        matchMediaState.finePointer = true;
+
+        const { container } = render(<App />);
+        expect(await screen.findByRole('heading', { name: 'Ai thấy gì' })).toBeInTheDocument();
+        expect(container.querySelectorAll('video')).toHaveLength(4);
+
+        const devlogsLink = screen.getByRole('link', { name: 'Devlogs' });
+        fireEvent.click(devlogsLink);
+
+        expect(
+            await screen.findByRole('heading', { level: 1, name: 'Devlogs' }, { timeout: 4500 }),
+        ).toBeInTheDocument();
+        expect(window.location.pathname).toBe('/devlogs');
+        expect(document.title).toBe('Devlogs · Kề Bên');
+        expect(container.querySelectorAll('video')).toHaveLength(0);
+        expect(container.querySelector('.hero-backdrop')).not.toBeInTheDocument();
+        expect(container.querySelector('.devlogs-index')).not.toBeInTheDocument();
+        expect(container.querySelector('.icon-canvas-card')).not.toBeInTheDocument();
+        expect(container.querySelector('.icon-spec-panel')).not.toBeInTheDocument();
+        expect(container.querySelector('.icon-variants-card')).not.toBeInTheDocument();
+        expect(container.querySelector('.icon-scales-card')).not.toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Vì sao bọn mình làm Kề Bên' })).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Quy trình thiết kế icon ứng dụng' })).toBeInTheDocument();
+
+        const gridTab = screen.getByRole('tab', { name: /Lưới & khung/i });
+        const finalTab = screen.getByRole('tab', { name: /Hoàn thiện/i });
+        expect(finalTab).toHaveAttribute('aria-selected', 'true');
+        const gridToggle = screen.getByRole('button', { name: 'Hiện lưới' });
+        expect(gridToggle).toHaveAttribute('aria-pressed', 'true');
+        fireEvent.click(gridToggle);
+        expect(gridToggle).toHaveAttribute('aria-pressed', 'false');
+
+        fireEvent.click(gridTab);
+        expect(gridTab).toHaveAttribute('aria-selected', 'true');
+
+        act(() => {
+            window.dispatchEvent(new Event('wheel'));
+        });
+        await waitFor(() => {
+            expect(lenisMockState.constructorSpy).toHaveBeenCalledTimes(1);
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: 'EN' }));
+        expect(await screen.findByRole('heading', { name: 'Why we built Kề Bên' })).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Designing the app icon' })).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('link', { name: 'Back to home' }));
+        expect(
+            await screen.findByRole('heading', { name: 'Who sees what' }, { timeout: 4500 }),
+        ).toBeInTheDocument();
+        expect(window.location.pathname).toBe('/');
+    }, 15000);
+
+    it('plays full-screen tremor transition in both directions and bypasses it under reduced motion', async () => {
+        matchMediaState.reducedMotion = false;
+        let nextFrameId = 1;
+        const pendingFrames = new Map<number, FrameRequestCallback>();
+        vi.stubGlobal(
+            'requestAnimationFrame',
+            vi.fn((callback: FrameRequestCallback) => {
+                const frameId = nextFrameId++;
+                pendingFrames.set(frameId, callback);
+                return frameId;
+            }),
+        );
+        vi.stubGlobal(
+            'cancelAnimationFrame',
+            vi.fn((frameId: number) => {
+                pendingFrames.delete(frameId);
+            }),
+        );
+
+        const flushAnimationFrames = (timestamp: number) => {
+            const batch = Array.from(pendingFrames.entries());
+            pendingFrames.clear();
+            for (const [, callback] of batch) {
+                callback(timestamp);
+            }
+        };
+
+        const { container } = render(<App />);
+        expect(await screen.findByRole('heading', { name: 'Ai thấy gì' })).toBeInTheDocument();
+
+        const header = container.querySelector<HTMLElement>('header.topbar')!;
+        const stage = container.querySelector<HTMLElement>('.app-route-stage')!;
+        const overlay = container.querySelector<HTMLElement>('.route-switch-overlay')!;
+        expect(container.querySelector('.route-switch-ring')).not.toBeInTheDocument();
+        expect(ROUTE_TRANSITION_TOTAL_MS).toBe(3000);
+
+        fireEvent.click(screen.getByRole('link', { name: 'Devlogs' }));
+        expect(overlay).toHaveClass('route-switch-overlay--active');
+        expect(window.location.pathname).toBe('/');
+
+        act(() => {
+            flushAnimationFrames(100);
+            flushAnimationFrames(100 + 1850);
+        });
+        expect(header.style.transform).toContain('translate3d(');
+        expect(stage.style.transform).toContain('translate3d(');
+        expect(stage.style.transform).toContain('rotate(');
+        expect(window.location.pathname).toBe('/');
+
+        act(() => {
+            flushAnimationFrames(100 + ROUTE_TRANSITION_CHARGE_MS);
+        });
+        expect(window.location.pathname).toBe('/devlogs');
+        expect(await screen.findByRole('heading', { level: 1, name: 'Devlogs' })).toBeInTheDocument();
+
+        act(() => {
+            flushAnimationFrames(100 + ROUTE_TRANSITION_TOTAL_MS + 16);
+        });
+        expect(overlay).not.toHaveClass('route-switch-overlay--active');
+        expect(header.style.transform).toBe('');
+        expect(stage.style.transform).toBe('');
+
+        fireEvent.click(screen.getByRole('link', { name: 'Kề Bên, về trang chủ' }));
+        expect(overlay).toHaveClass('route-switch-overlay--active');
+        expect(window.location.pathname).toBe('/devlogs');
+
+        act(() => {
+            flushAnimationFrames(5000);
+            flushAnimationFrames(5000 + 1850);
+        });
+        expect(header.style.transform).toContain('translate3d(');
+        expect(stage.style.transform).toContain('translate3d(');
+
+        act(() => {
+            flushAnimationFrames(5000 + ROUTE_TRANSITION_CHARGE_MS);
+        });
+        expect(window.location.pathname).toBe('/');
+        expect(await screen.findByRole('heading', { name: 'Ai thấy gì' })).toBeInTheDocument();
+
+        act(() => {
+            flushAnimationFrames(5000 + ROUTE_TRANSITION_TOTAL_MS + 16);
+        });
+        expect(overlay).not.toHaveClass('route-switch-overlay--active');
+        expect(header.style.transform).toBe('');
+        expect(stage.style.transform).toBe('');
+
+        matchMediaState.reducedMotion = true;
+        fireEvent.click(screen.getByRole('link', { name: 'Devlogs' }));
+        expect(window.location.pathname).toBe('/devlogs');
+        expect(overlay).not.toHaveClass('route-switch-overlay--active');
+        expect(header.style.transform).toBe('');
+        expect(stage.style.transform).toBe('');
+    });
+
+    it('maintains newest-first O(1) ring order and lifetime eviction in PointerSamplePool', () => {
+        const pool = createPointerSamplePool(3);
+        const gpuBuffer = new Float32Array(12);
+
+        pushPointerSampleFront(pool, 1, 10);
+        pushPointerSampleFront(pool, 2, 20);
+        pushPointerSampleFront(pool, 3, 30);
+        pushPointerSampleFront(pool, 4, 40);
+
+        expect(pool.count).toBe(3);
+        expect(getPointerHeadX(pool)).toBe(4);
+
+        advancePointerSamples(pool, gpuBuffer, 0.2, 0.5, false);
+        expect(pool.count).toBe(3);
+        expect([gpuBuffer[0], gpuBuffer[4], gpuBuffer[8]]).toEqual([4, 3, 2]);
+
+        pushPointerSampleFront(pool, 5, 50);
+        advancePointerSamples(pool, gpuBuffer, 0.4, 0.5, false);
+        expect(pool.count).toBe(1);
+        expect(gpuBuffer[0]).toBe(5);
     });
 });

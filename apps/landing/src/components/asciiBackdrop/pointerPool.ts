@@ -1,37 +1,44 @@
-export interface PointerSample {
-    coordX: number;
-    coordY: number;
-    age: number;
-}
-
 export interface PointerSamplePool {
-    items: PointerSample[];
+    coordsX: Float32Array;
+    coordsY: Float32Array;
+    ages: Float32Array;
+    head: number;
     count: number;
     capacity: number;
 }
 
 export function createPointerSamplePool(capacity: number): PointerSamplePool {
-    const items: PointerSample[] = [];
-    for (let index = 0; index < capacity; index += 1) {
-        items.push({ coordX: 0, coordY: 0, age: 0 });
-    }
-    return { items, count: 0, capacity };
+    return {
+        coordsX: new Float32Array(capacity),
+        coordsY: new Float32Array(capacity),
+        ages: new Float32Array(capacity),
+        head: 0,
+        count: 0,
+        capacity,
+    };
 }
 
 export function pushPointerSampleFront(pool: PointerSamplePool, coordX: number, coordY: number): void {
-    const nextCount = Math.min(pool.count + 1, pool.capacity);
-    for (let index = nextCount - 1; index > 0; index -= 1) {
-        const targetSample = pool.items[index];
-        const previousSample = pool.items[index - 1];
-        targetSample.coordX = previousSample.coordX;
-        targetSample.coordY = previousSample.coordY;
-        targetSample.age = previousSample.age;
+    const nextHead = pool.head === 0 ? pool.capacity - 1 : pool.head - 1;
+    pool.head = nextHead;
+    pool.coordsX[nextHead] = coordX;
+    pool.coordsY[nextHead] = coordY;
+    pool.ages[nextHead] = 0;
+    if (pool.count < pool.capacity) {
+        pool.count += 1;
     }
-    const head = pool.items[0];
-    head.coordX = coordX;
-    head.coordY = coordY;
-    head.age = 0;
-    pool.count = nextCount;
+}
+
+export function getPointerHeadX(pool: PointerSamplePool): number {
+    return pool.coordsX[pool.head];
+}
+
+export function getPointerHeadY(pool: PointerSamplePool): number {
+    return pool.coordsY[pool.head];
+}
+
+export function getPointerHeadAge(pool: PointerSamplePool): number {
+    return pool.ages[pool.head];
 }
 
 export function advancePointerSamples(
@@ -45,26 +52,46 @@ export function advancePointerSamples(
     if (activeCount === 0) {
         return;
     }
-    const items = pool.items;
+    const { coordsX, coordsY, ages, head, capacity } = pool;
+    const inverseLifetime = 1 / lifetime;
+
     for (let index = 0; index < activeCount; index += 1) {
-        items[index].age += deltaSeconds;
+        let slot = head + index;
+        if (slot >= capacity) {
+            slot -= capacity;
+        }
+        ages[slot] += deltaSeconds;
     }
-    while (activeCount > 0 && items[activeCount - 1].age > lifetime) {
+
+    while (activeCount > 0) {
+        let tailSlot = head + activeCount - 1;
+        if (tailSlot >= capacity) {
+            tailSlot -= capacity;
+        }
+        if (ages[tailSlot] <= lifetime) {
+            break;
+        }
         activeCount -= 1;
     }
+
     pool.count = activeCount;
+
     for (let index = 0; index < activeCount; index += 1) {
-        const sample = items[index];
+        let slot = head + index;
+        if (slot >= capacity) {
+            slot -= capacity;
+        }
+        const age = ages[slot];
         const offset = index * 4;
-        buffer[offset] = sample.coordX;
-        buffer[offset + 1] = sample.coordY;
+        buffer[offset] = coordsX[slot];
+        buffer[offset + 1] = coordsY[slot];
         if (isClick) {
-            const progress = sample.age / lifetime;
-            const envelope = Math.min(1, sample.age / 0.08) * (1 - progress) * (1 - progress);
-            buffer[offset + 2] = sample.age;
+            const remaining = 1 - age * inverseLifetime;
+            const envelope = Math.min(1, age * 12.5) * remaining * remaining;
+            buffer[offset + 2] = age;
             buffer[offset + 3] = envelope;
         } else {
-            const remaining = 1 - sample.age / lifetime;
+            const remaining = 1 - age * inverseLifetime;
             buffer[offset + 2] = remaining * remaining;
             buffer[offset + 3] = 0;
         }

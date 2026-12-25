@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { PauseIcon, PlayIcon, ReplayIcon } from './Icons';
 import { readPrefersReducedMotion, subscribeReducedMotion } from '../hooks/usePrefersReducedMotion';
 import './ShowcaseVideo.css';
@@ -6,6 +6,19 @@ import './ShowcaseVideo.css';
 const RELEASE_DEBOUNCE_MS = 480;
 const PLAY_VISIBILITY_THRESHOLD = 0.15;
 const SWITCH_HYSTERESIS = 0.08;
+
+export interface ShowcaseVideoPlaybackState {
+    playing: boolean;
+    paused: boolean;
+    ended: boolean;
+    ready: boolean;
+}
+
+export interface ShowcaseVideoHandle {
+    seekAndPlay: (timeSeconds: number) => void;
+    getCurrentTime: () => number;
+    getDuration: () => number;
+}
 
 interface ShowcaseVideoProps {
     src: string;
@@ -15,6 +28,8 @@ interface ShowcaseVideoProps {
     pauseLabel?: string;
     replayLabel?: string;
     className?: string;
+    controlRef?: RefObject<ShowcaseVideoHandle | null>;
+    onPlaybackStateChange?: (state: ShowcaseVideoPlaybackState) => void;
 }
 
 interface MediaSlot {
@@ -193,6 +208,8 @@ export const ShowcaseVideo = memo(function ShowcaseVideo({
     pauseLabel = 'Tạm dừng video minh họa',
     replayLabel = 'Xem lại video minh họa',
     className,
+    controlRef,
+    onPlaybackStateChange,
 }: ShowcaseVideoProps) {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -200,6 +217,9 @@ export const ShowcaseVideo = memo(function ShowcaseVideo({
     const completedRef = useRef<boolean>(false);
     const manualPlayRef = useRef<(() => void) | null>(null);
     const manualPauseRef = useRef<(() => void) | null>(null);
+    const manualSeekRef = useRef<((timeSeconds: number) => void) | null>(null);
+    const onPlaybackStateChangeRef = useRef(onPlaybackStateChange);
+    onPlaybackStateChangeRef.current = onPlaybackStateChange;
     const [posterMounted, setPosterMounted] = useState(false);
     const [videoReady, setVideoReady] = useState(false);
     const [playbackPlaying, setPlaybackPlaying] = useState(false);
@@ -441,6 +461,29 @@ export const ShowcaseVideo = memo(function ShowcaseVideo({
 
         manualPauseRef.current = pausePlayback;
 
+        manualSeekRef.current = (targetSeconds: number) => {
+            if (disposed || document.hidden) {
+                return;
+            }
+            const clampedSeconds = Number.isFinite(targetSeconds) && targetSeconds > 0 ? targetSeconds : 0;
+            completedRef.current = false;
+            savedTimeRef.current = clampedSeconds;
+            userPaused = false;
+            blocked = false;
+            manualOverride = true;
+            setPlaybackEnded(false);
+            setPlaybackPaused(false);
+            setPlaybackBlocked(false);
+            if (!hasAttachedSource) {
+                setPlaybackBusy(true);
+            } else {
+                try {
+                    video.currentTime = clampedSeconds;
+                } catch {}
+            }
+            claimManualPlayback(slot);
+        };
+
         const handleMotionChange = (nextReduced: boolean) => {
             reducedMotionActive = nextReduced;
             if (!disposed) {
@@ -501,6 +544,7 @@ export const ShowcaseVideo = memo(function ShowcaseVideo({
             disposed = true;
             manualPlayRef.current = null;
             manualPauseRef.current = null;
+            manualSeekRef.current = null;
             video.removeEventListener('loadedmetadata', handleLoadedMetadata);
             video.removeEventListener('playing', handleVideoPlaying);
             video.removeEventListener('seeked', handleSeeked);
@@ -518,6 +562,37 @@ export const ShowcaseVideo = memo(function ShowcaseVideo({
             reconcileActiveVideo(false);
         };
     }, [poster, src]);
+
+    useEffect(() => {
+        if (!controlRef) {
+            return;
+        }
+        controlRef.current = {
+            seekAndPlay: (timeSeconds: number) => {
+                manualSeekRef.current?.(timeSeconds);
+            },
+            getCurrentTime: () => {
+                const video = videoRef.current;
+                return video && Number.isFinite(video.currentTime) ? video.currentTime : savedTimeRef.current;
+            },
+            getDuration: () => {
+                const video = videoRef.current;
+                return video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+            },
+        };
+        return () => {
+            controlRef.current = null;
+        };
+    }, [controlRef]);
+
+    useEffect(() => {
+        onPlaybackStateChangeRef.current?.({
+            playing: playbackPlaying,
+            paused: playbackPaused,
+            ended: playbackEnded,
+            ready: videoReady,
+        });
+    }, [playbackPlaying, playbackPaused, playbackEnded, videoReady]);
 
     const handleControlClick = useCallback(() => {
         if (playbackPlaying) {

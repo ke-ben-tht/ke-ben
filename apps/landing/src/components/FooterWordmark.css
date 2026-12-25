@@ -42,66 +42,125 @@
 .footer-glyph {
     display: inline-block;
     text-align: center;
-    padding: 0.22em 0.08em 0.08em;
     margin: -0.1em -0.102em -0.08em;
     transform-origin: center 70%;
-    background: linear-gradient(
+    -webkit-mask-image: linear-gradient(
         180deg,
-        #0f4cd6 12%,
-        #3b82f6 50%,
-        rgba(15, 107, 245, 0.15) 84%,
-        rgba(15, 107, 245, 0) 96%
+        #000000 50%,
+        rgba(0, 0, 0, 0.15) 84%,
+        transparent 96%
     );
+    mask-image: linear-gradient(
+        180deg,
+        #000000 50%,
+        rgba(0, 0, 0, 0.15) 84%,
+        transparent 96%
+    );
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-size: 100% 100%;
+    mask-size: 100% 100%;
+}
+
+.footer-glyph-fill {
+    display: block;
+    padding: 0.22em 0.08em 0.08em;
+    background-image:
+        var(--wordmark-grain-image),
+        linear-gradient(180deg, #0f4cd6 12%, #3b82f6 50%, #0f6bf5 84%);
+    background-repeat: repeat, no-repeat;
+    background-size: var(--grain-size), 100% 100%;
+    background-position: 0 0, 0 0;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
+}
+
+.footer-glyph:nth-child(2) .footer-glyph-fill {
+    background-position: 73px 41px, 0 0;
+}
+
+.footer-glyph:nth-child(4) .footer-glyph-fill {
+    background-position: 149px 83px, 0 0;
+}
+
+.footer-glyph:nth-child(5) .footer-glyph-fill {
+    background-position: 37px 127px, 0 0;
+}
+
+.footer-glyph:nth-child(6) .footer-glyph-fill {
+    background-position: 193px 19px, 0 0;
 }
 
 .footer-glyph--space {
     width: 0.24em;
-    padding-left: 0;
-    padding-right: 0;
     margin-left: 0;
     margin-right: 0;
+    -webkit-mask-image: none;
+    mask-image: none;
 }
 
 :root[data-theme='dark'] .footer-glyph {
-    background: linear-gradient(
+    -webkit-mask-image: linear-gradient(
         180deg,
-        #eef5ff 12%,
-        #60a5fa 50%,
-        rgba(56, 189, 248, 0.16) 84%,
-        rgba(56, 189, 248, 0) 96%
+        #000000 50%,
+        rgba(0, 0, 0, 0.16) 84%,
+        transparent 96%
     );
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    mask-image: linear-gradient(
+        180deg,
+        #000000 50%,
+        rgba(0, 0, 0, 0.16) 84%,
+        transparent 96%
+    );
+}
+
+:root[data-theme='dark'] .footer-glyph-fill {
+    background-image:
+        var(--wordmark-grain-image),
+        linear-gradient(180deg, #eef5ff 12%, #60a5fa 50%, #38bdf8 84%);
 }
 
 .footer-wordmark-container--binary .footer-glyph {
-    background: linear-gradient(
+    -webkit-mask-image: linear-gradient(
         180deg,
-        #0284c7 12%,
-        #38bdf8 52%,
-        rgba(15, 107, 245, 0.24) 86%,
-        rgba(15, 107, 245, 0) 96%
+        #000000 52%,
+        rgba(0, 0, 0, 0.24) 86%,
+        transparent 96%
     );
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    mask-image: linear-gradient(
+        180deg,
+        #000000 52%,
+        rgba(0, 0, 0, 0.24) 86%,
+        transparent 96%
+    );
+}
+
+.footer-wordmark-container--binary .footer-glyph-fill {
+    background-image:
+        var(--wordmark-grain-image),
+        linear-gradient(180deg, #0284c7 12%, #38bdf8 52%, #0f6bf5 86%);
 }
 
 :root[data-theme='dark'] .footer-wordmark-container--binary .footer-glyph {
-    background: linear-gradient(
+    -webkit-mask-image: linear-gradient(
         180deg,
-        #ffffff 12%,
-        #38bdf8 50%,
-        rgba(56, 189, 248, 0.28) 84%,
-        rgba(56, 189, 248, 0) 96%
+        #000000 50%,
+        rgba(0, 0, 0, 0.28) 84%,
+        transparent 96%
     );
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    mask-image: linear-gradient(
+        180deg,
+        #000000 50%,
+        rgba(0, 0, 0, 0.28) 84%,
+        transparent 96%
+    );
+}
+
+:root[data-theme='dark'] .footer-wordmark-container--binary .footer-glyph-fill {
+    background-image:
+        var(--wordmark-grain-image),
+        linear-gradient(180deg, #ffffff 12%, #38bdf8 50%, #38bdf8 84%);
 }
 
 .footer-binary-caption {
@@ -136,6 +195,14 @@
     :root[data-theme='dark'] .footer-glyph,
     .footer-wordmark-container--binary .footer-glyph,
     :root[data-theme='dark'] .footer-wordmark-container--binary .footer-glyph {
+        -webkit-mask-image: none;
+        mask-image: none;
+    }
+
+    .footer-glyph-fill,
+    :root[data-theme='dark'] .footer-glyph-fill,
+    .footer-wordmark-container--binary .footer-glyph-fill,
+    :root[data-theme='dark'] .footer-wordmark-container--binary .footer-glyph-fill {
         background: none;
         -webkit-background-clip: border-box;
         background-clip: border-box;
@@ -153,6 +220,14 @@
     :root[data-theme='dark'] .footer-glyph,
     .footer-wordmark-container--binary .footer-glyph,
     :root[data-theme='dark'] .footer-wordmark-container--binary .footer-glyph {
+        -webkit-mask-image: none;
+        mask-image: none;
+    }
+
+    .footer-glyph-fill,
+    :root[data-theme='dark'] .footer-glyph-fill,
+    .footer-wordmark-container--binary .footer-glyph-fill,
+    :root[data-theme='dark'] .footer-wordmark-container--binary .footer-glyph-fill {
         background: none;
         -webkit-background-clip: border-box;
         background-clip: border-box;
