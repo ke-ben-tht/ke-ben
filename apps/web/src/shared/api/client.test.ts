@@ -1253,7 +1253,8 @@ describe('case priority & SLA helpers', () => {
             }
             if (
                 method === 'GET' &&
-                (url === '/api/admin/schools' ||
+                (url === '/api/me' ||
+                    url === '/api/admin/schools' ||
                     url === '/api/admin/invites' ||
                     url === '/api/admin/users' ||
                     url === '/api/counselor/schools')
@@ -1301,6 +1302,8 @@ describe('case priority & SLA helpers', () => {
         expect(await friendsGetDeduped).toEqual([{ friendship_id: 'fr_old' }]);
         expect(await friendsFresh).toEqual([{ friendship_id: 'fr_new' }]);
 
+        expect(await client.me()).toEqual([{ id: '/api/me' }]);
+        expect(await client.me()).toEqual([{ id: '/api/me' }]);
         expect(await client.listAdminSchools()).toEqual([{ id: '/api/admin/schools' }]);
         expect(await client.listAdminSchools()).toEqual([{ id: '/api/admin/schools' }]);
         expect(await client.listAdminInvites()).toEqual([{ id: '/api/admin/invites' }]);
@@ -1310,6 +1313,7 @@ describe('case priority & SLA helpers', () => {
         expect(await client.listCounselorSchools()).toEqual([{ id: '/api/counselor/schools' }]);
         expect(await client.listCounselorSchools()).toEqual([{ id: '/api/counselor/schools' }]);
 
+        expect(seenIfNoneMatch['/api/me']).toEqual([null, '"etag-/api/me"']);
         expect(seenIfNoneMatch['/api/admin/schools']).toEqual([null, '"etag-/api/admin/schools"']);
         expect(seenIfNoneMatch['/api/admin/invites']).toEqual([null, '"etag-/api/admin/invites"']);
         expect(seenIfNoneMatch['/api/admin/users']).toEqual([null, '"etag-/api/admin/users"']);

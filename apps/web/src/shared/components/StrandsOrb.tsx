@@ -1,8 +1,6 @@
 import { memo, useEffect, useRef, type CSSProperties } from 'react';
 import './StrandsOrb.css';
 
-const ROLE_COUNT = 7;
-
 const VERTEX_SOURCE = `#version 300 es
 in vec2 position;
 void main() {
@@ -55,17 +53,29 @@ vec3 grad4(vec3 c0, vec3 c1, vec3 c2, vec3 c3, float p1, float p2, float f) {
     return mix(c, c3, sstep(p2, 1.0, f));
 }
 
-float sheetFillOnly(float tt, float H, float sg, float isLight) {
-    float invSg = 1.0 / sg;
-    float fill = 0.5 * (fastErf(tt * invSg) - fastErf((tt - H) * invSg)) / H;
+vec2 sheetFillPair(float tt, float disp, float H, float sg, float invSg) {
+    float invH = 1.0 / H;
     float ewH = 0.04 * H;
     float se = sqrt(sg * sg + 0.25 * ewH * ewH);
-    float de = (tt - H + 0.5 * ewH) / se;
-    float eg = exp(-de * de) / (se * 1.7724539);
-    return 0.6 * fill * (1.0 - 0.55 * isLight) + (0.056704 * eg) * (1.0 + 1.3 * isLight);
+    float invSe = 1.0 / se;
+    float edgeAmp = 0.056704 * 0.56418958 * invSe;
+    float edgeCenter = H - 0.5 * ewH;
+
+    float ttR = tt - disp;
+    float fillR = 0.5 * (fastErf(ttR * invSg) - fastErf((ttR - H) * invSg)) * invH;
+    float deR = (ttR - edgeCenter) * invSe;
+
+    float ttB = tt + disp;
+    float fillB = 0.5 * (fastErf(ttB * invSg) - fastErf((ttB - H) * invSg)) * invH;
+    float deB = (ttB - edgeCenter) * invSe;
+
+    return vec2(
+        0.6 * fillR + edgeAmp * exp(-deR * deR),
+        0.6 * fillB + edgeAmp * exp(-deB * deB)
+    );
 }
 
-vec2 sheetWeights(float tt, float H, float sig, float sigB, float hasRidges, float isLight) {
+vec2 sheetWeights(float tt, float H, float sig, float sigB, float hasRidges) {
     float invH = 1.0 / H;
     float ewH = 0.04 * H;
     float invSig = 1.0 / sig;
@@ -81,33 +91,16 @@ vec2 sheetWeights(float tt, float H, float sig, float sigB, float hasRidges, flo
         float d2 = (tt - 0.241 * H) * invRgw;
         rid0 = 0.0225676 * (exp(-d1 * d1) + 0.7 * exp(-d2 * d2)) * invRgw;
     }
-    float lightScale = 1.0 + 1.3 * isLight;
-    float fillScale = 0.6 * (1.0 - 0.55 * isLight);
-    float res0 = fillScale * fill0 + (0.056704 * eg0 + rid0) * lightScale;
+    float res0 = 0.6 * fill0 + 0.056704 * eg0 + rid0;
 
     float invSigB = 1.0 / sigB;
     float fill1 = 0.5 * (fastErf(tt * invSigB) - fastErf((tt - H) * invSigB)) * invH;
     float se1 = sqrt(sigB * sigB + 0.25 * ewH * ewH);
     float de1 = (tt - H + 0.5 * ewH) / se1;
     float eg1 = exp(-de1 * de1) / (se1 * 1.7724539);
-    float res1 = fillScale * fill1 + (0.056704 * eg1) * lightScale;
+    float res1 = 0.6 * fill1 + 0.056704 * eg1;
 
     return vec2(res0, res1);
-}
-
-vec3 lightInk(vec3 L, float halo, vec3 body, vec3 warmWhite) {
-    float lum = dot(L, vec3(0.2126, 0.7152, 0.0722));
-    float cov = 1.0 - exp(-lum * 2.6);
-    float maxCh = max(max(L.r, max(L.g, L.b)), 1e-4);
-    vec3 hue = L / maxCh;
-    float minHue = clamp(min(hue.r, min(hue.g, hue.b)), 0.0, 1.0);
-    float white = minHue * sqrt(minHue);
-    vec3 ink = hue * hue * 0.88;
-    float coreAmt = white * smoothstep(0.05, 2.2, lum) * 0.92;
-    vec3 cream = mix(mix(warmWhite, vec3(1.0), 0.3), vec3(1.0, 0.985, 0.95), smoothstep(1.2, 3.5, lum));
-    vec3 c = mix(body, vec3(0.66, 0.69, 0.76), halo * 0.32);
-    c = mix(c, ink, cov * (1.0 - white));
-    return mix(c, cream, clamp(coreAmt, 0.0, 1.0));
 }
 
 void main() {
@@ -115,7 +108,6 @@ void main() {
     float px = uParams0.y;
     float appear = uParams0.z;
     float opacity = uParams0.w;
-    float isLight = uParams4.w;
 
     float minDim = min(uResolution.x, uResolution.y);
     vec2 pc = ((gl_FragCoord.xy - 0.5 * uResolution) / minDim) / radiusEff;
@@ -123,14 +115,7 @@ void main() {
     float outerLimit = 1.0 + 2.0 * px;
 
     if (rho2 > outerLimit * outerLimit) {
-        if (isLight < 0.5) {
-            fragColor = vec4(0.0);
-            return;
-        }
-        float rhoOut = sqrt(rho2);
-        float shD = (rhoOut - 0.985) * 14.285714;
-        float sh = 0.07 * exp(-shD * shD) * smoothstep(-0.6, 0.4, -pc.y) * appear * opacity;
-        fragColor = vec4(0.0, 0.0, 0.0, sh);
+        fragColor = vec4(0.0);
         return;
     }
 
@@ -170,7 +155,7 @@ void main() {
     vec3 warmWhite = uPalette[3];
     float Hw = max(abs(hW), 1e-4);
     float ttW = uy - ya;
-    vec2 wW = sheetWeights(ttW, Hw, sig, sigB, 1.0, isLight);
+    vec2 wW = sheetWeights(ttW, Hw, sig, sigB, 1.0);
     float fW = clamp(ttW / Hw, 0.0, 1.0);
     vec3 cW = grad4(warmWhite, uPalette[2], uPalette[1], uPalette[7], 0.2351, 0.5643, fW);
     cW = mix(cW, uPalette[0], sstep(0.75, 1.0, fW) * sstep(0.196, 0.3376, hW));
@@ -180,7 +165,7 @@ void main() {
     float Hc = max(abs(hC), 1e-4);
     float signC = hC >= 0.0 ? 1.0 : -1.0;
     float ttC = ttW * signC;
-    vec2 wC = sheetWeights(ttC, Hc, sig, sigB, 0.0, isLight);
+    vec2 wC = sheetWeights(ttC, Hc, sig, sigB, 0.0);
     float fC = clamp(ttC / Hc, 0.0, 1.0);
     vec3 cC = grad4(uPalette[8], uPalette[4], uPalette[5], uPalette[6], 0.15, 0.7931, fC);
     vec3 colC = mix(cC, uPalette[10], sstep(0.3, 1.2, sig / Hc));
@@ -193,12 +178,11 @@ void main() {
 
     if (bend > 0.12) {
         float dispShift = 0.023 * bend * uy;
-        float rW = sheetFillOnly(ttW - dispShift, Hw, sig, isLight);
-        float bW = sheetFillOnly(ttW + dispShift, Hw, sig, isLight);
-        float rC = sheetFillOnly(ttC - dispShift * signC, Hc, sig, isLight);
-        float bC = sheetFillOnly(ttC + dispShift * signC, Hc, sig, isLight);
-        L.r = colW.r * (rW * wWmend) + colC.r * (rC * wCmend);
-        L.b = colW.b * (bW * wWmend) + colC.b * (bC * wCmend);
+        float invSig = 1.0 / sig;
+        vec2 rbW = sheetFillPair(ttW, dispShift, Hw, sig, invSig);
+        vec2 rbC = sheetFillPair(ttC, dispShift * signC, Hc, sig, invSig);
+        L.r = colW.r * (rbW.x * wWmend) + colC.r * (rbC.x * wCmend);
+        L.b = colW.b * (rbW.y * wWmend) + colC.b * (rbC.y * wCmend);
     }
 
     float wh = sqrt(0.0256 + envC * envC * cphi * cphi);
@@ -208,9 +192,6 @@ void main() {
     float bxx = (x - uParams3.z) * 5.40833;
     float byy = (uy - uParams3.w) * uParams4.x;
     G += uPalette[11] * (exp(-bxx * bxx - byy * byy) * uParams4.y);
-
-    float hb = (ttW - 0.3 * hW) / (0.07 + 0.45 * hW + 0.3 * envC);
-    float halo = exp(-hb * hb) * mend * appear;
 
     float introClip = sstep(uParams5.x, uParams5.x - 0.5, abs(x));
     vec3 totalL = (L + 0.1728 * Lb + 1.16 * G) * uParams4.z * introClip;
@@ -231,35 +212,23 @@ void main() {
     float hazeD = (1.0 - r) * 11.1111;
     float haze = exp(-hazeD * hazeD) * hzk * 0.143;
 
-    vec3 orb;
-    if (isLight > 0.5) {
-        float lz = dot(d * r, vec2(-0.55, 0.83));
-        vec3 body = mix(vec3(0.885, 0.893, 0.915), vec3(0.972, 0.975, 0.983), 0.5 + 0.5 * lz);
-        float fres = smoothstep(0.8, 1.0, r);
-        body = mix(body, vec3(0.82, 0.83, 0.86), fres * fres * 0.5);
-        orb = lightInk(totalL, halo, body, warmWhite);
-        float spD = (r - 0.955) * 33.3333;
-        float spDot = max(0.0, dot(d, vec2(-0.55, 0.83)));
-        float spec = exp(-spD * spD) * (spDot * spDot * spDot);
-        orb = mix(orb, vec3(1.0), clamp(spec * 0.935 + haze * 0.6, 0.0, 1.0));
-        float edgeD = (1.0 - r) / (0.01 + 1.2 * px);
-        orb *= 1.0 - 0.12 * exp(-edgeD * edgeD);
-    } else {
-        vec3 col = 1.0 - exp(-totalL);
-        orb = vec3(0.04) + col * (1.0 + 0.11 * bend) + ring * key * uParams1.y + haze * vec3(1.0, 1.02, 1.04);
-        orb = clamp(orb, 0.0, 1.0);
-        float gray = dot(orb, vec3(0.2126, 0.7152, 0.0722));
-        orb = clamp(mix(vec3(gray), orb, 1.53), 0.0, 1.0);
-    }
+    vec3 col = 1.0 - exp(-totalL);
+    vec3 orb = col * (1.0 + 0.11 * bend) + ring * key * uParams1.y + haze * vec3(1.0, 1.02, 1.04);
+    orb = clamp(orb, 0.0, 1.0);
+    float gray = dot(orb, vec3(0.2126, 0.7152, 0.0722));
+    orb = clamp(mix(vec3(gray), orb, 1.53), 0.0, 1.0);
+    orb *= 1.0 - smoothstep(0.42, 0.8, pc.y);
+    float bottomFade = smoothstep(0.08, 0.98, -pc.y);
+    float bodyShade = mix(0.04, 0.46, bottomFade);
+    orb = mix(vec3(bodyShade), vec3(1.0), orb);
 
-    float inside = clamp((1.0 - rho) / px + 0.5, 0.0, 1.0) * appear;
-    vec3 rgb = orb * inside;
-    float alpha = max(inside * mix(0.92, 1.0, isLight), max(max(rgb.r, rgb.g), rgb.b));
-    fragColor = vec4(rgb, alpha) * opacity;
+    float inside = clamp((1.0 - rho) / px + 0.5, 0.0, 1.0);
+    float alpha = mix(1.0, 0.52, bottomFade) * inside * appear * opacity;
+    fragColor = vec4(orb * alpha, alpha);
 }
 `;
 
-export const KEBEN_ORB_PALETTE_DARK: readonly string[] = [
+const KEBEN_ORB_PALETTE: readonly string[] = [
     '#8b6cff',
     '#e29a6c',
     '#ffca85',
@@ -267,16 +236,6 @@ export const KEBEN_ORB_PALETTE_DARK: readonly string[] = [
     '#8ceeff',
     '#2563eb',
     '#142c80',
-];
-
-export const KEBEN_ORB_PALETTE_LIGHT: readonly string[] = [
-    '#6d4aff',
-    '#d97736',
-    '#e8a24a',
-    '#fff6e8',
-    '#22b8cf',
-    '#1d4ed8',
-    '#172554',
 ];
 
 type RgbTuple = [number, number, number];
@@ -324,18 +283,10 @@ function grad4Cpu(
     return mixRgb(color, c3, smoothstepCpu(p2, 1, fraction));
 }
 
-function precomputePalette(colors: readonly string[], targetBuffer: Float32Array): void {
-    const rgb = (colors.length > 0 ? colors : KEBEN_ORB_PALETTE_DARK)
-        .slice(0, ROLE_COUNT)
-        .map(hexToRgb);
-    const roles: RgbTuple[] = new Array(ROLE_COUNT);
-    for (let index = 0; index < ROLE_COUNT; index += 1) {
-        const position = rgb.length > 1 ? (index / (ROLE_COUNT - 1)) * (rgb.length - 1) : 0;
-        const lower = Math.floor(position);
-        const upper = Math.min(lower + 1, rgb.length - 1);
-        roles[index] = mixRgb(rgb[lower], rgb[upper], position - lower);
-        targetBuffer.set(roles[index], index * 3);
-    }
+function precomputePalette(): Float32Array {
+    const roles = KEBEN_ORB_PALETTE.map(hexToRgb);
+    const targetBuffer = new Float32Array(12 * 3);
+    roles.forEach((color, index) => targetBuffer.set(color, index * 3));
 
     const orangeEdge: RgbTuple = [roles[1][0], roles[1][1] * 0.85, roles[1][2] * 0.77];
     const coolCore = mixRgb(roles[3], [1, 1, 0.7], 0.6);
@@ -362,6 +313,7 @@ function precomputePalette(colors: readonly string[], targetBuffer: Float32Array
     targetBuffer.set(warmMean, 9 * 3);
     targetBuffer.set(coolMean, 10 * 3);
     targetBuffer.set(mint, 11 * 3);
+    return targetBuffer;
 }
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader | null {
@@ -403,17 +355,6 @@ function createProgram(gl: WebGL2RenderingContext): WebGLProgram | null {
     return program;
 }
 
-function detectLightTheme(): boolean {
-    if (typeof document === 'undefined') return false;
-    const explicit = document.documentElement.dataset.theme;
-    if (explicit === 'light') return true;
-    if (explicit === 'dark') return false;
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-        return !window.matchMedia('(prefers-color-scheme: dark)').matches;
-    }
-    return true;
-}
-
 export interface StrandsOrbProps {
     size?: number;
     energy?: number;
@@ -444,7 +385,6 @@ export const StrandsOrb = memo(function StrandsOrb({
         flowSpeed,
         waviness,
         spread,
-        lightMode: detectLightTheme(),
     });
     const pulseFnRef = useRef<((strength?: number) => void) | null>(null);
     const wakeFnRef = useRef<(() => void) | null>(null);
@@ -471,27 +411,10 @@ export const StrandsOrb = memo(function StrandsOrb({
         const container = containerRef.current;
         if (!container) return;
 
-        const syncTheme = () => {
-            configRef.current.lightMode = detectLightTheme();
-            wakeFnRef.current?.();
+        const showFallback = () => {
+            container.classList.add('strands-orb--fallback');
+            return () => container.classList.remove('strands-orb--fallback');
         };
-        syncTheme();
-
-        const themeObserver =
-            typeof MutationObserver !== 'undefined'
-                ? new MutationObserver(syncTheme)
-                : null;
-        themeObserver?.observe(document.documentElement, {
-            attributes: true,
-            attributeFilter: ['data-theme'],
-        });
-
-        const colorSchemeQuery =
-            typeof window.matchMedia === 'function'
-                ? window.matchMedia('(prefers-color-scheme: dark)')
-                : null;
-        colorSchemeQuery?.addEventListener?.('change', syncTheme);
-
         const canvas = document.createElement('canvas');
         canvas.className = 'strands-orb-canvas';
         canvas.setAttribute('aria-hidden', 'true');
@@ -512,12 +435,7 @@ export const StrandsOrb = memo(function StrandsOrb({
         }
 
         if (!gl) {
-            container.classList.add('strands-orb--fallback');
-            return () => {
-                themeObserver?.disconnect();
-                colorSchemeQuery?.removeEventListener?.('change', syncTheme);
-                container.classList.remove('strands-orb--fallback');
-            };
+            return showFallback();
         }
 
         container.appendChild(canvas);
@@ -536,6 +454,7 @@ export const StrandsOrb = memo(function StrandsOrb({
             'uPalette',
         ] as const;
 
+        const paletteFlat = precomputePalette();
         const setup = (): boolean => {
             if (!gl) return false;
             const nextProgram = createProgram(gl);
@@ -550,6 +469,7 @@ export const StrandsOrb = memo(function StrandsOrb({
             locations = Object.fromEntries(
                 uniformNames.map((name) => [name, gl!.getUniformLocation(nextProgram, name)]),
             );
+            gl.uniform3fv(locations.uPalette, paletteFlat);
             gl.disable(gl.BLEND);
             gl.clearColor(0, 0, 0, 0);
             return true;
@@ -557,19 +477,13 @@ export const StrandsOrb = memo(function StrandsOrb({
 
         if (!setup()) {
             canvas.remove();
-            container.classList.add('strands-orb--fallback');
-            return () => {
-                themeObserver?.disconnect();
-                colorSchemeQuery?.removeEventListener?.('change', syncTheme);
-                container.classList.remove('strands-orb--fallback');
-            };
+            return showFallback();
         }
 
         const reducedMotionQuery =
             typeof window.matchMedia === 'function'
                 ? window.matchMedia('(prefers-reduced-motion: reduce)')
                 : null;
-        const paletteFlat = new Float32Array(12 * 3);
 
         const state = {
             clock: 0,
@@ -592,8 +506,6 @@ export const StrandsOrb = memo(function StrandsOrb({
             lastFrameMs: 0,
             width: 0,
             height: 0,
-            paletteKey: '',
-            paletteDirty: true,
         };
 
         const resize = () => {
@@ -608,28 +520,11 @@ export const StrandsOrb = memo(function StrandsOrb({
             }
         };
 
-        const syncPalette = () => {
-            if (!gl) return;
-            const list = configRef.current.lightMode ? KEBEN_ORB_PALETTE_LIGHT : KEBEN_ORB_PALETTE_DARK;
-            const key = configRef.current.lightMode ? 'light' : 'dark';
-            if (key !== state.paletteKey) {
-                state.paletteKey = key;
-                precomputePalette(list, paletteFlat);
-                state.paletteDirty = true;
-            }
-            if (state.paletteDirty) {
-                gl.uniform3fv(locations.uPalette, paletteFlat);
-                state.paletteDirty = false;
-            }
-        };
-
         const draw = () => {
             if (!gl || state.lost || !program) return;
-            syncPalette();
             gl.viewport(0, 0, state.width, state.height);
             gl.uniform2f(locations.uResolution, state.width, state.height);
 
-            const isLight = configRef.current.lightMode;
             const level = clamp(state.activity, 0, 1);
             const appear = smoothstepCpu(0, 0.35, state.intro);
             const radiusEff = 0.42 * 1.04 * (0.94 + 0.06 * state.intro) * (1 + 0.03 * state.pulse);
@@ -668,7 +563,7 @@ export const StrandsOrb = memo(function StrandsOrb({
             gl.uniform4f(locations.uParams1, grow, rimGain, state.flowPhase * 0.92 - motionX, bx);
             gl.uniform4f(locations.uParams2, axisC0, axisC1, axisC2, axisC3);
             gl.uniform4f(locations.uParams3, 0.5324 * grow * motionY, state.spread * grow, mintNx, mintAxisNy);
-            gl.uniform4f(locations.uParams4, mintScaleYInv, mintGain, lightGain, isLight ? 1 : 0);
+            gl.uniform4f(locations.uParams4, mintScaleYInv, mintGain, lightGain, 0);
             gl.uniform4f(locations.uParams5, state.intro * 1.6, refractK, invRefractDenom, state.waviness);
 
             gl.clear(gl.COLOR_BUFFER_BIT);
@@ -681,14 +576,29 @@ export const StrandsOrb = memo(function StrandsOrb({
             state.rafId = 0;
             const dt = state.lastFrameMs ? clamp((now - state.lastFrameMs) / 1000, 0, 0.05) : 0.016;
             state.lastFrameMs = now;
-            const reduced = isReduced();
+            if (isReduced()) {
+                state.intro = 1;
+                state.clock = 0.8;
+                state.flowPhase = 0.6;
+                state.leanX = 0;
+                state.leanY = 0;
+                state.pulse = 0;
+                state.pulseVelocity = 0;
+                state.burst = 0;
+                state.activity = clamp(configRef.current.energy, 0, 1);
+                state.pace = state.activity;
+                state.speed = configRef.current.speed;
+                state.flowSpeed = configRef.current.flowSpeed;
+                state.waviness = configRef.current.waviness;
+                state.spread = configRef.current.spread;
+                draw();
+                return;
+            }
 
-            if (state.introStart < 0) state.introStart = now;
-            if (!reduced) {
+            if (state.intro < 1) {
+                if (state.introStart < 0) state.introStart = now;
                 const progress = clamp((now - state.introStart) / 1100, 0, 1);
                 state.intro = 1 - Math.pow(1 - progress, 3);
-            } else {
-                state.intro = 1;
             }
 
             const smoothFactor = 1 - Math.exp(-dt / 0.45);
@@ -707,26 +617,14 @@ export const StrandsOrb = memo(function StrandsOrb({
                 (1 - Math.exp(-dt / (targetActivity > state.activity ? 0.18 : 0.4)));
             state.pace += (Math.min(1, state.activity) - state.pace) * (1 - Math.exp(-dt / 0.7));
 
-            if (!reduced) {
-                state.clock += dt * state.speed * (0.65 + 1.45 * state.pace);
-                state.flowPhase += dt * state.flowSpeed;
-                state.leanX = Math.sin(state.flowPhase * 0.36) * 0.36;
-                state.leanY = Math.cos(state.flowPhase * 0.48) * 0.28;
-            } else {
-                state.clock = 0.8;
-                state.flowPhase = 0.6;
-                state.leanX = 0;
-                state.leanY = 0;
-            }
+            state.clock += dt * state.speed * (0.65 + 1.45 * state.pace);
+            state.flowPhase += dt * state.flowSpeed;
+            state.leanX = Math.sin(state.flowPhase * 0.36) * 0.36;
+            state.leanY = Math.cos(state.flowPhase * 0.48) * 0.28;
 
             draw();
 
-            const settled =
-                reduced &&
-                Math.abs(state.activity - targetActivity) < 1e-3 &&
-                Math.abs(state.pulse) < 1e-3 &&
-                state.burst < 1e-3;
-            if (!document.hidden && !state.lost && !settled) {
+            if (!document.hidden && !state.lost) {
                 state.rafId = window.requestAnimationFrame(frame);
             }
         };
@@ -751,14 +649,17 @@ export const StrandsOrb = memo(function StrandsOrb({
         const onContextLost = (event: Event) => {
             event.preventDefault();
             state.lost = true;
+            showFallback();
             if (state.rafId) window.cancelAnimationFrame(state.rafId);
             state.rafId = 0;
         };
 
         const onContextRestored = () => {
+            if (!setup()) return;
             state.lost = false;
-            state.paletteDirty = true;
-            if (setup()) wake();
+            container.classList.remove('strands-orb--fallback');
+            resize();
+            wake();
         };
 
         const onVisibilityChange = () => {
@@ -769,13 +670,20 @@ export const StrandsOrb = memo(function StrandsOrb({
         canvas.addEventListener('webglcontextrestored', onContextRestored);
         document.addEventListener('visibilitychange', onVisibilityChange);
 
+        let resizeRafId = 0;
         const resizeObserver =
             typeof ResizeObserver !== 'undefined'
                 ? new ResizeObserver(() => {
-                      resize();
-                      draw();
+                      if (resizeRafId || state.lost) return;
+                      resizeRafId = window.requestAnimationFrame(() => {
+                          resizeRafId = 0;
+                          if (state.lost) return;
+                          resize();
+                          if (!document.hidden) draw();
+                      });
                   })
                 : null;
+        reducedMotionQuery?.addEventListener?.('change', wake);
         resizeObserver?.observe(container);
         resize();
         wake();
@@ -784,8 +692,9 @@ export const StrandsOrb = memo(function StrandsOrb({
             wakeFnRef.current = null;
             pulseFnRef.current = null;
             if (state.rafId) window.cancelAnimationFrame(state.rafId);
-            themeObserver?.disconnect();
-            colorSchemeQuery?.removeEventListener?.('change', syncTheme);
+            if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
+            reducedMotionQuery?.removeEventListener?.('change', wake);
+            container.classList.remove('strands-orb--fallback');
             canvas.removeEventListener('webglcontextlost', onContextLost);
             canvas.removeEventListener('webglcontextrestored', onContextRestored);
             document.removeEventListener('visibilitychange', onVisibilityChange);

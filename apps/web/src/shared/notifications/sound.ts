@@ -268,28 +268,104 @@ export function initSoundUnlockListeners(): () => void {
     return detach;
 }
 
-export function readWebSoundMuted(userId?: string | null): boolean {
-    if (typeof window === 'undefined' || !userId) {
-        return false;
-    }
-    try {
-        return window.localStorage?.getItem?.(`${MUTE_STORAGE_PREFIX}${userId}`) === '1';
-    } catch {
-        return false;
+function removeSoundStorageKey(storage: Storage, storageKey: string): void {
+    if (typeof storage.removeItem === 'function') {
+        storage.removeItem(storageKey);
+    } else if (typeof storage.setItem === 'function') {
+        storage.setItem(storageKey, '');
     }
 }
 
-export function writeWebSoundMuted(userId: string | null | undefined, muted: boolean): void {
-    if (typeof window === 'undefined' || !userId) {
+function sweepSoundStoragePrefix(storage: Storage | undefined, userId?: string | null): void {
+    if (!storage) {
+        return;
+    }
+    if (userId) {
+        removeSoundStorageKey(storage, `${MUTE_STORAGE_PREFIX}${userId}`);
+        return;
+    }
+    const matchedKeys: string[] = [];
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+        for (let keyIndex = 0; keyIndex < storage.length; keyIndex += 1) {
+            const candidateKey = storage.key(keyIndex);
+            if (candidateKey && candidateKey.startsWith(MUTE_STORAGE_PREFIX)) {
+                matchedKeys.push(candidateKey);
+            }
+        }
+    } else {
+        for (const candidateKey of Object.keys(storage)) {
+            if (candidateKey.startsWith(MUTE_STORAGE_PREFIX)) {
+                matchedKeys.push(candidateKey);
+            }
+        }
+    }
+    for (const matchedKey of matchedKeys) {
+        removeSoundStorageKey(storage, matchedKey);
+    }
+}
+
+function sweepLegacyLocalSoundMutedKeys(): void {
+    if (typeof window === 'undefined') {
         return;
     }
     try {
+        sweepSoundStoragePrefix(window.localStorage);
+    } catch {
+    }
+}
+
+export function readWebSoundMuted(userId?: string | null): boolean {
+    if (typeof window === 'undefined') {
+        return false;
+    }
+    const storageKey = userId ? `${MUTE_STORAGE_PREFIX}${userId}` : null;
+    let sessionRaw: string | null = null;
+    if (storageKey) {
+        try {
+            sessionRaw = window.sessionStorage?.getItem?.(storageKey) ?? null;
+        } catch {
+            sessionRaw = null;
+        }
+    }
+    let legacyRaw: string | null = null;
+    if (storageKey) {
+        try {
+            legacyRaw = window.localStorage?.getItem?.(storageKey) ?? null;
+        } catch {
+            legacyRaw = null;
+        }
+    }
+    sweepLegacyLocalSoundMutedKeys();
+    if (!userId) {
+        return false;
+    }
+    if (sessionRaw !== null) {
+        return sessionRaw === '1';
+    }
+    if (legacyRaw === '1') {
+        writeWebSoundMuted(userId, true);
+        return true;
+    }
+    return false;
+}
+
+export function writeWebSoundMuted(userId: string | null | undefined, muted: boolean): void {
+    if (typeof window === 'undefined') {
+        return;
+    }
+    sweepLegacyLocalSoundMutedKeys();
+    if (!userId) {
+        return;
+    }
+    try {
+        const storage = window.sessionStorage;
+        if (!storage) {
+            return;
+        }
         if (muted) {
-            window.localStorage?.setItem?.(`${MUTE_STORAGE_PREFIX}${userId}`, '1');
-        } else if (typeof window.localStorage?.removeItem === 'function') {
-            window.localStorage.removeItem(`${MUTE_STORAGE_PREFIX}${userId}`);
+            storage.setItem?.(`${MUTE_STORAGE_PREFIX}${userId}`, '1');
         } else {
-            window.localStorage?.setItem?.(`${MUTE_STORAGE_PREFIX}${userId}`, '');
+            removeSoundStorageKey(storage, `${MUTE_STORAGE_PREFIX}${userId}`);
         }
     } catch {
     }
@@ -316,14 +392,6 @@ export function setActiveSoundMutedState(userId: string | null | undefined, mute
     writeWebSoundMuted(userId, activeSoundMuted);
 }
 
-function removeSoundStorageKey(storage: Storage, storageKey: string): void {
-    if (typeof storage.removeItem === 'function') {
-        storage.removeItem(storageKey);
-    } else if (typeof storage.setItem === 'function') {
-        storage.setItem(storageKey, '');
-    }
-}
-
 export function resetActiveSoundState(userId?: string | null): void {
     activeSoundMuted = false;
     stopAllActiveAudio();
@@ -331,34 +399,10 @@ export function resetActiveSoundState(userId?: string | null): void {
         return;
     }
     try {
-        const storage = window.localStorage;
-        if (!storage) {
-            return;
-        }
-        if (userId) {
-            removeSoundStorageKey(storage, `${MUTE_STORAGE_PREFIX}${userId}`);
-            return;
-        }
-        const matchedKeys: string[] = [];
-        if (typeof storage.length === 'number' && typeof storage.key === 'function') {
-            for (let keyIndex = 0; keyIndex < storage.length; keyIndex += 1) {
-                const candidateKey = storage.key(keyIndex);
-                if (candidateKey && candidateKey.startsWith(MUTE_STORAGE_PREFIX)) {
-                    matchedKeys.push(candidateKey);
-                }
-            }
-        } else {
-            for (const candidateKey of Object.keys(storage)) {
-                if (candidateKey.startsWith(MUTE_STORAGE_PREFIX)) {
-                    matchedKeys.push(candidateKey);
-                }
-            }
-        }
-        for (const matchedKey of matchedKeys) {
-            removeSoundStorageKey(storage, matchedKey);
-        }
+        sweepSoundStoragePrefix(window.sessionStorage, userId);
     } catch {
     }
+    sweepLegacyLocalSoundMutedKeys();
 }
 
 function acquireOverlapAudioElement(

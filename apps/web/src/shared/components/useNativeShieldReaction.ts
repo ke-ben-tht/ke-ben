@@ -178,18 +178,6 @@ export function useNativeShieldReaction(artworkRef: RefObject<HTMLDivElement | n
         resetShieldReactionElements(active.elements);
     }, []);
 
-    useLayoutEffect(() => {
-        const media = window.matchMedia?.(MOTION_ALLOWED);
-        const handleChange = () => {
-            if (!isMotionAllowed()) stop();
-        };
-        media?.addEventListener?.('change', handleChange);
-        return () => {
-            media?.removeEventListener?.('change', handleChange);
-            stop();
-        };
-    }, [artworkRef, stop]);
-
     const play = useCallback(
         (kind: ShieldReaction, options?: { level?: number | null }) => {
             const artwork = artworkRef.current;
@@ -209,6 +197,7 @@ export function useNativeShieldReaction(artworkRef: RefObject<HTMLDivElement | n
                         : undefined;
 
                 if (normalizedLevel === null && !reusableSession) {
+                    if (existing?.kind === 'mood') stop();
                     return;
                 }
 
@@ -488,6 +477,24 @@ export function useNativeShieldReaction(artworkRef: RefObject<HTMLDivElement | n
         },
         [artworkRef, stop],
     );
+
+    useLayoutEffect(() => {
+        const media = window.matchMedia?.(MOTION_ALLOWED);
+        const handleChange = () => {
+            if (isMotionAllowed()) return;
+            const level = activeRef.current?.moodSession?.activeLevel;
+            if (level != null) {
+                play('mood', { level });
+            } else {
+                stop();
+            }
+        };
+        media?.addEventListener?.('change', handleChange);
+        return () => {
+            media?.removeEventListener?.('change', handleChange);
+            stop();
+        };
+    }, [play, stop]);
 
     return { play, stop };
 }

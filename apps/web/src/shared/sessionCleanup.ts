@@ -135,7 +135,11 @@ export function clearStoredSoundMutedKeys(userId?: string | null): void {
         return;
     }
     try {
-        sweepPrefixFromStorage(window.localStorage, SOUND_MUTE_STORAGE_PREFIX, userId);
+        sweepPrefixFromStorage(window.sessionStorage, SOUND_MUTE_STORAGE_PREFIX, userId);
+    } catch {
+    }
+    try {
+        sweepPrefixFromStorage(window.localStorage, SOUND_MUTE_STORAGE_PREFIX);
     } catch {
     }
 }

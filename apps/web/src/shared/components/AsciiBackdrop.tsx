@@ -689,6 +689,8 @@ function rasterizeGlyphAtlasBitmap(
     if (!forceRebuild) {
         const cached = glyphAtlasBitmapCache.get(cacheKey);
         if (cached) {
+            glyphAtlasBitmapCache.delete(cacheKey);
+            glyphAtlasBitmapCache.set(cacheKey, cached);
             return cached;
         }
     }
@@ -1033,6 +1035,12 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
         let lastUploadedClickCount = -1;
         let lastUploadedIntro = -1;
         let lastUploadedFrameSeed = -1;
+        let lastDrawnElapsedTime = -1;
+        let lastDrawnGlyphTime = -1;
+        let lastDrawnIntro = -1;
+        let lastDrawnFrameSeed = -1;
+        let lastDrawnTrailCount = 0;
+        let lastDrawnClickCount = 0;
         let elapsedTime = 0;
         let glyphTime = 0;
         let windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
@@ -1326,6 +1334,12 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
                 hasDrawnFirstFrame = true;
                 canvas.classList.add('ascii-backdrop-canvas--visible');
             }
+            lastDrawnElapsedTime = elapsedTime;
+            lastDrawnGlyphTime = glyphTime;
+            lastDrawnIntro = introProgress;
+            lastDrawnFrameSeed = frameSeed;
+            lastDrawnTrailCount = trail.count;
+            lastDrawnClickCount = clicks.count;
 
             if (typeof gl.invalidateFramebuffer === 'function') {
                 gl.bindFramebuffer(gl.FRAMEBUFFER, fieldTarget.framebuffer);
@@ -1433,7 +1447,20 @@ export const AsciiBackdrop = memo(function AsciiBackdrop({
             }
             advancePointerSamples(trail, trailBuffer, deltaSeconds, TRAIL_LIFE, false);
             advancePointerSamples(clicks, clickBuffer, deltaSeconds, CLICK_LIFE, true);
-            drawFrame();
+            const frameChanged =
+                !hasDrawnFirstFrame ||
+                staticDirty ||
+                elapsedTime !== lastDrawnElapsedTime ||
+                (glyphTime !== lastDrawnGlyphTime && (current.flicker > 0.001 || hasInteraction)) ||
+                introProgress !== lastDrawnIntro ||
+                trail.count > 0 ||
+                lastDrawnTrailCount > 0 ||
+                clicks.count > 0 ||
+                lastDrawnClickCount > 0 ||
+                (current.grain > 0.001 && frameSeed !== lastDrawnFrameSeed);
+            if (frameChanged) {
+                drawFrame();
+            }
 
             if (!shouldAnimate(now) || !windowFocused) {
                 lastFrameTime = 0;

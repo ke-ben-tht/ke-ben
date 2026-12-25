@@ -8,11 +8,13 @@ import {
     initSoundUnlockListeners,
     isActiveSoundMuted,
     playNotificationSound,
+    readWebSoundMuted,
     resetActiveSoundState,
     resetWebSoundStateForTests,
     setActiveSoundMutedState,
     syncActiveSoundPreferences,
 } from './sound';
+import { clearStoredSoundMutedKeys } from '../sessionCleanup';
 import {
     urlBase64ToUint8Array,
     ensureWebPushSubscribed,
@@ -26,19 +28,26 @@ import { connectSchoolCaseEvents, connectStudentCaseEvents } from '../api/sse';
 describe('web notifications audio and push', () => {
     beforeEach(() => {
         resetWebSoundStateForTests();
-        const storage = new Map<string, string>();
-        vi.stubGlobal('localStorage', {
-            getItem: (key: string) => storage.get(key) ?? null,
+        const localBacking = new Map<string, string>();
+        const sessionBacking = new Map<string, string>();
+        const makeMockStorage = (backing: Map<string, string>) => ({
+            get length() {
+                return backing.size;
+            },
+            key: (index: number) => Array.from(backing.keys())[index] ?? null,
+            getItem: (key: string) => backing.get(key) ?? null,
             setItem: (key: string, val: string) => {
-                storage.set(key, val);
+                backing.set(key, val);
             },
             removeItem: (key: string) => {
-                storage.delete(key);
+                backing.delete(key);
             },
             clear: () => {
-                storage.clear();
+                backing.clear();
             },
         });
+        vi.stubGlobal('localStorage', makeMockStorage(localBacking));
+        vi.stubGlobal('sessionStorage', makeMockStorage(sessionBacking));
     });
 
     afterEach(() => {
@@ -526,9 +535,14 @@ describe('web notifications audio and push', () => {
         expect(staticCache.has('https://app.test/assets/chunk-0.js')).toBe(false);
     });
 
-    it('resets active sound mute state and sweeps per-user or all sound-muted storage keys on logout', () => {
-        const backing = new Map<string, string>();
-        vi.stubGlobal('localStorage', {
+    it('stores per-user sound mute keys in sessionStorage only, migrates and sweeps legacy localStorage keys, and clears on logout', () => {
+        const localBacking = new Map<string, string>([
+            ['keben:theme', 'dark'],
+            ['keben:sound-muted:stu_legacy', '1'],
+            ['keben:sound-muted:stu_other_legacy', '1'],
+        ]);
+        const sessionBacking = new Map<string, string>();
+        const makeStorage = (backing: Map<string, string>) => ({
             get length() {
                 return backing.size;
             },
@@ -544,24 +558,42 @@ describe('web notifications audio and push', () => {
                 backing.clear();
             },
         });
+        vi.stubGlobal('localStorage', makeStorage(localBacking));
+        vi.stubGlobal('sessionStorage', makeStorage(sessionBacking));
 
-        backing.set('keben:theme', 'dark');
+        expect(readWebSoundMuted('stu_legacy')).toBe(true);
+        expect(sessionBacking.get('keben:sound-muted:stu_legacy')).toBe('1');
+        expect(localBacking.has('keben:sound-muted:stu_legacy')).toBe(false);
+        expect(localBacking.has('keben:sound-muted:stu_other_legacy')).toBe(false);
+        expect(localBacking.get('keben:theme')).toBe('dark');
+
         setActiveSoundMutedState('stu_1', true);
         setActiveSoundMutedState('stu_2', true);
         expect(isActiveSoundMuted()).toBe(true);
+        expect(sessionBacking.get('keben:sound-muted:stu_1')).toBe('1');
+        expect(sessionBacking.get('keben:sound-muted:stu_2')).toBe('1');
+        expect(localBacking.has('keben:sound-muted:stu_1')).toBe(false);
+        expect(localBacking.has('keben:sound-muted:stu_2')).toBe(false);
 
         resetActiveSoundState('stu_1');
         expect(isActiveSoundMuted()).toBe(false);
-        expect(backing.has('keben:sound-muted:stu_1')).toBe(false);
-        expect(backing.has('keben:sound-muted:stu_2')).toBe(true);
-        expect(backing.get('keben:theme')).toBe('dark');
+        expect(sessionBacking.has('keben:sound-muted:stu_1')).toBe(false);
+        expect(sessionBacking.has('keben:sound-muted:stu_2')).toBe(true);
+        expect(localBacking.get('keben:theme')).toBe('dark');
+
+        localBacking.set('keben:sound-muted:stu_stale', '1');
+        clearStoredSoundMutedKeys('stu_legacy');
+        expect(sessionBacking.has('keben:sound-muted:stu_legacy')).toBe(false);
+        expect(sessionBacking.has('keben:sound-muted:stu_2')).toBe(true);
+        expect(localBacking.has('keben:sound-muted:stu_stale')).toBe(false);
+        expect(localBacking.get('keben:theme')).toBe('dark');
 
         setActiveSoundMutedState('stu_3', true);
         resetActiveSoundState(null);
         expect(isActiveSoundMuted()).toBe(false);
-        expect(backing.has('keben:sound-muted:stu_2')).toBe(false);
-        expect(backing.has('keben:sound-muted:stu_3')).toBe(false);
-        expect(backing.get('keben:theme')).toBe('dark');
+        expect(sessionBacking.has('keben:sound-muted:stu_2')).toBe(false);
+        expect(sessionBacking.has('keben:sound-muted:stu_3')).toBe(false);
+        expect(localBacking.get('keben:theme')).toBe('dark');
     });
 
     it('waits for navigator.serviceWorker.ready before subscribing a newly registered inactive worker and bounds timeout', async () => {

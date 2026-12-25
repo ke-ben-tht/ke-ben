@@ -25,6 +25,7 @@ export type CaseCategory =
     | 'other';
 
 export interface UserPreferences {
+    avatar_id?: string;
     quick_report_label?: string;
     ai_nickname?: string;
     silent_vibrate?: boolean;
@@ -401,6 +402,10 @@ interface CaseSortKey {
     createdMs: number;
 }
 
+function compareStringsByCodeUnit(left: string, right: string): number {
+    return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function compareParsedTimestampsAsc(
     leftTrimmed: string,
     leftMs: number,
@@ -416,7 +421,26 @@ function compareParsedTimestampsAsc(
     if (leftValid !== rightValid) {
         return leftValid ? -1 : 1;
     }
-    return leftTrimmed.localeCompare(rightTrimmed);
+    return compareStringsByCodeUnit(leftTrimmed, rightTrimmed);
+}
+
+const TIMESTAMP_CACHE_LIMIT = 512;
+const parsedTimestampCache = new Map<string, number>();
+
+function parseIsoTimestampCached(isoString: string): number {
+    const cached = parsedTimestampCache.get(isoString);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const parsed = Date.parse(isoString);
+    if (parsedTimestampCache.size >= TIMESTAMP_CACHE_LIMIT) {
+        const oldestKey = parsedTimestampCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            parsedTimestampCache.delete(oldestKey);
+        }
+    }
+    parsedTimestampCache.set(isoString, parsed);
+    return parsed;
 }
 
 export function sortCasesByPriority(items: readonly CaseItem[]): CaseItem[] {
@@ -433,9 +457,9 @@ export function sortCasesByPriority(items: readonly CaseItem[]): CaseItem[] {
             laneRank: LANE_RANK[item.lane] ?? 99,
             hasSLA: slaTrimmed !== '',
             slaTrimmed,
-            slaMs: slaTrimmed ? Date.parse(slaTrimmed) : Number.NaN,
+            slaMs: slaTrimmed ? parseIsoTimestampCached(slaTrimmed) : Number.NaN,
             createdTrimmed,
-            createdMs: createdTrimmed ? Date.parse(createdTrimmed) : Number.NaN,
+            createdMs: createdTrimmed ? parseIsoTimestampCached(createdTrimmed) : Number.NaN,
         };
     });
 
@@ -469,7 +493,7 @@ export function sortCasesByPriority(items: readonly CaseItem[]): CaseItem[] {
         if (createdDiff !== 0) {
             return createdDiff;
         }
-        return left.item.id.localeCompare(right.item.id);
+        return compareStringsByCodeUnit(left.item.id, right.item.id);
     });
 
     return keyed.map((entry) => entry.item);

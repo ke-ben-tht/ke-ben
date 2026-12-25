@@ -1,10 +1,10 @@
 import { createRef } from 'react';
 import { act, cleanup, render, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useShieldIdle, useShieldPasswordWatch } from './useShieldMotion';
+import { useShieldIdle, useShieldLoginIntro, useShieldPasswordWatch } from './useShieldMotion';
 import { useNativeShieldReaction } from './useNativeShieldReaction';
 import { createSpringChannel, stepSpring } from './shieldSpringEngine';
-import { KeBenShield, shieldMouthPath } from './KeBenShield';
+import { KeBenShield, SHIELD_CALM_PATH, shieldMouthPath } from './KeBenShield';
 
 interface StubMediaQuery {
     media: string;
@@ -57,6 +57,62 @@ afterEach(() => {
 });
 
 describe('Shield motion & native reaction invariants', () => {
+    it('keeps the chosen expression when motion is reduced and clears a static mood on deselection', () => {
+        const { getQuery } = stubMatchMedia({ '(prefers-reduced-motion: no-preference)': true });
+        const motion = getQuery('(prefers-reduced-motion: no-preference)');
+        const ref = createRef<HTMLDivElement>();
+        const { container } = render(<KeBenShield ref={ref} mood="calm" />);
+        const mouth = container.querySelector('[data-shield-mouth]')!;
+        const { result } = renderHook(() => useNativeShieldReaction(ref));
+
+        act(() => {
+            result.current.play('mood', { level: 1 });
+            vi.advanceTimersByTime(64);
+            motion.dispatchChange(false);
+            vi.advanceTimersByTime(1000);
+        });
+        expect(mouth.getAttribute('d')).toBe(shieldMouthPath(-0.95, 0.84));
+        expect(ref.current?.dataset.shieldMoodLevel).toBe('1');
+
+        act(() => result.current.play('mood', { level: null }));
+        expect(mouth.getAttribute('d')).toBe(SHIELD_CALM_PATH);
+        expect(ref.current?.dataset.shieldReaction).toBeUndefined();
+
+        act(() => {
+            result.current.play('mood', { level: 5 });
+            motion.dispatchChange(true);
+            result.current.play('mood', { level: null });
+        });
+        expect(mouth.getAttribute('d')).toBe(SHIELD_CALM_PATH);
+    });
+
+    it('cancels the login handoff and never hides the form again when motion preferences change', () => {
+        const { getQuery } = stubMatchMedia({ '(prefers-reduced-motion: no-preference)': true });
+        const motion = getQuery('(prefers-reduced-motion: no-preference)');
+        const ref = createRef<HTMLDivElement>();
+        const page = createRef<HTMLDivElement>();
+        const { container } = render(
+            <div ref={page}>
+                <KeBenShield ref={ref} />
+                <div data-login-reveal><input /></div>
+            </div>,
+        );
+        const field = container.querySelector<HTMLElement>('[data-login-reveal]')!;
+        const cancel = vi.fn();
+        const animate = vi.fn(() => ({ cancel } as unknown as Animation));
+        ref.current!.animate = field.animate = animate;
+        const { result } = renderHook(() => useShieldLoginIntro(page, ref));
+        expect(field.style.opacity).toBe('0');
+        act(() => result.current.skipIntro());
+        const activeCount = animate.mock.calls.length;
+        act(() => motion.dispatchChange(false));
+        expect(cancel).toHaveBeenCalledTimes(activeCount);
+        expect(field.style.opacity).toBe('');
+        act(() => motion.dispatchChange(true));
+        expect(field.style.opacity).toBe('');
+        expect(animate).toHaveBeenCalledTimes(activeCount);
+    });
+
     it('does not leave closed-eye or tilted inline styles behind WAAPI nod and comfort animations', async () => {
         stubMatchMedia({
             '(prefers-reduced-motion: no-preference)': true,

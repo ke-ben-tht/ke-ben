@@ -5,7 +5,7 @@ import {
     SHIELD_OUTLINE_PATH,
     shieldMouthPath,
 } from './KeBenShield';
-import { isMotionAllowed } from '../motion';
+import { isMotionAllowed, usePrefersReducedMotion } from '../motion';
 import type { WHO5AnalysisTone } from '../types/api';
 import './SpeakingShield.css';
 
@@ -85,12 +85,13 @@ export const SpeakingShield = memo(function SpeakingShield({
     const eyesClosedRef = useRef<SVGGElement>(null);
     const mouthRef = useRef<SVGPathElement>(null);
 
-    const targetRef = useRef({ tone, speaking });
-    targetRef.current = { tone, speaking };
+    const pose = TONE_POSES[tone] ?? TONE_POSES.balanced;
+    const staticPose = usePrefersReducedMotion() || !isMotionAllowed() ? pose : null;
+    const targetRef = useRef({ pose, speaking });
+    targetRef.current = { pose, speaking };
 
     useEffect(() => {
-        const motion = isMotionAllowed();
-        const initialPose = TONE_POSES[targetRef.current.tone];
+        const initialPose = targetRef.current.pose;
 
         const applyFrame = (
             bodyY: number,
@@ -128,7 +129,7 @@ export const SpeakingShield = memo(function SpeakingShield({
             }
         };
 
-        if (!motion) {
+        if (staticPose) {
             applyFrame(
                 initialPose.baseY,
                 initialPose.baseTilt,
@@ -163,7 +164,7 @@ export const SpeakingShield = memo(function SpeakingShield({
             lastTime = now;
             elapsed += dt;
 
-            const pose = TONE_POSES[targetRef.current.tone];
+            const pose = targetRef.current.pose;
             const isSpeaking = targetRef.current.speaking;
             const smooth = 1 - Math.exp(-dt / 0.24);
 
@@ -251,7 +252,7 @@ export const SpeakingShield = memo(function SpeakingShield({
             document.removeEventListener('visibilitychange', wake);
             if (rafId) window.cancelAnimationFrame(rafId);
         };
-    }, []);
+    }, [staticPose]);
 
     return (
         <div
@@ -317,7 +318,7 @@ export const SpeakingShield = memo(function SpeakingShield({
                             </g>
                             <path
                                 ref={mouthRef}
-                                d={shieldMouthPath(TONE_POSES[tone].mouthCurve, TONE_POSES[tone].mouthWidth)}
+                                d={shieldMouthPath(pose.mouthCurve, pose.mouthWidth)}
                                 stroke="currentColor"
                                 strokeWidth="38"
                                 strokeLinecap="round"

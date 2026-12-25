@@ -921,7 +921,7 @@ export function useShieldLoginIntro(
                 }, settleDelayMs);
             };
 
-            const runner = createSequenceRunner(cancelIntroVisuals, finishIntro);
+            const runner = createSequenceRunner(undefined, finishIntro);
 
             if (typeof artwork.animate === 'function') {
                 artwork.style.transformOrigin = '50% 50%';
@@ -1012,6 +1012,7 @@ export function useShieldLoginIntro(
             activeCleanup = () => {
                 killGlance();
                 runner.handle.cancel();
+                cancelIntroVisuals();
                 introRef.current = null;
                 idleRef.current?.kill();
                 idleRef.current = null;
@@ -1024,6 +1025,7 @@ export function useShieldLoginIntro(
                 startAllowedBehavior();
                 return;
             }
+            skipOnMountRef.current = true;
             activeCleanup?.();
             activeCleanup = null;
             const revealItems = Array.from(container.querySelectorAll<HTMLElement>('[data-login-reveal]'));

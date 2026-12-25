@@ -993,7 +993,7 @@ export class ApiClient {
     }
 
     async me(signal?: AbortSignal): Promise<UserProfile> {
-        return this.request<UserProfile>('/api/me', { signal });
+        return this.request<UserProfile>('/api/me', { signal, useEtagCache: true });
     }
 
     async setPasscode(payload: SetPasscodeRequest): Promise<UserProfile> {

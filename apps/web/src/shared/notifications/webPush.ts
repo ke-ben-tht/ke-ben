@@ -159,6 +159,7 @@ async function syncPushSubscriptionWithServer(
             applicationServerKey,
         });
         if (!isSameSession()) {
+            await subscription.unsubscribe().catch(() => {});
             return 'session_changed';
         }
     }
