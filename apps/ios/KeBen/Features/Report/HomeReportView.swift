@@ -679,6 +679,7 @@ struct HomeReportView: View {
             guard !Task.isCancelled,
                   app.session?.userID == expectedUserID,
                   canViewCases,
+                  epochAtStart == mutationEpoch,
                   loadGeneration == generation else { return true }
             hasLoadedOnce = true
             if !isBackgroundPoll || cases.isEmpty {

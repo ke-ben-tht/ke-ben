@@ -282,6 +282,8 @@ struct EvidenceVaultView: View {
             }
         }
         .onDisappear {
+            searchDebounceTask?.cancel()
+            searchDebounceTask = nil
             cancelPINLockoutCountdown()
             exportPDFTask?.cancel()
             exportPDFTask = nil
@@ -662,7 +664,7 @@ struct EvidenceVaultView: View {
 
     private func unlockedContent(displayedItems: [VaultItem]) -> some View {
         let targets = isSelecting
-            ? vault.items.filter { selectedItemIDs.contains($0.id) }
+            ? displayedItems.filter { selectedItemIDs.contains($0.id) }
             : displayedItems
 
         return ScrollView {
@@ -673,13 +675,19 @@ struct EvidenceVaultView: View {
                             NoticeBanner(
                                 symbol: "exclamationmark.shield.fill",
                                 tint: AppTheme.laneRed,
-                                text: "Mã đối chiếu cho tệp nhạy cảm vẫn được giữ để bạn mở báo cáo khẩn cấp."
+                                text: "Đã giữ mã đối chiếu để bạn mở báo cáo khẩn cấp."
                             )
 
                             Text("SHA-256: \(CaseEvidenceSupport.shortSHA256(preserved.sha256Hash))")
                                 .font(AppTheme.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                                .contextMenu {
+                                    Button {
+                                        PrivateClipboard.copy(preserved.sha256Hash)
+                                    } label: {
+                                        Label("Sao chép mã SHA-256", systemImage: "doc.on.doc")
+                                    }
+                                }
                                 .accessibilityLabel("Mã SHA-256: \(preserved.sha256Hash)")
 
                             if dynamicTypeSize.isAccessibilitySize {
@@ -1097,7 +1105,7 @@ private struct VaultPINSetupForm: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
 
-            SecureField("Tạo mã PIN (4–12 số)", text: $newPIN)
+            SecureField("Nhập mã PIN", text: $newPIN)
                 .keyboardType(.numberPad)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -1114,7 +1122,7 @@ private struct VaultPINSetupForm: View {
                     unlockError = nil
                 }
 
-            Text("\(cleanPIN.count)/\(VaultPINValidation.maxLength) chữ số (cần 4–12)")
+            Text("\(cleanPIN.count)/\(VaultPINValidation.maxLength) chữ số")
                 .font(AppTheme.caption.monospacedDigit())
                 .foregroundStyle(cleanPIN.count >= 4 ? AppTheme.statusPositive : .secondary)
 
@@ -1720,12 +1728,19 @@ private struct AddEvidenceSheet: View {
             } else if pickedImageData == nil, pickedTempVideoURL == nil, pickedSHA256Hash != nil {
                 clearPhotoDraft()
                 selectedPhotoItem = nil
-                errorMessage = "Tệp cũ không giữ dữ liệu gốc để bảo vệ quyền riêng tư; hãy chọn lại tệp nếu bạn muốn lưu vào Két."
+                errorMessage = "Tệp cũ không còn dữ liệu gốc. Hãy chọn lại nếu muốn lưu vào Két."
             }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
-                wipeTemporaryMedia()
+                if isSaving {
+                    pickedImageData = nil
+                    pickedPreviewImage = nil
+                    pickedBlurredPreviewImage = nil
+                    revealDraftPreview = false
+                } else {
+                    wipeTemporaryMedia()
+                }
             } else if phase != .active {
                 revealDraftPreview = false
                 focusedField = nil
@@ -1778,7 +1793,13 @@ private struct AddEvidenceSheet: View {
                     Text("SHA-256: \(CaseEvidenceSupport.shortSHA256(sha))")
                         .font(AppTheme.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                        .contextMenu {
+                            Button {
+                                PrivateClipboard.copy(sha)
+                            } label: {
+                                Label("Sao chép mã SHA-256", systemImage: "doc.on.doc")
+                            }
+                        }
                         .accessibilityLabel("Mã SHA-256: \(sha)")
                 }
             }
@@ -1934,7 +1955,13 @@ private struct AddEvidenceSheet: View {
 
             Text(CaseEvidenceSupport.shortSHA256(sha256Hash))
                 .font(AppTheme.caption.monospacedDigit())
-                .textSelection(.enabled)
+                .contextMenu {
+                    Button {
+                        PrivateClipboard.copy(sha256Hash)
+                    } label: {
+                        Label("Sao chép mã SHA-256", systemImage: "doc.on.doc")
+                    }
+                }
                 .accessibilityLabel("Mã đối chiếu SHA-256: \(sha256Hash)")
         }
 
@@ -2020,15 +2047,6 @@ private struct AddEvidenceSheet: View {
                 let tempURL = transferred.fileURL
                 let sha256Hex = transferred.sha256Hex
                 let byteCount = transferred.byteCount
-                var retainTempVideoFile = false
-                defer {
-                    if !retainTempVideoFile {
-                        removeTemporaryExportedPDF(tempURL)
-                        if pickedTempVideoURL == tempURL {
-                            pickedTempVideoURL = nil
-                        }
-                    }
-                }
 
                 guard !Task.isCancelled, selectedPhotoItem == item, scenePhase != .background else { return }
                 guard byteCount > 0 else {
@@ -2090,8 +2108,7 @@ private struct AddEvidenceSheet: View {
                     pickedBlurredPreviewImage = nil
                 } else {
                     pickedImageData = nil
-                    pickedTempVideoURL = tempURL
-                    retainTempVideoFile = true
+                    pickedTempVideoURL = transferred.takeFileOwnership()
                     pickedPreviewImage = preview
                     pickedBlurredPreviewImage = blurredPreview
                 }
@@ -2491,7 +2508,6 @@ private struct VaultItemDetailSheet: View {
                                 Text(CaseEvidenceSupport.shortSHA256(activeItem.sha256Hash))
                                     .font(AppTheme.caption.monospacedDigit())
                                     .foregroundStyle(.primary)
-                                    .textSelection(.enabled)
                                     .accessibilityLabel("Mã SHA-256: \(activeItem.sha256Hash)")
                             }
                             Spacer(minLength: 4)
@@ -2691,6 +2707,9 @@ private struct VaultItemDetailSheet: View {
                 return
             }
             blurredPreviewImage = nil
+            if isRevealed && cachedClear == nil {
+                return
+            }
             do {
                 let blurred = try await vault.blurredThumbnailImageAsync(for: item, maxDimension: 420)
                 guard !Task.isCancelled else { return }
@@ -2848,6 +2867,7 @@ private struct VaultItemDetailSheet: View {
             stopAndCleanVideo(cancelPrepTask: false)
             tempVideoURL = url
             let player = AVPlayer(url: url)
+            player.allowsExternalPlayback = false
             player.isMuted = true
             isVideoMuted = true
             videoPlayer = player
@@ -3152,6 +3172,7 @@ private struct SendVaultItemToCaseSheet: View {
     @State private var cases: [CaseItem] = []
     @State private var isLoading = true
     @State private var isUploading = false
+    @State private var uploadTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var metadataOnlyCandidate: MetadataOnlyCandidate?
 
@@ -3254,7 +3275,8 @@ private struct SendVaultItemToCaseSheet: View {
                             Section {
                                 ForEach(openCases) { caseItem in
                                     Button {
-                                        Task { await attach(to: caseItem) }
+                                        uploadTask?.cancel()
+                                        uploadTask = Task { await attach(to: caseItem) }
                                     } label: {
                                         VaultCaseTargetRow(
                                             caseItem: caseItem,
@@ -3308,6 +3330,16 @@ private struct SendVaultItemToCaseSheet: View {
         .interactiveDismissDisabled(isUploading)
         .presentationDragIndicator(.visible)
         .task { await loadCases() }
+        .onChange(of: vault.isUnlocked) { _, unlocked in
+            if !unlocked {
+                uploadTask?.cancel()
+                uploadTask = nil
+            }
+        }
+        .onDisappear {
+            uploadTask?.cancel()
+            uploadTask = nil
+        }
     }
 
     @ViewBuilder
@@ -3321,7 +3353,8 @@ private struct SendVaultItemToCaseSheet: View {
                     text: "Hồ sơ \(caseItem.case_code) chỉ nhận mô tả và mã đối chiếu vì liên quan đến nội dung nhạy cảm."
                 )
                 Button {
-                    Task { await uploadMetadataOnly(to: caseItem) }
+                    uploadTask?.cancel()
+                    uploadTask = Task { await uploadMetadataOnly(to: caseItem) }
                 } label: {
                     Text("Gửi mô tả và mã đối chiếu")
                         .font(AppTheme.action)
@@ -3338,7 +3371,8 @@ private struct SendVaultItemToCaseSheet: View {
                     text: "\(item.isVideo ? "Video" : "Ảnh") trên 5 MB. Hồ sơ \(caseItem.case_code) chỉ nhận ghi chú và mã đối chiếu."
                 )
                 Button {
-                    Task { await uploadMetadataOnly(to: caseItem) }
+                    uploadTask?.cancel()
+                    uploadTask = Task { await uploadMetadataOnly(to: caseItem) }
                 } label: {
                     Text("Gửi ghi chú và mã đối chiếu")
                         .font(AppTheme.action)
@@ -3366,7 +3400,7 @@ private struct SendVaultItemToCaseSheet: View {
     }
 
     private func attach(to caseItem: CaseItem) async {
-        guard !isUploading else { return }
+        guard !isUploading, vault.isUnlocked, let expectedUserID = app.session?.userID else { return }
         errorMessage = nil
         metadataOnlyCandidate = nil
 
@@ -3376,7 +3410,10 @@ private struct SendVaultItemToCaseSheet: View {
         }
 
         isUploading = true
-        defer { isUploading = false }
+        defer {
+            isUploading = false
+            uploadTask = nil
+        }
 
         do {
             let note = EvidenceVaultStore.cappedUnicodeScalars(
@@ -3389,22 +3426,33 @@ private struct SendVaultItemToCaseSheet: View {
 
             if item.isVideo {
                 let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
-                guard !Task.isCancelled else { return }
-                if estimatedBytes > VaultImageSupport.maxServerUploadBytes {
+                guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
+                if estimatedBytes > VaultImageSupport.maxLocalVaultBytes {
                     metadataOnlyCandidate = .oversized(caseItem)
                     return
                 }
                 let uploadFileURL = try await vault.temporaryUploadFileURLAsync(for: item)
                 defer { removeTemporaryExportedPDF(uploadFileURL) }
+                guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
                 let actualBytes = (try? uploadFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? estimatedBytes
-                if actualBytes > VaultImageSupport.maxServerUploadBytes {
+                if actualBytes > VaultImageSupport.maxLocalVaultBytes {
                     metadataOnlyCandidate = .oversized(caseItem)
                     return
                 }
+                let sanitized = try await CaseEvidenceSupport.sanitizeVideoForUpload(from: uploadFileURL)
+                defer { sanitized.cleanup() }
+                guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
+                if sanitized.byteCount > VaultImageSupport.maxServerUploadBytes {
+                    metadataOnlyCandidate = .oversized(caseItem)
+                    return
+                }
+                uploadMime = sanitized.mimeType
+                uploadFilename = sanitized.filename
+                uploadSHA256 = sanitized.sha256Hex
                 _ = try await app.authorized { auth in
                     try await app.api.uploadCaseAttachmentMultipart(
                         caseID: caseItem.id,
-                        fileURL: uploadFileURL,
+                        fileURL: sanitized.fileURL,
                         filename: uploadFilename,
                         mimeType: uploadMime,
                         metadataNote: note,
@@ -3413,6 +3461,7 @@ private struct SendVaultItemToCaseSheet: View {
                         for: auth
                     )
                 }
+                guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
                 app.invalidateCasesCache()
                 onAttached(caseItem.case_code)
                 dismiss()
@@ -3420,6 +3469,7 @@ private struct SendVaultItemToCaseSheet: View {
             }
 
             let decryptedData = try await vault.decryptedImageDataAsync(for: item)
+            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
             let preparedImage = await EvidenceVaultStore.runDetachedCancellable(priority: .userInitiated) {
                 CaseEvidenceSupport.prepareVaultImageForUpload(
                     data: decryptedData,
@@ -3428,7 +3478,7 @@ private struct SendVaultItemToCaseSheet: View {
                     sha256Hash: item.sha256Hash
                 )
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
             guard let preparedImage,
                   let uploadData = preparedImage.uploadData,
                   !uploadData.isEmpty,
@@ -3451,21 +3501,26 @@ private struct SendVaultItemToCaseSheet: View {
                     for: auth
                 )
             }
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             app.invalidateCasesCache()
             onAttached(caseItem.case_code)
             dismiss()
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func uploadMetadataOnly(to caseItem: CaseItem) async {
-        guard !isUploading else { return }
+        guard !isUploading, vault.isUnlocked, let expectedUserID = app.session?.userID else { return }
         isUploading = true
         errorMessage = nil
-        defer { isUploading = false }
+        defer {
+            isUploading = false
+            uploadTask = nil
+        }
 
         let isSensitive = caseItem.category == .sensitiveMedia
         let rawNote = item.combinedMetadataNote.isEmpty ? item.filename : item.combinedMetadataNote
@@ -3488,6 +3543,7 @@ private struct SendVaultItemToCaseSheet: View {
         let safeMime = VaultImageSupport.sanitizedMetadataMimeType(item.mimeType)
 
         do {
+            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
             _ = try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMetadata(
                     caseID: caseItem.id,
@@ -3498,12 +3554,14 @@ private struct SendVaultItemToCaseSheet: View {
                     for: auth
                 )
             }
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             app.invalidateCasesCache()
             onAttached(caseItem.case_code)
             dismiss()
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -4178,6 +4236,7 @@ private struct SendVaultEvidenceToCaseSheet: View {
     @State private var cases: [CaseItem] = []
     @State private var isLoading = true
     @State private var isUploading = false
+    @State private var packUploadTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var metadataCandidate: PackMetadataCandidate?
 
@@ -4322,6 +4381,16 @@ private struct SendVaultEvidenceToCaseSheet: View {
         .interactiveDismissDisabled(isUploading)
         .presentationDragIndicator(.visible)
         .task { await loadCases() }
+        .onChange(of: vault.isUnlocked) { _, unlocked in
+            if !unlocked {
+                packUploadTask?.cancel()
+                packUploadTask = nil
+            }
+        }
+        .onDisappear {
+            packUploadTask?.cancel()
+            packUploadTask = nil
+        }
     }
 
     @ViewBuilder
@@ -4335,7 +4404,8 @@ private struct SendVaultEvidenceToCaseSheet: View {
                     text: "Hồ sơ \(caseItem.case_code) thuộc danh mục nhạy cảm nên không tải tệp PDF; chỉ gửi mô tả tóm tắt và mã băm SHA-256."
                 )
                 Button {
-                    Task { await uploadSensitiveMetadataOnly(to: caseItem) }
+                    packUploadTask?.cancel()
+                    packUploadTask = Task { await uploadSensitiveMetadataOnly(to: caseItem) }
                 } label: {
                     Text("Gửi mô tả & mã SHA-256")
                         .font(AppTheme.action)
@@ -4353,7 +4423,8 @@ private struct SendVaultEvidenceToCaseSheet: View {
                     text: "Gói PDF (\(CaseEvidenceSupport.formattedByteCount(byteCount))) vượt giới hạn 5 MB. Gửi ghi chú tóm tắt và mã SHA-256 cho hồ sơ \(caseItem.case_code)."
                 )
                 Button {
-                    Task { await uploadOversizedMetadataOnly(to: caseItem, sha256: sha256) }
+                    packUploadTask?.cancel()
+                    packUploadTask = Task { await uploadOversizedMetadataOnly(to: caseItem, sha256: sha256) }
                 } label: {
                     Text("Gửi ghi chú & mã SHA-256")
                         .font(AppTheme.action)
@@ -4381,7 +4452,7 @@ private struct SendVaultEvidenceToCaseSheet: View {
     }
 
     private func sendPack(to caseItem: CaseItem) async {
-        guard !isUploading else { return }
+        guard !isUploading, vault.isUnlocked, let expectedUserID = app.session?.userID else { return }
         errorMessage = nil
         metadataCandidate = nil
 
@@ -4391,12 +4462,15 @@ private struct SendVaultEvidenceToCaseSheet: View {
         }
 
         isUploading = true
-        defer { isUploading = false }
+        defer {
+            isUploading = false
+            packUploadTask = nil
+        }
 
         do {
             let compiled = try await vault.exportPackagePDFFileForUploadAsync(items: items)
             defer { removeTemporaryExportedPDF(compiled.fileURL) }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
 
             if compiled.byteCount > VaultImageSupport.maxServerUploadBytes {
                 metadataCandidate = .oversized(caseItem, byteCount: compiled.byteCount, sha256: compiled.sha256)
@@ -4416,30 +4490,33 @@ private struct SendVaultEvidenceToCaseSheet: View {
                     for: auth
                 )
             }
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             app.invalidateCasesCache()
             onAttached(caseItem.case_code)
             dismiss()
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func uploadSensitiveMetadataOnly(to caseItem: CaseItem) async {
-        guard !isUploading else { return }
+        guard !isUploading, vault.isUnlocked, let expectedUserID = app.session?.userID else { return }
         isUploading = true
         errorMessage = nil
-        defer { isUploading = false }
+        defer {
+            isUploading = false
+            packUploadTask = nil
+        }
 
         let anchorHash = items.first?.sha256Hash ?? ""
-        let rawList = items.prefix(5).map { "\($0.filename) (\($0.sha256Hash.prefix(12)))" }.joined(separator: "; ")
-        let note = EvidenceVaultStore.cappedUnicodeScalars(
-            "[Cảnh báo: hồ sơ nhạy cảm dưới 18 tuổi — không tải gói PDF lên máy chủ] Gồm \(items.count) mục: \(rawList)",
-            maxCount: EvidenceVaultStore.maxMetadataNoteScalars
-        )
+        let prefixHeader = "[Cảnh báo: hồ sơ nhạy cảm dưới 18 tuổi — không tải gói PDF lên máy chủ] Gồm \(items.count) mục: "
+        let note = buildBoundedItemHashSummary(prefix: prefixHeader)
 
         do {
+            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
             _ = try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMetadata(
                     caseID: caseItem.id,
@@ -4450,28 +4527,32 @@ private struct SendVaultEvidenceToCaseSheet: View {
                     for: auth
                 )
             }
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             app.invalidateCasesCache()
             onAttached(caseItem.case_code)
             dismiss()
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func uploadOversizedMetadataOnly(to caseItem: CaseItem, sha256: String) async {
-        guard !isUploading else { return }
+        guard !isUploading, vault.isUnlocked, let expectedUserID = app.session?.userID else { return }
         isUploading = true
         errorMessage = nil
-        defer { isUploading = false }
+        defer {
+            isUploading = false
+            packUploadTask = nil
+        }
 
-        let note = EvidenceVaultStore.cappedUnicodeScalars(
-            "[Gói PDF tổng hợp \(items.count) bằng chứng vượt quá 5 MB — chỉ gửi mã đối chiếu SHA-256] \(buildNonSensitiveSummaryNote())",
-            maxCount: EvidenceVaultStore.maxMetadataNoteScalars
-        )
+        let prefixHeader = "[Gói PDF \(items.count) mục vượt 5 MB — chỉ gửi mã SHA-256] "
+        let note = buildBoundedItemHashSummary(prefix: prefixHeader)
 
         do {
+            guard !Task.isCancelled, vault.isUnlocked, app.session?.userID == expectedUserID else { return }
             _ = try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMetadata(
                     caseID: caseItem.id,
@@ -4482,25 +4563,43 @@ private struct SendVaultEvidenceToCaseSheet: View {
                     for: auth
                 )
             }
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             app.invalidateCasesCache()
             onAttached(caseItem.case_code)
             dismiss()
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, app.session?.userID == expectedUserID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func buildNonSensitiveSummaryNote() -> String {
-        let itemSummary = items.prefix(5).map { item in
-            let prefix = String(item.sha256Hash.prefix(12))
-            return "\(item.filename) [\(prefix)]"
-        }.joined(separator: "; ")
-        return EvidenceVaultStore.cappedUnicodeScalars(
-            "Gói PDF bằng chứng (\(items.count) mục): \(itemSummary)",
-            maxCount: EvidenceVaultStore.maxMetadataNoteScalars
-        )
+        buildBoundedItemHashSummary(prefix: "Gói PDF bằng chứng (\(items.count) mục): ")
+    }
+
+    private func buildBoundedItemHashSummary(prefix: String) -> String {
+        let maxScalars = EvidenceVaultStore.maxMetadataNoteScalars
+        let truncationReserve = 48
+        var entries: [String] = []
+        var usedScalars = prefix.unicodeScalars.count
+        for (index, item) in items.enumerated() {
+            let entry = "\(item.filename) [\(item.sha256Hash.prefix(12))]"
+            let separatorCost = index == 0 ? 0 : 2
+            let needsReserve = index + 1 < items.count ? truncationReserve : 0
+            if usedScalars + separatorCost + entry.unicodeScalars.count + needsReserve > maxScalars {
+                break
+            }
+            entries.append(entry)
+            usedScalars += separatorCost + entry.unicodeScalars.count
+        }
+        var composed = prefix + entries.joined(separator: "; ")
+        let omittedCount = items.count - entries.count
+        if omittedCount > 0 {
+            composed += " (còn \(omittedCount) mục chưa liệt kê; nên tách nhỏ gói)"
+        }
+        return EvidenceVaultStore.cappedUnicodeScalars(composed, maxCount: maxScalars)
     }
 }
 

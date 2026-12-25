@@ -569,6 +569,7 @@ final class EvidenceVaultStore {
     private var cachedSystemCanUseBiometrics = false
     @ObservationIgnored private let usesCustomBiometricsProvider: Bool
     @ObservationIgnored private var hasCompletedInitialProbe = false
+    @ObservationIgnored private var pinEpoch = 0
     @ObservationIgnored private var sharedPasscodeEpoch = 0
     @ObservationIgnored private var initialHydrationTask: Task<Void, Never>?
 
@@ -842,6 +843,7 @@ final class EvidenceVaultStore {
         let targetRootURL = rootURL
         let customBio = usesCustomBiometricsProvider
         let bioProvider = biometricsAvailableProvider
+        let pinEpochAtStart = pinEpoch
         let sharedEpochAtStart = sharedPasscodeEpoch
 
         let task = Task<Void, Never> { [weak self] in
@@ -885,7 +887,9 @@ final class EvidenceVaultStore {
 
             guard let self else { return }
             if !self.hasCompletedInitialProbe {
-                self.hasPIN = self.hasPIN || probed.0
+                if self.pinEpoch == pinEpochAtStart {
+                    self.hasPIN = self.hasPIN || probed.0
+                }
                 if self.sharedPasscodeEpoch == sharedEpochAtStart {
                     self.hasSharedPasscode = self.hasSharedPasscode || probed.1
                 }
@@ -1238,13 +1242,20 @@ final class EvidenceVaultStore {
     func authenticateBiometrics(
         reason: String = "Xác thực để xem thông tin riêng tư trên thiết bị."
     ) async -> BiometricUnlockResult {
+        guard hasSharedPasscode else {
+            return .failed("Vui lòng nhập mã khóa để xác nhận trên thiết bị này.")
+        }
+        let epochAtStart = sharedPasscodeEpoch
         let evaluation = await biometricEvaluationHandler(reason)
+        guard hasSharedPasscode, sharedPasscodeEpoch == epochAtStart else {
+            return .failed("Vui lòng nhập mã khóa để xác nhận trên thiết bị này.")
+        }
         switch evaluation.result {
         case .unlocked:
             guard verifyBiometryDomainState(
                 forAccount: sharedPasscodeBiometryDomainAccount,
                 evaluatedState: evaluation.domainState,
-                requiresExistingEnrollment: hasSharedPasscode
+                requiresExistingEnrollment: true
             ) else {
                 return .failed("Sinh trắc học trên thiết bị đã thay đổi. Vui lòng nhập mã khóa để xác nhận lại.")
             }
@@ -1341,15 +1352,20 @@ final class EvidenceVaultStore {
         }
         resetPINThrottle(account: sharedPasscodeThrottleAccount)
         if verification.needsUpgrade {
-            try? await persistRecordAsync(
-                pin: clean,
-                account: sharedPasscodeAccount,
-                throttleAccount: sharedPasscodeThrottleAccount
-            )
-            if sharedPasscodeEpoch != epochAtStart {
-                if !hasSharedPasscode {
-                    try? keychain.deleteItem(service: Self.keychainService, account: sharedPasscodeAccount)
+            if let encodedUpgrade = try? await Self.deriveEncodedPINRecordAsync(pin: clean) {
+                if !Task.isCancelled && sharedPasscodeEpoch == epochAtStart {
+                    try? keychain.saveItem(
+                        data: encodedUpgrade,
+                        service: Self.keychainService,
+                        account: sharedPasscodeAccount
+                    )
+                    try? keychain.deleteItem(
+                        service: Self.keychainService,
+                        account: sharedPasscodeThrottleAccount
+                    )
                 }
+            }
+            guard !Task.isCancelled, sharedPasscodeEpoch == epochAtStart else {
                 return false
             }
         }
@@ -1529,6 +1545,11 @@ final class EvidenceVaultStore {
 
     func setupPINAndUnlockAsync(_ pin: String) async throws {
         let epochAtStart = unlockEpoch
+        await hydrateInitialStateIfNeeded()
+        try Task.checkCancellation()
+        guard hasCompletedInitialProbe, unlockEpoch == epochAtStart else {
+            throw VaultError.locked
+        }
         guard !hasPIN, !canUseBiometrics else {
             throw canUseBiometrics ? VaultError.biometricAuthenticationRequired : VaultError.locked
         }
@@ -1620,6 +1641,7 @@ final class EvidenceVaultStore {
         resetPINThrottle(account: pinThrottleAccount)
         recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
         pendingPINRemovalTokenID = nil
+        pinEpoch &+= 1
         hasPIN = true
     }
 
@@ -1627,7 +1649,23 @@ final class EvidenceVaultStore {
         try await persistRecordAsync(pin: pin, account: pinAccount, throttleAccount: pinThrottleAccount)
         recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
         pendingPINRemovalTokenID = nil
+        pinEpoch &+= 1
         hasPIN = true
+    }
+
+    private static func deriveEncodedPINRecordAsync(pin: String) async throws -> Data {
+        let salt = try randomBytes(count: 16)
+        let iterations = pinHashIterations
+        return try await runDetachedCancellable(priority: .userInitiated) {
+            let digest = try derivePBKDF2SHA256(pin: pin, salt: salt, iterations: iterations)
+            let record = StoredPINRecord(
+                algorithm: .pbkdf2SHA256,
+                salt: salt,
+                iterations: iterations,
+                digest: digest
+            )
+            return try SharedJSONCodec.persistence.encode(record)
+        }
     }
 
     private func persistRecordAsync(pin: String, account: String, throttleAccount: String) async throws {
@@ -1637,22 +1675,10 @@ final class EvidenceVaultStore {
               clean.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else {
             throw VaultError.invalidPINFormat
         }
-        let salt = try Self.randomBytes(count: 16)
-        let iterations = Self.pinHashIterations
-        let keychainBacking = keychain
-        let service = Self.keychainService
-        try await Self.runDetachedCancellable(priority: .userInitiated) {
-            let digest = try Self.derivePBKDF2SHA256(pin: clean, salt: salt, iterations: iterations)
-            let record = StoredPINRecord(
-                algorithm: .pbkdf2SHA256,
-                salt: salt,
-                iterations: iterations,
-                digest: digest
-            )
-            let encoded = try SharedJSONCodec.persistence.encode(record)
-            try keychainBacking.saveItem(data: encoded, service: service, account: account)
-            try? keychainBacking.deleteItem(service: service, account: throttleAccount)
-        }
+        let encoded = try await Self.deriveEncodedPINRecordAsync(pin: clean)
+        try Task.checkCancellation()
+        try keychain.saveItem(data: encoded, service: Self.keychainService, account: account)
+        try? keychain.deleteItem(service: Self.keychainService, account: throttleAccount)
     }
 
     func verifyPIN(_ pin: String) -> Bool {
@@ -1710,6 +1736,7 @@ final class EvidenceVaultStore {
         } catch {
             return .failure(VaultError.corruptedData)
         }
+        let pinEpochAtStart = pinEpoch
         let derivationResult = await Self.runDetachedCancellable(priority: .userInitiated) { () -> Result<(matched: Bool, needsUpgrade: Bool), Error> in
             do {
                 return .success(try Self.verifyPINRecord(record, against: clean))
@@ -1734,7 +1761,19 @@ final class EvidenceVaultStore {
             }
             resetPINThrottle()
             if outcome.needsUpgrade {
-                try? await persistPINAsync(clean)
+                if let encodedUpgrade = try? await Self.deriveEncodedPINRecordAsync(pin: clean) {
+                    if !Task.isCancelled && pinEpoch == pinEpochAtStart {
+                        try? keychain.saveItem(
+                            data: encodedUpgrade,
+                            service: Self.keychainService,
+                            account: pinAccount
+                        )
+                        try? keychain.deleteItem(
+                            service: Self.keychainService,
+                            account: pinThrottleAccount
+                        )
+                    }
+                }
             }
             return .matched
         }
@@ -1765,6 +1804,7 @@ final class EvidenceVaultStore {
         try keychain.deleteItem(service: Self.keychainService, account: pinAccount)
         resetPINThrottle(account: pinThrottleAccount)
         pendingPINRemovalTokenID = nil
+        pinEpoch &+= 1
         hasPIN = false
     }
 
@@ -1817,6 +1857,7 @@ final class EvidenceVaultStore {
         try keychain.deleteItem(service: Self.keychainService, account: pinAccount)
         resetPINThrottle(account: pinThrottleAccount)
         recordCurrentBiometryDomainState(forAccount: pinBiometryDomainAccount)
+        pinEpoch &+= 1
         hasPIN = false
     }
 
@@ -3452,9 +3493,22 @@ final class EvidenceVaultStore {
         try await runDetachedCancellable(priority: .userInitiated) {
             try Task.checkCancellation()
             let manager = FileManager.default
-            let stagingURL = outURL
+            let stagingDir = outURL
                 .deletingLastPathComponent()
-                .appendingPathComponent(".\(outURL.lastPathComponent).\(UUID().uuidString).tmp")
+                .appendingPathComponent(".KeBen-BangChung-staging-\(UUID().uuidString)", isDirectory: true)
+            try manager.createDirectory(
+                at: stagingDir,
+                withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.complete]
+            )
+            let stagingURL = stagingDir.appendingPathComponent(outURL.lastPathComponent)
+            registerActiveTemporaryArtifact(stagingDir)
+            registerActiveTemporaryArtifact(stagingURL)
+            defer {
+                unregisterActiveTemporaryArtifact(stagingURL)
+                unregisterActiveTemporaryArtifact(stagingDir)
+                try? manager.removeItem(at: stagingDir)
+            }
             guard manager.createFile(
                 atPath: stagingURL.path,
                 contents: nil,
@@ -3462,35 +3516,30 @@ final class EvidenceVaultStore {
             ) else {
                 throw CocoaError(.fileWriteUnknown)
             }
-            do {
-                let pageBounds = CGRect(x: 0, y: 0, width: 595.2, height: 841.8)
-                let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
-                var wasCancelled = false
-                try renderer.writePDF(to: stagingURL) { ctx in
-                    wasCancelled = drawPackagePDF(
-                        context: ctx,
-                        pageBounds: pageBounds,
-                        items: selectedItems,
-                        exportDate: exportDate,
-                        rootURL: rootURL,
-                        masterKey: masterKey,
-                        fallbackVideoPosterURLs: fallbackVideoPosterURLs
-                    )
-                }
-                if wasCancelled || Task.isCancelled {
-                    throw CancellationError()
-                }
-                try? manager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagingURL.path)
-                if manager.fileExists(atPath: outURL.path) {
-                    _ = try manager.replaceItemAt(outURL, withItemAt: stagingURL)
-                } else {
-                    try manager.moveItem(at: stagingURL, to: outURL)
-                }
-                try? manager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: outURL.path)
-            } catch {
-                try? manager.removeItem(at: stagingURL)
-                throw error
+            let pageBounds = CGRect(x: 0, y: 0, width: 595.2, height: 841.8)
+            let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
+            var wasCancelled = false
+            try renderer.writePDF(to: stagingURL) { ctx in
+                wasCancelled = drawPackagePDF(
+                    context: ctx,
+                    pageBounds: pageBounds,
+                    items: selectedItems,
+                    exportDate: exportDate,
+                    rootURL: rootURL,
+                    masterKey: masterKey,
+                    fallbackVideoPosterURLs: fallbackVideoPosterURLs
+                )
             }
+            if wasCancelled || Task.isCancelled {
+                throw CancellationError()
+            }
+            try? manager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: stagingURL.path)
+            if manager.fileExists(atPath: outURL.path) {
+                _ = try manager.replaceItemAt(outURL, withItemAt: stagingURL)
+            } else {
+                try manager.moveItem(at: stagingURL, to: outURL)
+            }
+            try? manager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: outURL.path)
         }
     }
 

@@ -4,7 +4,7 @@ import UIKit
 
 struct CaseDetailView: View {
     var app: AppState
-    var vault: EvidenceVaultStore = EvidenceVaultStore()
+    var vault: EvidenceVaultStore
     let caseID: String
     var initialDraft: String = ""
     var selectChatNonce: Int = 0
@@ -291,7 +291,7 @@ struct CaseDetailView: View {
                 stagedPreviewImage = nil
                 stagedBlurredPreviewImage = nil
                 revealStagedPreview = false
-                attachmentError = "Tệp cũ không giữ dữ liệu gốc để bảo vệ quyền riêng tư; hãy chọn lại nếu bạn muốn đính kèm tệp."
+                attachmentError = "Tệp cũ không còn dữ liệu gốc. Hãy chọn lại nếu muốn đính kèm."
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -858,7 +858,6 @@ struct CaseDetailView: View {
                     .font(AppTheme.body)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
 
                 Divider()
             }
@@ -1206,7 +1205,6 @@ struct CaseDetailView: View {
                         .font(AppTheme.detailMedium)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -1218,7 +1216,6 @@ struct CaseDetailView: View {
                         .font(AppTheme.detailMedium)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.trailing)
-                        .textSelection(.enabled)
                 }
             }
         }
@@ -1545,7 +1542,7 @@ struct CaseDetailView: View {
                     )
                     stagedPreviewImage = nil
                     stagedBlurredPreviewImage = nil
-                    attachmentError = "Tệp trong Két vượt quá 5 MB; chỉ có thể gửi mã đối chiếu hoặc chọn tệp khác nhẹ hơn."
+                    attachmentError = "Tệp vượt quá 5 MB. Chỉ gửi được mã đối chiếu, hoặc chọn tệp nhẹ hơn."
                     return
                 }
                 preparedEvidence = PickedCaseEvidence(
@@ -1581,7 +1578,7 @@ struct CaseDetailView: View {
                     )
                     stagedPreviewImage = nil
                     stagedBlurredPreviewImage = nil
-                    attachmentError = "Tệp trong Két vượt quá 5 MB; chỉ có thể gửi mã đối chiếu hoặc chọn tệp khác nhẹ hơn."
+                    attachmentError = "Tệp vượt quá 5 MB. Chỉ gửi được mã đối chiếu, hoặc chọn tệp nhẹ hơn."
                     return
                 }
                 preparedEvidence = preparedImage
@@ -1687,7 +1684,7 @@ struct CaseDetailView: View {
             clearStagedEvidence(clearNote: true)
             showsAttachmentUploader = false
             attachmentSuccessMessage = wasSensitive
-                ? "Đã ghi nhận mô tả và xác thực tệp (không tải tệp nhạy cảm lên máy chủ)."
+                ? "Đã lưu mô tả và mã xác thực. Tệp nhạy cảm không được tải lên."
                 : "Đã đính kèm bằng chứng vào hồ sơ."
 
             let laneBeforeUpload = detail?.caseItem.lane
@@ -1812,7 +1809,7 @@ struct CaseDetailView: View {
             if self.caseID == targetCaseID,
                app.session?.userID == expectedUserID,
                case .server(400, let msg) = apiErr,
-               msg.contains("transition") {
+               msg.lowercased().contains("transition") {
                 await loadDetail(showSpinner: false)
             }
             throw apiErr
@@ -1869,7 +1866,7 @@ struct CaseDetailView: View {
             if self.caseID == targetCaseID,
                app.session?.userID == expectedUserID,
                case .server(400, let msg) = apiErr,
-               msg.contains("only closed cases can be reopened") {
+               msg.lowercased().contains("only closed cases can be reopened") {
                 await loadDetail(showSpinner: false)
             }
             throw apiErr
@@ -1967,7 +1964,7 @@ struct CaseDetailView: View {
                 sendErrorPulse += 1
                 AccessibilityNotification.Announcement(message).post()
             }
-            if case .server(400, let msg) = apiErr, msg.contains("transition") {
+            if case .server(400, let msg) = apiErr, msg.lowercased().contains("transition") {
                 await loadDetail(showSpinner: false)
             }
             return false
@@ -2967,7 +2964,6 @@ private struct CaseMessageBubble: View, Equatable {
                     .lineSpacing(3)
                     .foregroundStyle(isStudent ? .white : .primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
                     .background(

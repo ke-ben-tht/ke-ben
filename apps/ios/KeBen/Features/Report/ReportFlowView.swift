@@ -85,10 +85,52 @@ struct PickedCaseEvidence: Sendable, Equatable {
     }
 }
 
+final class PickedMovieTempFileBox: Sendable {
+    let url: URL
+    private let ownsCleanup = OSAllocatedUnfairLock(initialState: true)
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func detachOwnership() -> URL {
+        ownsCleanup.withLock { $0 = false }
+        return url
+    }
+
+    deinit {
+        let shouldClean = ownsCleanup.withLock { owns -> Bool in
+            guard owns else { return false }
+            owns = false
+            return true
+        }
+        guard shouldClean else { return }
+        let targetURL = url
+        EvidenceVaultStore.unregisterActiveTemporaryArtifact(targetURL)
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: targetURL)
+        }
+    }
+}
+
 struct PickedMovieTransfer: Transferable, Sendable {
-    let fileURL: URL
+    private let tempFileBox: PickedMovieTempFileBox
     let sha256Hex: String
     let byteCount: Int
+
+    var fileURL: URL {
+        tempFileBox.url
+    }
+
+    init(fileURL: URL, sha256Hex: String, byteCount: Int) {
+        self.tempFileBox = PickedMovieTempFileBox(url: fileURL)
+        self.sha256Hex = sha256Hex
+        self.byteCount = byteCount
+    }
+
+    func takeFileOwnership() -> URL {
+        tempFileBox.detachOwnership()
+    }
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(contentType: .movie) { movie in
@@ -120,6 +162,7 @@ struct PickedMovieTransfer: Transferable, Sendable {
         from sourceURL: URL,
         to destinationURL: URL
     ) throws -> (fileURL: URL, sha256Hex: String, byteCount: Int) {
+        try Task.checkCancellation()
         guard FileManager.default.createFile(
             atPath: destinationURL.path,
             contents: nil,
@@ -135,6 +178,7 @@ struct PickedMovieTransfer: Transferable, Sendable {
             var hasher = SHA256()
             var totalBytes = 0
             while true {
+                try Task.checkCancellation()
                 let chunk = try autoreleasepool { () -> Data? in
                     try sourceHandle.read(upToCount: 256 * 1024)
                 }
@@ -174,21 +218,110 @@ struct PickedMovieDigestTransfer: Transferable, Sendable {
 enum CaseEvidenceError: LocalizedError, Equatable, Sendable {
     case unreadable
     case exceedsMaxSize
+    case videoSanitizationFailed
 
     var errorDescription: String? {
         switch self {
         case .unreadable:
             return "Không thể đọc tệp ảnh hoặc video hợp lệ từ thư viện."
         case .exceedsMaxSize:
-            return "Tệp ảnh vượt quá giới hạn tối đa 5 MB."
+            return "Tệp đính kèm vượt quá giới hạn tối đa 5 MB."
+        case .videoSanitizationFailed:
+            return "Không thể xử lý video để xóa dữ liệu vị trí và thiết bị trước khi gửi."
         }
+    }
+}
+
+struct SanitizedUploadVideo: Sendable {
+    let directoryURL: URL
+    let fileURL: URL
+    let mimeType: String
+    let filename: String
+    let sha256Hex: String
+    let byteCount: Int
+
+    func cleanup() {
+        let targetFile = fileURL
+        let targetDir = directoryURL
+        EvidenceVaultStore.unregisterActiveTemporaryArtifact(targetFile)
+        EvidenceVaultStore.unregisterActiveTemporaryArtifact(targetDir)
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: targetDir)
+        }
+    }
+}
+
+private final class LegacyVideoExportSessionController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: AVAssetExportSession?
+    private var isCancelled = false
+    private var hasResumed = false
+
+    init(session: AVAssetExportSession) {
+        self.session = session
+    }
+
+    func runExport() async throws -> Bool {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard let sessionToStart = takeSessionForStart() else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                sessionToStart.exportAsynchronously { [self] in
+                    let outcome = self.completeExport()
+                    guard outcome.shouldResume else { return }
+                    if outcome.wasCancelled || outcome.status == .cancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        continuation.resume(returning: outcome.status == .completed)
+                    }
+                }
+            }
+        } onCancel: { [self] in
+            self.cancelExport()
+        }
+    }
+
+    private func takeSessionForStart() -> AVAssetExportSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isCancelled {
+            hasResumed = true
+            session = nil
+            return nil
+        }
+        return session
+    }
+
+    private func completeExport() -> (shouldResume: Bool, status: AVAssetExportSession.Status, wasCancelled: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if hasResumed {
+            return (false, .failed, isCancelled)
+        }
+        hasResumed = true
+        let currentStatus = session?.status ?? .failed
+        let cancelled = isCancelled
+        session = nil
+        return (true, currentStatus, cancelled)
+    }
+
+    private func cancelExport() {
+        lock.lock()
+        isCancelled = true
+        let sessionToCancel = session
+        lock.unlock()
+        sessionToCancel?.cancelExport()
     }
 }
 
 enum CaseEvidenceSupport {
     static let maxUploadBytes = 5 * 1024 * 1024
+    static let maxRawVideoCompressionBytes = 25 * 1024 * 1024
     nonisolated static let preferredMaxUploadBytes = 1_200_000
     nonisolated static let preferredMaxUploadDimension = 2048
+    nonisolated private static let maxGIFFrames = 120
     static let sensitivePrivacyReminder = "Không lưu hay gửi ảnh/video nhạy cảm dưới 18 tuổi — chỉ ghi nhận mô tả và mã xác thực."
 
     @MainActor
@@ -223,13 +356,6 @@ enum CaseEvidenceSupport {
                 throw CaseEvidenceError.unreadable
             }
             let tempURL = transferred.fileURL
-            var transferredOwnershipToEvidence = false
-            defer {
-                if !transferredOwnershipToEvidence {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    EvidenceVaultStore.unregisterActiveTemporaryArtifact(tempURL)
-                }
-            }
             try Task.checkCancellation()
 
             let sha256Hex = transferred.sha256Hex
@@ -252,9 +378,8 @@ enum CaseEvidenceSupport {
             }
             try Task.checkCancellation()
             let managedUploadFile: ManagedPickedFile?
-            if byteCount <= maxUploadBytes {
-                managedUploadFile = ManagedPickedFile(url: tempURL)
-                transferredOwnershipToEvidence = true
+            if byteCount <= maxRawVideoCompressionBytes {
+                managedUploadFile = ManagedPickedFile(url: transferred.takeFileOwnership())
             } else {
                 managedUploadFile = nil
             }
@@ -286,6 +411,152 @@ enum CaseEvidenceSupport {
         case "m4v": return "video/x-m4v"
         case "webm": return "video/webm"
         default: return "video/mp4"
+        }
+    }
+
+    nonisolated static func sanitizeVideoForUpload(from sourceURL: URL) async throws -> SanitizedUploadVideo {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: sourceURL)
+        let videoTracks: [AVAssetTrack]
+        do {
+            videoTracks = try await asset.loadTracks(withMediaType: .video)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw CaseEvidenceError.videoSanitizationFailed
+        }
+        guard !videoTracks.isEmpty else {
+            throw CaseEvidenceError.videoSanitizationFailed
+        }
+
+        let candidatePresets = [
+            AVAssetExportPresetPassthrough,
+            AVAssetExportPresetMediumQuality,
+            AVAssetExportPresetHighestQuality
+        ]
+        let preferredFileTypes: [(fileType: AVFileType, ext: String, mime: String)] = [
+            (.mp4, "mp4", "video/mp4"),
+            (.mov, "mov", "video/quicktime")
+        ]
+        var smallestOversized: SanitizedUploadVideo?
+
+        for preset in candidatePresets {
+            if preset == AVAssetExportPresetHighestQuality && smallestOversized != nil {
+                break
+            }
+            for target in preferredFileTypes {
+                try Task.checkCancellation()
+                let isCompatible = await AVAssetExportSession.compatibility(
+                    ofExportPreset: preset,
+                    with: asset,
+                    outputFileType: target.fileType
+                )
+                guard isCompatible else { continue }
+
+                let tempDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("keben-upload-sanitized-\(UUID().uuidString)", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(
+                        at: tempDir,
+                        withIntermediateDirectories: true,
+                        attributes: [.protectionKey: FileProtectionType.complete]
+                    )
+                } catch {
+                    continue
+                }
+                let outputURL = tempDir.appendingPathComponent("sanitized.\(target.ext)")
+                EvidenceVaultStore.registerActiveTemporaryArtifact(tempDir)
+                EvidenceVaultStore.registerActiveTemporaryArtifact(outputURL)
+
+                var handedOff = false
+                defer {
+                    if !handedOff {
+                        EvidenceVaultStore.unregisterActiveTemporaryArtifact(outputURL)
+                        EvidenceVaultStore.unregisterActiveTemporaryArtifact(tempDir)
+                        try? FileManager.default.removeItem(at: tempDir)
+                    }
+                }
+
+                let didExport = try await exportSanitizedVideo(
+                    asset: asset,
+                    presetName: preset,
+                    outputFileType: target.fileType,
+                    outputURL: outputURL
+                )
+                try Task.checkCancellation()
+                guard didExport, FileManager.default.fileExists(atPath: outputURL.path) else {
+                    continue
+                }
+                try? FileManager.default.setAttributes(
+                    [.protectionKey: FileProtectionType.complete],
+                    ofItemAtPath: outputURL.path
+                )
+                guard let digest = try? EvidenceVaultStore.sha256Hex(forFileAt: outputURL),
+                      digest.byteCount > 0 else {
+                    continue
+                }
+                let candidate = SanitizedUploadVideo(
+                    directoryURL: tempDir,
+                    fileURL: outputURL,
+                    mimeType: target.mime,
+                    filename: defaultFilename(for: target.mime),
+                    sha256Hex: digest.sha256Hex,
+                    byteCount: digest.byteCount
+                )
+                if digest.byteCount <= maxUploadBytes {
+                    smallestOversized?.cleanup()
+                    handedOff = true
+                    return candidate
+                }
+                if let existing = smallestOversized {
+                    if candidate.byteCount < existing.byteCount {
+                        existing.cleanup()
+                        handedOff = true
+                        smallestOversized = candidate
+                    }
+                } else {
+                    handedOff = true
+                    smallestOversized = candidate
+                }
+            }
+        }
+        if let smallestOversized {
+            return smallestOversized
+        }
+        throw CaseEvidenceError.videoSanitizationFailed
+    }
+
+    nonisolated private static func exportSanitizedVideo(
+        asset: AVURLAsset,
+        presetName: String,
+        outputFileType: AVFileType,
+        outputURL: URL
+    ) async throws -> Bool {
+        try Task.checkCancellation()
+        guard let session = AVAssetExportSession(asset: asset, presetName: presetName) else {
+            return false
+        }
+        session.metadata = []
+        session.metadataItemFilter = AVMetadataItemFilter.forSharing()
+        session.shouldOptimizeForNetworkUse = true
+
+        if #available(iOS 18.0, *) {
+            do {
+                try await session.export(to: outputURL, as: outputFileType)
+                return true
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                return false
+            }
+        } else {
+            session.outputURL = outputURL
+            session.outputFileType = outputFileType
+            let controller = LegacyVideoExportSessionController(session: session)
+            return try await controller.runExport()
         }
     }
 
@@ -426,7 +697,8 @@ enum CaseEvidenceSupport {
             guard actualBytes > 0 else {
                 throw CaseEvidenceError.unreadable
             }
-            guard actualBytes <= maxUploadBytes else {
+            let maxAllowedVaultBytes = vaultItem.isVideo ? maxRawVideoCompressionBytes : maxUploadBytes
+            guard actualBytes <= maxAllowedVaultBytes else {
                 return try await uploadMetadataOnly(
                     evidence: evidence,
                     toCaseID: caseID,
@@ -436,6 +708,32 @@ enum CaseEvidenceSupport {
                 )
             }
             let safeNote = EvidenceVaultStore.cappedUnicodeScalars(trimmedNote, maxCount: 950)
+            if vaultItem.isVideo || evidence.isVideo {
+                let sanitized = try await sanitizeVideoForUpload(from: uploadFileURL)
+                defer { sanitized.cleanup() }
+                try Task.checkCancellation()
+                guard sanitized.byteCount <= maxUploadBytes else {
+                    return try await uploadMetadataOnly(
+                        evidence: evidence,
+                        toCaseID: caseID,
+                        isSensitive: false,
+                        trimmedNote: trimmedNote,
+                        using: app
+                    )
+                }
+                return try await app.authorized { auth in
+                    try await app.api.uploadCaseAttachmentMultipart(
+                        caseID: caseID,
+                        fileURL: sanitized.fileURL,
+                        filename: sanitized.filename,
+                        mimeType: sanitized.mimeType,
+                        metadataNote: safeNote,
+                        sha256Hash: sanitized.sha256Hex,
+                        sensitiveUnder18: false,
+                        for: auth
+                    )
+                }
+            }
             return try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMultipart(
                     caseID: caseID,
@@ -455,10 +753,31 @@ enum CaseEvidenceSupport {
             guard actualBytes > 0 else {
                 throw CaseEvidenceError.unreadable
             }
-            guard actualBytes <= maxUploadBytes else {
+            let maxAllowedFileBytes = evidence.isVideo ? maxRawVideoCompressionBytes : maxUploadBytes
+            guard actualBytes <= maxAllowedFileBytes else {
                 throw CaseEvidenceError.exceedsMaxSize
             }
             let safeNote = EvidenceVaultStore.cappedUnicodeScalars(trimmedNote, maxCount: 950)
+            if evidence.isVideo {
+                let sanitized = try await sanitizeVideoForUpload(from: uploadFile.url)
+                defer { sanitized.cleanup() }
+                try Task.checkCancellation()
+                guard sanitized.byteCount <= maxUploadBytes else {
+                    throw CaseEvidenceError.exceedsMaxSize
+                }
+                return try await app.authorized { auth in
+                    try await app.api.uploadCaseAttachmentMultipart(
+                        caseID: caseID,
+                        fileURL: sanitized.fileURL,
+                        filename: sanitized.filename,
+                        mimeType: sanitized.mimeType,
+                        metadataNote: safeNote,
+                        sha256Hash: sanitized.sha256Hex,
+                        sensitiveUnder18: false,
+                        for: auth
+                    )
+                }
+            }
             return try await app.authorized { auth in
                 try await app.api.uploadCaseAttachmentMultipart(
                     caseID: caseID,
@@ -598,7 +917,10 @@ enum CaseEvidenceSupport {
         let frameCount = CGImageSourceGetCount(source)
         guard frameCount > 0 else { return nil }
 
-        if normalizedMime == "image/gif", frameCount > 1,
+        if normalizedMime == "image/gif",
+           frameCount > 1,
+           frameCount <= maxGIFFrames,
+           longestPixelDimension(of: source) <= preferredMaxUploadDimension,
            let sanitizedGIF = sanitizedAnimatedGIFData(from: source, frameCount: frameCount, hardMaxBytes: hardMaxBytes) {
             return (sanitizedGIF, "image/gif")
         }
@@ -1177,7 +1499,7 @@ struct ReportFlowView: View {
             || saveOnly
             || (imminentDanger != initialImminentDanger)
             || (isWitness != initialIsWitness)
-        let evidenceChanged = (pickedEvidence != nil && initialVaultItem == nil)
+        let evidenceChanged = (pickedEvidence?.sha256Hash != initialVaultItem?.sha256Hash)
             || (attachmentNote.trimmingCharacters(in: .whitespacesAndNewlines)
                 != resolvedInitialAttachmentNote.trimmingCharacters(in: .whitespacesAndNewlines))
         return categoryChanged || textChanged || locationChanged || timeChanged || triageChanged || evidenceChanged
@@ -1528,20 +1850,18 @@ struct ReportFlowView: View {
                 )
                 .disabled(isSubmitting || isLoadingPhoto)
 
-                if !effectiveSensitiveUnder18 {
-                    Button {
-                        onOpenCase(pendingCase)
-                        dismiss()
-                    } label: {
-                        Text("Mở hồ sơ \(pendingCase.case_code) (bỏ qua tệp)")
-                            .font(AppTheme.detailSemibold)
-                            .frame(maxWidth: .infinity, minHeight: AppLayout.secondaryButtonMinHeight)
-                            .appButtonContentPadding()
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .disabled(isSubmitting)
+                Button {
+                    onOpenCase(pendingCase)
+                    dismiss()
+                } label: {
+                    Text("Mở hồ sơ \(pendingCase.case_code) (bỏ qua tệp)")
+                        .font(AppTheme.detailSemibold)
+                        .frame(maxWidth: .infinity, minHeight: AppLayout.secondaryButtonMinHeight)
+                        .appButtonContentPadding()
                 }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .disabled(isSubmitting)
             } else {
                 switch currentStep {
                 case .category:
@@ -2228,7 +2548,7 @@ struct ReportFlowView: View {
                     text: CaseEvidenceSupport.sensitivePrivacyReminder
                 )
                 if !isSensitiveCategory {
-                    Text("Tự chuyển sang mức Khẩn cấp và không tải tệp gốc lên máy chủ.")
+                    Text("Tự chuyển sang mức Khẩn cấp.")
                         .font(AppTheme.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2402,7 +2722,9 @@ struct ReportFlowView: View {
                   calendar.isDate(resolved, inSameDayAs: yesterday) {
             dayLabel = "Hôm qua"
         } else {
-            dayLabel = CaseTextFormat.shortTimestamp(from: resolved)
+            let day = calendar.component(.day, from: resolved)
+            let month = calendar.component(.month, from: resolved)
+            dayLabel = String(format: "%02d/%02d", day, month)
         }
         let hourText = String(format: "%02d:00", preset.hour)
         return "\(dayLabel) · khoảng \(hourText)"
@@ -2448,6 +2770,7 @@ struct ReportFlowView: View {
                 previewImage = nil
                 blurredPreviewImage = nil
                 revealDraftPreview = false
+                photoErrorMessage = "Tệp cũ không giữ dữ liệu gốc để bảo vệ quyền riêng tư; hãy chọn lại nếu bạn muốn đính kèm tệp."
                 return
             }
 
@@ -2507,13 +2830,7 @@ struct ReportFlowView: View {
         photoErrorMessage = nil
     }
 
-    private func loadPickedVaultItem(_ item: VaultItem) async {
-        guard vault.isUnlocked else { return }
-        mediaLoadGeneration += 1
-        let generation = mediaLoadGeneration
-        photoErrorMessage = nil
-        selectedPhotoItem = nil
-
+    private func applyVaultItemMetadataIfEmpty(from item: VaultItem) {
         if incidentLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !item.platform.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             incidentLocation = item.platform
@@ -2521,9 +2838,18 @@ struct ReportFlowView: View {
         if attachmentNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             attachmentNote = item.combinedMetadataNote
         }
+    }
+
+    private func loadPickedVaultItem(_ item: VaultItem) async {
+        guard vault.isUnlocked else { return }
+        mediaLoadGeneration += 1
+        let generation = mediaLoadGeneration
+        photoErrorMessage = nil
+        selectedPhotoItem = nil
 
         if effectiveSensitiveUnder18 {
             isLoadingPhoto = false
+            applyVaultItemMetadataIfEmpty(from: item)
             pickedEvidence = PickedCaseEvidence(
                 uploadData: nil,
                 mimeType: item.mimeType,
@@ -2552,7 +2878,8 @@ struct ReportFlowView: View {
             if item.isVideo {
                 let estimatedBytes = try await vault.estimatedPlaintextByteCountAsync(for: item)
                 guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
-                if estimatedBytes > CaseEvidenceSupport.maxUploadBytes {
+                if estimatedBytes > CaseEvidenceSupport.maxRawVideoCompressionBytes {
+                    applyVaultItemMetadataIfEmpty(from: item)
                     pickedEvidence = PickedCaseEvidence(
                         uploadData: nil,
                         mimeType: item.mimeType,
@@ -2589,6 +2916,7 @@ struct ReportFlowView: View {
                 }
                 guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
                 guard let preparedImage else {
+                    applyVaultItemMetadataIfEmpty(from: item)
                     pickedEvidence = PickedCaseEvidence(
                         uploadData: nil,
                         mimeType: item.mimeType,
@@ -2641,6 +2969,7 @@ struct ReportFlowView: View {
             }
             guard !Task.isCancelled, mediaLoadGeneration == generation, scenePhase != .background, vault.isUnlocked else { return }
 
+            applyVaultItemMetadataIfEmpty(from: item)
             if effectiveSensitiveUnder18 {
                 pickedEvidence = PickedCaseEvidence(
                     uploadData: nil,
@@ -2691,7 +3020,7 @@ struct ReportFlowView: View {
         } else {
             combinedDescription = "\(rawDescription)\nThời điểm ghi chú: \(cleanContextNote)"
         }
-        let cleanDescription = EvidenceVaultStore.cappedUnicodeScalars(combinedDescription, maxCount: 8000)
+        let cleanDescription = combinedDescription
         let cleanLocation = incidentLocation.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let cleanOccurredAt: String
