@@ -1,5 +1,5 @@
 const STATIC_CACHE_NAME = 'keben-static-v3';
-const MAX_STATIC_CACHE_ENTRIES = 80;
+const MAX_STATIC_CACHE_ENTRIES = 160;
 const PRECACHE_SOUND_URLS = [
     '/sounds/notify.mp3',
     '/sounds/pop.mp3',
@@ -66,7 +66,7 @@ async function storeInStaticCache(request, response, enforceCap) {
     }
     try {
         const cache = await caches.open(STATIC_CACHE_NAME);
-        await cache.put(request, response.clone());
+        await cache.put(request, response);
         if (!enforceCap) {
             return;
         }
@@ -75,12 +75,16 @@ async function storeInStaticCache(request, response, enforceCap) {
             return;
         }
         let remainingExcess = keys.length - MAX_STATIC_CACHE_ENTRIES;
+        const keysToDelete = [];
         for (let entryIndex = 0; entryIndex < keys.length && remainingExcess > 0; entryIndex += 1) {
             if (isProtectedPrecacheRequest(keys[entryIndex])) {
                 continue;
             }
-            await cache.delete(keys[entryIndex]);
+            keysToDelete.push(keys[entryIndex]);
             remainingExcess -= 1;
+        }
+        if (keysToDelete.length > 0) {
+            await Promise.all(keysToDelete.map((key) => cache.delete(key)));
         }
     } catch {
     }
@@ -147,11 +151,12 @@ self.addEventListener('fetch', (event) => {
     }
 
     const immutable = isImmutableAssetPath(pathname);
-    if (!immutable && !isRuntimeStaticPath(pathname)) {
+    const precachedSound = PRECACHE_SOUND_URL_SET.has(pathname);
+    if (!immutable && !precachedSound && !isRuntimeStaticPath(pathname)) {
         return;
     }
 
-    if (immutable) {
+    if (immutable || precachedSound) {
         event.respondWith(
             (async () => {
                 try {
@@ -163,7 +168,9 @@ self.addEventListener('fetch', (event) => {
                 } catch {
                 }
                 const response = await fetch(request);
-                await storeInStaticCache(request, response, true);
+                if (isCacheableFullBasicResponse(response)) {
+                    event.waitUntil(storeInStaticCache(request, response.clone(), immutable));
+                }
                 return response;
             })(),
         );
@@ -179,8 +186,10 @@ self.addEventListener('fetch', (event) => {
             } catch {
                 cached = undefined;
             }
-            const networkUpdate = fetch(request).then(async (response) => {
-                await storeInStaticCache(request, response, false);
+            const networkUpdate = fetch(request).then((response) => {
+                if (isCacheableFullBasicResponse(response)) {
+                    event.waitUntil(storeInStaticCache(request, response.clone(), false));
+                }
                 return response;
             });
             if (cached) {

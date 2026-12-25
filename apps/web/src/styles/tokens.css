@@ -61,8 +61,8 @@
     --status-danger-solid: #c62828;
     --status-info-ink: #0e7490;
 
-    --font-sans: 'Google Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
-    --font-display: 'Google Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+    --font-sans: 'Google Sans', 'Google Sans Fallback', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+    --font-display: 'Google Sans', 'Google Sans Fallback', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
 
     --text-2xs: 0.6875rem;
     --text-xs: 0.75rem;

@@ -2,12 +2,13 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
     COMMON_SECURITY_HEADERS,
     PREVIEW_CONTENT_SECURITY_POLICY,
     previewCacheHeadersPlugin,
     resolveCacheControlHeader,
+    themeInitPlugin,
     validateHostname,
 } from '../vite.config';
 
@@ -215,5 +216,36 @@ describe('Web Vite Config Security Headers & Host Validation', () => {
         expect(notFoundResponse.headers.get('cross-origin-resource-policy')).toBe(
             COMMON_SECURITY_HEADERS['Cross-Origin-Resource-Policy'],
         );
+    });
+
+    it('emits content-hashed immutable theme-init asset and rewrites index.html script tag on build', () => {
+        const plugin = themeInitPlugin();
+        const addWatchFile = vi.fn();
+        const buildStart = plugin.buildStart as unknown as (this: { addWatchFile: typeof addWatchFile }) => void;
+        buildStart.call({ addWatchFile });
+        expect(addWatchFile).toHaveBeenCalledWith(expect.stringMatching(/src[/\\]theme-init\.js$/));
+
+        const emitted: Array<{ type: string; fileName: string; source: string }> = [];
+        const generateBundle = plugin.generateBundle as unknown as (this: {
+            emitFile: (file: { type: string; fileName: string; source: string }) => void;
+        }) => void;
+        generateBundle.call({
+            emitFile: (file) => emitted.push(file),
+        });
+
+        expect(emitted).toHaveLength(1);
+        expect(emitted[0].fileName).toMatch(/^assets\/theme-init-[0-9a-f]{8}\.js$/);
+        expect(emitted[0].source.length).toBeGreaterThan(0);
+
+        const transform = plugin.transformIndexHtml as {
+            handler: (html: string, ctx: { bundle?: Record<string, unknown> }) => string;
+        };
+        const rawHtml = readFileSync(join(webRootDir, 'index.html'), 'utf8');
+        const builtHtml = transform.handler(rawHtml, { bundle: {} });
+        expect(builtHtml).toContain(`<script src="/${emitted[0].fileName}"></script>`);
+        expect(builtHtml).not.toContain('<script src="/theme-init.js"></script>');
+
+        const devHtml = transform.handler(rawHtml, {});
+        expect(devHtml).toContain('<script src="/theme-init.js"></script>');
     });
 });

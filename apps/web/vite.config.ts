@@ -1,11 +1,15 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { transformSync } from 'esbuild';
 import { loadEnv, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+const themeInitScriptPath = fileURLToPath(new URL('./src/theme-init.js', import.meta.url));
 const apiOrigin = process.env.VITE_API_ORIGIN || 'http://localhost:8080';
 
 const RFC1123_HOSTNAME_PATTERN =
@@ -272,6 +276,77 @@ export function previewCacheHeadersPlugin(): Plugin {
     };
 }
 
+function buildThemeInitAsset(rawSource: string): { code: string; fileName: string } {
+    const minified = transformSync(rawSource, {
+        loader: 'js',
+        minify: true,
+        target: 'es2020',
+    }).code.trim();
+    const digest = createHash('sha256').update(minified).digest('hex').slice(0, 8);
+    return {
+        code: minified,
+        fileName: `assets/theme-init-${digest}.js`,
+    };
+}
+
+export function themeInitPlugin(themeInitSourceOverride?: string): Plugin {
+    let cachedThemeAsset: { code: string; fileName: string } | null = null;
+
+    const getThemeInitAsset = () => {
+        if (!cachedThemeAsset) {
+            const rawSource = themeInitSourceOverride ?? readFileSync(themeInitScriptPath, 'utf8');
+            cachedThemeAsset = buildThemeInitAsset(rawSource);
+        }
+        return cachedThemeAsset;
+    };
+
+    return {
+        name: 'keben-theme-init',
+        buildStart() {
+            cachedThemeAsset = null;
+            if (!themeInitSourceOverride && typeof this.addWatchFile === 'function') {
+                this.addWatchFile(themeInitScriptPath);
+            }
+        },
+        configureServer(server) {
+            server.middlewares.use((request, response, next) => {
+                const urlPath = request.url?.split('?')[0] ?? '';
+                if (urlPath === '/theme-init.js') {
+                    const source = themeInitSourceOverride ?? readFileSync(themeInitScriptPath, 'utf8');
+                    response.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                    response.setHeader('Cache-Control', 'no-cache');
+                    response.end(source);
+                    return;
+                }
+                next();
+            });
+        },
+        generateBundle() {
+            const themeInitAsset = getThemeInitAsset();
+            this.emitFile({
+                type: 'asset',
+                fileName: themeInitAsset.fileName,
+                source: themeInitAsset.code,
+            });
+        },
+        transformIndexHtml: {
+            order: 'post',
+            handler(html, context) {
+                const themeScriptTag = context.bundle
+                    ? `<script src="/${getThemeInitAsset().fileName}"></script>`
+                    : '<script src="/theme-init.js"></script>';
+                if (html.includes('<script src="/theme-init.js"></script>')) {
+                    return html.replace('<script src="/theme-init.js"></script>', () => themeScriptTag);
+                }
+                return html.replace(
+                    '<link rel="manifest" href="/site.webmanifest" />',
+                    () => `<link rel="manifest" href="/site.webmanifest" />\n        ${themeScriptTag}`,
+                );
+            },
+        },
+    };
+}
+
 function fontPreloadPlugin(): Plugin {
     return {
         name: 'keben-font-preload',
@@ -327,7 +402,7 @@ export default defineConfig(({ mode }) => {
     const allowedHosts = validatedHost ? [validatedHost] : [];
 
     return {
-        plugins: [react(), previewCacheHeadersPlugin(), fontPreloadPlugin()],
+        plugins: [react(), previewCacheHeadersPlugin(), themeInitPlugin(), fontPreloadPlugin()],
         build: {
             rollupOptions: {
                 output: {
@@ -352,6 +427,9 @@ export default defineConfig(({ mode }) => {
                         }
                         if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
                             return 'vendor-react';
+                        }
+                        if (id.includes('/lucide-react/')) {
+                            return 'vendor-icons';
                         }
                         return undefined;
                     },
