@@ -97,9 +97,7 @@ export function FriendProfileSheet({
                         {profileAvatarInitial(friend.display_name)}
                     </span>
                     <h3 className="st-friends-profile-name">{friend.display_name}</h3>
-                    <p className="st-friends-profile-status">
-                        Bạn bè · Bảo vệ bằng mã khóa 4 chữ số
-                    </p>
+                    <p className="st-friends-profile-status">Bạn bè</p>
                 </div>
 
                 {friend.friend_code ? (
@@ -178,8 +176,7 @@ export function FriendProfileSheet({
                         >
                             <p>
                                 Hủy kết bạn với <strong>{friend.display_name}</strong>? Lịch sử trò
-                                chuyện sẽ bị xóa và hai bạn sẽ không thể tiếp tục nhắn tin trừ khi
-                                kết bạn lại.
+                                chuyện sẽ bị xóa và cần kết bạn lại nếu muốn nhắn tiếp.
                             </p>
                             {unfriendError ? (
                                 <p className="st-hint st-hint--error" role="alert">
@@ -248,8 +245,7 @@ export function FriendProfileSheet({
                             <Lock size={17} />
                         </span>
                         <p>
-                            Cuộc trò chuyện riêng giữa hai bạn, được bảo vệ bằng mã khóa 4 chữ số
-                            trong phiên đăng nhập hiện tại.
+                            Tin nhắn riêng giữa hai bạn, khóa bằng mã 4 chữ số trong phiên này.
                         </p>
                     </div>
                 </section>

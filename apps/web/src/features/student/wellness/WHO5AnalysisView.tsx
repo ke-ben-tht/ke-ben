@@ -1,8 +1,8 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useId, useMemo, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { StrandsOrb } from '../../../shared/components/StrandsOrb';
 import { SpeakingShield } from '../../../shared/components/SpeakingShield';
-import { isMotionAllowed } from '../../../shared/motion';
+import { isMotionAllowed, usePrefersReducedMotion } from '../../../shared/motion';
 import type { WHO5AnalysisResult, WHO5AnalysisTone, WHO5Result } from '../../../shared/types/api';
 import './WHO5AnalysisView.css';
 
@@ -11,6 +11,7 @@ export const WHO5_MIN_ANALYSIS_MS = 10_000;
 export const WHO5_REASONING_STEPS = [
     {
         caption: 'Đang thu thập thông tin…',
+        detail: 'Ghi nhận 5 câu trả lời của bạn',
         startMs: 0,
         energy: 0.44,
         speed: 0.9,
@@ -20,6 +21,7 @@ export const WHO5_REASONING_STEPS = [
     },
     {
         caption: 'Đang xử lý thông tin…',
+        detail: 'Đối chiếu cảm xúc, giấc ngủ và mức năng lượng',
         startMs: 3_300,
         energy: 0.68,
         speed: 1.18,
@@ -29,6 +31,7 @@ export const WHO5_REASONING_STEPS = [
     },
     {
         caption: 'Đang phân tích…',
+        detail: 'Tổng hợp nhận xét về hai tuần qua',
         startMs: 6_700,
         energy: 0.88,
         speed: 1.4,
@@ -128,10 +131,11 @@ export const WHO5AnalyzingStage = memo(function WHO5AnalyzingStage({ stepIndex }
     const currentStep = WHO5_REASONING_STEPS[safeIndex];
 
     return (
-        <div className="st-who5-analyzing" role="status" aria-live="polite" aria-busy="true">
+        <div className="st-who5-analyzing" role="status" aria-live="polite" aria-atomic="true">
             <div className="st-who5-orb-wrap">
                 <StrandsOrb
                     size={196}
+                    style={{ width: '100%', height: '100%' }}
                     energy={currentStep.energy}
                     speed={currentStep.speed}
                     flowSpeed={currentStep.flowSpeed}
@@ -145,6 +149,7 @@ export const WHO5AnalyzingStage = memo(function WHO5AnalyzingStage({ stepIndex }
                 <p key={safeIndex} className="st-who5-reasoning-text">
                     {currentStep.caption}
                 </p>
+                <p className="st-who5-reasoning-detail">{currentStep.detail}</p>
                 <div className="st-who5-reasoning-dots" aria-hidden="true">
                     {WHO5_REASONING_STEPS.map((step, index) => (
                         <span
@@ -166,7 +171,7 @@ export const WHO5AnalyzingStage = memo(function WHO5AnalyzingStage({ stepIndex }
 
 function MiniScoreRing({ score, tone }: { score: number; tone: WHO5AnalysisTone }) {
     const ratio = Math.min(1, Math.max(0, score / WHO5_MAX_SCORE));
-    const size = 42;
+    const size = 56;
     const strokeWidth = 4;
     const center = size / 2;
     const radius = center - strokeWidth / 2;
@@ -180,6 +185,7 @@ function MiniScoreRing({ score, tone }: { score: number; tone: WHO5AnalysisTone 
             aria-valuemin={0}
             aria-valuemax={WHO5_MAX_SCORE}
             aria-valuenow={score}
+            aria-valuetext={`${score} trên ${WHO5_MAX_SCORE} điểm, ${score * 4}%`}
             aria-label="Điểm Nhìn lại 2 tuần"
         >
             <svg viewBox={`0 0 ${size} ${size}`} width={size} height={size} aria-hidden="true">
@@ -196,31 +202,10 @@ function MiniScoreRing({ score, tone }: { score: number; tone: WHO5AnalysisTone 
                 />
             </svg>
             <span className="st-who5-mini-val st-mono" aria-hidden="true">
-                {score}
+                {score * 4}%
             </span>
         </div>
     );
-}
-
-function useIsCompactViewport(): boolean {
-    const [compact, setCompact] = useState(() =>
-        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-            ? window.matchMedia('(max-width: 559px)').matches
-            : false,
-    );
-
-    useEffect(() => {
-        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-            return;
-        }
-        const mediaQuery = window.matchMedia('(max-width: 559px)');
-        setCompact(mediaQuery.matches);
-        const onChange = (event: MediaQueryListEvent) => setCompact(event.matches);
-        mediaQuery.addEventListener?.('change', onChange);
-        return () => mediaQuery.removeEventListener?.('change', onChange);
-    }, []);
-
-    return compact;
 }
 
 export interface WHO5ResultStageProps {
@@ -235,15 +220,15 @@ export const WHO5ResultStage = memo(function WHO5ResultStage({
     focusRef,
 }: WHO5ResultStageProps) {
     const [breakdownOpen, setBreakdownOpen] = useState(false);
-    const isCompactViewport = useIsCompactViewport();
+    const breakdownId = useId();
     const words = useMemo(() => analysis.summary.trim().split(/\s+/).filter(Boolean), [analysis.summary]);
-    const motionAllowed = isMotionAllowed();
-    const [revealedCount, setRevealedCount] = useState(() => (motionAllowed ? 0 : words.length));
-    const revealTimerRef = useRef<number | null>(null);
+    const reducedMotion = usePrefersReducedMotion();
+    const [showAll, setShowAll] = useState(() => !isMotionAllowed());
+    const [revealedCount, setRevealedCount] = useState(0);
 
     useEffect(() => {
-        if (!motionAllowed) {
-            setRevealedCount(words.length);
+        if (reducedMotion || showAll || !words.length) {
+            setShowAll(true);
             return;
         }
         setRevealedCount(0);
@@ -254,25 +239,19 @@ export const WHO5ResultStage = memo(function WHO5ResultStage({
             if (current < words.length) {
                 const currentWord = words[current - 1] ?? '';
                 const delay = /[.!?…]$/.test(currentWord) ? 140 : /[,;:]$/.test(currentWord) ? 85 : 36;
-                revealTimerRef.current = window.setTimeout(step, delay);
-            } else {
-                revealTimerRef.current = null;
+                timer = window.setTimeout(step, delay);
             }
         };
-        revealTimerRef.current = window.setTimeout(step, 120);
-        return () => {
-            if (revealTimerRef.current !== null) {
-                window.clearTimeout(revealTimerRef.current);
-                revealTimerRef.current = null;
-            }
-        };
-    }, [motionAllowed, words]);
+        let timer = window.setTimeout(step, 120);
+        return () => window.clearTimeout(timer);
+    }, [reducedMotion, showAll, words]);
 
-    const isSpeaking = motionAllowed && revealedCount < words.length;
-    const visibleSummary = revealedCount >= words.length ? analysis.summary : words.slice(0, revealedCount).join(' ');
+    const isSpeaking = !reducedMotion && !showAll && revealedCount < words.length;
+    const visibleSummary = isSpeaking ? words.slice(0, revealedCount).join(' ') : analysis.summary;
     const totalScore = result.assessment.total_score;
-    const percent = totalScore * 4;
-    const scoreDelta = analysis.score_delta ?? result.score_delta;
+    const previousScore = analysis.previous_total_score ?? result.previous_total_score;
+    const scoreDelta = analysis.score_delta ?? result.score_delta
+        ?? (previousScore == null ? undefined : totalScore - previousScore);
     const itemScores = [
         result.assessment.q1,
         result.assessment.q2,
@@ -282,80 +261,84 @@ export const WHO5ResultStage = memo(function WHO5ResultStage({
     ];
     const toneClass = toneTokenClass(analysis.tone);
 
-    const scoreRowContent = (
-        <>
-            <MiniScoreRing score={totalScore} tone={analysis.tone} />
-            <div className="st-who5-score-meta">
-                <span className="st-who5-score-line st-mono">
-                    {totalScore}/{WHO5_MAX_SCORE} điểm · {percent}%
-                </span>
-                {typeof scoreDelta === 'number' && scoreDelta !== 0 ? (
-                    <span className={`st-who5-delta ${scoreDelta > 0 ? 'is-up' : 'is-down'}`}>
-                        {scoreDelta > 0 ? `+${scoreDelta}` : scoreDelta} so với lần trước
-                    </span>
-                ) : null}
-            </div>
-            <button
-                type="button"
-                className={`st-who5-breakdown-btn${breakdownOpen ? ' is-open' : ''}`}
-                aria-expanded={breakdownOpen}
-                onClick={() => setBreakdownOpen((open) => !open)}
-            >
-                <span>5 câu</span>
-                <ChevronDown size={14} aria-hidden="true" />
-            </button>
-        </>
-    );
-
     return (
         <div
             ref={focusRef}
             className={`st-who5-result-stage st-tone-${toneClass}`}
-            role="status"
-            aria-live="polite"
             tabIndex={-1}
         >
-            <div className="st-who5-dialogue">
-                <div className="st-who5-shield-rail">
-                    <SpeakingShield tone={analysis.tone} speaking={isSpeaking} size={isCompactViewport ? 68 : 88} />
-                    {isCompactViewport ? <div className="st-who5-mobile-score">{scoreRowContent}</div> : null}
-                </div>
-
-                <article className="st-who5-speech-card">
-                    {!isCompactViewport ? <div className="st-who5-card-score-row">{scoreRowContent}</div> : null}
-
-                    {breakdownOpen ? (
-                        <ul className="st-who5-breakdown" aria-label="Chi tiết 5 câu hỏi WHO-5">
-                            {WHO5_ITEM_LABELS.map((label, index) => {
-                                const score = itemScores[index];
-                                return (
-                                    <li key={label} className="st-who5-breakdown-row">
-                                        <span className="st-who5-breakdown-label">{label}</span>
-                                        <span className="st-who5-breakdown-track" aria-hidden="true">
-                                            <span
-                                                className="st-who5-breakdown-fill"
-                                                style={{ transform: `scaleX(${Math.max(0, Math.min(1, score / 5))})` }}
-                                            />
-                                        </span>
-                                        <span className="st-who5-breakdown-score st-mono">{score}/5</span>
-                                    </li>
-                                );
-                            })}
-                        </ul>
+            <div className="st-who5-score-row">
+                <SpeakingShield tone={analysis.tone} speaking={isSpeaking} size={56} />
+                <div className="st-who5-score-meta">
+                    <span className="st-who5-score-line st-mono" aria-hidden="true">
+                        {totalScore}/{WHO5_MAX_SCORE} điểm
+                    </span>
+                    {typeof scoreDelta === 'number' ? (
+                        <span className={`st-who5-delta${scoreDelta > 0 ? ' is-up' : scoreDelta < 0 ? ' is-down' : ''}`}>
+                            {scoreDelta === 0
+                                ? 'Bằng lần trước'
+                                : `${scoreDelta > 0 ? '+' : ''}${scoreDelta} điểm so với lần trước`}
+                        </span>
                     ) : null}
-
-                    <h3 className="st-who5-headline">{analysis.headline}</h3>
-
-                    <p className="st-who5-summary">
-                        <span className="sr-only">{analysis.summary}</span>
-                        <span aria-hidden="true">{visibleSummary}</span>
-                    </p>
-
-                    <p className="st-who5-disclaimer">
-                        Kết quả chỉ mang tính tham khảo, không thay thế chẩn đoán y tế.
-                    </p>
-                </article>
+                </div>
+                <MiniScoreRing score={totalScore} tone={analysis.tone} />
             </div>
+
+            <article className="st-who5-speech-card">
+                <h3 className="st-who5-headline">{analysis.headline}</h3>
+                <p className="st-who5-summary">
+                    <span className="sr-only">{analysis.summary}</span>
+                    <span aria-hidden="true">{visibleSummary}</span>
+                    {isSpeaking ? (
+                        <span aria-hidden="true" className="st-who5-summary-pending">
+                            {revealedCount > 0 ? ' ' : ''}{words.slice(revealedCount).join(' ')}
+                        </span>
+                    ) : null}
+                </p>
+                {isSpeaking ? (
+                    <button
+                        type="button"
+                        className="st-btn st-btn--ghost st-btn--sm st-who5-read-all"
+                        onClick={() => {
+                            setShowAll(true);
+                            focusRef?.current?.focus({ preventScroll: true });
+                        }}
+                    >
+                        Đọc toàn bộ
+                    </button>
+                ) : null}
+                <p className="st-who5-disclaimer">
+                    Kết quả chỉ mang tính tham khảo, không thay thế chẩn đoán y tế.
+                </p>
+            </article>
+
+            <button
+                type="button"
+                className="st-who5-breakdown-btn"
+                aria-expanded={breakdownOpen}
+                aria-controls={breakdownId}
+                onClick={() => setBreakdownOpen((open) => !open)}
+            >
+                <span>Chi tiết 5 câu</span>
+                <ChevronDown size={18} aria-hidden="true" />
+            </button>
+            <ul id={breakdownId} className="st-who5-breakdown" aria-label="Chi tiết 5 câu hỏi WHO-5" hidden={!breakdownOpen}>
+                {WHO5_ITEM_LABELS.map((label, index) => {
+                    const score = itemScores[index];
+                    return (
+                        <li key={label} className="st-who5-breakdown-row">
+                            <span className="st-who5-breakdown-label">{label}</span>
+                            <span className="st-who5-breakdown-score st-mono">{score}/5</span>
+                            <span className="st-who5-breakdown-track" aria-hidden="true">
+                                <span
+                                    className="st-who5-breakdown-fill"
+                                    style={{ transform: `scaleX(${Math.max(0, Math.min(1, score / 5))})` }}
+                                />
+                            </span>
+                        </li>
+                    );
+                })}
+            </ul>
         </div>
     );
 });

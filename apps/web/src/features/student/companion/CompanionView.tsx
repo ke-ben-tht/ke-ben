@@ -138,6 +138,12 @@ function retryActionFor(error: unknown): RetryAction {
     return 'same_turn';
 }
 
+function isRejectedWHO5HandoffError(error: unknown): boolean {
+    if (!(error instanceof ApiError) || error.status !== 400) return false;
+    const serverMessage = error.serverMessage.trim().toLowerCase();
+    return serverMessage === 'invalid json body' || serverMessage.includes('who5_assessment_id');
+}
+
 function sendErrorText(error: unknown): string {
     if (error instanceof ApiError) return error.message;
     if (error instanceof Error && error.name === 'AbortError') return 'Đã dừng.';
@@ -312,22 +318,45 @@ export function CompanionView({
 
             const sessionId = sessionIdRef.current ?? newConversationId();
             sessionIdRef.current = sessionId;
-            pendingAttemptRef.current = { message, flow, turnId, who5AssessmentId };
+            let activeWHO5AssessmentId = who5AssessmentId?.trim() || undefined;
+            pendingAttemptRef.current = {
+                message,
+                flow,
+                turnId,
+                who5AssessmentId: activeWHO5AssessmentId,
+            };
             const controller = new AbortController();
             requestRef.current = controller;
 
+            const basePayload = {
+                session_id: sessionId,
+                turn_id: turnId,
+                message: message.text,
+                flow,
+                ai_nickname: nicknameRef.current,
+            };
+
             try {
-                const response = await apiClient.aiTurn(
-                    {
-                        session_id: sessionId,
-                        turn_id: turnId,
-                        message: message.text,
-                        flow,
-                        ai_nickname: nicknameRef.current,
-                        ...(who5AssessmentId ? { who5_assessment_id: who5AssessmentId } : {}),
-                    },
-                    controller.signal,
-                );
+                let response: AITurnResponse;
+                try {
+                    response = await apiClient.aiTurn(
+                        activeWHO5AssessmentId
+                            ? { ...basePayload, who5_assessment_id: activeWHO5AssessmentId }
+                            : basePayload,
+                        controller.signal,
+                    );
+                } catch (turnError) {
+                    if (
+                        !activeWHO5AssessmentId ||
+                        !isRejectedWHO5HandoffError(turnError) ||
+                        requestRef.current !== controller
+                    ) {
+                        throw turnError;
+                    }
+                    activeWHO5AssessmentId = undefined;
+                    pendingAttemptRef.current = { message, flow, turnId };
+                    response = await apiClient.aiTurn(basePayload, controller.signal);
+                }
                 if (requestRef.current !== controller) return;
                 const isRed = response.create_red_case || response.level === 'red';
                 setLatestResponse(response);
@@ -346,7 +375,7 @@ export function CompanionView({
                     message,
                     flow,
                     turnId,
-                    who5AssessmentId,
+                    who5AssessmentId: activeWHO5AssessmentId,
                     retryAction,
                     error: sendErrorText(error),
                 });
@@ -1016,7 +1045,6 @@ function CompanionProfileSheet({
         setRenameError(null);
         try {
             const updated = await apiClient.updatePreferences({
-                ...user.prefs,
                 ai_nickname: cleanedNickname,
             });
             if (!isMountedRef.current) return;

@@ -134,7 +134,6 @@ describe('CompanionView', () => {
             expect(onUserUpdated).toHaveBeenCalledWith(updatedStudent);
         });
         expect(updatePrefs).toHaveBeenCalledWith({
-            quick_report_label: 'Cần hỗ trợ',
             ai_nickname: 'Nắng',
         });
 
@@ -265,5 +264,30 @@ describe('CompanionView', () => {
             }),
             expect.any(AbortSignal),
         );
+    });
+
+    it('retries WHO-5 handoff without who5_assessment_id when an older backend rejects the unknown JSON field', async () => {
+        const aiTurn = vi
+            .spyOn(apiClient, 'aiTurn')
+            .mockRejectedValueOnce(new ApiError(400, 'validation', 'Dữ liệu không hợp lệ.', 'invalid json body'))
+            .mockResolvedValueOnce(turnResponse({ reply: 'Mình ở đây nghe bạn kể tiếp nè.' }));
+
+        render(
+            <CompanionView
+                user={student}
+                who5Handoff={{
+                    assessmentId: 'who5_handoff_legacy',
+                    openerMessage: 'Hai tuần vừa rồi mình thấy hơi mệt, mình muốn chia sẻ thêm.',
+                }}
+                onTriggerRedReport={vi.fn()}
+                onOpenReport={vi.fn()}
+                onOpenCases={vi.fn()}
+            />,
+        );
+
+        expect(await screen.findByText('Mình ở đây nghe bạn kể tiếp nè.')).toBeInTheDocument();
+        expect(aiTurn).toHaveBeenCalledTimes(2);
+        expect(aiTurn.mock.calls[0][0]).toMatchObject({ who5_assessment_id: 'who5_handoff_legacy' });
+        expect(aiTurn.mock.calls[1][0]).not.toHaveProperty('who5_assessment_id');
     });
 });

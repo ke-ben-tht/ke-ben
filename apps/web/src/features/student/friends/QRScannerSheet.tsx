@@ -737,18 +737,18 @@ function cameraErrorState(error: unknown): { status: CameraStatus; message: stri
     if (errorName === 'NotAllowedError' || errorName === 'PermissionDeniedError') {
         return {
             status: 'denied',
-            message: 'Trình duyệt chưa được cấp quyền camera. Bạn có thể chọn ảnh mã QR hoặc nhập mã bên dưới.',
+            message: 'Chưa có quyền dùng camera.',
         };
     }
     if (errorName === 'NotFoundError' || errorName === 'DevicesNotFoundError') {
         return {
             status: 'unavailable',
-            message: 'Không tìm thấy camera trên thiết bị này. Hãy chọn ảnh mã QR hoặc nhập mã bên dưới.',
+            message: 'Không tìm thấy camera trên thiết bị này.',
         };
     }
     return {
         status: 'error',
-        message: 'Không mở được camera lúc này. Hãy thử lại, chọn ảnh mã QR hoặc nhập mã bên dưới.',
+        message: 'Không mở được camera lúc này.',
     };
 }
 
@@ -1030,7 +1030,7 @@ export function QRScannerSheet({
         if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
             setCameraStatus('unavailable');
             setCameraMessage(
-                'Thiết bị hoặc trình duyệt không hỗ trợ mở camera trực tiếp. Hãy chọn ảnh mã QR hoặc nhập mã bên dưới.',
+                'Thiết bị này không mở được camera trực tiếp.',
             );
             return () => {
                 cancelled = true;
@@ -1361,7 +1361,7 @@ export function QRScannerSheet({
                         stopCamera();
                         setCameraStatus('error');
                         setCameraMessage(
-                            'Camera bị ngắt đột ngột. Nhấn thử mở lại camera, chọn ảnh mã QR hoặc nhập mã bên dưới.',
+                            'Camera bị ngắt đột ngột.',
                         );
                     };
                     const cleanups: Array<() => void> = [];
@@ -1636,8 +1636,7 @@ export function QRScannerSheet({
                             Không hỗ trợ quét QR trên máy tính
                         </h3>
                         <p className="st-scanner-placeholder-copy">
-                            Thiết bị laptop/PC chỉ hỗ trợ hiển thị mã QR để bạn bè quét bằng điện
-                            thoại.
+                            Mở mã QR của bạn để điện thoại quét.
                         </p>
                         {onShowMyQR ? (
                             <button
@@ -1743,7 +1742,7 @@ export function QRScannerSheet({
 
                 {cameraStatus === 'active' ? (
                     <p className="st-hint st-scanner-caption">
-                        Đưa mã QR kết bạn vào giữa khung hình để tự động nhận diện.
+                        Đưa mã QR vào giữa khung hình.
                     </p>
                 ) : null}
 

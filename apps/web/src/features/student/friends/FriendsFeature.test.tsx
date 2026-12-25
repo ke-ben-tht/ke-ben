@@ -2192,7 +2192,7 @@ describe('Student profile, friend search, QR scanner, and passcode-gated friends
         try {
             render(<QRScannerSheet canScanQR onClose={vi.fn()} onDetectedCode={vi.fn()} />);
             expect(
-                await screen.findByText(/Trình duyệt chưa được cấp quyền camera/),
+                await screen.findByText(/Chưa có quyền dùng camera/),
             ).toBeInTheDocument();
             expect(getUserMedia).toHaveBeenCalledTimes(1);
 

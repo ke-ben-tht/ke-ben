@@ -446,7 +446,7 @@ export function FriendLookupSheet({
                         {result.relation === 'outgoing_pending' ? (
                             <div className="st-lookup-pending">
                                 <p className="st-muted st-small">
-                                    Đã gửi lời mời kết bạn. Chờ bạn ấy xác nhận để bắt đầu trò chuyện.
+                                    Chờ bạn ấy xác nhận để bắt đầu trò chuyện.
                                 </p>
                                 {renderScanNextButton('primary')}
                                 <button

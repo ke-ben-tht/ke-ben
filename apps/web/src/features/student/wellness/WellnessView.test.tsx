@@ -5,6 +5,7 @@ import { ApiError, apiClient } from '../../../shared/api/client';
 import * as passkeys from '../../../shared/api/passkeys';
 import type { MoodCheckin, UserProfile, WHO5Assessment } from '../../../shared/types/api';
 import { WellnessView } from './WellnessView';
+import { buildLocalWHO5FallbackAnalysis, WHO5ResultStage } from './WHO5AnalysisView';
 
 const student: UserProfile = { id: 'stu_1', role: 'student', prefs: {}, status: 'active' };
 
@@ -55,6 +56,42 @@ afterEach(() => {
 });
 
 describe('WellnessView', () => {
+    it('reveals the whole WHO-5 summary on request or reduced motion and never restarts it', () => {
+        vi.useFakeTimers();
+        const reduced = Object.assign(new EventTarget(), { matches: false });
+        const allowed = Object.assign(new EventTarget(), { matches: true });
+        vi.stubGlobal('matchMedia', (query: string) =>
+            query.includes('no-preference') ? allowed : reduced,
+        );
+        const result = { assessment: assessment(13), suggest_counselor: false, guidance_note: '' };
+        const analysis = buildLocalWHO5FallbackAnalysis(result);
+        const stage = <WHO5ResultStage result={result} analysis={analysis} />;
+        const { unmount } = render(stage);
+        const skip = () => screen.queryByRole('button', { name: 'Đọc toàn bộ' });
+        const summary = () => document.querySelector('.st-who5-summary [aria-hidden="true"]')?.textContent;
+        act(() => vi.advanceTimersByTime(180));
+        expect(summary()).not.toEqual(analysis.summary);
+        fireEvent.click(skip()!);
+        act(() => vi.advanceTimersByTime(200));
+        expect(summary()).toEqual(analysis.summary);
+        expect(skip()).toBeNull();
+        unmount();
+
+        render(stage);
+        const setReduced = (matches: boolean) => act(() => {
+            allowed.matches = !matches;
+            reduced.matches = matches;
+            reduced.dispatchEvent(Object.assign(new Event('change'), { matches }));
+        });
+        expect(skip()).toBeInTheDocument();
+        setReduced(true);
+        expect(summary()).toEqual(analysis.summary);
+        expect(document.querySelector('.speaking-shield.is-speaking')).toBeNull();
+        setReduced(false);
+        act(() => vi.advanceTimersByTime(300));
+        expect(summary()).toEqual(analysis.summary);
+    });
+
     it('morphs the shield mouth curve smoothly between levels 1 and 5 and springs back on deselection', () => {
         const originalRAF = window.requestAnimationFrame;
         const originalCAF = window.cancelAnimationFrame;
@@ -120,6 +157,60 @@ describe('WellnessView', () => {
             window.requestAnimationFrame = originalRAF;
             window.cancelAnimationFrame = originalCAF;
         }
+    });
+
+    it('keeps all 500 Unicode scalars in a multiline mood note', async () => {
+        const createSpy = vi.spyOn(apiClient, 'createMoodCheckin').mockResolvedValue({
+            checkin: checkin(),
+            suggest_support: false,
+        });
+        renderView();
+        fireEvent.click(screen.getByRole('button', { name: /Không vui, mức 2/ }));
+        const note = screen.getByRole('textbox', { name: /Ghi chú/ });
+        const content = 'Ổn\n' + '🌱'.repeat(497);
+        fireEvent.change(note, { target: { value: content + 'x' } });
+        expect(note).toHaveValue(content);
+        expect(screen.getByText('500/500')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Lưu cảm xúc' }));
+        await waitFor(() => expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({ note: content })));
+    });
+
+    it.each([0, 5])('renders the score and all bars when each answer is %i', (answer) => {
+        const score = answer * 5;
+        const result = {
+            assessment: { ...assessment(score), q1: answer, q2: answer, q3: answer, q4: answer, q5: answer },
+            suggest_counselor: score === 0,
+            guidance_note: '',
+        };
+        render(<WHO5ResultStage result={result} analysis={buildLocalWHO5FallbackAnalysis(result)} />);
+        expect(screen.getByRole('meter')).toHaveTextContent(`${score * 4}%`);
+        expect(screen.getByRole('meter')).toHaveAttribute('aria-valuenow', String(score));
+        fireEvent.click(screen.getByRole('button', { name: 'Chi tiết 5 câu' }));
+        expect(screen.getAllByText(`${answer}/5`)).toHaveLength(5);
+        for (const row of screen.getAllByRole('listitem')) {
+            expect(row.querySelector('.st-who5-breakdown-fill')).toHaveStyle({ transform: `scaleX(${answer / 5})` });
+        }
+    });
+
+    it('shows a zero change from the previous score and exposes all five answers on demand', () => {
+        const result = {
+            assessment: assessment(10),
+            suggest_counselor: true,
+            guidance_note: '',
+            previous_total_score: 10,
+        };
+        render(<WHO5ResultStage result={result} analysis={buildLocalWHO5FallbackAnalysis(result)} />);
+        expect(screen.getByText('Bằng lần trước')).toBeInTheDocument();
+        expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', '10 trên 25 điểm, 40%');
+        const toggle = screen.getByRole('button', { name: 'Chi tiết 5 câu' });
+        expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.queryByRole('list')).not.toBeInTheDocument();
+        fireEvent.click(toggle);
+        const list = screen.getByRole('list', { name: 'Chi tiết 5 câu hỏi WHO-5' });
+        expect(toggle).toHaveAttribute('aria-controls', list.id);
+        expect(within(list).getAllByRole('listitem')).toHaveLength(5);
+        fireEvent.click(toggle);
+        expect(list).not.toBeVisible();
     });
 
     it('posts the chosen mood, tag and note, then offers support when the server suggests it', async () => {
@@ -649,7 +740,7 @@ describe('WellnessView', () => {
         );
 
         fireEvent.click(screen.getByRole('button', { name: 'Không vui, mức 2 trên 5' }));
-        const noteInput = screen.getByPlaceholderText('Ghi chú (tùy chọn)') as HTMLInputElement;
+        const noteInput = screen.getByPlaceholderText('Ghi chú (tùy chọn)') as HTMLTextAreaElement;
         fireEvent.change(noteInput, { target: { value: 'Nhật ký nháp riêng tư' } });
         expect(noteInput.value).toBe('Nhật ký nháp riêng tư');
 
@@ -661,7 +752,7 @@ describe('WellnessView', () => {
                 onOpenReport={vi.fn()}
             />,
         );
-        expect((screen.getByPlaceholderText('Ghi chú (tùy chọn)') as HTMLInputElement).value).toBe(
+        expect((screen.getByPlaceholderText('Ghi chú (tùy chọn)') as HTMLTextAreaElement).value).toBe(
             'Nhật ký nháp riêng tư',
         );
 
@@ -676,7 +767,7 @@ describe('WellnessView', () => {
         expect(screen.queryByPlaceholderText('Ghi chú (tùy chọn)')).not.toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: 'Không vui, mức 2 trên 5' }));
-        const lockedNoteInput = screen.getByPlaceholderText('Ghi chú (tùy chọn)') as HTMLInputElement;
+        const lockedNoteInput = screen.getByPlaceholderText('Ghi chú (tùy chọn)') as HTMLTextAreaElement;
         fireEvent.change(lockedNoteInput, { target: { value: 'Ghi chú khi ẩn tab' } });
         expect(lockedNoteInput.value).toBe('Ghi chú khi ẩn tab');
 

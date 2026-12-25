@@ -98,6 +98,7 @@ const WHO5_SCORE_OPTIONS: readonly { score: number; label: string }[] = [
     { score: 0, label: 'Không lúc nào' },
 ];
 
+const MAX_CHECKIN_NOTE_SCALARS = 500;
 const WHO5_MAX_SCORE = 25;
 const WHO5_COUNSELOR_THRESHOLD = 12;
 const WHO5_GOOD_THRESHOLD = 18;
@@ -459,6 +460,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
         }
     }
 
+    const noteCount = Array.from(note).length;
     const selectedMoodMeta = selectedMood === null ? null : MOOD_META[selectedMood];
     const moodMagnifier = useMoodHoverMagnifier(isSubmittingCheckin);
 
@@ -509,7 +511,7 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
                         <div className="st-well-details">
                             <div className="st-field">
                                 <span className="st-label" id="st-well-tag-label">
-                                    Ở đâu?
+                                    Bối cảnh
                                 </span>
                                 <div className="st-well-tags" role="group" aria-labelledby="st-well-tag-label">
                                     {CONTEXT_TAGS.map(({ label, icon: Icon }) => {
@@ -533,17 +535,23 @@ const WellnessCheckinSection = memo(function WellnessCheckinSection({
                             <label className="st-field">
                                 <span className="st-well-field-head">
                                     <span className="st-label">Ghi chú</span>
-                                    {note.length >= 350 ? (
-                                        <span className="st-hint st-mono">{note.length}/500</span>
+                                    {noteCount >= 350 ? (
+                                        <span className="st-hint st-mono">{noteCount}/{MAX_CHECKIN_NOTE_SCALARS}</span>
                                     ) : null}
                                 </span>
-                                <input
-                                    className="st-input"
+                                <textarea
+                                    className="st-textarea"
+                                    rows={2}
                                     value={note}
-                                    maxLength={500}
                                     placeholder="Ghi chú (tùy chọn)"
                                     disabled={isSubmittingCheckin}
-                                    onChange={(event) => setNote(event.target.value)}
+                                    onChange={(event) => {
+                                        const value = event.currentTarget.value;
+                                        setNote(value.length <= MAX_CHECKIN_NOTE_SCALARS
+                                            ? value
+                                            : Array.from(value).slice(0, MAX_CHECKIN_NOTE_SCALARS).join(''));
+                                        setCheckinError(null);
+                                    }}
                                 />
                             </label>
                             <button

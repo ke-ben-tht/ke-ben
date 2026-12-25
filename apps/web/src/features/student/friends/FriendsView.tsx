@@ -1500,10 +1500,7 @@ export function FriendsView({
                 const existing =
                     (wasHydrated ? messagesByFriendRef.current.get(friendshipId) : undefined) ??
                     getOwnedActiveMessages(friendshipId);
-                const existingById = new Map<string, FriendMessage>();
-                for (const item of existing) {
-                    existingById.set(item.id, item);
-                }
+                let existingById: Map<string, FriendMessage> | null = null;
                 const incomingMessages = response.messages.map((item) => {
                     const normalized = normalizeMessageReactions(item);
                     if (isFriendMessageRecalled(normalized)) {
@@ -1520,6 +1517,12 @@ export function FriendsView({
                                 normalized.reactions ?? [],
                             ),
                         );
+                        if (!existingById) {
+                            existingById = new Map<string, FriendMessage>();
+                            for (const existingItem of existing) {
+                                existingById.set(existingItem.id, existingItem);
+                            }
+                        }
                         const localItem = existingById.get(item.id);
                         if (localItem) {
                             return { ...normalized, reactions: localItem.reactions };
@@ -4429,7 +4432,7 @@ const FriendThreadList = memo(function FriendThreadList({
                                     <span className="st-friends-ai-tag">AI</span>
                                 </span>
                                 <span className="st-friends-thread-preview">
-                                    AI đồng hành · Tự xóa khi hết phiên
+                                    Đồng hành · Tự xóa khi hết phiên
                                 </span>
                             </span>
                         </button>

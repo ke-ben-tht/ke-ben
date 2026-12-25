@@ -14,7 +14,9 @@ export function startsChatSegment(date: Date, previous?: Date): boolean {
     if (!Number.isFinite(date.getTime())) return false;
     return !previous || !Number.isFinite(previous.getTime()) ||
         date.getTime() - previous.getTime() >= CHAT_GAP_MS ||
-        localCalendarDay(date) !== localCalendarDay(previous);
+        date.getDate() !== previous.getDate() ||
+        date.getMonth() !== previous.getMonth() ||
+        date.getFullYear() !== previous.getFullYear();
 }
 
 export function chatTimestamp(date: Date, now: Date): string {

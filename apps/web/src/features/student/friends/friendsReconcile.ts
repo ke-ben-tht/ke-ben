@@ -293,10 +293,17 @@ export function reconcileFriendMessages(
     incoming: readonly FriendMessage[],
     preserveIds?: ReadonlySet<string>,
 ): { messages: FriendMessage[]; addedIds: string[]; changed: boolean } {
-    const existingById = new Map<string, FriendMessage>();
-    for (const item of existing) {
-        existingById.set(item.id, item);
+    if (existing.length === 0) {
+        if (incoming.length === 0) {
+            return { messages: existing as FriendMessage[], addedIds: [], changed: false };
+        }
+        return {
+            messages: incoming.slice(),
+            addedIds: incoming.map((item) => item.id),
+            changed: true,
+        };
     }
+
     const incomingIds = new Set<string>();
     for (const item of incoming) {
         incomingIds.add(item.id);
@@ -310,11 +317,28 @@ export function reconcileFriendMessages(
             ? getCachedTimestampMs(incoming[incoming.length - 1].created_at)
             : Number.NaN;
     const hasLatestIncomingTimestamp = !Number.isNaN(latestIncomingTimestamp);
-    const firstOverlapIndex = existing.findIndex((item) => incomingIds.has(item.id));
 
-    const olderPrefix: FriendMessage[] =
-        firstOverlapIndex > 0 ? existing.slice(0, firstOverlapIndex) : [];
+    const existingById = new Map<string, FriendMessage>();
+    const olderPrefix: FriendMessage[] = [];
     const newerSuffix: FriendMessage[] = [];
+    let firstOverlapIndex = -1;
+
+    for (let index = 0; index < existing.length; index += 1) {
+        const item = existing[index];
+        if (incomingIds.has(item.id)) {
+            if (firstOverlapIndex === -1) {
+                firstOverlapIndex = index;
+            }
+            existingById.set(item.id, item);
+        }
+    }
+
+    if (firstOverlapIndex > 0) {
+        for (let index = 0; index < firstOverlapIndex; index += 1) {
+            olderPrefix.push(existing[index]);
+        }
+    }
+
     const scanStartIndex = firstOverlapIndex > 0 ? firstOverlapIndex : 0;
     for (let index = scanStartIndex; index < existing.length; index += 1) {
         const item = existing[index];

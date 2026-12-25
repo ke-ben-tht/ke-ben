@@ -146,7 +146,9 @@
 }
 
 .st-well-question .st-page-title {
-    font-size: clamp(var(--text-xl), 3.6vw, var(--text-2xl));
+    font-size: var(--text-2xl);
+    letter-spacing: 0;
+    text-wrap: balance;
 }
 
 .st-well-feedback:empty {
@@ -190,11 +192,16 @@
 }
 
 @media (max-width: 440px) {
+    .st-well-question .st-page-title {
+        font-size: var(--text-xl);
+    }
+
     .st-well-moods {
         gap: 6px;
     }
 
     .st-well-mood {
+        justify-content: flex-start;
         min-height: 84px;
         padding: var(--space-2) 4px;
         border-radius: 14px;
@@ -270,19 +277,17 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
-    padding: var(--space-5);
-    border: 1px solid var(--border-hairline);
-    border-radius: 18px;
-    background: var(--bg-surface);
-    box-shadow: var(--shadow-resting);
+    padding: 0;
     animation: fade-up var(--duration-normal, 210ms) var(--ease-out-standard, ease-out) both;
 }
 
-.st-well-details .st-input {
-    background: var(--bg-canvas);
-}
-
-.st-well-details .st-input:focus {
+.st-well-details .st-textarea {
+    min-height: calc(2lh + 26px);
+    max-height: calc(5lh + 26px);
+    field-sizing: content;
+    resize: vertical;
+    font: inherit;
+    line-height: 1.5;
     background: var(--bg-surface);
 }
 
@@ -546,13 +551,10 @@
 .st-well-row-note {
     margin: 0;
     overflow-wrap: anywhere;
+    white-space: pre-wrap;
 }
 
 @media (max-width: 480px) {
-    .st-well-details {
-        padding: var(--space-4);
-    }
-
     .st-well-journal-chart {
         padding: var(--space-4) var(--space-3);
     }
