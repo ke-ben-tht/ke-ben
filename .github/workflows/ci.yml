@@ -21,10 +21,10 @@ jobs:
         timeout-minutes: 20
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
             - name: Set up Go
-              uses: actions/setup-go@v7
+              uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
               with:
                   go-version-file: go.mod
                   cache: true
@@ -61,6 +61,9 @@ jobs:
             - name: Run server tests
               run: go test -race ./...
 
+            - name: Check Go vulnerabilities
+              run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
     go-e2e:
         name: Go E2E
         runs-on: ubuntu-latest
@@ -70,10 +73,10 @@ jobs:
                 working-directory: tests/e2e
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
             - name: Set up Go
-              uses: actions/setup-go@v7
+              uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
               with:
                   go-version-file: tests/e2e/go.mod
                   cache: true
@@ -103,10 +106,10 @@ jobs:
                 working-directory: apps/web
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
             - name: Set up Node.js
-              uses: actions/setup-node@v7
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
               with:
                   node-version: 24
                   cache: npm
@@ -114,6 +117,9 @@ jobs:
 
             - name: Install dependencies
               run: npm ci
+
+            - name: Audit npm dependencies
+              run: npm audit --audit-level=high
 
             - name: Typecheck, build, and test
               run: |
@@ -130,10 +136,10 @@ jobs:
                 working-directory: apps/landing
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
             - name: Set up Node.js
-              uses: actions/setup-node@v7
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
               with:
                   node-version: 24
                   cache: npm
@@ -141,6 +147,9 @@ jobs:
 
             - name: Install dependencies
               run: npm ci
+
+            - name: Audit npm dependencies
+              run: npm audit --audit-level=high
 
             - name: Typecheck, build, and test
               run: |
@@ -154,10 +163,10 @@ jobs:
         timeout-minutes: 30
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
             - name: Set up JDK 21
-              uses: actions/setup-java@v6
+              uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
               with:
                   distribution: temurin
                   java-version: 21
@@ -170,7 +179,7 @@ jobs:
                   "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;36.0.0"
 
             - name: Set up Gradle
-              uses: gradle/actions/setup-gradle@v6
+              uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
 
             - name: Run unit tests, lint, debug and release builds
               working-directory: apps/android
@@ -184,7 +193,7 @@ jobs:
         timeout-minutes: 30
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
             - name: Print Xcode version
               run: xcodebuild -version
