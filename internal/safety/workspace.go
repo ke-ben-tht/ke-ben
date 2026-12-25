@@ -139,6 +139,7 @@ type scanWorkspace struct {
 	dirtyCensorToks             int
 	usedCold                    bool
 	positionsDirty              bool
+	splitCtxChecked             bool
 	intimatePos                 []int
 	extortionPos                []int
 	selfHarmMeansPos            []int

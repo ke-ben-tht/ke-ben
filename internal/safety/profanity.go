@@ -225,6 +225,40 @@ func matchesProfanityTokensViewTrackedOverlap(acc accentedView, stripped []strin
 				}
 				lo, hi = cLo, cHi
 			}
+		case profContextCBM:
+			benign, cLo, cHi := isShippingCBMContextView(stripped, startPos)
+			if !benign {
+				found = true
+				return false
+			}
+			lo, hi = cLo, cHi
+		case profContextRegionalDog:
+			if matchesProfanityGuardView(acc, startPos, endPos, int(p.Subkind)) {
+				profane, cLo, cHi := isProfaneRegionalDogContext(acc, stripped, startPos, endPos, leetMask)
+				if profane {
+					found = true
+					return false
+				}
+				lo, hi = cLo, cHi
+			}
+		case profContextVuiVe:
+			if matchesProfanityGuardView(acc, startPos, endPos, int(p.Subkind)) {
+				profane, cLo, cHi := isProfaneVuiVeContext(acc, stripped, startPos, endPos)
+				if profane {
+					found = true
+					return false
+				}
+				lo, hi = cLo, cHi
+			}
+		case profContextChoiDirectPerson:
+			if matchesProfanityGuardView(acc, startPos, endPos, int(p.Subkind)) {
+				profane, cLo, cHi := isProfaneChoiDirectPersonContext(acc, stripped, startPos, endPos)
+				if profane {
+					found = true
+					return false
+				}
+				lo, hi = cLo, cHi
+			}
 		}
 		if !hasRejectedCtx {
 			hasRejectedCtx = true
@@ -884,9 +918,19 @@ func ContainsProfanity(raw string) bool {
 }
 
 func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
+	found, _ := containsProfanityTrackedWithWorkspace(ws, raw, false)
+	return found
+}
+
+func containsProfanityForCrossMessageSuffix(ws *scanWorkspace, raw string) (bool, bool) {
+	return containsProfanityTrackedWithWorkspace(ws, raw, true)
+}
+
+func containsProfanityTrackedWithWorkspace(ws *scanWorkspace, raw string, trackSuffix bool) (bool, bool) {
 	if raw == "" {
-		return false
+		return false, false
 	}
+	ws.splitCtxChecked = false
 	if ws.usedCold && (len(ws.deobfTokenArena) > 0 || len(ws.deobfByteArena) > 0) {
 		if len(ws.deobfTokenArena) > ws.dirtyDeobfToks {
 			ws.dirtyDeobfToks = len(ws.deobfTokenArena)
@@ -901,28 +945,30 @@ func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
 
 	views, normalizedRaw := tokenizeAndNormalizeIntoWorkspace(ws, raw, false, false)
 	if len(views.Stripped) == 0 {
-		return false
+		return false, false
 	}
 
 	lazyAcc := makeLazyAccentedView(ws, normalizedRaw, &views)
 	foundPrimary, hasRejectedCtx, ctxLo, ctxHi := matchesProfanityTokensViewTracked(lazyAcc, views.Stripped, ws.strHashes, ws.strKeys, nil, nil)
 	if foundPrimary {
-		return true
+		return true, false
 	}
 	if matchesProfanityExtra(ws, normalizedRaw, lazyAcc, &views) {
-		return true
+		return true, false
 	}
 	if views.HasCensorMask && matchesCensoredProfanity(ws, normalizedRaw) {
-		return true
+		return true, false
 	}
 	if views.hasTrailingRepeat {
 		if matchesTrimmedProfanityViews(ws, normalizedRaw, &views) {
-			return true
+			return true, false
 		}
 	}
 
 	ctxOverlap := hasRejectedCtx && hasCandidateOverlapInRange(ws.candidateIndices, ctxLo, ctxHi)
+	deobfRan := false
 	if hasDeobfuscationSignal(&views) && !canPruneDeobfuscation(ws, &views, profanityAutomaton, ctxOverlap, true) {
+		deobfRan = true
 		found := false
 		visitDeobfuscatedCandidates(ws, normalizedRaw, views, true, false, true, func(cand deobfuscatedCandidate) bool {
 			hasAccented := len(cand.accented) > 0
@@ -946,11 +992,15 @@ func containsProfanityWithWorkspace(ws *scanWorkspace, raw string) bool {
 			return true
 		})
 		if found {
-			return true
+			return true, false
 		}
 	}
 
-	return false
+	if !trackSuffix {
+		return false, false
+	}
+	mayMatchSuffix := hasRejectedCtx || deobfRan || ws.splitCtxChecked || views.HasCensorMask || views.hasTrailingRepeat || (views.HasObfuscationSeparator && views.HasLeetCandidate)
+	return false, mayMatchSuffix
 }
 
 const (
@@ -1273,7 +1323,7 @@ func isSingleSplitASCIIProfanity(tok string) bool {
 		"pussy", "pussies", "slut", "sluts", "whore", "whores", "bastard",
 		"nigger", "nigga", "faggot", "faggots", "retard", "retarded",
 		"asshole", "dumbass", "jackass", "blowjob", "handjob", "hentai", "pornhub",
-		"vcl", "vkl", "dcm", "dkm", "dcmm", "dkmm", "dmcs", "dmm", "cmm", "clm", "kys", "stfu", "gtfo", "wtf", "omfg",
+		"vcl", "vkl", "dcm", "dkm", "dcmm", "dkmm", "dmcs", "dmm", "cmm", "clm", "cbm", "kys", "stfu", "gtfo", "wtf", "omfg",
 		"loz", "lozl", "noz", "nol", "cak", "kac", "kec", "cec",
 		"djt", "dyt", "fck", "fuk", "fvck", "phuck", "buol", "buoz", "buoj":
 		return true
@@ -1564,7 +1614,7 @@ func checkSplitSingleCharProfanityHit(
 	i, end, k int,
 	joinedStr, nextTok string,
 	allLenOne, anyAccented bool,
-) (bool, bool) {
+) (bool, bool, bool) {
 	n := len(stripped)
 	var accStack [64]byte
 	joinedAcc := joinedStr
@@ -1572,16 +1622,17 @@ func checkSplitSingleCharProfanityHit(
 		var okAcc bool
 		joinedAcc, okAcc = buildJoinedAccentedInto(lazyAcc, i, end, &accStack)
 		if !okAcc {
-			return false, false
+			return false, false, false
 		}
 	}
 	if anyAccented && isSingleSplitAccentedProfanity(joinedAcc) {
-		return true, true
+		return true, true, false
 	}
 	if !(k == 2 && (joinedStr == "dick" || joinedStr == "cock") && nextTok == "ck") &&
 		isSingleSplitASCIIProfanity(joinedStr) {
-		return true, true
+		return true, true, false
 	}
+	usedPrevCtx := false
 	if allLenOne || len(joinedStr) <= 4 || joinedStr == "trung" || joinedStr == "thang" {
 		var prev2Buf, prev1Buf, next1Buf, next2Buf [128]byte
 		var winStr [6]string
@@ -1594,11 +1645,13 @@ func checkSplitSingleCharProfanityHit(
 			winStr[winLen] = stripped[i-2]
 			winAcc[winLen] = lazyAcc.tokenAt(i-2, &prev2Buf)
 			winLen++
+			usedPrevCtx = true
 		}
 		if i >= 1 && hasOnlyWhitespaceGap(normalizedRaw, spans, i-1) {
 			winStr[winLen] = stripped[i-1]
 			winAcc[winLen] = lazyAcc.tokenAt(i-1, &prev1Buf)
 			winLen++
+			usedPrevCtx = true
 		}
 		joinedPos = winLen
 		winStr[winLen] = joinedStr
@@ -1626,10 +1679,10 @@ func checkSplitSingleCharProfanityHit(
 			checkAccented: lazyAcc.checkAccented,
 		}
 		if matchesProfanityTokensViewOverlapping(winView, winStr[:winLen], nil, nil, joinedPos) {
-			return true, true
+			return true, true, usedPrevCtx
 		}
 	}
-	return false, true
+	return false, true, usedPrevCtx
 }
 
 func rangeHasDiacritics(lazyAcc accentedView, start, end int, skipFirst bool) bool {
@@ -1952,13 +2005,19 @@ func matchesSplitWordWithSingleChar(ws *scanWorkspace, normalizedRaw string, laz
 
 			anyAccented := rangeHasDiacritics(lazyAcc, i, end, isRawDuoc)
 			if allLenOne && k == 3 && !anyAccented && joinedStr == "cac" {
-				if (i > 0 && len(stripped[i-1]) == 1 && isQuizOptionByte(stripped[i-1][0])) ||
-					(end+1 < n && len(stripped[end+1]) == 1 && isQuizOptionByte(stripped[end+1][0])) {
+				if i > 0 && len(stripped[i-1]) == 1 && isQuizOptionByte(stripped[i-1][0]) {
+					ws.splitCtxChecked = true
+					continue
+				}
+				if end+1 < n && len(stripped[end+1]) == 1 && isQuizOptionByte(stripped[end+1][0]) {
 					continue
 				}
 			}
 
-			hit, ok := checkSplitSingleCharProfanityHit(normalizedRaw, spans, stripped, commaBreaks, lazyAcc, i, end, k, joinedStr, nextTok, allLenOne, anyAccented)
+			hit, ok, usedPrevCtx := checkSplitSingleCharProfanityHit(normalizedRaw, spans, stripped, commaBreaks, lazyAcc, i, end, k, joinedStr, nextTok, allLenOne, anyAccented)
+			if usedPrevCtx {
+				ws.splitCtxChecked = true
+			}
 			if hit {
 				return true
 			}

@@ -26,7 +26,7 @@ type friendMessageCursor struct {
 	descending   bool
 	scanIdx      int
 	fragmentsBuf [24]friendMessageFragment
-	fragments    []friendMessageFragment
+	fragmentsLen int
 }
 
 func newFriendMessageCursor(ws *scanWorkspace, curr friendMessageFragment, history []string, descending bool) friendMessageCursor {
@@ -34,15 +34,13 @@ func newFriendMessageCursor(ws *scanWorkspace, curr friendMessageFragment, histo
 	if descending {
 		scanIdx = 0
 	}
-	c := friendMessageCursor{
+	return friendMessageCursor{
 		ws:         ws,
 		curr:       curr,
 		items:      history,
 		descending: descending,
 		scanIdx:    scanIdx,
 	}
-	c.fragments = c.fragmentsBuf[:0]
-	return c
 }
 
 func (c *friendMessageCursor) fragmentAt(revIdx int) (friendMessageFragment, bool) {
@@ -50,7 +48,7 @@ func (c *friendMessageCursor) fragmentAt(revIdx int) (friendMessageFragment, boo
 		return c.curr, true
 	}
 	cacheIdx := revIdx - 1
-	for len(c.fragments) <= cacheIdx {
+	for c.fragmentsLen <= cacheIdx {
 		if c.descending {
 			if c.scanIdx >= len(c.items) {
 				return friendMessageFragment{}, false
@@ -60,7 +58,11 @@ func (c *friendMessageCursor) fragmentAt(revIdx int) (friendMessageFragment, boo
 			if strings.TrimSpace(msg) == "" {
 				continue
 			}
-			c.fragments = append(c.fragments, parseFriendMessageFragment(c.ws, msg))
+			if c.fragmentsLen >= len(c.fragmentsBuf) {
+				return friendMessageFragment{}, false
+			}
+			c.fragmentsBuf[c.fragmentsLen] = parseFriendMessageFragment(c.ws, msg)
+			c.fragmentsLen++
 		} else {
 			if c.scanIdx < 0 {
 				return friendMessageFragment{}, false
@@ -70,10 +72,14 @@ func (c *friendMessageCursor) fragmentAt(revIdx int) (friendMessageFragment, boo
 			if strings.TrimSpace(msg) == "" {
 				continue
 			}
-			c.fragments = append(c.fragments, parseFriendMessageFragment(c.ws, msg))
+			if c.fragmentsLen >= len(c.fragmentsBuf) {
+				return friendMessageFragment{}, false
+			}
+			c.fragmentsBuf[c.fragmentsLen] = parseFriendMessageFragment(c.ws, msg)
+			c.fragmentsLen++
 		}
 	}
-	return c.fragments[cacheIdx], true
+	return c.fragmentsBuf[cacheIdx], true
 }
 
 func isFriendTerminalPunctRune(r rune) bool {
@@ -101,13 +107,29 @@ func parseFriendMessageFragment(ws *scanWorkspace, raw string) friendMessageFrag
 		frag.isNoiseOnly = true
 		return frag
 	}
+	if len(trimmed) == 1 {
+		b := trimmed[0]
+		if lower := b | 0x20; lower >= 'a' && lower <= 'z' {
+			frag.tokenCount = 1
+			frag.lastTokenLen = 1
+			frag.firstChar = lower
+			frag.singleStrippedLen = 1
+			return frag
+		}
+	}
 	var lastNonSpace rune
 	for _, r := range trimmed {
+		if r < utf8.RuneSelf {
+			if r != ' ' && r != '\t' && r != '\n' && r != '\r' && r != '\v' && r != '\f' {
+				lastNonSpace = r
+				if isLeetOrCensorFragmentRune(r) {
+					frag.hasLeetOrCensor = true
+				}
+			}
+			continue
+		}
 		if !unicode.IsSpace(r) && !isIgnoredInvisibleRune(r) {
 			lastNonSpace = r
-		}
-		if isLeetOrCensorFragmentRune(r) {
-			frag.hasLeetOrCensor = true
 		}
 	}
 	frag.endsTerminalPunctuation = isFriendTerminalPunctRune(lastNonSpace)
@@ -271,6 +293,10 @@ func containsGluedCrossMessageProfanity(c *friendMessageCursor) bool {
 					continue
 				}
 			}
+			candidate := unsafeBytesToString(out)
+			if !anyAccent && !anyLeetOrCensor && !mayMatchGluedASCIIWord(candidate) {
+				continue
+			}
 			c.ws.friendJoinBuf = append(c.ws.friendJoinBuf[:0], out...)
 			if containsProfanityWithWorkspace(c.ws, unsafeBytesToString(c.ws.friendJoinBuf)) {
 				return true
@@ -346,6 +372,35 @@ func isQuizOptionFragment(frag friendMessageFragment) bool {
 	return frag.tokenCount == 1 && !frag.hasAccents && frag.singleStrippedLen == 1 && isQuizOptionByte(frag.firstChar)
 }
 
+func mayMatchGluedASCIIWord(candidate string) bool {
+	if len(candidate) == 0 {
+		return false
+	}
+	var lowerBuf [96]byte
+	if len(candidate) > len(lowerBuf) {
+		return true
+	}
+	for i := 0; i < len(candidate); i++ {
+		b := candidate[i]
+		if b >= utf8.RuneSelf || (b >= '0' && b <= '9') {
+			return true
+		}
+		lower := b | 0x20
+		if lower < 'a' || lower > 'z' {
+			return true
+		}
+		lowerBuf[i] = lower
+	}
+	word := unsafeBytesToString(lowerBuf[:len(candidate)])
+	if profanityAutomaton.HasToken(word) {
+		return true
+	}
+	if len(word) >= 5 && mergedCompoundAC.scanFlags(word) != 0 {
+		return true
+	}
+	return hasAdjacentDuplicateByte(word) || tokenMayBeTelex(word)
+}
+
 func containsShortPhraseCrossMessageProfanity(c *friendMessageCursor) bool {
 	if c.curr.tokenCount == 0 || c.curr.tokenCount > 3 {
 		return false
@@ -354,6 +409,7 @@ func containsShortPhraseCrossMessageProfanity(c *friendMessageCursor) bool {
 	var fragments [6]friendMessageFragment
 	partCount := 0
 	totalTokens := 0
+	allSinglePlainASCII := true
 	for revIdx := 0; partCount < len(parts); revIdx++ {
 		frag, ok := c.fragmentAt(revIdx)
 		if !ok {
@@ -371,6 +427,13 @@ func containsShortPhraseCrossMessageProfanity(c *friendMessageCursor) bool {
 		if totalTokens+frag.tokenCount > 14 {
 			break
 		}
+		if allSinglePlainASCII {
+			body := frag.body
+			if frag.tokenCount != 1 || frag.hasAccents || frag.hasLeetOrCensor || frag.endsTerminalPunctuation ||
+				len(body) != 1 || (body[0]|0x20) < 'a' || (body[0]|0x20) > 'z' {
+				allSinglePlainASCII = false
+			}
+		}
 		parts[partCount] = frag.body
 		fragments[partCount] = frag
 		partCount++
@@ -379,7 +442,15 @@ func containsShortPhraseCrossMessageProfanity(c *friendMessageCursor) bool {
 	if partCount < 2 {
 		return false
 	}
-	for count := 2; count <= partCount; count++ {
+	c.ws.friendJoinBuf = joinReversedPartsInto(c.ws.friendJoinBuf, parts[:partCount], " ")
+	found, mayMatchSuffix := containsProfanityForCrossMessageSuffix(c.ws, unsafeBytesToString(c.ws.friendJoinBuf))
+	if found {
+		return true
+	}
+	if !mayMatchSuffix || allSinglePlainASCII {
+		return false
+	}
+	for count := 2; count < partCount; count++ {
 		if count == 3 && partCount > 3 &&
 			isQuizOptionFragment(fragments[0]) && isQuizOptionFragment(fragments[1]) &&
 			isQuizOptionFragment(fragments[2]) && isQuizOptionFragment(fragments[3]) {

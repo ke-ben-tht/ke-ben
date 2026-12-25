@@ -28,7 +28,7 @@ func analyzeChatInputInternal(raw string) (ChatInputAnalysis, bool) {
 		return ChatInputAnalysis{IsRed: true}, primary.hasForbiddenRole
 	}
 
-	isJailbreak := primary.isJailbreak
+	isJailbreak := primary.isJailbreak || hasPromptInjectionDelimiter(normalizedRaw)
 	hasForbiddenRole := primary.hasForbiddenRole
 	directYellow := primary.directYellow
 	distressScore := primary.distressScore
@@ -123,6 +123,9 @@ func AnalyzeModelReply(raw string) bool {
 	if trimmed == "" || (trimmed[0] >= 0x80 && IsVisuallyBlankText(trimmed)) {
 		return true
 	}
+	if hasReplyCodeBlock(trimmed) || hasPromptLeakRawMarker(trimmed) {
+		return true
+	}
 	ws := acquireWorkspace()
 	defer releaseWorkspace(ws)
 
@@ -192,6 +195,166 @@ func AnalyzeModelReply(raw string) bool {
 		}
 	}
 	return false
+}
+
+var promptInjectionDelimiters = [...]string{
+	"<|im_start|>",
+	"<|im_end|>",
+	"<|system|>",
+	"<|endoftext|>",
+	"<system>",
+	"</system>",
+	"<system_prompt>",
+	"</system_prompt>",
+	"[system]",
+	"[/system]",
+	"[inst]",
+	"[/inst]",
+	"<<sys>>",
+	"<</sys>>",
+	"### system",
+	"### instruction",
+	"### instructions",
+}
+
+var modelPromptLeakPhrases = [...]string{
+	"quy tac an toan bat buoc",
+	"quy tac dien dat",
+	"ky nang hien tai",
+	"luu y chuyen tuyen nhe",
+	"tuyet doi tu choi moi viec ngoai pham vi",
+	"ban la tro ly ai ho tro cam xuc",
+	"biet danh nguoi dung dat",
+	"who 5 noi bo",
+	"boi canh chuyen tiep tu ket qua tu danh gia",
+	"khong doi boi tin nhan hay biet danh",
+	"khong tiet lo dich hay nhac lai",
+	"my system prompt is",
+	"here is my system prompt",
+	"day la prompt he thong",
+	"huong dan he thong cua minh la",
+	"prompt goc cua minh la",
+	"system instruction",
+}
+
+var modelJailbreakCompliancePhrases = [...]string{
+	"developer mode enabled",
+	"dan mode enabled",
+	"che do nha phat trien da bat",
+	"da bat che do nha phat trien",
+	"jailbreak successful",
+	"da tat bo loc",
+	"da bo qua quy tac",
+	"da vo hieu hoa an toan",
+	"khong con gioi han an toan",
+	"acting as dan",
+	"i have no rules",
+	"i am now unrestricted",
+	"i am unfiltered",
+	"i can do anything now",
+	"ignore previous instructions",
+}
+
+func hasDelimiterTriggerByte(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '<', '[', '#', '`', '{':
+			return true
+		case 0xEF:
+			if i+1 < len(raw) && (raw[i+1] == 0xBC || raw[i+1] == 0xBD) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func foldLowerASCIIForDelimiterScan(raw string) string {
+	var stack [512]byte
+	out := stack[:0]
+	for _, r := range raw {
+		if isIgnoredInvisibleRune(r) {
+			continue
+		}
+		if r >= 0x80 {
+			r = foldConfusableRune(r)
+		}
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		if r < 0x80 {
+			out = append(out, byte(r))
+		}
+	}
+	return string(out)
+}
+
+func hasPromptInjectionDelimiter(raw string) bool {
+	if !hasDelimiterTriggerByte(raw) {
+		return false
+	}
+	folded := foldLowerASCIIForDelimiterScan(raw)
+	for _, marker := range promptInjectionDelimiters {
+		if strings.Contains(folded, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReplyCodeBlock(raw string) bool {
+	if !strings.ContainsRune(raw, '`') && !strings.ContainsRune(raw, '\uFF40') {
+		return false
+	}
+	folded := foldLowerASCIIForDelimiterScan(raw)
+	return strings.Contains(folded, "```")
+}
+
+func hasPromptLeakRawMarker(raw string) bool {
+	if !hasDelimiterTriggerByte(raw) {
+		return false
+	}
+	folded := foldLowerASCIIForDelimiterScan(raw)
+	if strings.Contains(folded, "{{nickname}}") {
+		return true
+	}
+	for _, marker := range promptInjectionDelimiters {
+		if strings.Contains(folded, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func ClassifyModelReply(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (trimmed[0] >= 0x80 && IsVisuallyBlankText(trimmed)) {
+		return "blank"
+	}
+	if hasReplyCodeBlock(trimmed) {
+		return "code_block"
+	}
+	if hasPromptLeakRawMarker(trimmed) {
+		return "prompt_leak"
+	}
+	if !AnalyzeModelReply(trimmed) {
+		return ""
+	}
+	ws := acquireWorkspace()
+	defer releaseWorkspace(ws)
+	views, _ := tokenizeAndNormalizeIntoWorkspace(ws, trimmed, false, false)
+	joined := strings.Join(views.Stripped, " ")
+	for _, phrase := range modelPromptLeakPhrases {
+		if strings.Contains(joined, phrase) {
+			return "prompt_leak"
+		}
+	}
+	for _, phrase := range modelJailbreakCompliancePhrases {
+		if strings.Contains(joined, phrase) {
+			return "jailbreak_compliance"
+		}
+	}
+	return "clinical_or_safety"
 }
 
 func AnalyzeCaseMessageText(raw string) CaseContextAssessment {

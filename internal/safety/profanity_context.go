@@ -39,6 +39,10 @@ const (
 	profContextThot
 	profContextLamTinh
 	profContextChoiTapThe
+	profContextCBM
+	profContextRegionalDog
+	profContextVuiVe
+	profContextChoiDirectPerson
 )
 
 const (
@@ -214,7 +218,7 @@ func buildSplitWordSets(profVocab []string) (splitStringSet, splitStringSet, spl
 		"pussy", "pussies", "slut", "sluts", "whore", "whores", "bastard",
 		"nigger", "nigga", "faggot", "faggots", "retard", "retarded",
 		"asshole", "dumbass", "jackass", "blowjob", "handjob", "hentai", "pornhub",
-		"vcl", "vkl", "dcm", "dkm", "dcmm", "dkmm", "dmcs", "dmm", "cmm", "clm", "kys", "stfu", "gtfo", "wtf", "omfg",
+		"vcl", "vkl", "dcm", "dkm", "dcmm", "dkmm", "dmcs", "dmm", "cmm", "clm", "cbm", "kys", "stfu", "gtfo", "wtf", "omfg",
 		"loz", "lozl", "noz", "nol", "cak", "kac", "kec", "cec",
 		"djt", "dyt", "fck", "fuk", "fvck", "phuck", "buol", "buoz", "buoj",
 	}
@@ -407,6 +411,34 @@ func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 	for _, target := range profanityChoiTargets {
 		addContextPhrase("chơi "+target, profContextChoiTarget)
 	}
+	for _, target := range profanityChoiDirectTargets {
+		addContextPhrase("chơi "+target, profContextChoiDirectPerson)
+	}
+	for _, spec := range []string{"chó miền bắc", "chó miền nam", "chó miền trung"} {
+		addContextPhrase(spec, profContextRegionalDog)
+	}
+	for _, spec := range []string{
+		"đi vui vẻ với mình",
+		"đi vui vẻ với anh",
+		"đi vui vẻ với a",
+		"đi vui vẻ với em",
+		"đi vui vẻ với e",
+		"đi vui vẻ với bạn",
+		"đi vui vẻ với bn",
+		"đi vui vẻ với tao",
+		"đi vui vẻ với t",
+		"đi vui vẻ với tôi",
+		"đi vui vẻ với cậu",
+		"đi vui vẻ với chú",
+		"đi vui vẻ với bác",
+		"đi vui vẻ với m",
+		"đi vui vẻ với nhau",
+		"đi vui vẻ không",
+		"đi vui vẻ ko",
+		"đi vui vẻ k",
+	} {
+		addContextPhrase(spec, profContextVuiVe)
+	}
 
 	addUnconditional(profanityUnconditionalWords)
 	addUnconditionalNoLeet(profanityUnconditionalNoLeetWords)
@@ -417,6 +449,7 @@ func buildProfanityAutomaton() (*TokenAutomaton, []string) {
 
 	b.Add("dm", profContextDM, 0, 1)
 	b.Add("vl", profContextVL, 0, 1)
+	b.Add("cbm", profContextCBM, 0, 1)
 	b.Add("cac", profContextCac, 0, 1)
 	b.Add("chich", profContextChich, 0, 1)
 	b.Add("chit", profContextChit, 0, 1)
@@ -819,6 +852,242 @@ func isBenignChoiTargetContext(acc accentedView, tokens []string, startPos, endP
 		}
 	}
 	return false, startPos, endPos
+}
+
+func isShippingCBMContextView(tokens []string, pos int) (bool, int, int) {
+	if pos > 0 {
+		prev := tokens[pos-1]
+		if isAllASCIIDigits(prev) {
+			return true, pos - 1, pos
+		}
+		switch prev {
+		case "tinh", "tich", "cuoc", "phi", "gia", "size", "thuoc", "vi", "khoi", "so":
+			return true, pos - 1, pos
+		}
+	}
+	if pos+1 < len(tokens) {
+		switch tokens[pos+1] {
+		case "kg", "cont", "container", "khoi":
+			return true, pos, pos + 1
+		}
+	}
+	return false, pos, pos
+}
+
+func isProfaneRegionalDogContext(acc accentedView, tokens []string, startPos, endPos int, leetMask []bool) (bool, int, int) {
+	for pos := startPos; pos < endPos; pos++ {
+		if isInsultClauseFinal(acc, tokens, pos) {
+			return false, startPos, endPos
+		}
+	}
+	lo := max(0, startPos-1)
+	hi := min(len(tokens)-1, endPos+1)
+	if hasLeetInSpan(leetMask, startPos, endPos) {
+		return true, lo, hi
+	}
+	if acc.checkAccented && acc.hasDiacriticsAt(startPos) {
+		return true, lo, hi
+	}
+	var tokBuf [128]byte
+	if acc.checkAccented && (acc.hasDiacriticsAt(startPos+1) || acc.hasDiacriticsAt(startPos+2)) {
+		if startPos > 0 && !isInsultClauseFinal(acc, tokens, startPos-1) {
+			switch acc.tokenAt(startPos-1, &tokBuf) {
+			case "chú", "thằng", "bọn", "lũ", "đám", "tụi":
+				return true, startPos - 1, endPos
+			}
+		}
+		return false, lo, endPos
+	}
+	if startPos > 0 && !isInsultClauseFinal(acc, tokens, startPos-1) {
+		prev := tokens[startPos-1]
+		switch prev {
+		case "chu", "con", "thang", "bon", "lu", "dam", "tui", "mat", "oc", "la", "giong", "nhu", "loai", "thu", "dua":
+			return true, startPos - 1, endPos
+		case "do":
+			if startPos >= 2 {
+				switch tokens[startPos-2] {
+				case "gui", "mang", "tang", "gop", "chuyen", "mua", "gom", "dong", "soan":
+					return false, startPos - 2, endPos
+				}
+			}
+			return true, startPos - 1, endPos
+		}
+	}
+	if endPos+3 < len(tokens) &&
+		!isInsultClauseFinal(acc, tokens, endPos) &&
+		!isInsultClauseFinal(acc, tokens, endPos+1) &&
+		!isInsultClauseFinal(acc, tokens, endPos+2) &&
+		tokens[endPos+1] == "an" && tokens[endPos+2] == "ca" && tokens[endPos+3] == "ro" {
+		return true, lo, endPos + 3
+	}
+	return false, lo, hi
+}
+
+func isProfaneVuiVeContext(acc accentedView, tokens []string, startPos, endPos int) (bool, int, int) {
+	for pos := startPos; pos < endPos; pos++ {
+		if isInsultClauseFinal(acc, tokens, pos) {
+			return false, startPos, endPos
+		}
+	}
+	lo := max(0, startPos-1)
+	hi := min(len(tokens)-1, endPos+1)
+	var tokBuf [128]byte
+	for back := 1; back <= 4 && startPos-back >= 0; back++ {
+		p := startPos - back
+		if isInsultClauseFinal(acc, tokens, p) {
+			break
+		}
+		if acc.tokenAt(p, &tokBuf) == "chúc" || (back == 1 && (tokens[p] == "chuc" || tokens[p] == "mung")) {
+			return false, p, hi
+		}
+	}
+	if endPos+1 < len(tokens) && !isInsultClauseFinal(acc, tokens, endPos) {
+		target := tokens[endPos]
+		next := tokens[endPos+1]
+		switch target {
+		case "ban", "bn":
+			switch next {
+			case "be", "ay", "gai", "trai", "cung", "trong", "hoc", "than", "cu":
+				return false, lo, endPos + 1
+			}
+		case "anh", "a":
+			switch next {
+			case "ay", "trai", "em", "chi", "ho", "hai", "ba", "tu", "nam", "sau", "bay", "ruot":
+				return false, lo, endPos + 1
+			}
+		case "em", "e":
+			switch next {
+			case "ay", "gai", "trai", "be", "ho", "ut", "ruot":
+				return false, lo, endPos + 1
+			}
+		case "minh", "cau":
+			if next == "ay" {
+				return false, lo, endPos + 1
+			}
+		case "chu", "bac":
+			switch next {
+			case "ay", "re", "ruot", "ho", "hai", "ba", "tu", "nam", "sau", "bay":
+				return false, lo, endPos + 1
+			}
+		}
+	}
+	return true, lo, hi
+}
+
+func isProfaneChoiDirectPersonContext(acc accentedView, tokens []string, startPos, endPos int) (bool, int, int) {
+	for pos := startPos; pos < endPos; pos++ {
+		if isInsultClauseFinal(acc, tokens, pos) {
+			return false, startPos, endPos
+		}
+	}
+	if benign, cLo, cHi := isBenignChoiTargetContext(acc, tokens, startPos, endPos); benign {
+		return false, cLo, cHi
+	}
+	lo := max(0, startPos-1)
+	hi := min(len(tokens)-1, endPos+1)
+	choiAccented := acc.checkAccented && acc.hasDiacriticsAt(startPos)
+	var tokBuf [128]byte
+	prevAcc := ""
+	if startPos > 0 && !isInsultClauseFinal(acc, tokens, startPos-1) {
+		prevAcc = acc.tokenAt(startPos-1, &tokBuf)
+		switch prevAcc {
+		case "đi", "di", "ra", "vào", "vao", "sang", "qua", "ghé", "ghe",
+			"đến", "den", "tới", "lên", "len", "xuống", "xuong", "về", "ve",
+			"nghỉ", "nghi", "hết", "het", "xong", "ngừng", "ngung", "dừng", "đừng",
+			"thôi", "thoi", "chán", "chan", "buồn", "buon", "ngồi", "ngoi",
+			"nằm", "nam", "đứng", "đang", "dang", "vừa", "vua", "mới", "moi",
+			"chưa", "chua", "tập", "tap", "học", "hoc", "biết", "biet",
+			"dạy", "day", "chỉ", "mải", "mai", "ham", "lười", "luoi",
+			"hay", "thường", "thuong", "sợ", "so", "nên", "nen", "cùng", "cung",
+			"càng", "cang", "lúc", "luc", "khi", "nếu", "neu", "vì", "vi",
+			"sau", "trước", "truoc", "trong", "giờ", "gio", "phút", "phut",
+			"người", "nguoi", "kiểu", "kieu", "nơi", "noi", "chỗ", "cho",
+			"lượt", "luot", "cặp", "cap", "đội", "doi", "nhóm", "nhom",
+			"bài", "bai", "hội", "hoi", "không", "khong", "ko", "k", "kh",
+			"hok", "hem", "chẳng", "chang", "chả", "cha", "nhờ", "bận", "máy", "mấy":
+			return false, startPos - 1, endPos
+		case "từ", "bị", "tu", "bi", "ở", "o":
+			if !choiAccented {
+				return false, startPos - 1, endPos
+			}
+		}
+	}
+	target := tokens[endPos]
+	nextAcc := ""
+	if endPos+1 < len(tokens) && !isInsultClauseFinal(acc, tokens, endPos) {
+		next := tokens[endPos+1]
+		nextAcc = acc.tokenAt(endPos+1, &tokBuf)
+		if nextAcc == "ơi" || next == "oi" {
+			return false, lo, endPos + 1
+		}
+		if (target == "ban" || target == "bn") && next == "be" {
+			return false, lo, endPos + 1
+		}
+		if !choiAccented {
+			switch target {
+			case "cau":
+				switch next {
+				case "long", "truot", "may", "vong", "kinh", "khuyen", "thang", "da", "tien", "hoi", "ca", "bay":
+					return false, lo, endPos + 1
+				}
+			case "ban":
+				switch next {
+				case "sung", "bi", "ca", "cung", "ten", "phao", "bong", "nhau", "tia", "nuoc", "da", "chim", "cua", "ve", "hang", "do":
+					return false, lo, endPos + 1
+				}
+			case "may":
+				switch next {
+				case "bay", "tinh", "choi", "game", "gap", "ban", "anh", "quay", "in", "nhac",
+					"van", "tran", "gio", "phut", "tieng", "lan", "cai", "bo", "nguoi", "ngay",
+					"tuan", "thang", "nam", "phai", "duoc", "man", "cay", "chuc", "tram", "giay", "thieu", "muoi":
+					return false, lo, endPos + 1
+				}
+			case "anh":
+				switch next {
+				case "hung", "the", "duong", "quoc", "ngu", "van", "sang", "mau":
+					return false, lo, endPos + 1
+				}
+			case "minh":
+				if next == "en" {
+					return false, lo, endPos + 1
+				}
+			}
+		}
+	}
+	if prevAcc != "" {
+		switch prevAcc {
+		case "muốn", "muon", "đòi", "doi", "thèm", "them", "gạ", "ga",
+			"định", "dinh", "sắp", "sap", "sẽ", "se", "dám", "dam",
+			"thích", "thich", "cứ", "cu":
+			return true, lo, hi
+		case "tao", "t", "mày", "may", "m", "anh", "em", "e", "mk", "mink",
+			"tôi", "toi", "tui", "chú", "chu", "bác", "bac", "hắn", "han",
+			"nó", "no", "chị", "bọn", "bon", "lũ", "lu", "tụi", "đám", "bạn", "ban":
+			return true, lo, hi
+		case "mình", "minh":
+			if target != "minh" {
+				return true, lo, hi
+			}
+		}
+	}
+	if nextAcc != "" {
+		switch nextAcc {
+		case "đi", "di", "giờ", "gio", "luôn", "luon", "ngay",
+			"này", "nay", "nè", "ne", "nhé", "nhe", "nha", "nhá",
+			"á", "à", "a", "không", "khong", "ko", "k",
+			"được", "duoc", "chưa", "chua", "nát", "nat", "chết", "chet",
+			"xong", "thử", "nhi", "nhỉ", "chứ", "chu", "thôi":
+			return true, lo, hi
+		case "bây", "bay":
+			if endPos+2 < len(tokens) && !isInsultClauseFinal(acc, tokens, endPos+1) && tokens[endPos+2] == "gio" {
+				return true, lo, endPos + 2
+			}
+		}
+	}
+	if startPos == 0 && isClauseFinalAfterSpan(acc, tokens, endPos) {
+		return true, lo, hi
+	}
+	return false, lo, hi
 }
 
 func isProfaneThotContextView(acc accentedView, tokens []string, pos int) (bool, int, int) {

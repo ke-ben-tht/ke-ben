@@ -1289,6 +1289,33 @@ var profanityUnconditionalWords = []string{
 	"pornstar",
 	"sendnudes",
 	"dickpic",
+	"cbmay",
+	"c b m",
+	"dmban",
+	"dcmban",
+	"dkmban",
+	"dmmban",
+	"cmmban",
+	"taixiu",
+	"taisuu",
+	"xocdia",
+	"socdia",
+	"sunwin",
+	"hitclub",
+	"kubet",
+	"rikvip",
+	"chuchomienbac",
+	"thangchomienbac",
+	"dochomienbac",
+	"conchomienbac",
+	"chuchomiennam",
+	"thangchomiennam",
+	"dochomiennam",
+	"conchomiennam",
+	"chuchomientrung",
+	"thangchomientrung",
+	"dochomientrung",
+	"conchomientrung",
 	"dickpics",
 }
 
@@ -1402,6 +1429,8 @@ var profanityAccentedStrictWords = []string{
 	"chơimẹ",
 	"chơibà",
 	"chơimá",
+	"vcđ",
+	"đmày",
 }
 
 type censoredProfanityTarget struct {
@@ -1646,6 +1675,12 @@ var censoredProfanityTargets = []censoredProfanityTarget{
 	{word: "vaibuoi"},
 	{word: "daulon"},
 	{word: "daucac"},
+	{word: "taixiu"},
+	{word: "taisuu"},
+	{word: "xocdia"},
+	{word: "socdia"},
+	{word: "cbmay"},
+	{word: "chuchomienbac"},
 }
 
 type censoredProfanityPhrase struct {
@@ -1752,6 +1787,11 @@ var censoredProfanityPhrases = []censoredProfanityPhrase{
 	{first: "me", second: "may", totalChars: 5},
 	{first: "bo", second: "may", totalChars: 5},
 	{first: "cha", second: "may", totalChars: 6},
+	{first: "tai", second: "xiu", totalChars: 6},
+	{first: "tai", second: "suu", totalChars: 6},
+	{first: "xoc", second: "dia", totalChars: 6},
+	{first: "soc", second: "dia", totalChars: 6},
+	{first: "song", second: "bac", totalChars: 7},
 }
 
 var unambiguousAccentedSubstrings = []string{
@@ -1772,6 +1812,8 @@ var unambiguousAccentedSubstrings = []string{
 	"tìnhdục", "quanhệtìnhdục", "chơimẹbạn", "chơimẹmày", "chơibàmày", "chơimámày",
 	"hiếpdâm", "cưỡngdâm", "cưỡnghiếp", "thủdâm", "khiêudâm", "dâmđãng", "dâmdục", "loạnluân",
 	"ăncứt", "cụccứt", "nhưcứt", "vãicứt", "óccứt", "nãocứt", "mặtcứt", "đồcứt", "đờmờ",
+	"tàixỉu", "tàisửu", "xócđĩa", "sócđĩa", "sòngbạc", "cáđộbóngđá", "cácược",
+	"chómiềnbắc", "chómiềnnam", "chómiềntrung", "chúchómiềnbắc",
 }
 
 var unambiguousASCIICompoundSubstrings = []string{
@@ -1825,4 +1867,8 @@ var unambiguousASCIICompoundSubstrings = []string{
 	"choimeban", "choimemay", "choimecau", "choimeno", "choiconme",
 	"choimaban", "choimamay", "choibaban", "choibamay", "choibomay", "choichamay", "choigai",
 	"baccay", "taukhua", "hanxeng", "calicon", "toccoi",
+	"taixiu", "taisuu", "xocdia", "socdia", "sunwin", "hitclub", "rikvip",
+	"chuchomienbac", "thangchomienbac", "dochomienbac", "conchomienbac",
+	"chuchomiennam", "thangchomiennam", "dochomiennam", "conchomiennam",
+	"chuchomientrung", "thangchomientrung", "dochomientrung", "conchomientrung",
 }
