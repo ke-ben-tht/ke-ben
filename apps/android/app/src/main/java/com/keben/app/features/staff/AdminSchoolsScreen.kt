@@ -399,6 +399,10 @@ internal fun AdminSchoolsScreen(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: Exception) {
+                statusToast = StatusToastData(
+                    message = "Không tải lại được danh sách trường.",
+                    tone = StatusToastTone.WARNING,
+                )
             } finally {
                 refreshingSchools = false
             }
@@ -419,11 +423,13 @@ internal fun AdminSchoolsScreen(
                 invites = listOf(created.inviteCode) + invites.filterNot { item ->
                     item.code == created.inviteCode.code
                 }
-                val updatedSchools = runCatching {
+                val updatedSchools = try {
                     runAdminSchoolsRequest(appState, session) { auth ->
                         appState.api.listAdminSchools(auth)
                     }
-                }.getOrElse {
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
                     listOf(created.school) + currentSchools.filterNot { item ->
                         item.id == created.school.id
                     }
@@ -473,11 +479,13 @@ internal fun AdminSchoolsScreen(
                         request = request,
                     )
                 }
-                val refreshedSchools = runCatching {
+                val refreshedSchools = try {
                     runAdminSchoolsRequest(appState, session) { auth ->
                         appState.api.listAdminSchools(auth)
                     }
-                }.getOrElse {
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
                     currentSchools.map { item -> if (item.id == updated.id) updated else item }
                 }
                 currentOnSchoolsChanged(refreshedSchools)
@@ -993,6 +1001,7 @@ internal fun AdminSchoolsScreen(
 
         is ActiveAdminSchoolSheet.IssueInvite -> {
             IssueInviteModalSheet(
+                schoolId = sheet.schoolId,
                 schoolName = sheet.schoolName,
                 isSubmitting = sheetSubmitting,
                 errorMessage = sheetError,
@@ -1931,6 +1940,7 @@ private fun EditSchoolModalSheet(
 
 @Composable
 private fun IssueInviteModalSheet(
+    schoolId: String,
     schoolName: String,
     isSubmitting: Boolean,
     errorMessage: String?,
@@ -1942,14 +1952,14 @@ private fun IssueInviteModalSheet(
     val focusManager = LocalFocusManager.current
     val currentOnSubmit by rememberUpdatedState(onSubmit)
 
-    var codeInput by remember(schoolName) { mutableStateOf("") }
-    var maxUsesInput by remember(schoolName) {
+    var codeInput by remember(schoolId) { mutableStateOf("") }
+    var maxUsesInput by remember(schoolId) {
         mutableStateOf(SCHOOLS_DEFAULT_INVITE_MAX_USES.toString())
     }
-    var expiresDaysInput by remember(schoolName) {
+    var expiresDaysInput by remember(schoolId) {
         mutableStateOf(SCHOOLS_DEFAULT_INVITE_EXPIRES_DAYS.toString())
     }
-    var localError by remember(schoolName) { mutableStateOf<String?>(null) }
+    var localError by remember(schoolId) { mutableStateOf<String?>(null) }
 
     val displayedError = localError ?: errorMessage
 

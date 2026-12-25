@@ -107,6 +107,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.keben.app.R
 import com.keben.app.app.AppState
 import com.keben.app.app.ApplyWindowSecureFlag
@@ -140,6 +143,7 @@ import com.keben.app.core.security.PrivateClipboard
 import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val USERS_SERVER_LIMIT = 200
@@ -251,12 +255,35 @@ internal fun AdminUsersScreen(
     }
     val credentialBanner = tabMemory?.oneTimeCredentialBanner ?: localCredentialBanner
     var statusToast by remember { mutableStateOf<StatusToastData?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     fun updateCredentialBanner(next: StaffOneTimeCredentialBanner?) {
         if (tabMemory != null) {
             tabMemory.oneTimeCredentialBanner = next
         } else {
             localCredentialBanner = next
+        }
+    }
+
+    if (tabMemory == null) {
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) {
+                    localCredentialBanner = null
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
+
+        LaunchedEffect(localCredentialBanner?.bannerId) {
+            val activeBanner = localCredentialBanner ?: return@LaunchedEffect
+            delay(STAFF_CREDENTIAL_BANNER_AUTO_DISMISS_MS)
+            if (localCredentialBanner?.bannerId == activeBanner.bannerId) {
+                localCredentialBanner = null
+            }
         }
     }
 

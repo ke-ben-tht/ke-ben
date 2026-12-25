@@ -810,7 +810,9 @@ internal fun StaffCaseWorkbenchScreen(
                         extraServerCursorIds = extraServerCursorIds + newCursorIds
                     }
                 }
-                val appended = fetchedPage.filter { candidate -> existingIds.add(candidate.id) }
+                val appended = fetchedPage.filter { candidate ->
+                    candidate.id !in deletedCaseIds && existingIds.add(candidate.id)
+                }
                 if (appended.isNotEmpty()) {
                     extraCases = extraCases + appended
                 }

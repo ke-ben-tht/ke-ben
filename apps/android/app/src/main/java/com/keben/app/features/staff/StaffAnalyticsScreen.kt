@@ -162,6 +162,7 @@ private const val ANALYTICS_COMPACT_KPI_BREAKPOINT_DP = 380
 private const val ANALYTICS_COMPACT_FONT_SCALE = 1.25f
 private const val ANALYTICS_ACCESSIBILITY_FONT_SCALE = 1.5f
 private const val ANALYTICS_EXPORT_DIRECTORY = "staff_exports"
+private const val ANALYTICS_EXPORT_MAX_AGE_MS = 6L * 60L * 60L * 1000L
 private const val ANALYTICS_PDF_PAGE_WIDTH = 595
 private const val ANALYTICS_PDF_PAGE_HEIGHT = 842
 private const val ANALYTICS_PDF_MARGIN = 40f
@@ -484,6 +485,8 @@ internal fun StaffAnalyticsScreen(
                     val exportDir = File(context.cacheDir, ANALYTICS_EXPORT_DIRECTORY)
                     if (!exportDir.exists()) {
                         exportDir.mkdirs()
+                    } else {
+                        pruneStaleAnalyticsExports(exportDir)
                     }
                     val randomSuffix = UUID.randomUUID().toString().substring(0, 8)
                     val targetFile = File(exportDir, "thong-ke-ke-ben-${selectedDays}ngay-$randomSuffix.csv")
@@ -535,6 +538,8 @@ internal fun StaffAnalyticsScreen(
                     val exportDir = File(context.cacheDir, ANALYTICS_EXPORT_DIRECTORY)
                     if (!exportDir.exists()) {
                         exportDir.mkdirs()
+                    } else {
+                        pruneStaleAnalyticsExports(exportDir)
                     }
                     val randomSuffix = UUID.randomUUID().toString().substring(0, 8)
                     val targetFile = File(exportDir, "bao-cao-ke-ben-${selectedDays}ngay-$randomSuffix.pdf")
@@ -2796,5 +2801,14 @@ private fun writeAnalyticsSummaryPdf(
             runCatching { document.finishPage(activePage) }
         }
         document.close()
+    }
+}
+
+private fun pruneStaleAnalyticsExports(exportDir: File) {
+    val cutoffMillis = System.currentTimeMillis() - ANALYTICS_EXPORT_MAX_AGE_MS
+    exportDir.listFiles()?.forEach { file ->
+        if (file.isFile && file.lastModified() < cutoffMillis) {
+            file.delete()
+        }
     }
 }

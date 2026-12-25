@@ -83,21 +83,30 @@ import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStoreOwner
@@ -105,6 +114,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.keben.app.R
 import com.keben.app.app.AppContainer
+import com.keben.app.app.AutoLockCallbackHolder
 import com.keben.app.core.design.AppAppearance
 import com.keben.app.core.design.AppHaptics
 import com.keben.app.core.design.AppLayout
@@ -114,6 +124,8 @@ import com.keben.app.core.design.KeBenColors
 import com.keben.app.core.design.KeBenTheme
 import com.keben.app.core.design.LocalReduceMotion
 import com.keben.app.core.design.NoticeBanner
+import com.keben.app.core.design.ProminentCapsuleButton
+import com.keben.app.core.design.SecondaryCapsuleButton
 import com.keben.app.core.design.StableList
 import com.keben.app.core.design.StableMap
 import com.keben.app.core.design.StableSet
@@ -129,6 +141,7 @@ import com.keben.app.core.models.CaseMessage
 import com.keben.app.core.models.CaseSseEvent
 import com.keben.app.core.models.CaseStatus
 import com.keben.app.core.models.CounselorCaseFilter
+import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.models.School
 import com.keben.app.core.models.SchoolHeatmap
 import com.keben.app.core.models.SchoolMoodSummary
@@ -140,24 +153,36 @@ import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.networking.ApiError
 import com.keben.app.core.networking.CaseStreamUpdate
 import com.keben.app.core.notifications.NotificationSoundKind
+import com.keben.app.core.security.BiometricAuthenticator
+import com.keben.app.core.security.BiometricOutcome
+import com.keben.app.core.security.SecureKeyValueStore
 import java.io.IOException
 import java.text.Collator
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.SetSerializer
+import kotlinx.serialization.builtins.serializer
 
 internal const val STAFF_CASE_PAGE_SIZE: Int = 50
+internal const val STAFF_CREDENTIAL_BANNER_AUTO_DISMISS_MS: Long = 120_000L
 private const val STAFF_FALLBACK_POLL_INTERVAL_MS: Long = 25_000L
 private const val STAFF_STALE_RESUME_THRESHOLD_MS: Long = 10_000L
 private const val STAFF_QUEUE_REFRESH_DEBOUNCE_MS: Long = 250L
 private const val STAFF_MAX_LOCAL_MUTATIONS: Int = 64
 private const val STAFF_MAX_DELETED_EVENTS: Int = 64
 private const val STAFF_MAX_BADGE_COUNT: Int = 99
+private const val STAFF_LOCK_OVERLAY_Z_INDEX: Float = 100f
 private const val STAFF_RESTORATIVE_PREFS_PREFIX: String = "keben_staff_restorative_"
 private const val ROLE_COUNSELOR: String = "counselor"
 private const val ROLE_ADMIN: String = "admin"
@@ -188,6 +213,7 @@ internal data class StaffOneTimeCredentialBanner(
     val username: String,
     val password: String,
     val summary: String,
+    val bannerId: String = UUID.randomUUID().toString(),
 )
 
 @Immutable
@@ -241,6 +267,12 @@ private tailrec fun Context.findViewModelStoreOwner(): ViewModelStoreOwner? = wh
     else -> null
 }
 
+private tailrec fun Context.findStaffHostFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findStaffHostFragmentActivity()
+    else -> null
+}
+
 @Immutable
 internal data class StaffDeletedCaseEvent(
     val caseId: String,
@@ -271,10 +303,13 @@ fun StaffPortalRoot(
     container: AppContainer,
     session: AuthSession,
     modifier: Modifier = Modifier,
+    autoLockCallbackHolder: AutoLockCallbackHolder? = null,
 ) {
     val appState = container.appState
     val apiClient = container.apiClient
     val soundPlayer = container.soundPlayer
+    val biometrics = container.biometrics
+    val secureKeyValueStore = container.secureKeyValueStore
     val colors = KeBenTheme.colors
     val typography = KeBenTheme.typography
     val isDark = KeBenTheme.isDark
@@ -297,11 +332,53 @@ fun StaffPortalRoot(
         StableStringDraftStore(chatDraftsByCase)
     }
 
+    val isStaffSessionLocked by container.isStaffSessionLocked.collectAsStateWithLifecycle()
+
     DisposableEffect(sessionViewModel, session.userId) {
         onDispose {
             if (appState.currentSession?.userId != session.userId) {
                 sessionViewModel?.clear()
             }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, tabMemory) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                tabMemory.oneTimeCredentialBanner = null
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(tabMemory.oneTimeCredentialBanner?.bannerId) {
+        val activeBanner = tabMemory.oneTimeCredentialBanner ?: return@LaunchedEffect
+        delay(STAFF_CREDENTIAL_BANNER_AUTO_DISMISS_MS)
+        if (tabMemory.oneTimeCredentialBanner?.bannerId == activeBanner.bannerId) {
+            tabMemory.oneTimeCredentialBanner = null
+        }
+    }
+
+    val currentHandleStaffAutoLock by rememberUpdatedState(
+        newValue = {
+            tabMemory.oneTimeCredentialBanner = null
+            container.lockStaffSession()
+        },
+    )
+    DisposableEffect(autoLockCallbackHolder) {
+        if (autoLockCallbackHolder != null) {
+            val callback: () -> Unit = { currentHandleStaffAutoLock() }
+            autoLockCallbackHolder.onAutoLock = callback
+            onDispose {
+                if (autoLockCallbackHolder.onAutoLock === callback) {
+                    autoLockCallbackHolder.onAutoLock = null
+                }
+            }
+        } else {
+            onDispose {}
         }
     }
 
@@ -431,21 +508,24 @@ fun StaffPortalRoot(
         cases.count { item -> item.lane == CaseLane.RED && item.status != CaseStatus.CLOSED }
     }
 
-    val restorativePrefs = remember(context, session.userId) {
-        context.applicationContext.getSharedPreferences(
-            "$STAFF_RESTORATIVE_PREFS_PREFIX${session.userId}",
-            Context.MODE_PRIVATE,
-        )
+    val restorativePersistMutex = remember(session.userId) { Mutex() }
+    val latestRestorativeSnapshot = remember(session.userId) {
+        AtomicReference<Map<String, Set<String>>>(emptyMap())
     }
 
     LaunchedEffect(session.userId, session.prefs.notificationSoundOff) {
         isSoundMuted = session.prefs.notificationSoundOff == true
     }
 
-    LaunchedEffect(restorativePrefs) {
+    LaunchedEffect(session.userId, secureKeyValueStore) {
         val loaded = withContext(Dispatchers.IO) {
-            readRestorativePreferences(restorativePrefs)
+            StaffRestorativeProgressStore.loadAndMigrate(
+                context = context,
+                secureStore = secureKeyValueStore,
+                userId = session.userId,
+            )
         }
+        latestRestorativeSnapshot.set(loaded)
         restorativeByCase = loaded
     }
 
@@ -459,6 +539,21 @@ fun StaffPortalRoot(
             recentLocalMutations.remove(eldestKey)
         }
         recentLocalMutations[key] = timestamp
+    }
+
+    fun persistRestorativeSnapshotAsync() {
+        val targetUserId = session.userId
+        coroutineScope.launch(Dispatchers.IO) {
+            restorativePersistMutex.withLock {
+                if (appState.currentSession?.userId == targetUserId) {
+                    StaffRestorativeProgressStore.save(
+                        secureStore = secureKeyValueStore,
+                        userId = targetUserId,
+                        stepsByCase = latestRestorativeSnapshot.get(),
+                    )
+                }
+            }
+        }
     }
 
     fun toggleRestorativeStep(caseId: String, stepId: String) {
@@ -476,23 +571,18 @@ fun StaffPortalRoot(
         } else {
             restorativeByCase + (caseId to updatedSet)
         }
+        latestRestorativeSnapshot.set(updatedMap)
         restorativeByCase = updatedMap
-        writeRestorativeCaseSteps(
-            prefs = restorativePrefs,
-            caseId = caseId,
-            steps = updatedSet,
-        )
+        persistRestorativeSnapshotAsync()
     }
 
     fun removeRestorativeForCase(caseId: String) {
         if (caseId in restorativeByCase) {
-            restorativeByCase = restorativeByCase - caseId
+            val updatedMap = restorativeByCase - caseId
+            latestRestorativeSnapshot.set(updatedMap)
+            restorativeByCase = updatedMap
+            persistRestorativeSnapshotAsync()
         }
-        writeRestorativeCaseSteps(
-            prefs = restorativePrefs,
-            caseId = caseId,
-            steps = emptySet(),
-        )
     }
 
     suspend fun loadCasesInternal(
@@ -669,6 +759,8 @@ fun StaffPortalRoot(
             cases = emptyList()
             casesError = null
             casesDirty = true
+            pageOneServerCaseIds = emptyList()
+            pageOneServerWasFull = false
             queueResetNonce += 1
             targetSchoolId
         } else {
@@ -737,10 +829,16 @@ fun StaffPortalRoot(
             )
         }
         coroutineScope.launch {
-            runCatching {
+            try {
                 appState.updatePreferences(
                     UserPreferences(notificationSoundOff = nextMuted),
                 )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                if (appState.currentSession?.userId == session.userId) {
+                    isSoundMuted = !nextMuted
+                }
             }
         }
     }
@@ -1221,12 +1319,24 @@ fun StaffPortalRoot(
     val stableUnreadCaseIds = remember(unreadCaseIds) { StableSet(unreadCaseIds) }
     val stableDeletedCaseEvents = remember(deletedCaseEvents) { StableList(deletedCaseEvents) }
 
+    val underlyingPortalModifier = if (isStaffSessionLocked) {
+        Modifier
+            .fillMaxSize()
+            .focusProperties { canFocus = false }
+            .clearAndSetSemantics {
+                hideFromAccessibility()
+            }
+    } else {
+        Modifier.fillMaxSize()
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.surfaceBackground),
     ) {
-        NavigationSuiteScaffold(
+        Box(modifier = underlyingPortalModifier) {
+            NavigationSuiteScaffold(
             navigationSuiteItems = {
                 for (spec in navItems) {
                     val badgeContent: (@Composable () -> Unit)? = if (
@@ -1452,16 +1562,35 @@ fun StaffPortalRoot(
             }
         }
 
-        StatusToastHost(
-            toast = statusToast,
-            onDismiss = { statusToast = null },
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
-        )
+            StatusToastHost(
+                toast = statusToast,
+                onDismiss = { statusToast = null },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
+            )
+        }
+
+        if (isStaffSessionLocked) {
+            BackHandler(enabled = true) {}
+            StaffSessionLockOverlay(
+                biometrics = biometrics,
+                onUnlocked = {
+                    container.unlockStaffSession()
+                },
+                onSignOut = {
+                    showsSignOutDialog = false
+                    sessionViewModel?.clear()
+                    appState.signOut()
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(STAFF_LOCK_OVERLAY_Z_INDEX),
+            )
+        }
     }
 
-    if (showsSignOutDialog) {
+    if (showsSignOutDialog && !isStaffSessionLocked) {
         AlertDialog(
             onDismissRequest = { showsSignOutDialog = false },
             shape = staffDialogShape,
@@ -2330,6 +2459,306 @@ private fun buildFallbackSchoolsFromCases(cases: List<CaseItem>): List<School> {
     return sortSchoolsForStaffPortal(result)
 }
 
+@Composable
+private fun StaffSessionLockOverlay(
+    biometrics: BiometricAuthenticator,
+    onUnlocked: () -> Unit,
+    onSignOut: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KeBenTheme.colors
+    val typography = KeBenTheme.typography
+    val context = LocalContext.current
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
+
+    val currentOnUnlocked by rememberUpdatedState(onUnlocked)
+    val currentOnSignOut by rememberUpdatedState(onSignOut)
+
+    var canUseDeviceCredential by remember(biometrics) {
+        mutableStateOf(biometrics.canAuthenticateWithDeviceCredential())
+    }
+    var isAuthenticating by remember { mutableStateOf(false) }
+    var unlockError by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(lifecycleOwner, biometrics) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canUseDeviceCredential = biometrics.canAuthenticateWithDeviceCredential()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    fun triggerUnlock() {
+        if (isAuthenticating) {
+            return
+        }
+        val hostActivity = context.findStaffHostFragmentActivity()
+        if (hostActivity == null) {
+            unlockError = "Không thể mở xác thực trên thiết bị này."
+            return
+        }
+        isAuthenticating = true
+        unlockError = null
+        coroutineScope.launch {
+            try {
+                when (
+                    biometrics.authenticateDeviceCredential(
+                        activity = hostActivity,
+                        title = "Mở khóa cổng xử lý",
+                        subtitle = "Xác thực để tiếp tục phiên làm việc.",
+                    )
+                ) {
+                    BiometricOutcome.SUCCESS -> {
+                        AppHaptics.success(view)
+                        currentOnUnlocked()
+                    }
+                    BiometricOutcome.CANCELLED -> Unit
+                    BiometricOutcome.UNAVAILABLE -> {
+                        canUseDeviceCredential = biometrics.canAuthenticateWithDeviceCredential()
+                        unlockError = biometrics.lastErrorMessage()
+                            ?.takeIf { text -> text.isNotBlank() }
+                            ?: "Thiết bị chưa đặt khóa màn hình. Hãy thiết lập khóa màn hình hoặc đăng xuất."
+                    }
+                    BiometricOutcome.FAILED -> {
+                        AppHaptics.error(view)
+                        unlockError = biometrics.lastErrorMessage()
+                            ?.takeIf { text -> text.isNotBlank() }
+                            ?: "Xác thực chưa thành công. Thử lại hoặc đăng xuất."
+                    }
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } finally {
+                isAuthenticating = false
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .background(colors.surfaceBackground)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { change -> change.consume() }
+                    }
+                }
+            }
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 360.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Icon(
+                painter = painterResource(id = R.drawable.ic_keben_shield),
+                contentDescription = null,
+                tint = colors.accentText,
+                modifier = Modifier.size(44.dp),
+            )
+            Text(
+                text = "Phiên làm việc đang khóa",
+                style = typography.title2,
+                color = colors.textPrimary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                text = if (canUseDeviceCredential) {
+                    "Xác thực thiết bị để tiếp tục xử lý hồ sơ."
+                } else {
+                    "Thiết bị chưa đặt khóa màn hình. Hãy thiết lập khóa màn hình hoặc đăng xuất."
+                },
+                style = typography.subheadline,
+                color = colors.textSecondary,
+                textAlign = TextAlign.Center,
+            )
+            val activeError = unlockError
+            if (!activeError.isNullOrBlank()) {
+                NoticeBanner(
+                    message = activeError,
+                    tint = colors.statusCritical,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (canUseDeviceCredential) {
+                ProminentCapsuleButton(
+                    text = if (isAuthenticating) "Đang xác thực..." else "Mở khóa",
+                    onClick = { triggerUnlock() },
+                    enabled = !isAuthenticating,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            SecondaryCapsuleButton(
+                text = "Đăng xuất",
+                onClick = { currentOnSignOut() },
+                enabled = !isAuthenticating,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+internal object StaffRestorativeProgressStore {
+    internal const val KEYSTORE_SERVICE: String = "com.keben.staff.restorative"
+    internal const val ACCOUNT_PREFIX: String = "staff.restorative.v1."
+
+    private val storeLock = Any()
+    private val stepsMapSerializer = MapSerializer(
+        String.serializer(),
+        SetSerializer(String.serializer()),
+    )
+
+    internal fun accountFor(userId: String): String = "$ACCOUNT_PREFIX${userId.trim()}"
+
+    internal fun legacyPrefsName(userId: String?): String? {
+        val trimmed = userId?.trim() ?: return null
+        if (
+            trimmed.isEmpty() ||
+            trimmed.contains('/') ||
+            trimmed.contains('\\') ||
+            trimmed.contains("..") ||
+            trimmed.any { character -> Character.isISOControl(character) }
+        ) {
+            return null
+        }
+        return "$STAFF_RESTORATIVE_PREFS_PREFIX$trimmed"
+    }
+
+    internal fun loadAndMigrate(
+        context: Context?,
+        secureStore: SecureKeyValueStore,
+        userId: String,
+    ): Map<String, Set<String>> {
+        val cleanUserId = userId.trim()
+        if (cleanUserId.isEmpty()) {
+            return emptyMap()
+        }
+        synchronized(storeLock) {
+            val account = accountFor(cleanUserId)
+            val existingEncrypted = runCatching {
+                secureStore.loadItem(KEYSTORE_SERVICE, account)
+            }.getOrNull()
+            if (existingEncrypted != null) {
+                val decoded = decodeStepsMap(existingEncrypted)
+                deleteLegacyPrefs(context, cleanUserId)
+                return decoded
+            }
+            val legacyName = legacyPrefsName(cleanUserId)
+            val appContext = context?.applicationContext ?: context
+            if (appContext != null && legacyName != null) {
+                val legacyPrefs = runCatching {
+                    appContext.getSharedPreferences(legacyName, Context.MODE_PRIVATE)
+                }.getOrNull()
+                if (legacyPrefs != null) {
+                    val legacySteps = readRestorativePreferences(legacyPrefs)
+                    if (legacySteps.isNotEmpty()) {
+                        val migrated = saveLocked(secureStore, account, legacySteps)
+                        if (migrated) {
+                            deleteLegacyPrefs(appContext, cleanUserId)
+                        }
+                        return legacySteps
+                    }
+                    deleteLegacyPrefs(appContext, cleanUserId)
+                }
+            }
+            return emptyMap()
+        }
+    }
+
+    internal fun save(
+        secureStore: SecureKeyValueStore,
+        userId: String,
+        stepsByCase: Map<String, Set<String>>,
+    ) {
+        val cleanUserId = userId.trim()
+        if (cleanUserId.isEmpty()) {
+            return
+        }
+        synchronized(storeLock) {
+            saveLocked(secureStore, accountFor(cleanUserId), stepsByCase)
+        }
+    }
+
+    internal fun clear(
+        context: Context?,
+        secureStore: SecureKeyValueStore,
+        userId: String?,
+    ) {
+        val cleanUserId = userId?.trim() ?: return
+        if (cleanUserId.isEmpty()) {
+            return
+        }
+        synchronized(storeLock) {
+            runCatching {
+                secureStore.deleteItem(KEYSTORE_SERVICE, accountFor(cleanUserId))
+            }
+            deleteLegacyPrefs(context, cleanUserId)
+        }
+    }
+
+    private fun saveLocked(
+        secureStore: SecureKeyValueStore,
+        account: String,
+        stepsByCase: Map<String, Set<String>>,
+    ): Boolean {
+        val filtered = LinkedHashMap<String, Set<String>>()
+        for ((caseId, steps) in stepsByCase) {
+            if (caseId.isNotBlank() && steps.isNotEmpty()) {
+                filtered[caseId] = steps
+            }
+        }
+        return runCatching {
+            if (filtered.isEmpty()) {
+                secureStore.deleteItem(KEYSTORE_SERVICE, account)
+            } else {
+                val encoded = KeBenJson.encodeToString(stepsMapSerializer, filtered)
+                    .toByteArray(Charsets.UTF_8)
+                secureStore.saveItem(encoded, KEYSTORE_SERVICE, account)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun decodeStepsMap(bytes: ByteArray): Map<String, Set<String>> {
+        val decoded = runCatching {
+            KeBenJson.decodeFromString(stepsMapSerializer, bytes.toString(Charsets.UTF_8))
+        }.getOrDefault(emptyMap())
+        if (decoded.isEmpty()) {
+            return emptyMap()
+        }
+        val filtered = LinkedHashMap<String, Set<String>>(decoded.size)
+        for ((caseId, steps) in decoded) {
+            if (caseId.isNotBlank() && steps.isNotEmpty()) {
+                filtered[caseId] = steps
+            }
+        }
+        return filtered
+    }
+
+    private fun deleteLegacyPrefs(context: Context?, userId: String) {
+        val appContext = context?.applicationContext ?: context ?: return
+        val legacyName = legacyPrefsName(userId) ?: return
+        runCatching {
+            appContext.getSharedPreferences(legacyName, Context.MODE_PRIVATE)
+                .edit(commit = true) { clear() }
+        }
+        runCatching {
+            appContext.deleteSharedPreferences(legacyName)
+        }
+    }
+}
+
 private fun readRestorativePreferences(prefs: SharedPreferences): Map<String, Set<String>> {
     val allEntries = prefs.all
     if (allEntries.isEmpty()) {
@@ -2345,18 +2774,4 @@ private fun readRestorativePreferences(prefs: SharedPreferences): Map<String, Se
         }
     }
     return result
-}
-
-private fun writeRestorativeCaseSteps(
-    prefs: SharedPreferences,
-    caseId: String,
-    steps: Set<String>,
-) {
-    prefs.edit {
-        if (steps.isEmpty()) {
-            remove(caseId)
-        } else {
-            putStringSet(caseId, HashSet(steps))
-        }
-    }
 }
