@@ -532,6 +532,35 @@ object AesGcmCrypto {
         '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
     )
 
+    fun isV3Payload(bytes: ByteArray): Boolean {
+        return bytes.size >= SINGLE_SHOT_V3_MAGIC_SIZE_BYTES &&
+            (hasChunkedV3Magic(bytes) || hasSingleShotV3Magic(bytes))
+    }
+
+    fun isV3File(file: File): Boolean {
+        if (!file.isFile || file.length() < SINGLE_SHOT_V3_MAGIC_SIZE_BYTES.toLong()) {
+            return false
+        }
+        val prefix = ByteArray(SINGLE_SHOT_V3_MAGIC_SIZE_BYTES)
+        return try {
+            FileInputStream(file).use { input ->
+                var offset = 0
+                while (offset < prefix.size) {
+                    val read = input.read(prefix, offset, prefix.size - offset)
+                    if (read < 0) {
+                        return false
+                    }
+                    offset += read
+                }
+            }
+            hasChunkedV3Magic(prefix) || hasSingleShotV3Magic(prefix)
+        } catch (_: Exception) {
+            false
+        } finally {
+            Arrays.fill(prefix, 0.toByte())
+        }
+    }
+
     fun generateRandomKey(): ByteArray {
         return generateRandomBytes(KEY_SIZE_BYTES)
     }
@@ -1080,14 +1109,22 @@ object AesGcmCrypto {
             Arrays.fill(header, 0.toByte())
             throw KeystoreCorruptionException("Encrypted payload is truncated")
         }
-        val encryptedChunkMaxSize = chunkSize + TAG_SIZE_BYTES
-        val chunkCount = (payloadBytes + encryptedChunkMaxSize - 1) / encryptedChunkMaxSize
-        val lastChunkEncryptedSize = payloadBytes - (chunkCount - 1) * encryptedChunkMaxSize
-        if (lastChunkEncryptedSize < TAG_SIZE_BYTES) {
+        val encryptedChunkMaxSizeLong = chunkSize.toLong() + TAG_SIZE_BYTES.toLong()
+        val chunkCountLong = (payloadBytes.toLong() + encryptedChunkMaxSizeLong - 1L) / encryptedChunkMaxSizeLong
+        val lastChunkEncryptedSizeLong = payloadBytes.toLong() - (chunkCountLong - 1L) * encryptedChunkMaxSizeLong
+        if (lastChunkEncryptedSizeLong < TAG_SIZE_BYTES.toLong() || chunkCountLong > Int.MAX_VALUE.toLong()) {
             Arrays.fill(header, 0.toByte())
             throw KeystoreCorruptionException("Encrypted payload is truncated")
         }
-        val expectedPlaintextSize = payloadBytes - chunkCount * TAG_SIZE_BYTES
+        val expectedPlaintextSizeLong = payloadBytes.toLong() - chunkCountLong * TAG_SIZE_BYTES.toLong()
+        if (expectedPlaintextSizeLong < 0L || expectedPlaintextSizeLong > Int.MAX_VALUE.toLong()) {
+            Arrays.fill(header, 0.toByte())
+            throw KeystoreCorruptionException("Encrypted payload is truncated")
+        }
+        val encryptedChunkMaxSize = encryptedChunkMaxSizeLong.toInt()
+        val chunkCount = chunkCountLong.toInt()
+        val lastChunkEncryptedSize = lastChunkEncryptedSizeLong.toInt()
+        val expectedPlaintextSize = expectedPlaintextSizeLong.toInt()
         val plaintext = ByteArray(expectedPlaintextSize)
         val baseNonce = header.copyOfRange(12, CHUNKED_AEAD_HEADER_SIZE_BYTES)
         val chunkNonce = ByteArray(IV_SIZE_BYTES)
@@ -1604,7 +1641,27 @@ internal interface BiometricStrongGate {
         domain: BiometricGateDomain,
         allowRegenerateOnInvalidation: Boolean,
     ): BiometricCryptoPrepareResult
+    fun prepareDecryptCryptoObject(
+        domain: BiometricGateDomain,
+        iv: ByteArray,
+    ): BiometricCryptoPrepareResult = BiometricCryptoPrepareResult.Unavailable
     fun verifyAuthenticatedResult(cryptoObject: BiometricPrompt.CryptoObject?): Boolean
+    fun wrapSecretWithAuthenticatedCipher(
+        cryptoObject: BiometricPrompt.CryptoObject?,
+        plaintext: ByteArray,
+        associatedData: ByteArray = ByteArray(0),
+    ): Pair<ByteArray, ByteArray>? = null
+    fun unwrapSecretWithAuthenticatedCipher(
+        cryptoObject: BiometricPrompt.CryptoObject?,
+        ciphertext: ByteArray,
+        associatedData: ByteArray = ByteArray(0),
+    ): ByteArray? = null
+    fun wrapSecretDirectIfSupported(
+        domain: BiometricGateDomain,
+        plaintext: ByteArray,
+        associatedData: ByteArray = ByteArray(0),
+    ): Pair<ByteArray, ByteArray>? = null
+    fun isGateKeyValid(domain: BiometricGateDomain): Boolean = true
     fun resetGateKey(domain: BiometricGateDomain): Boolean
 }
 
@@ -1613,6 +1670,15 @@ internal interface BiometricKeyStoreBackend {
     fun deleteKeyBestEffort(alias: String)
     fun generateStrongBiometricKey(alias: String): SecretKey
     fun initEncryptCipher(secretKey: SecretKey): Cipher
+    fun initDecryptCipher(secretKey: SecretKey, iv: ByteArray): Cipher {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            secretKey,
+            GCMParameterSpec(AesGcmCrypto.TAG_SIZE_BITS, iv),
+        )
+        return cipher
+    }
 }
 
 internal class KeystoreBackedBiometricStrongGate(
@@ -1651,6 +1717,27 @@ internal class KeystoreBackedBiometricStrongGate(
         }
     }
 
+    override fun prepareDecryptCryptoObject(
+        domain: BiometricGateDomain,
+        iv: ByteArray,
+    ): BiometricCryptoPrepareResult {
+        synchronized(gateLock) {
+            if (iv.size != AesGcmCrypto.IV_SIZE_BYTES) {
+                return BiometricCryptoPrepareResult.Unavailable
+            }
+            return try {
+                val existingKey = backend.loadExistingKey(domain.keyAlias)
+                    ?: return BiometricCryptoPrepareResult.InvalidatedByEnrollment
+                val cipher = backend.initDecryptCipher(existingKey, iv)
+                BiometricCryptoPrepareResult.Ready(BiometricPrompt.CryptoObject(cipher))
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                BiometricCryptoPrepareResult.InvalidatedByEnrollment
+            } catch (_: Exception) {
+                BiometricCryptoPrepareResult.Unavailable
+            }
+        }
+    }
+
     override fun verifyAuthenticatedResult(cryptoObject: BiometricPrompt.CryptoObject?): Boolean {
         val cipher = cryptoObject?.cipher ?: return false
         val challenge = AesGcmCrypto.generateRandomBytes(CHALLENGE_SIZE_BYTES)
@@ -1663,6 +1750,94 @@ internal class KeystoreBackedBiometricStrongGate(
             false
         } finally {
             Arrays.fill(challenge, 0.toByte())
+        }
+    }
+
+    override fun wrapSecretWithAuthenticatedCipher(
+        cryptoObject: BiometricPrompt.CryptoObject?,
+        plaintext: ByteArray,
+        associatedData: ByteArray,
+    ): Pair<ByteArray, ByteArray>? {
+        val cipher = cryptoObject?.cipher ?: return null
+        return try {
+            val iv = cipher.iv?.copyOf() ?: return null
+            if (iv.size != AesGcmCrypto.IV_SIZE_BYTES) {
+                return null
+            }
+            if (associatedData.isNotEmpty()) {
+                cipher.updateAAD(associatedData)
+            }
+            val ciphertext = cipher.doFinal(plaintext)
+            if (ciphertext.isEmpty()) {
+                null
+            } else {
+                iv to ciphertext
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun unwrapSecretWithAuthenticatedCipher(
+        cryptoObject: BiometricPrompt.CryptoObject?,
+        ciphertext: ByteArray,
+        associatedData: ByteArray,
+    ): ByteArray? {
+        val cipher = cryptoObject?.cipher ?: return null
+        return try {
+            if (associatedData.isNotEmpty()) {
+                cipher.updateAAD(associatedData)
+            }
+            val plaintext = cipher.doFinal(ciphertext)
+            if (plaintext.isEmpty()) {
+                null
+            } else {
+                plaintext
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun wrapSecretDirectIfSupported(
+        domain: BiometricGateDomain,
+        plaintext: ByteArray,
+        associatedData: ByteArray,
+    ): Pair<ByteArray, ByteArray>? {
+        synchronized(gateLock) {
+            return try {
+                val existingKey = backend.loadExistingKey(domain.keyAlias) ?: return null
+                val cipher = backend.initEncryptCipher(existingKey)
+                val iv = cipher.iv?.copyOf() ?: return null
+                if (iv.size != AesGcmCrypto.IV_SIZE_BYTES) {
+                    return null
+                }
+                if (associatedData.isNotEmpty()) {
+                    cipher.updateAAD(associatedData)
+                }
+                val ciphertext = cipher.doFinal(plaintext)
+                if (ciphertext.isEmpty()) null else iv to ciphertext
+            } catch (_: UserNotAuthenticatedException) {
+                null
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    override fun isGateKeyValid(domain: BiometricGateDomain): Boolean {
+        synchronized(gateLock) {
+            return try {
+                val existingKey = backend.loadExistingKey(domain.keyAlias) ?: return false
+                backend.initEncryptCipher(existingKey)
+                true
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                false
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -1713,6 +1888,16 @@ internal object AndroidKeystoreBiometricStrongGate : BiometricStrongGate {
                 cipher.init(Cipher.ENCRYPT_MODE, secretKey)
                 return cipher
             }
+
+            override fun initDecryptCipher(secretKey: SecretKey, iv: ByteArray): Cipher {
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    secretKey,
+                    GCMParameterSpec(AesGcmCrypto.TAG_SIZE_BITS, iv),
+                )
+                return cipher
+            }
         },
     )
 
@@ -1726,8 +1911,58 @@ internal object AndroidKeystoreBiometricStrongGate : BiometricStrongGate {
         )
     }
 
+    override fun prepareDecryptCryptoObject(
+        domain: BiometricGateDomain,
+        iv: ByteArray,
+    ): BiometricCryptoPrepareResult {
+        return delegate.prepareDecryptCryptoObject(
+            domain = domain,
+            iv = iv,
+        )
+    }
+
     override fun verifyAuthenticatedResult(cryptoObject: BiometricPrompt.CryptoObject?): Boolean {
         return delegate.verifyAuthenticatedResult(cryptoObject)
+    }
+
+    override fun wrapSecretWithAuthenticatedCipher(
+        cryptoObject: BiometricPrompt.CryptoObject?,
+        plaintext: ByteArray,
+        associatedData: ByteArray,
+    ): Pair<ByteArray, ByteArray>? {
+        return delegate.wrapSecretWithAuthenticatedCipher(
+            cryptoObject = cryptoObject,
+            plaintext = plaintext,
+            associatedData = associatedData,
+        )
+    }
+
+    override fun unwrapSecretWithAuthenticatedCipher(
+        cryptoObject: BiometricPrompt.CryptoObject?,
+        ciphertext: ByteArray,
+        associatedData: ByteArray,
+    ): ByteArray? {
+        return delegate.unwrapSecretWithAuthenticatedCipher(
+            cryptoObject = cryptoObject,
+            ciphertext = ciphertext,
+            associatedData = associatedData,
+        )
+    }
+
+    override fun wrapSecretDirectIfSupported(
+        domain: BiometricGateDomain,
+        plaintext: ByteArray,
+        associatedData: ByteArray,
+    ): Pair<ByteArray, ByteArray>? {
+        return delegate.wrapSecretDirectIfSupported(
+            domain = domain,
+            plaintext = plaintext,
+            associatedData = associatedData,
+        )
+    }
+
+    override fun isGateKeyValid(domain: BiometricGateDomain): Boolean {
+        return delegate.isGateKeyValid(domain)
     }
 
     override fun resetGateKey(domain: BiometricGateDomain): Boolean {

@@ -194,6 +194,7 @@ internal sealed class ActiveStudentSheet {
         val initialQuery: String,
         val autoOpenScanner: Boolean,
         val preflight: FriendLookupPreflight? = null,
+        val autoSubmitInitialQuery: Boolean = true,
         val token: String = UUID.randomUUID().toString(),
     ) : ActiveStudentSheet() {
         override val id: String = "friendSearch-$initialQuery-$autoOpenScanner-$token"
@@ -214,7 +215,7 @@ internal sealed class ActiveStudentSheet {
 }
 
 @Stable
-private class AutoLockCallbackHolder {
+class AutoLockCallbackHolder {
     var onAutoLock: (() -> Unit)? = null
 }
 
@@ -351,6 +352,7 @@ private fun KeBenAppShell(
 
     var pendingFriendSearchCode by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingFriendSearchAutoOpenScanner by rememberSaveable { mutableStateOf(false) }
+    var pendingFriendSearchAutoSubmit by rememberSaveable { mutableStateOf(true) }
     var lastObservedUserId by remember { mutableStateOf(session?.userId) }
     var lastObservedLockEpoch by remember { mutableIntStateOf(passcodeLockEpoch) }
     var lastHandledDeepLinkId by remember { mutableLongStateOf(0L) }
@@ -376,6 +378,7 @@ private fun KeBenAppShell(
             if (previousUserId != null) {
                 pendingFriendSearchCode = null
                 pendingFriendSearchAutoOpenScanner = false
+                pendingFriendSearchAutoSubmit = true
             }
         }
     }
@@ -412,8 +415,9 @@ private fun KeBenAppShell(
         }
     }
 
-    LaunchedEffect(incomingDeepLink?.id, session == null) {
-        if (session != null) {
+    LaunchedEffect(incomingDeepLink?.id, session?.userId, session?.role) {
+        val activeSession = session
+        if (activeSession != null && !StaffPortalHelpers.isStaffPortalRole(activeSession.role)) {
             return@LaunchedEffect
         }
         val deepLink = incomingDeepLink ?: return@LaunchedEffect
@@ -421,10 +425,13 @@ private fun KeBenAppShell(
             return@LaunchedEffect
         }
         lastHandledDeepLinkId = deepLink.id
-        val code = extractFriendCodeFromUri(deepLink.uri)
-        if (code != null) {
-            pendingFriendSearchCode = code
-            pendingFriendSearchAutoOpenScanner = false
+        if (activeSession == null) {
+            val code = extractFriendCodeFromUri(deepLink.uri)
+            if (code != null) {
+                pendingFriendSearchCode = code
+                pendingFriendSearchAutoOpenScanner = false
+                pendingFriendSearchAutoSubmit = false
+            }
         }
         currentOnConsumeDeepLink(deepLink.id)
     }
@@ -500,6 +507,7 @@ private fun KeBenAppShell(
             StaffPortalRoot(
                 container = container,
                 session = activeSession,
+                autoLockCallbackHolder = autoLockCallbackHolder,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -514,9 +522,11 @@ private fun KeBenAppShell(
                 },
                 pendingFriendSearchCode = pendingFriendSearchCode,
                 pendingFriendSearchAutoOpenScanner = pendingFriendSearchAutoOpenScanner,
-                onUpdatePendingFriendSearch = { code, autoOpenScanner ->
+                pendingFriendSearchAutoSubmit = pendingFriendSearchAutoSubmit,
+                onUpdatePendingFriendSearch = { code, autoOpenScanner, autoSubmit ->
                     pendingFriendSearchCode = code
                     pendingFriendSearchAutoOpenScanner = autoOpenScanner
+                    pendingFriendSearchAutoSubmit = autoSubmit
                 },
                 autoLockCallbackHolder = autoLockCallbackHolder,
                 modifier = Modifier.fillMaxSize(),
@@ -534,7 +544,8 @@ private fun AuthenticatedShell(
     onMarkDeepLinkHandled: (id: Long) -> Unit,
     pendingFriendSearchCode: String?,
     pendingFriendSearchAutoOpenScanner: Boolean,
-    onUpdatePendingFriendSearch: (code: String?, autoOpenScanner: Boolean) -> Unit,
+    pendingFriendSearchAutoSubmit: Boolean,
+    onUpdatePendingFriendSearch: (code: String?, autoOpenScanner: Boolean, autoSubmit: Boolean) -> Unit,
     autoLockCallbackHolder: AutoLockCallbackHolder,
     modifier: Modifier = Modifier,
 ) {
@@ -555,6 +566,9 @@ private fun AuthenticatedShell(
     val currentPendingFriendSearchCode by rememberUpdatedState(pendingFriendSearchCode)
     val currentPendingFriendSearchAutoOpenScanner by rememberUpdatedState(
         pendingFriendSearchAutoOpenScanner,
+    )
+    val currentPendingFriendSearchAutoSubmit by rememberUpdatedState(
+        pendingFriendSearchAutoSubmit,
     )
     val currentOnUpdatePendingFriendSearch by rememberUpdatedState(onUpdatePendingFriendSearch)
 
@@ -650,6 +664,7 @@ private fun AuthenticatedShell(
     fun presentFriendSearchSheet(
         initialQuery: String,
         autoOpenScanner: Boolean,
+        autoSubmitInitialQuery: Boolean = true,
     ) {
         val currentSession = appState.currentSession ?: return
         if (currentSession.role != AppState.STUDENT_ROLE) {
@@ -661,19 +676,24 @@ private fun AuthenticatedShell(
             val trimmed = initialQuery.trim()
             val candidateCode = parsed ?: trimmed.ifEmpty { null }
             if (candidateCode != null) {
-                currentOnUpdatePendingFriendSearch(candidateCode, false)
+                currentOnUpdatePendingFriendSearch(candidateCode, false, autoSubmitInitialQuery)
             } else if (autoOpenScanner) {
-                currentOnUpdatePendingFriendSearch(null, true)
+                currentOnUpdatePendingFriendSearch(null, true, true)
             }
             routeToFriendsForPasscodeUnlock()
             return
         }
-        val preflight = parsed?.let { code -> appState.startFriendLookupPreflight(code) }
+        val preflight = if (autoSubmitInitialQuery) {
+            parsed?.let { code -> appState.startFriendLookupPreflight(code) }
+        } else {
+            null
+        }
         presentSheet(
             ActiveStudentSheet.FriendSearch(
                 initialQuery = parsed ?: initialQuery,
                 autoOpenScanner = autoOpenScanner,
                 preflight = preflight,
+                autoSubmitInitialQuery = autoSubmitInitialQuery,
             ),
         )
     }
@@ -693,6 +713,7 @@ private fun AuthenticatedShell(
     fun consumePendingFriendSearchIfReady(routeIfLocked: Boolean) {
         val code = currentPendingFriendSearchCode
         val shouldOpenScanner = currentPendingFriendSearchAutoOpenScanner
+        val shouldAutoSubmit = currentPendingFriendSearchAutoSubmit
         if (code == null && !shouldOpenScanner) {
             return
         }
@@ -706,10 +727,11 @@ private fun AuthenticatedShell(
             }
             return
         }
-        currentOnUpdatePendingFriendSearch(null, false)
+        currentOnUpdatePendingFriendSearch(null, false, true)
         presentFriendSearchSheet(
             initialQuery = code.orEmpty(),
             autoOpenScanner = code == null && shouldOpenScanner,
+            autoSubmitInitialQuery = shouldAutoSubmit,
         )
     }
 
@@ -751,12 +773,13 @@ private fun AuthenticatedShell(
         val currentSession = appState.currentSession ?: return
         if (currentSession.role == AppState.STUDENT_ROLE) {
             if (!appState.isPasscodeUnlocked.value) {
-                currentOnUpdatePendingFriendSearch(code, false)
+                currentOnUpdatePendingFriendSearch(code, false, false)
                 routeToFriendsForPasscodeUnlock()
             } else {
                 presentFriendSearchSheet(
                     initialQuery = code,
                     autoOpenScanner = false,
+                    autoSubmitInitialQuery = false,
                 )
             }
         }
@@ -1012,7 +1035,7 @@ private fun AuthenticatedShell(
         }
     }
 
-    val computedNavSuiteColors = NavigationSuiteDefaults.colors(
+    val navSuiteColors = NavigationSuiteDefaults.colors(
         shortNavigationBarContainerColor = colors.cardBackground,
         shortNavigationBarContentColor = colors.textPrimary,
         navigationBarContainerColor = colors.cardBackground,
@@ -1022,12 +1045,9 @@ private fun AuthenticatedShell(
         navigationDrawerContainerColor = colors.cardBackground,
         navigationDrawerContentColor = colors.textPrimary,
     )
-    val navSuiteColors = remember(colors, isDark) { computedNavSuiteColors }
 
-    val indicatorTint = remember(colors, isDark) {
-        colors.accent.copy(alpha = if (isDark) 0.22f else 0.12f)
-    }
-    val computedNavSuiteItemColors = NavigationSuiteDefaults.itemColors(
+    val indicatorTint = colors.accent.copy(alpha = if (isDark) 0.22f else 0.12f)
+    val navSuiteItemColors = NavigationSuiteDefaults.itemColors(
         navigationBarItemColors = NavigationBarItemDefaults.colors(
             selectedIconColor = colors.accentText,
             selectedTextColor = colors.accentText,
@@ -1051,7 +1071,6 @@ private fun AuthenticatedShell(
             unselectedTextColor = colors.textSecondary,
         ),
     )
-    val navSuiteItemColors = remember(colors, isDark) { computedNavSuiteItemColors }
 
     Box(
         modifier = modifier
@@ -1498,6 +1517,7 @@ private fun AuthenticatedShell(
                         initialQuery = currentSheet.initialQuery,
                         autoOpenScanner = currentSheet.autoOpenScanner,
                         preflightLookup = currentSheet.preflight,
+                        autoSubmitInitialQuery = currentSheet.autoSubmitInitialQuery,
                         appState = appState,
                         onOpenFriendChat = { friendshipId ->
                             currentSheet.cancelPreflightIfAny()

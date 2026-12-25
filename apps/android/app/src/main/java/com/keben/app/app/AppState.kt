@@ -241,6 +241,7 @@ class AppState internal constructor(
     private val appearanceDataStore: DataStore<Preferences>? = null,
     initialAppearance: AppAppearance = AppAppearance.SYSTEM,
     private val clearDailyReminderAction: () -> Unit = {},
+    private val clearStaffRestorativeProgressAction: (String?) -> Unit = {},
     private val defaultHost: String = APIClient.defaultHost,
     private val legacyHost: String? = APIClient.legacyHost,
     private val allowLegacyHostMigration: Boolean =
@@ -1256,8 +1257,10 @@ class AppState internal constructor(
 
         val activeSession = snapshot.previousSession
         val tokenToClear = activeSession?.token
+        val userIdToClear = activeSession?.userId
         backgroundScope.launch(ioDispatcher) {
             clearPersistedSessionIfEpochMatches(snapshot.epoch)
+            runCatching { clearStaffRestorativeProgressAction(userIdToClear) }
             api.clearETagCache(matchingToken = tokenToClear)
             if (activeSession != null) {
                 try {
@@ -1503,6 +1506,14 @@ class AppState internal constructor(
                         ) {
                             break
                         }
+                        if (inFlightOutcome == null || inFlightOutcome.failed) {
+                            if (failedRetries >= reconcileRetryBackoffMillis.size) {
+                                break
+                            }
+                            val waitMillis = reconcileRetryBackoffMillis[failedRetries]
+                            failedRetries += 1
+                            delay(waitMillis)
+                        }
                         continue
                     }
 
@@ -1710,8 +1721,10 @@ class AppState internal constructor(
         friendRealtime.resetForSignOut()
 
         val tokenToClear = snapshot.previousSession?.token
+        val userIdToClear = snapshot.previousSession?.userId
         backgroundScope.launch(ioDispatcher) {
             clearPersistedSessionIfEpochMatches(snapshot.epoch)
+            runCatching { clearStaffRestorativeProgressAction(userIdToClear) }
             api.clearETagCache(matchingToken = tokenToClear)
         }
     }

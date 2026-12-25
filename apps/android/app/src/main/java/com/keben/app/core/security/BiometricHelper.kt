@@ -10,6 +10,7 @@ import androidx.compose.runtime.Stable
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineDispatcher
@@ -24,9 +25,20 @@ enum class BiometricOutcome {
     UNAVAILABLE,
 }
 
+sealed class BiometricSecretResult {
+    data class Unwrapped(val plaintext: ByteArray) : BiometricSecretResult()
+    data class Wrapped(
+        val iv: ByteArray,
+        val ciphertext: ByteArray,
+        val plaintext: ByteArray,
+    ) : BiometricSecretResult()
+    data class Failure(val outcome: BiometricOutcome) : BiometricSecretResult()
+}
+
 @Stable
 interface BiometricAuthenticator {
     fun canAuthenticate(): Boolean
+    fun canAuthenticateWithDeviceCredential(): Boolean = false
     fun label(): String
     fun lastErrorMessage(): String? = null
     suspend fun authenticate(
@@ -56,6 +68,30 @@ interface BiometricAuthenticator {
         subtitle = subtitle,
         requireUnchangedEnrollment = requireUnchangedEnrollment,
     )
+    suspend fun authenticateAndUnwrap(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String = "",
+        iv: ByteArray,
+        ciphertext: ByteArray,
+        associatedData: ByteArray = ByteArray(0),
+        domain: BiometricGateDomain = BiometricGateDomain.VAULT,
+    ): BiometricSecretResult = BiometricSecretResult.Failure(BiometricOutcome.UNAVAILABLE)
+    suspend fun authenticateAndWrap(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String = "",
+        plaintextProvider: () -> ByteArray?,
+        associatedData: ByteArray = ByteArray(0),
+        requireUnchangedEnrollment: Boolean = true,
+        domain: BiometricGateDomain = BiometricGateDomain.VAULT,
+    ): BiometricSecretResult = BiometricSecretResult.Failure(BiometricOutcome.UNAVAILABLE)
+    suspend fun authenticateDeviceCredential(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String = "",
+    ): BiometricOutcome = BiometricOutcome.UNAVAILABLE
+    suspend fun isEnrollmentValid(domain: BiometricGateDomain = BiometricGateDomain.VAULT): Boolean = true
     suspend fun resetEnrollmentInvalidation(domain: BiometricGateDomain = BiometricGateDomain.VAULT): Boolean = false
 }
 
@@ -74,6 +110,9 @@ class AndroidBiometricAuthenticator internal constructor(
     private val precheckStatusProvider: (Context) -> Int = { appCtx ->
         BiometricManager.from(appCtx).canAuthenticate(ALLOWED_AUTHENTICATORS)
     },
+    private val deviceCredentialPrecheckProvider: (Context) -> Int = { appCtx ->
+        BiometricManager.from(appCtx).canAuthenticate(resolvedDeviceCredentialAuthenticators())
+    },
 ) : BiometricAuthenticator {
     constructor(context: Context) : this(
         context = context,
@@ -87,6 +126,10 @@ class AndroidBiometricAuthenticator internal constructor(
 
     override fun canAuthenticate(): Boolean {
         return precheckStatusProvider(appContext) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    override fun canAuthenticateWithDeviceCredential(): Boolean {
+        return deviceCredentialPrecheckProvider(appContext) == BiometricManager.BIOMETRIC_SUCCESS
     }
 
     override fun label(): String {
@@ -105,9 +148,117 @@ class AndroidBiometricAuthenticator internal constructor(
 
     override fun lastErrorMessage(): String? = latestErrorMessage
 
+    override suspend fun isEnrollmentValid(domain: BiometricGateDomain): Boolean {
+        return withContext(ioDispatcher) {
+            cryptoGate.isGateKeyValid(domain)
+        }
+    }
+
     override suspend fun resetEnrollmentInvalidation(domain: BiometricGateDomain): Boolean {
         return withContext(ioDispatcher) {
             cryptoGate.resetGateKey(domain)
+        }
+    }
+
+    override suspend fun authenticateAndUnwrap(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+        iv: ByteArray,
+        ciphertext: ByteArray,
+        associatedData: ByteArray,
+        domain: BiometricGateDomain,
+    ): BiometricSecretResult {
+        return runUnwrapAuthentication(
+            title = title,
+            subtitle = subtitle,
+            iv = iv,
+            ciphertext = ciphertext,
+            associatedData = associatedData,
+            domain = domain,
+            promptRunner = { promptInfo, cryptoObject ->
+                executePrompt(
+                    activity = activity,
+                    promptInfo = promptInfo,
+                    cryptoObject = cryptoObject,
+                )
+            },
+        )
+    }
+
+    override suspend fun authenticateAndWrap(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+        plaintextProvider: () -> ByteArray?,
+        associatedData: ByteArray,
+        requireUnchangedEnrollment: Boolean,
+        domain: BiometricGateDomain,
+    ): BiometricSecretResult {
+        return runWrapAuthentication(
+            title = title,
+            subtitle = subtitle,
+            plaintextProvider = plaintextProvider,
+            associatedData = associatedData,
+            requireUnchangedEnrollment = requireUnchangedEnrollment,
+            domain = domain,
+            promptRunner = { promptInfo, cryptoObject ->
+                executePrompt(
+                    activity = activity,
+                    promptInfo = promptInfo,
+                    cryptoObject = cryptoObject,
+                )
+            },
+        )
+    }
+
+    override suspend fun authenticateDeviceCredential(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+    ): BiometricOutcome {
+        latestErrorMessage = null
+        val authenticators = resolvedDeviceCredentialAuthenticators()
+        val precheckStatus = deviceCredentialPrecheckProvider(appContext)
+        if (precheckStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+            val isDeviceSecure = (appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)
+                ?.isDeviceSecure ?: false
+            latestErrorMessage = mapPrecheckErrorMessage(
+                status = precheckStatus,
+                isDeviceSecure = isDeviceSecure,
+            )
+            return BiometricOutcome.UNAVAILABLE
+        }
+        val promptInfoBuilder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title.ifBlank { DEFAULT_TITLE })
+            .setAllowedAuthenticators(authenticators)
+        if (subtitle.isNotBlank()) {
+            promptInfoBuilder.setSubtitle(subtitle)
+        }
+        val promptInfo = try {
+            promptInfoBuilder.build()
+        } catch (_: IllegalArgumentException) {
+            latestErrorMessage = ERROR_MESSAGE_NO_DEVICE_CREDENTIAL
+            return BiometricOutcome.UNAVAILABLE
+        }
+        val executionResult = executePromptWithoutCrypto(
+            activity = activity,
+            promptInfo = promptInfo,
+        )
+        return when (executionResult) {
+            is BiometricPromptExecutionResult.Finished -> {
+                latestErrorMessage = when (executionResult.outcome) {
+                    BiometricOutcome.SUCCESS,
+                    BiometricOutcome.CANCELLED -> null
+                    BiometricOutcome.FAILED,
+                    BiometricOutcome.UNAVAILABLE -> executionResult.errorMessage
+                }
+                executionResult.outcome
+            }
+            is BiometricPromptExecutionResult.Succeeded -> {
+                latestErrorMessage = null
+                BiometricOutcome.SUCCESS
+            }
         }
     }
 
@@ -244,6 +395,269 @@ class AndroidBiometricAuthenticator internal constructor(
         }
     }
 
+    internal suspend fun runUnwrapAuthentication(
+        title: String,
+        subtitle: String,
+        iv: ByteArray,
+        ciphertext: ByteArray,
+        associatedData: ByteArray = ByteArray(0),
+        domain: BiometricGateDomain = BiometricGateDomain.VAULT,
+        promptRunner: suspend (
+            BiometricPrompt.PromptInfo,
+            BiometricPrompt.CryptoObject,
+        ) -> BiometricPromptExecutionResult,
+    ): BiometricSecretResult {
+        latestErrorMessage = null
+        val primaryStatus = precheckStatusProvider(appContext)
+        if (primaryStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+            val isDeviceSecure = (appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)
+                ?.isDeviceSecure ?: true
+            latestErrorMessage = mapPrecheckErrorMessage(
+                status = primaryStatus,
+                isDeviceSecure = isDeviceSecure,
+            )
+            return BiometricSecretResult.Failure(BiometricOutcome.UNAVAILABLE)
+        }
+        val preparedCrypto = withContext(ioDispatcher) {
+            cryptoGate.prepareDecryptCryptoObject(
+                domain = domain,
+                iv = iv,
+            )
+        }
+        val cryptoObject = when (preparedCrypto) {
+            is BiometricCryptoPrepareResult.Ready -> preparedCrypto.cryptoObject
+            BiometricCryptoPrepareResult.InvalidatedByEnrollment -> {
+                latestErrorMessage = when (domain) {
+                    BiometricGateDomain.VAULT -> ERROR_MESSAGE_BIOMETRIC_INVALIDATED_VAULT
+                    BiometricGateDomain.PASSCODE -> ERROR_MESSAGE_BIOMETRIC_INVALIDATED_PASSCODE
+                }
+                return BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+            }
+            BiometricCryptoPrepareResult.Unavailable -> {
+                latestErrorMessage = ERROR_MESSAGE_HW_UNAVAILABLE
+                return BiometricSecretResult.Failure(BiometricOutcome.UNAVAILABLE)
+            }
+        }
+        val promptInfoBuilder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title.ifBlank { DEFAULT_TITLE })
+            .setNegativeButtonText(NEGATIVE_BUTTON_TEXT)
+            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+        if (subtitle.isNotBlank()) {
+            promptInfoBuilder.setSubtitle(subtitle)
+        }
+        val promptInfo = promptInfoBuilder.build()
+        val executionResult = promptRunner(promptInfo, cryptoObject)
+        return when (executionResult) {
+            is BiometricPromptExecutionResult.Finished -> {
+                latestErrorMessage = when (executionResult.outcome) {
+                    BiometricOutcome.SUCCESS,
+                    BiometricOutcome.CANCELLED -> null
+                    BiometricOutcome.FAILED,
+                    BiometricOutcome.UNAVAILABLE -> executionResult.errorMessage
+                }
+                BiometricSecretResult.Failure(executionResult.outcome)
+            }
+            is BiometricPromptExecutionResult.Succeeded -> {
+                val returnedCryptoObject = executionResult.cryptoObject
+                val returnedCipher = returnedCryptoObject?.cipher
+                if (returnedCipher == null || returnedCipher !== cryptoObject.cipher) {
+                    latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                    BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                } else {
+                    val unwrapped = withContext(ioDispatcher) {
+                        cryptoGate.unwrapSecretWithAuthenticatedCipher(
+                            cryptoObject = returnedCryptoObject,
+                            ciphertext = ciphertext,
+                            associatedData = associatedData,
+                        )
+                    }
+                    if (unwrapped != null) {
+                        latestErrorMessage = null
+                        BiometricSecretResult.Unwrapped(unwrapped)
+                    } else {
+                        latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                        BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                    }
+                }
+            }
+        }
+    }
+
+    internal suspend fun runWrapAuthentication(
+        title: String,
+        subtitle: String,
+        plaintextProvider: () -> ByteArray?,
+        associatedData: ByteArray = ByteArray(0),
+        requireUnchangedEnrollment: Boolean = true,
+        domain: BiometricGateDomain = BiometricGateDomain.VAULT,
+        promptRunner: suspend (
+            BiometricPrompt.PromptInfo,
+            BiometricPrompt.CryptoObject,
+        ) -> BiometricPromptExecutionResult,
+    ): BiometricSecretResult {
+        latestErrorMessage = null
+        val primaryStatus = precheckStatusProvider(appContext)
+        if (primaryStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+            val isDeviceSecure = (appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)
+                ?.isDeviceSecure ?: true
+            latestErrorMessage = mapPrecheckErrorMessage(
+                status = primaryStatus,
+                isDeviceSecure = isDeviceSecure,
+            )
+            return BiometricSecretResult.Failure(BiometricOutcome.UNAVAILABLE)
+        }
+        val preparedCrypto = withContext(ioDispatcher) {
+            cryptoGate.prepareCryptoObject(
+                domain = domain,
+                allowRegenerateOnInvalidation = !requireUnchangedEnrollment,
+            )
+        }
+        val cryptoObject = when (preparedCrypto) {
+            is BiometricCryptoPrepareResult.Ready -> preparedCrypto.cryptoObject
+            BiometricCryptoPrepareResult.InvalidatedByEnrollment -> {
+                latestErrorMessage = when (domain) {
+                    BiometricGateDomain.VAULT -> ERROR_MESSAGE_BIOMETRIC_INVALIDATED_VAULT
+                    BiometricGateDomain.PASSCODE -> ERROR_MESSAGE_BIOMETRIC_INVALIDATED_PASSCODE
+                }
+                return BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+            }
+            BiometricCryptoPrepareResult.Unavailable -> {
+                latestErrorMessage = ERROR_MESSAGE_HW_UNAVAILABLE
+                return BiometricSecretResult.Failure(BiometricOutcome.UNAVAILABLE)
+            }
+        }
+        val promptInfoBuilder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title.ifBlank { DEFAULT_TITLE })
+            .setNegativeButtonText(NEGATIVE_BUTTON_TEXT)
+            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+        if (subtitle.isNotBlank()) {
+            promptInfoBuilder.setSubtitle(subtitle)
+        }
+        val promptInfo = promptInfoBuilder.build()
+        val executionResult = promptRunner(promptInfo, cryptoObject)
+        return when (executionResult) {
+            is BiometricPromptExecutionResult.Finished -> {
+                latestErrorMessage = when (executionResult.outcome) {
+                    BiometricOutcome.SUCCESS,
+                    BiometricOutcome.CANCELLED -> null
+                    BiometricOutcome.FAILED,
+                    BiometricOutcome.UNAVAILABLE -> executionResult.errorMessage
+                }
+                BiometricSecretResult.Failure(executionResult.outcome)
+            }
+            is BiometricPromptExecutionResult.Succeeded -> {
+                val returnedCryptoObject = executionResult.cryptoObject
+                val returnedCipher = returnedCryptoObject?.cipher
+                if (returnedCipher == null || returnedCipher !== cryptoObject.cipher) {
+                    latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                    BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                } else {
+                    withContext(ioDispatcher) {
+                        val plaintext = try {
+                            plaintextProvider()
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (plaintext == null || plaintext.isEmpty()) {
+                            latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                            return@withContext BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                        }
+                        val wrapped = cryptoGate.wrapSecretWithAuthenticatedCipher(
+                            cryptoObject = returnedCryptoObject,
+                            plaintext = plaintext,
+                            associatedData = associatedData,
+                        )
+                        if (wrapped != null) {
+                            latestErrorMessage = null
+                            BiometricSecretResult.Wrapped(
+                                iv = wrapped.first,
+                                ciphertext = wrapped.second,
+                                plaintext = plaintext,
+                            )
+                        } else {
+                            Arrays.fill(plaintext, 0.toByte())
+                            latestErrorMessage = ERROR_MESSAGE_FAILED_FALLBACK
+                            BiometricSecretResult.Failure(BiometricOutcome.FAILED)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun executePromptWithoutCrypto(
+        activity: FragmentActivity,
+        promptInfo: BiometricPrompt.PromptInfo,
+    ): BiometricPromptExecutionResult {
+        return withContext(Dispatchers.Main.immediate) {
+            if (activity.isFinishing || activity.isDestroyed) {
+                return@withContext BiometricPromptExecutionResult.Finished(
+                    outcome = BiometricOutcome.CANCELLED,
+                    errorMessage = null,
+                )
+            }
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                return@withContext BiometricPromptExecutionResult.Finished(
+                    outcome = BiometricOutcome.CANCELLED,
+                    errorMessage = null,
+                )
+            }
+            suspendCancellableCoroutine<BiometricPromptExecutionResult> { continuation ->
+                val completed = AtomicBoolean(false)
+                fun finish(result: BiometricPromptExecutionResult) {
+                    if (completed.compareAndSet(false, true) && continuation.isActive) {
+                        continuation.resume(result)
+                    }
+                }
+
+                val executor = ContextCompat.getMainExecutor(activity)
+                val callback = object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        finish(BiometricPromptExecutionResult.Succeeded(result.cryptoObject))
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        finish(
+                            BiometricPromptExecutionResult.Finished(
+                                outcome = mapErrorCode(errorCode),
+                                errorMessage = mapErrorMessage(errorCode),
+                            ),
+                        )
+                    }
+
+                    override fun onAuthenticationFailed() {
+                    }
+                }
+
+                val prompt = BiometricPrompt(activity, executor, callback)
+                continuation.invokeOnCancellation {
+                    if (completed.compareAndSet(false, true)) {
+                        latestErrorMessage = null
+                        executor.execute {
+                            try {
+                                prompt.cancelAuthentication()
+                            } catch (_: RuntimeException) {
+                            }
+                        }
+                    }
+                }
+
+                if (!completed.get()) {
+                    try {
+                        prompt.authenticate(promptInfo)
+                    } catch (_: RuntimeException) {
+                        finish(
+                            BiometricPromptExecutionResult.Finished(
+                                outcome = BiometricOutcome.FAILED,
+                                errorMessage = ERROR_MESSAGE_FAILED_FALLBACK,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun executePrompt(
         activity: FragmentActivity,
         promptInfo: BiometricPrompt.PromptInfo,
@@ -320,6 +734,18 @@ class AndroidBiometricAuthenticator internal constructor(
 
     companion object {
         internal const val ALLOWED_AUTHENTICATORS = BiometricManager.Authenticators.BIOMETRIC_STRONG
+        internal const val ALLOWED_DEVICE_CREDENTIAL_AUTHENTICATORS =
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+        internal fun resolvedDeviceCredentialAuthenticators(): Int {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ALLOWED_DEVICE_CREDENTIAL_AUTHENTICATORS
+            } else {
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            }
+        }
         private const val DEFAULT_TITLE = "Xác thực sinh trắc học"
         private const val NEGATIVE_BUTTON_TEXT = "Hủy"
         private const val LABEL_FINGERPRINT = "Vân tay"

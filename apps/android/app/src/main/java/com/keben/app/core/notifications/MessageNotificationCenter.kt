@@ -54,9 +54,14 @@ import com.keben.app.core.models.KeBenJson
 import com.keben.app.core.models.UserPreferences
 import com.keben.app.core.networking.APIClient
 import com.keben.app.core.networking.ApiError
+import com.keben.app.core.security.AesGcmCrypto
 import com.keben.app.core.security.AndroidKeystoreKeyValueStore
+import com.keben.app.core.security.KeystoreLockedException
+import com.keben.app.core.security.Pbkdf2Crypto
+import com.keben.app.core.security.SecureKeyValueStore
 import com.keben.app.core.security.SessionStore
 import java.text.BreakIterator
+import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -102,6 +107,7 @@ const val REMOTE_INPUT_KEY_REPLY: String = "keben_reply_text"
 
 const val EXTRA_NOTIFICATION_TAG: String = "keben_notif_tag"
 const val EXTRA_NOTIFICATION_ID: String = "keben_notif_id"
+const val EXTRA_NOTIFICATION_NONCE: String = "keben_notif_nonce"
 const val MESSAGE_NOTIFICATION_ID: Int = 1001
 
 internal val Context.notificationPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -258,6 +264,7 @@ class MessageNotificationCenter private constructor(
     private val soundPlayer: NotificationSoundPlayer,
     private val scope: CoroutineScope,
     dataStoreOverride: DataStore<Preferences>?,
+    private val secureStore: SecureKeyValueStore?,
     private val storedSessionLoader: (() -> AuthSession?)?,
     private val permissionChecker: (() -> Boolean)?,
     private val foregroundChecker: (() -> Boolean)?,
@@ -274,12 +281,14 @@ class MessageNotificationCenter private constructor(
         api: APIClient,
         soundPlayer: NotificationSoundPlayer,
         scope: CoroutineScope,
+        secureStore: SecureKeyValueStore = AndroidKeystoreKeyValueStore(context.applicationContext ?: context),
     ) : this(
         context = context,
         apiProvider = { api },
         soundPlayer = soundPlayer,
         scope = scope,
         dataStoreOverride = null,
+        secureStore = secureStore,
         storedSessionLoader = null,
         permissionChecker = null,
         foregroundChecker = null,
@@ -297,12 +306,14 @@ class MessageNotificationCenter private constructor(
         apiProvider: () -> APIClient,
         soundPlayer: NotificationSoundPlayer,
         scope: CoroutineScope,
+        secureStore: SecureKeyValueStore = AndroidKeystoreKeyValueStore(context.applicationContext ?: context),
     ) : this(
         context = context,
         apiProvider = apiProvider,
         soundPlayer = soundPlayer,
         scope = scope,
         dataStoreOverride = null,
+        secureStore = secureStore,
         storedSessionLoader = null,
         permissionChecker = null,
         foregroundChecker = null,
@@ -320,6 +331,7 @@ class MessageNotificationCenter private constructor(
         apiProvider: () -> APIClient,
         soundPlayer: NotificationSoundPlayer,
         scope: CoroutineScope,
+        secureStore: SecureKeyValueStore? = null,
         storedSessionLoader: (() -> AuthSession?)? = null,
         permissionChecker: (() -> Boolean)? = { true },
         foregroundChecker: (() -> Boolean)? = { false },
@@ -335,6 +347,7 @@ class MessageNotificationCenter private constructor(
         soundPlayer = soundPlayer,
         scope = scope,
         dataStoreOverride = dataStore,
+        secureStore = secureStore,
         storedSessionLoader = storedSessionLoader,
         permissionChecker = permissionChecker,
         foregroundChecker = foregroundChecker,
@@ -351,10 +364,14 @@ class MessageNotificationCenter private constructor(
     private val dataStore: DataStore<Preferences> =
         dataStoreOverride ?: requireNotNull(appContext).notificationPreferencesDataStore
     private val stateLock = Any()
+    private val nonceLock = Any()
     private val hydrationMutex = Mutex()
     private val persistWriteMutex = Mutex()
     private val workManagerMutex = Mutex()
     private val notificationSystemMutex = Mutex()
+
+    @Volatile
+    private var cachedIntentNonce: String? = null
 
     private val _isEnabled = MutableStateFlow(false)
     val isEnabled: StateFlow<Boolean> = _isEnabled.asStateFlow()
@@ -496,6 +513,7 @@ class MessageNotificationCenter private constructor(
 
         scope.launch(Dispatchers.IO) {
             appContext?.let(::createNotificationChannels)
+            loadExistingIntentNonce()
             refreshPermissionStateInternal()
             val prefs = loadPreferencesIfNeeded()
             applyDailyReminderFromPreferencesIfUntouched(prefs)
@@ -1457,9 +1475,105 @@ class MessageNotificationCenter private constructor(
     }
 
     fun handleNotificationIntent(intent: Intent?): Boolean {
+        if (intent == null || !hasValidIntentNonce(intent)) {
+            return false
+        }
         val route = parseNotificationRoute(intent) ?: return false
         setPendingRoute(route)
         return true
+    }
+
+    internal fun handleNotificationRouteWithNonce(
+        route: MessageNotificationRoute?,
+        nonceCandidate: String?,
+    ): Boolean {
+        if (route == null || !verifyIntentNonce(nonceCandidate)) {
+            return false
+        }
+        setPendingRoute(route)
+        return true
+    }
+
+    internal fun hasValidIntentNonce(intent: Intent?): Boolean {
+        return verifyIntentNonce(intent?.getStringExtra(EXTRA_NOTIFICATION_NONCE))
+    }
+
+    internal fun verifyIntentNonce(candidate: String?): Boolean {
+        val cleanCandidate = candidate?.takeIf { value -> value.isNotEmpty() }
+            ?: return false
+        val expected = loadExistingIntentNonce() ?: return false
+        return Pbkdf2Crypto.constantTimeEquals(
+            cleanCandidate.toByteArray(Charsets.UTF_8),
+            expected.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    internal fun stampNotificationIntent(intent: Intent): Intent {
+        getOrCreateIntentNonce()?.let { nonce ->
+            intent.putExtra(EXTRA_NOTIFICATION_NONCE, nonce)
+        }
+        return intent
+    }
+
+    internal fun getOrCreateIntentNonce(): String? {
+        cachedIntentNonce?.let { existing -> return existing }
+        synchronized(nonceLock) {
+            cachedIntentNonce?.let { existing -> return existing }
+            val store = secureStore
+            if (store != null) {
+                val loaded = try {
+                    store.loadItem(NOTIFICATION_KEYSTORE_SERVICE, INTENT_NONCE_ACCOUNT)
+                        ?.toString(Charsets.UTF_8)
+                        ?.trim()
+                        ?.takeIf { value -> value.isNotEmpty() }
+                } catch (_: Exception) {
+                    return null
+                }
+                if (loaded != null) {
+                    cachedIntentNonce = loaded
+                    return loaded
+                }
+                val freshNonce = Base64.getUrlEncoder()
+                    .withoutPadding()
+                    .encodeToString(AesGcmCrypto.generateRandomBytes(INTENT_NONCE_BYTES))
+                return try {
+                    store.saveItem(
+                        freshNonce.toByteArray(Charsets.UTF_8),
+                        NOTIFICATION_KEYSTORE_SERVICE,
+                        INTENT_NONCE_ACCOUNT,
+                    )
+                    cachedIntentNonce = freshNonce
+                    freshNonce
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val freshNonce = Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(AesGcmCrypto.generateRandomBytes(INTENT_NONCE_BYTES))
+            cachedIntentNonce = freshNonce
+            return freshNonce
+        }
+    }
+
+    private fun loadExistingIntentNonce(): String? {
+        cachedIntentNonce?.let { existing -> return existing }
+        synchronized(nonceLock) {
+            cachedIntentNonce?.let { existing -> return existing }
+            val store = secureStore ?: return null
+            val loaded = try {
+                store.loadItem(NOTIFICATION_KEYSTORE_SERVICE, INTENT_NONCE_ACCOUNT)
+                    ?.toString(Charsets.UTF_8)
+                    ?.trim()
+                    ?.takeIf { value -> value.isNotEmpty() }
+            } catch (_: Exception) {
+                null
+            }
+            if (loaded != null) {
+                cachedIntentNonce = loaded
+            }
+            return loaded
+        }
     }
 
     fun setNotificationsEnabled(
@@ -1854,7 +1968,7 @@ class MessageNotificationCenter private constructor(
         val (wasUnbound, isLockedAtStart) = synchronized(stateLock) {
             (boundUserId == null) to isPasscodeLocked
         }
-        if (auth == null || isLockedAtStart || (wasUnbound && auth.hasPasscode)) {
+        if (auth == null || (!wasUnbound && isLockedAtStart) || (wasUnbound && auth.hasPasscode)) {
             withContext(Dispatchers.IO) {
                 cancelNotificationWithId(notificationTag, notificationId)
                 cancelNotificationTag(route.thread.notificationIdentifier)
@@ -1863,6 +1977,11 @@ class MessageNotificationCenter private constructor(
         }
         if (wasUnbound) {
             bindSession(auth)
+            synchronized(stateLock) {
+                if (boundUserId == route.userId && boundSession?.hasPasscode == false) {
+                    isPasscodeLocked = false
+                }
+            }
         }
         ensureHydratedForSession(route.userId)
         val commit = synchronized(stateLock) {
@@ -1974,7 +2093,7 @@ class MessageNotificationCenter private constructor(
         val (wasUnbound, isLockedAtStart) = synchronized(stateLock) {
             (boundUserId == null) to isPasscodeLocked
         }
-        if (isLockedAtStart || (wasUnbound && auth.hasPasscode)) {
+        if ((!wasUnbound && isLockedAtStart) || (wasUnbound && auth.hasPasscode)) {
             withContext(Dispatchers.IO) {
                 cancelNotificationWithId(notificationTag, notificationId)
                 cancelNotificationTag(route.thread.notificationIdentifier)
@@ -1984,6 +2103,11 @@ class MessageNotificationCenter private constructor(
         }
         if (wasUnbound) {
             bindSession(auth)
+            synchronized(stateLock) {
+                if (boundUserId == route.userId && boundSession?.hasPasscode == false) {
+                    isPasscodeLocked = false
+                }
+            }
         }
         ensureHydratedForSession(route.userId)
         val blockedAfterHydration = synchronized(stateLock) {
@@ -2462,6 +2586,7 @@ class MessageNotificationCenter private constructor(
             action = "$ACTION_OPEN_THREAD_PREFIX${payload.identifier}"
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putPayloadExtras(payload)
+            stampNotificationIntent(this)
         }
         val requestCode = stableRequestCode(payload.identifier, REQUEST_SLOT_CONTENT)
         return PendingIntent.getActivity(
@@ -2618,7 +2743,7 @@ class MessageNotificationCenter private constructor(
             val hydratedInputs = withContext(Dispatchers.IO) {
                 val prefs = loadPreferencesIfNeeded()
                 applyDailyReminderFromPreferencesIfUntouched(prefs)
-                val decodedSnapshot = decodeSnapshotFromPreferences(
+                val decodedSnapshot = loadAndMigrateSnapshotOrNullIfLocked(
                     userId = activeUserId,
                     preferences = prefs,
                 )
@@ -2633,14 +2758,19 @@ class MessageNotificationCenter private constructor(
                 ) {
                     false
                 } else {
-                    pendingHydrationGeneration = null
-                    applyHydratedUserLocked(
-                        userId = activeUserId,
-                        preferences = hydratedInputs.first,
-                        decodedSnapshot = hydratedInputs.second,
-                        permissionGranted = hydratedInputs.third,
-                    )
-                    !_isEnabled.value
+                    val decodedSnapshot = hydratedInputs.second
+                    if (decodedSnapshot == null) {
+                        false
+                    } else {
+                        pendingHydrationGeneration = null
+                        applyHydratedUserLocked(
+                            userId = activeUserId,
+                            preferences = hydratedInputs.first,
+                            decodedSnapshot = decodedSnapshot,
+                            permissionGranted = hydratedInputs.third,
+                        )
+                        !_isEnabled.value
+                    }
                 }
             }
             if (shouldCancelBackgroundRefresh) {
@@ -2686,6 +2816,68 @@ class MessageNotificationCenter private constructor(
                     hour = shouldSchedule.first,
                     minute = shouldSchedule.second,
                 )
+            }
+        }
+    }
+
+    private suspend fun loadAndMigrateSnapshotOrNullIfLocked(
+        userId: String,
+        preferences: Preferences,
+    ): MessageNotificationSnapshot? {
+        val store = secureStore ?: return decodeSnapshotFromPreferences(userId, preferences)
+        val account = snapshotAccount(userId)
+        val encryptedLoaded = try {
+            store.loadItem(NOTIFICATION_KEYSTORE_SERVICE, account)
+        } catch (_: KeystoreLockedException) {
+            return null
+        } catch (_: Exception) {
+            return MessageNotificationSnapshot()
+        }
+        val legacyKey = snapshotKey(userId)
+        if (encryptedLoaded != null) {
+            val decoded = runCatching {
+                KeBenJson.decodeFromString(
+                    MessageNotificationSnapshot.serializer(),
+                    encryptedLoaded.toString(Charsets.UTF_8),
+                )
+            }.getOrDefault(MessageNotificationSnapshot())
+            if (preferences[legacyKey] != null) {
+                removeLegacySnapshotFromDataStore(legacyKey)
+            }
+            return decoded
+        }
+        val legacyRaw = preferences[legacyKey]
+        if (legacyRaw.isNullOrBlank()) {
+            return MessageNotificationSnapshot()
+        }
+        val decodedLegacy = runCatching {
+            KeBenJson.decodeFromString(MessageNotificationSnapshot.serializer(), legacyRaw)
+        }.getOrDefault(MessageNotificationSnapshot())
+        val migrated = try {
+            store.saveItem(
+                legacyRaw.toByteArray(Charsets.UTF_8),
+                NOTIFICATION_KEYSTORE_SERVICE,
+                account,
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (migrated) {
+            removeLegacySnapshotFromDataStore(legacyKey)
+        }
+        return decodedLegacy
+    }
+
+    private suspend fun removeLegacySnapshotFromDataStore(legacyKey: Preferences.Key<String>) {
+        persistWriteMutex.withLock {
+            runCatching {
+                val updated = dataStore.edit { mutablePrefs ->
+                    mutablePrefs.remove(legacyKey)
+                }
+                synchronized(stateLock) {
+                    cachedPreferences = updated
+                }
             }
         }
     }
@@ -2760,12 +2952,23 @@ class MessageNotificationCenter private constructor(
                 KeBenJson.encodeToString(MessageNotificationSnapshot.serializer(), snapshot)
             }.getOrNull() ?: return
             latestAppliedGenerationByKey[key.name] = generation
-            runCatching {
-                val updated = dataStore.edit { mutablePrefs ->
-                    mutablePrefs[key] = encoded
+            val store = secureStore
+            if (store != null) {
+                runCatching {
+                    store.saveItem(
+                        encoded.toByteArray(Charsets.UTF_8),
+                        NOTIFICATION_KEYSTORE_SERVICE,
+                        snapshotAccount(userId),
+                    )
                 }
-                synchronized(stateLock) {
-                    cachedPreferences = updated
+            } else {
+                runCatching {
+                    val updated = dataStore.edit { mutablePrefs ->
+                        mutablePrefs[key] = encoded
+                    }
+                    synchronized(stateLock) {
+                        cachedPreferences = updated
+                    }
                 }
             }
         }
@@ -2800,6 +3003,9 @@ class MessageNotificationCenter private constructor(
             val shouldRemoveSnapshot = latest == null || generation >= latest
             if (shouldRemoveSnapshot) {
                 latestAppliedGenerationByKey[snapshotPrefKey.name] = generation
+                runCatching {
+                    secureStore?.deleteItem(NOTIFICATION_KEYSTORE_SERVICE, snapshotAccount(userId))
+                }
             }
             runCatching {
                 val updated = dataStore.edit { mutablePrefs ->
@@ -2884,6 +3090,9 @@ class MessageNotificationCenter private constructor(
             val shouldRemoveSnapshot = latest == null || generation >= latest
             if (shouldRemoveSnapshot) {
                 latestAppliedGenerationByKey[snapshotPrefKey.name] = generation
+                runCatching {
+                    secureStore?.deleteItem(NOTIFICATION_KEYSTORE_SERVICE, snapshotAccount(userId))
+                }
             }
             runCatching {
                 val updated = dataStore.edit { mutablePrefs ->
@@ -3261,6 +3470,7 @@ class MessageNotificationCenter private constructor(
                 apiProvider = { APIClient.shared },
                 soundPlayer = NotificationSoundPlayer(appContext),
                 scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                secureStore = AndroidKeystoreKeyValueStore(appContext),
             )
             if (activeInstanceRef.compareAndSet(null, created)) {
                 createNotificationChannels(appContext)
@@ -3268,6 +3478,13 @@ class MessageNotificationCenter private constructor(
             }
             return activeInstanceRef.get() ?: created
         }
+
+        internal const val NOTIFICATION_KEYSTORE_SERVICE: String = "com.keben.notifications"
+        internal const val SNAPSHOT_ACCOUNT_PREFIX: String = "notification.snapshot.v1."
+        internal const val INTENT_NONCE_ACCOUNT: String = "notification.intent.nonce.v1"
+        private const val INTENT_NONCE_BYTES: Int = 32
+
+        internal fun snapshotAccount(userId: String): String = "$SNAPSHOT_ACCOUNT_PREFIX$userId"
 
         private fun snapshotKey(userId: String): Preferences.Key<String> =
             stringPreferencesKey("keben.msg.snapshot.$userId")

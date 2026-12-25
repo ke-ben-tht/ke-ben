@@ -1556,7 +1556,7 @@ fun HotlineFallbackDialog(
         },
         text = {
             Text(
-                text = "Thiết bị này không hỗ trợ gọi điện trực tiếp. Hãy dùng điện thoại gọi số $resolvedHotline miễn phí 24/7.",
+                text = "Thiết bị này không hỗ trợ gọi trực tiếp. Hãy dùng máy khác gọi $resolvedHotline.",
                 style = typography.subheadline,
                 color = colors.textSecondary,
             )

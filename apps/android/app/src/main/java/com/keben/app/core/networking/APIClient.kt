@@ -202,12 +202,17 @@ class APIClient(
     private val maxResponseBodyBytes: Int = defaultMaxResponseBodyBytes,
 ) {
     private val defaultClient: OkHttpClient by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val connectionSpecs = if (allowDebugEmulatorHost) {
+            listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT)
+        } else {
+            listOf(ConnectionSpec.MODERN_TLS)
+        }
         val builder = (baseClient?.newBuilder() ?: OkHttpClient.Builder())
             .cookieJar(CookieJar.NO_COOKIES)
             .followRedirects(false)
             .followSslRedirects(false)
             .cache(null)
-            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
+            .connectionSpecs(connectionSpecs)
             .connectTimeout(defaultTimeoutSeconds, TimeUnit.SECONDS)
             .readTimeout(defaultTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(defaultTimeoutSeconds, TimeUnit.SECONDS)
@@ -383,7 +388,7 @@ class APIClient(
         }
         val isAllowedScheme = when (baseUrl.scheme) {
             "https" -> true
-            "http" -> isAllowedLoopbackHost(baseUrl.host)
+            "http" -> allowDebugEmulatorHost && isAllowedLoopbackHost(baseUrl.host)
             else -> false
         }
         if (!isAllowedScheme) {
@@ -2409,18 +2414,19 @@ class APIClient(
         }
     }
 
+    internal fun connectionSpecsForTesting(): List<ConnectionSpec> = defaultClient.connectionSpecs
+
     private fun isAllowedLoopbackHost(rawHost: String): Boolean {
+        if (!allowDebugEmulatorHost) {
+            return false
+        }
         val normalized = rawHost.trim().lowercase(Locale.ROOT)
-        if (
-            normalized == "localhost" ||
+        return normalized == "localhost" ||
             normalized == "127.0.0.1" ||
             normalized == "::1" ||
             normalized == "[::1]" ||
-            normalized == "0:0:0:0:0:0:0:1"
-        ) {
-            return true
-        }
-        return allowDebugEmulatorHost && normalized == "10.0.2.2"
+            normalized == "0:0:0:0:0:0:0:1" ||
+            normalized == "10.0.2.2"
     }
 
     private fun verifyCachedCaseList(candidate: Any): List<CaseItem>? {

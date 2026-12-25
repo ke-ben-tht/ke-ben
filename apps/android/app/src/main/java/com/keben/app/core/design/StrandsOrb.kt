@@ -10,6 +10,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,12 +24,14 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
@@ -37,10 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
-import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -48,7 +50,6 @@ import kotlin.math.sin
 import kotlin.math.tanh
 import kotlinx.coroutines.isActive
 
-private const val strandsRoleCount = 7
 private const val strandsPaletteColorCount = 12
 private const val strandsUniformFloatCount = 24
 private const val strandsNanosPerSecond = 1_000_000_000.0
@@ -56,7 +57,7 @@ private const val strandsDefaultDeltaSeconds = 0.016f
 private const val strandsMaxDeltaSeconds = 0.05f
 private const val strandsIntroDurationSeconds = 1.1f
 
-internal val strandsDarkPaletteColors: List<Color> = listOf(
+private val strandsPaletteColors: List<Color> = listOf(
     Color(0xFF8B6CFF),
     Color(0xFFE29A6C),
     Color(0xFFFFCA85),
@@ -66,23 +67,13 @@ internal val strandsDarkPaletteColors: List<Color> = listOf(
     Color(0xFF142C80),
 )
 
-internal val strandsLightPaletteColors: List<Color> = listOf(
-    Color(0xFF6D4AFF),
-    Color(0xFFD97736),
-    Color(0xFFE8A24A),
-    Color(0xFFFFF6E8),
-    Color(0xFF22B8CF),
-    Color(0xFF1D4ED8),
-    Color(0xFF172554),
-)
-
 @Immutable
 data class StrandsOrbConfig(
-    val energy: Float = 0.5f,
+    val energy: Float = 0.56f,
     val speed: Float = 0.95f,
-    val flowSpeed: Float = 1.15f,
+    val flowSpeed: Float = 1.2f,
     val waviness: Float = 1.0f,
-    val spread: Float = 0.94f,
+    val spread: Float = 0.96f,
     val amplitude: Float = 1.0f,
     val glow: Float = 1.08f,
     val intensity: Float = 1.04f,
@@ -157,14 +148,25 @@ private val strandsOrbAgslSource = """
         return mix(blended, color3, sstep(stop2, 1.0, factor));
     }
 
-    float sheetFillOnly(float localY, float heightSpan, float sigmaVal, float isLight) {
-        float invSigma = 1.0 / sigmaVal;
-        float fill = 0.5 * (fastErf(localY * invSigma) - fastErf((localY - heightSpan) * invSigma)) / heightSpan;
-        float edgeWidth = 0.04 * heightSpan;
-        float edgeSigma = sqrt(sigmaVal * sigmaVal + 0.25 * edgeWidth * edgeWidth);
-        float edgeDist = (localY - heightSpan + 0.5 * edgeWidth) / edgeSigma;
-        float edgeGlow = exp(-edgeDist * edgeDist) / (edgeSigma * 1.7724539);
-        return 0.6 * fill * (1.0 - 0.55 * isLight) + (0.056704 * edgeGlow) * (1.0 + 1.3 * isLight);
+    float2 sheetFillPair(float offset, float shift, float height, float sigma, float invSigma) {
+        float invHeight = 1.0 / height;
+        float edgeWidth = 0.04 * height;
+        float edgeSigma = sqrt(sigma * sigma + 0.25 * edgeWidth * edgeWidth);
+        float invEdgeSigma = 1.0 / edgeSigma;
+        float edgeGain = 0.056704 * 0.56418958 * invEdgeSigma;
+        float edgeCenter = height - 0.5 * edgeWidth;
+
+        float red = offset - shift;
+        float redFill = 0.5 * (fastErf(red * invSigma) - fastErf((red - height) * invSigma)) * invHeight;
+        float redEdge = (red - edgeCenter) * invEdgeSigma;
+        float blue = offset + shift;
+        float blueFill = 0.5 * (fastErf(blue * invSigma) - fastErf((blue - height) * invSigma)) * invHeight;
+        float blueEdge = (blue - edgeCenter) * invEdgeSigma;
+
+        return float2(
+            0.6 * redFill + edgeGain * exp(-redEdge * redEdge),
+            0.6 * blueFill + edgeGain * exp(-blueEdge * blueEdge)
+        );
     }
 
     float2 sheetWeights(
@@ -172,8 +174,7 @@ private val strandsOrbAgslSource = """
         float heightSpan,
         float sigmaPrimary,
         float sigmaBlur,
-        float hasRidges,
-        float isLight
+        float hasRidges
     ) {
         float invHeight = 1.0 / heightSpan;
         float edgeWidth = 0.04 * heightSpan;
@@ -190,33 +191,16 @@ private val strandsOrbAgslSource = """
             float ridgeDist2 = (localY - 0.241 * heightSpan) * invRidgeWidth;
             ridge0 = 0.0225676 * (exp(-ridgeDist1 * ridgeDist1) + 0.7 * exp(-ridgeDist2 * ridgeDist2)) * invRidgeWidth;
         }
-        float lightScale = 1.0 + 1.3 * isLight;
-        float fillScale = 0.6 * (1.0 - 0.55 * isLight);
-        float primaryWeight = fillScale * fill0 + (0.056704 * edgeGlow0 + ridge0) * lightScale;
+        float primaryWeight = 0.6 * fill0 + 0.056704 * edgeGlow0 + ridge0;
 
         float invSigmaBlur = 1.0 / sigmaBlur;
         float fill1 = 0.5 * (fastErf(localY * invSigmaBlur) - fastErf((localY - heightSpan) * invSigmaBlur)) * invHeight;
         float edgeSigma1 = sqrt(sigmaBlur * sigmaBlur + 0.25 * edgeWidth * edgeWidth);
         float edgeDist1 = (localY - heightSpan + 0.5 * edgeWidth) / edgeSigma1;
         float edgeGlow1 = exp(-edgeDist1 * edgeDist1) / (edgeSigma1 * 1.7724539);
-        float blurWeight = fillScale * fill1 + (0.056704 * edgeGlow1) * lightScale;
+        float blurWeight = 0.6 * fill1 + 0.056704 * edgeGlow1;
 
         return float2(primaryWeight, blurWeight);
-    }
-
-    float3 lightInk(float3 luminanceVec, float haloAmount, float3 bodyColor, float3 warmWhiteColor) {
-        float lum = dot(luminanceVec, float3(0.2126, 0.7152, 0.0722));
-        float cov = 1.0 - exp(-lum * 2.6);
-        float maxCh = max(max(luminanceVec.r, max(luminanceVec.g, luminanceVec.b)), 0.0001);
-        float3 hue = luminanceVec / maxCh;
-        float minHue = clamp(min(hue.r, min(hue.g, hue.b)), 0.0, 1.0);
-        float whiteMix = minHue * sqrt(minHue);
-        float3 ink = hue * hue * 0.88;
-        float coreAmt = whiteMix * smoothstep(0.05, 2.2, lum) * 0.92;
-        float3 cream = mix(mix(warmWhiteColor, float3(1.0), 0.3), float3(1.0, 0.985, 0.95), smoothstep(1.2, 3.5, lum));
-        float3 composed = mix(bodyColor, float3(0.66, 0.69, 0.76), haloAmount * 0.32);
-        composed = mix(composed, ink, cov * (1.0 - whiteMix));
-        return mix(composed, cream, clamp(coreAmt, 0.0, 1.0));
     }
 
     half4 main(float2 fragCoord) {
@@ -224,7 +208,6 @@ private val strandsOrbAgslSource = """
         float px = max(uParams0.y, 0.00001);
         float appear = uParams0.z;
         float opacity = uParams0.w;
-        float isLight = uParams4.w;
 
         float minDim = max(min(uResolution.x, uResolution.y), 1.0);
         float2 centered = float2(fragCoord.x - 0.5 * uResolution.x, 0.5 * uResolution.y - fragCoord.y);
@@ -233,17 +216,7 @@ private val strandsOrbAgslSource = """
         float outerLimit = 1.0 + 2.0 * px;
 
         if (rho2 > outerLimit * outerLimit) {
-            if (isLight < 0.5) {
-                return half4(0.0);
-            }
-            float rhoOut = sqrt(rho2);
-            float shadowDist = (rhoOut - 0.985) * 14.285714;
-            float shadowAlpha = clamp(
-                0.07 * exp(-shadowDist * shadowDist) * smoothstep(-0.6, 0.4, -pc.y) * appear * opacity,
-                0.0,
-                1.0
-            );
-            return half4(0.0, 0.0, 0.0, half(shadowAlpha));
+            return half4(0.0);
         }
 
         float rho = sqrt(rho2);
@@ -282,7 +255,7 @@ private val strandsOrbAgslSource = """
         float3 warmWhite = uPal3;
         float warmSpan = max(abs(warmHeight), 0.0001);
         float localWarmY = coordY - axisY;
-        float2 warmWeights = sheetWeights(localWarmY, warmSpan, sigmaPrimary, sigmaBlur, 1.0, isLight);
+        float2 warmWeights = sheetWeights(localWarmY, warmSpan, sigmaPrimary, sigmaBlur, 1.0);
         float warmFactor = clamp(localWarmY / warmSpan, 0.0, 1.0);
         float3 warmGrad = grad4(warmWhite, uPal2, uPal1, uPal7, 0.2351, 0.5643, warmFactor);
         warmGrad = mix(warmGrad, uPal0, sstep(0.75, 1.0, warmFactor) * sstep(0.196, 0.3376, warmHeight));
@@ -292,7 +265,7 @@ private val strandsOrbAgslSource = """
         float coolSpan = max(abs(coolHeight), 0.0001);
         float coolSign = coolHeight >= 0.0 ? 1.0 : -1.0;
         float localCoolY = localWarmY * coolSign;
-        float2 coolWeights = sheetWeights(localCoolY, coolSpan, sigmaPrimary, sigmaBlur, 0.0, isLight);
+        float2 coolWeights = sheetWeights(localCoolY, coolSpan, sigmaPrimary, sigmaBlur, 0.0);
         float coolFactor = clamp(localCoolY / coolSpan, 0.0, 1.0);
         float3 coolGrad = grad4(uPal8, uPal4, uPal5, uPal6, 0.15, 0.7931, coolFactor);
         float3 coolColor = mix(coolGrad, uPal10, sstep(0.3, 1.2, sigmaPrimary / coolSpan));
@@ -305,12 +278,11 @@ private val strandsOrbAgslSource = """
 
         if (bend > 0.12) {
             float dispShift = 0.023 * bend * coordY;
-            float redWarm = sheetFillOnly(localWarmY - dispShift, warmSpan, sigmaPrimary, isLight);
-            float blueWarm = sheetFillOnly(localWarmY + dispShift, warmSpan, sigmaPrimary, isLight);
-            float redCool = sheetFillOnly(localCoolY - dispShift * coolSign, coolSpan, sigmaPrimary, isLight);
-            float blueCool = sheetFillOnly(localCoolY + dispShift * coolSign, coolSpan, sigmaPrimary, isLight);
-            strandLight.r = warmColor.r * (redWarm * warmMaskGain) + coolColor.r * (redCool * coolMaskGain);
-            strandLight.b = warmColor.b * (blueWarm * warmMaskGain) + coolColor.b * (blueCool * coolMaskGain);
+            float invSigma = 1.0 / sigmaPrimary;
+            float2 warmPair = sheetFillPair(localWarmY, dispShift, warmSpan, sigmaPrimary, invSigma);
+            float2 coolPair = sheetFillPair(localCoolY, dispShift * coolSign, coolSpan, sigmaPrimary, invSigma);
+            strandLight.r = warmColor.r * (warmPair.x * warmMaskGain) + coolColor.r * (coolPair.x * coolMaskGain);
+            strandLight.b = warmColor.b * (warmPair.y * warmMaskGain) + coolColor.b * (coolPair.y * coolMaskGain);
         }
 
         float coreWidth = sqrt(0.0256 + envCool * envCool * coolPhaseCos * coolPhaseCos);
@@ -320,9 +292,6 @@ private val strandsOrbAgslSource = """
         float mintDx = (coordX - uParams3.z) * 5.40833;
         float mintDy = (coordY - uParams3.w) * uParams4.x;
         glowLight += uPal11 * (exp(-mintDx * mintDx - mintDy * mintDy) * uParams4.y);
-
-        float haloDist = (localWarmY - 0.3 * warmHeight) / (0.07 + 0.45 * warmHeight + 0.3 * envCool);
-        float haloAmount = exp(-haloDist * haloDist) * endMask * appear;
 
         float introClip = sstep(uParams5.x, uParams5.x - 0.5, abs(coordX));
         float3 totalLight = (strandLight + 0.1728 * strandBlur + 1.16 * glowLight) * uParams4.z * introClip;
@@ -343,37 +312,19 @@ private val strandsOrbAgslSource = """
         float hazeDist = (1.0 - clampedRadius) * 11.1111;
         float rimHaze = exp(-hazeDist * hazeDist) * hazeAngular * 0.143;
 
-        float3 orbColor;
-        if (isLight > 0.5) {
-            float lightDot = dot(unitDir * clampedRadius, float2(-0.55, 0.83));
-            float3 bodyColor = mix(float3(0.885, 0.893, 0.915), float3(0.972, 0.975, 0.983), 0.5 + 0.5 * lightDot);
-            float fresnel = smoothstep(0.8, 1.0, clampedRadius);
-            bodyColor = mix(bodyColor, float3(0.82, 0.83, 0.86), fresnel * fresnel * 0.5);
-            orbColor = lightInk(totalLight, haloAmount, bodyColor, warmWhite);
-            float specDist = (clampedRadius - 0.955) * 33.3333;
-            float specDot = max(0.0, dot(unitDir, float2(-0.55, 0.83)));
-            float specular = exp(-specDist * specDist) * (specDot * specDot * specDot);
-            orbColor = mix(orbColor, float3(1.0), clamp(specular * 0.935 + rimHaze * 0.6, 0.0, 1.0));
-            float edgeDist = (1.0 - clampedRadius) / (0.01 + 1.2 * px);
-            orbColor *= 1.0 - 0.12 * exp(-edgeDist * edgeDist);
-        } else {
-            float3 toneMapped = 1.0 - exp(-totalLight);
-            orbColor = float3(0.04) + toneMapped * (1.0 + 0.11 * bend) + rimRing * rimKey * uParams1.y + rimHaze * float3(1.0, 1.02, 1.04);
-            orbColor = clamp(orbColor, 0.0, 1.0);
-            float lumaGray = dot(orbColor, float3(0.2126, 0.7152, 0.0722));
-            orbColor = clamp(mix(float3(lumaGray), orbColor, 1.53), 0.0, 1.0);
-        }
+        float3 toneMapped = 1.0 - exp(-totalLight);
+        float3 orbColor = toneMapped * (1.0 + 0.11 * bend) + rimRing * rimKey * uParams1.y + rimHaze * float3(1.0, 1.02, 1.04);
+        orbColor = clamp(orbColor, 0.0, 1.0);
+        float lumaGray = dot(orbColor, float3(0.2126, 0.7152, 0.0722));
+        orbColor = clamp(mix(float3(lumaGray), orbColor, 1.53), 0.0, 1.0);
+        orbColor *= 1.0 - smoothstep(0.42, 0.8, pc.y);
+        float bottomFade = smoothstep(0.08, 0.98, -pc.y);
+        float bodyShade = mix(0.04, 0.46, bottomFade);
+        orbColor = mix(float3(bodyShade), float3(1.0), orbColor);
 
-        float insideMask = clamp((1.0 - rho) / px + 0.5, 0.0, 1.0) * appear;
-        float3 premulRgb = clamp(orbColor * insideMask, float3(0.0), float3(1.0));
-        float rawAlpha = clamp(
-            max(insideMask * mix(0.92, 1.0, isLight), max(max(premulRgb.r, premulRgb.g), premulRgb.b)),
-            0.0,
-            1.0
-        );
-        float finalAlpha = clamp(rawAlpha * opacity, 0.0, 1.0);
-        float3 finalRgb = min(premulRgb * opacity, float3(finalAlpha));
-        return half4(half3(finalRgb), half(finalAlpha));
+        float insideMask = clamp((1.0 - rho) / px + 0.5, 0.0, 1.0);
+        float alpha = mix(1.0, 0.52, bottomFade) * insideMask * appear * clamp(opacity, 0.0, 1.0);
+        return half4(half3(orbColor * alpha), half(alpha));
     }
 """.trimIndent()
 
@@ -406,29 +357,12 @@ private fun grad4Cpu(
     return mixRgb(blended, color3, smoothstepCpu(stop2, 1f, factor))
 }
 
-internal fun precomputeStrandsPalette(isDark: Boolean): FloatArray {
-    val sourceColors = if (isDark) strandsDarkPaletteColors else strandsLightPaletteColors
+internal fun precomputeStrandsPalette(): FloatArray {
     val output = FloatArray(strandsPaletteColorCount * 3)
-    val roleColors = Array(strandsRoleCount) { index ->
-        val position = if (sourceColors.size > 1) {
-            (index.toFloat() / (strandsRoleCount - 1).toFloat()) * (sourceColors.size - 1).toFloat()
-        } else {
-            0f
-        }
-        val lowerIndex = floor(position.toDouble()).toInt().coerceIn(0, sourceColors.lastIndex)
-        val upperIndex = min(lowerIndex + 1, sourceColors.lastIndex)
-        val fraction = position - lowerIndex.toFloat()
-        val first = sourceColors[lowerIndex]
-        val second = sourceColors[upperIndex]
-        val mixed = floatArrayOf(
-            first.red + (second.red - first.red) * fraction,
-            first.green + (second.green - first.green) * fraction,
-            first.blue + (second.blue - first.blue) * fraction,
-        )
-        output[index * 3] = mixed[0]
-        output[index * 3 + 1] = mixed[1]
-        output[index * 3 + 2] = mixed[2]
-        mixed
+    val roleColors = strandsPaletteColors.mapIndexed { index, color ->
+        val rgb = floatArrayOf(color.red, color.green, color.blue)
+        rgb.copyInto(output, destinationOffset = index * 3)
+        rgb
     }
 
     val orangeEdge = floatArrayOf(
@@ -457,7 +391,7 @@ internal fun precomputeStrandsPalette(isDark: Boolean): FloatArray {
 
     val derived = arrayOf(orangeEdge, coolCore, warmMean, coolMean, mintHighlight)
     for (offset in derived.indices) {
-        val slot = (strandsRoleCount + offset) * 3
+        val slot = (roleColors.size + offset) * 3
         val rgb = derived[offset]
         output[slot] = rgb[0]
         output[slot + 1] = rgb[1]
@@ -466,8 +400,7 @@ internal fun precomputeStrandsPalette(isDark: Boolean): FloatArray {
     return output
 }
 
-private val darkPrecomputedPalette: FloatArray by lazy { precomputeStrandsPalette(isDark = true) }
-private val lightPrecomputedPalette: FloatArray by lazy { precomputeStrandsPalette(isDark = false) }
+private val precomputedPalette: FloatArray by lazy { precomputeStrandsPalette() }
 
 @Stable
 internal class StrandsOrbSimulation(initialConfig: StrandsOrbConfig) {
@@ -520,7 +453,7 @@ internal class StrandsOrbSimulation(initialConfig: StrandsOrbConfig) {
         smoothedSpread = config.spread
     }
 
-    fun triggerPulse(strength: Float = 0.55f, reducedMotion: Boolean = false) {
+    fun triggerPulse(strength: Float = 0.62f, reducedMotion: Boolean = false) {
         if (reducedMotion) {
             return
         }
@@ -576,7 +509,6 @@ internal class StrandsOrbSimulation(initialConfig: StrandsOrbConfig) {
         widthPx: Float,
         heightPx: Float,
         config: StrandsOrbConfig,
-        isLight: Boolean,
         output: FloatArray,
     ) {
         val level = activity.coerceIn(0f, 1f)
@@ -637,7 +569,7 @@ internal class StrandsOrbSimulation(initialConfig: StrandsOrbConfig) {
         output[16] = mintScaleYInv
         output[17] = mintGain
         output[18] = lightGain
-        output[19] = if (isLight) 1f else 0f
+        output[19] = 0f
 
         output[20] = introProgress * 1.6f
         output[21] = refractK
@@ -676,17 +608,20 @@ private object StrandsOrbShaderFactory {
 @Composable
 fun StrandsOrb(
     modifier: Modifier = Modifier,
-    size: Dp = 200.dp,
+    size: Dp = 196.dp,
     config: StrandsOrbConfig = StrandsOrbConfig(),
     pulseTrigger: Int = 0,
 ) {
-    val isDark = KeBenTheme.isDark
-    val reduceMotion = LocalReduceMotion.current
     val isInspection = LocalInspectionMode.current
+    val reduceMotion = LocalReduceMotion.current || isInspection
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val isLifecycleResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
 
-    val simulation = remember { StrandsOrbSimulation(config) }
+    val simulation = remember {
+        StrandsOrbSimulation(config).apply {
+            if (reduceMotion) applyReducedMotionStatic(config)
+        }
+    }
     val currentConfig by rememberUpdatedState(config)
     val frameTickState = remember { mutableLongStateOf(0L) }
 
@@ -697,14 +632,16 @@ fun StrandsOrb(
         }
     }
 
-    LaunchedEffect(pulseTrigger, reduceMotion) {
-        if (pulseTrigger > 0 && !reduceMotion) {
-            simulation.triggerPulse(strength = 0.55f, reducedMotion = false)
+    var lastPulseTrigger by remember { mutableIntStateOf(pulseTrigger) }
+    LaunchedEffect(pulseTrigger) {
+        if (pulseTrigger != lastPulseTrigger) {
+            lastPulseTrigger = pulseTrigger
+            simulation.triggerPulse(reducedMotion = reduceMotion)
         }
     }
 
-    LaunchedEffect(isLifecycleResumed, reduceMotion, isInspection) {
-        if (!isLifecycleResumed || reduceMotion || isInspection) {
+    LaunchedEffect(isLifecycleResumed, reduceMotion) {
+        if (!isLifecycleResumed || reduceMotion) {
             return@LaunchedEffect
         }
         var lastFrameNanos = 0L
@@ -736,7 +673,6 @@ fun StrandsOrb(
             simulation = simulation,
             configProvider = { currentConfig },
             frameTickProvider = { frameTickState.longValue },
-            isDark = isDark,
             modifier = decorativeModifier,
         )
     } else {
@@ -744,7 +680,6 @@ fun StrandsOrb(
             simulation = simulation,
             configProvider = { currentConfig },
             frameTickProvider = { frameTickState.longValue },
-            isDark = isDark,
             modifier = decorativeModifier,
         )
     }
@@ -756,7 +691,6 @@ private fun StrandsOrbAgslHost(
     simulation: StrandsOrbSimulation,
     configProvider: () -> StrandsOrbConfig,
     frameTickProvider: () -> Long,
-    isDark: Boolean,
     modifier: Modifier,
 ) {
     var runtimeFailed by remember { mutableStateOf(false) }
@@ -768,16 +702,13 @@ private fun StrandsOrbAgslHost(
             simulation = simulation,
             configProvider = configProvider,
             frameTickProvider = frameTickProvider,
-            isDark = isDark,
             modifier = modifier,
         )
         return
     }
 
     val uniformScratch = remember { FloatArray(strandsUniformFloatCount) }
-    val paletteBuffer = remember(isDark) {
-        if (isDark) darkPrecomputedPalette else lightPrecomputedPalette
-    }
+    val paletteBuffer = precomputedPalette
     val paletteUniformNames = remember {
         Array(strandsPaletteColorCount) { index -> "uPal$index" }
     }
@@ -812,7 +743,6 @@ private fun StrandsOrbAgslHost(
                     widthPx = size.width,
                     heightPx = size.height,
                     config = activeConfig,
-                    isLight = !isDark,
                     output = uniformScratch,
                 )
                 val frameBound = runCatching {
@@ -882,21 +812,20 @@ private fun StrandsOrbCanvasFallback(
     simulation: StrandsOrbSimulation,
     configProvider: () -> StrandsOrbConfig,
     frameTickProvider: () -> Long,
-    isDark: Boolean,
     modifier: Modifier,
 ) {
-    val paletteColors = if (isDark) strandsDarkPaletteColors else strandsLightPaletteColors
+    val paletteColors = strandsPaletteColors
     val pathCache = remember { StrandsFallbackPathCache() }
     val uniformScratch = remember { FloatArray(strandsUniformFloatCount) }
 
     Box(
-        modifier = modifier.drawWithCache {
+        modifier = modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
             val side = min(size.width, size.height)
             if (side <= 0f) {
                 return@drawWithCache onDrawBehind {}
             }
             val center = Offset(size.width * 0.5f, size.height * 0.5f)
-            val baseRadius = side * 0.436f
+            val baseRadius = side * 0.4368f
             pathCache.clipCirclePath.rewind()
             pathCache.clipCirclePath.addOval(
                 Rect(
@@ -907,73 +836,51 @@ private fun StrandsOrbCanvasFallback(
                 ),
             )
 
-            val bodyBrush = if (isDark) {
-                Brush.radialGradient(
-                    0.0f to Color(0xFF141828),
-                    0.72f to Color(0xFF0C0F1A),
-                    1.0f to Color(0xFF090B12),
-                    center = Offset(center.x - baseRadius * 0.28f, center.y - baseRadius * 0.34f),
-                    radius = baseRadius * 1.35f,
-                )
-            } else {
-                Brush.radialGradient(
-                    0.0f to Color(0xFFF8F9FC),
-                    0.68f to Color(0xFFE7EAF1),
-                    1.0f to Color(0xFFD5DAE6),
-                    center = Offset(center.x - baseRadius * 0.32f, center.y - baseRadius * 0.38f),
-                    radius = baseRadius * 1.45f,
-                )
-            }
-
-            val shadowBrush = if (!isDark) {
-                Brush.radialGradient(
-                    0.0f to Color.Black.copy(alpha = 0.09f),
-                    0.65f to Color.Black.copy(alpha = 0.03f),
-                    1.0f to Color.Transparent,
-                    center = Offset(center.x, center.y + baseRadius * 0.82f),
-                    radius = baseRadius * 0.85f,
-                )
-            } else {
-                null
-            }
+            val bodyBrush = Brush.verticalGradient(
+                0.54f to Color(0xFF0A0A0A),
+                0.6525f to Color(0xFF1B1B1B),
+                0.765f to Color(0xFF404040),
+                0.8775f to Color(0xFF646464),
+                0.99f to Color(0xFF757575),
+                startY = center.y - baseRadius,
+                endY = center.y + baseRadius,
+            )
+            val fadeMask = Brush.verticalGradient(
+                0.54f to Color.White,
+                0.6525f to Color.White.copy(alpha = 0.925f),
+                0.765f to Color.White.copy(alpha = 0.76f),
+                0.8775f to Color.White.copy(alpha = 0.595f),
+                0.99f to Color.White.copy(alpha = 0.52f),
+                startY = center.y - baseRadius,
+                endY = center.y + baseRadius,
+            )
 
             val warmBrush = Brush.horizontalGradient(
-                colors = listOf(
-                    paletteColors[0].copy(alpha = if (isDark) 0.72f else 0.66f),
-                    paletteColors[1].copy(alpha = if (isDark) 0.88f else 0.78f),
-                    paletteColors[2].copy(alpha = if (isDark) 0.94f else 0.82f),
-                    paletteColors[3].copy(alpha = if (isDark) 0.96f else 0.86f),
-                ),
+                0f to Color.Transparent,
+                0.30f to paletteColors[0].copy(alpha = 0.45f),
+                0.52f to paletteColors[1].copy(alpha = 0.75f),
+                0.67f to paletteColors[2].copy(alpha = 0.46f),
+                1f to Color.Transparent,
                 startX = center.x - baseRadius,
                 endX = center.x + baseRadius,
             )
-
             val coolBrush = Brush.horizontalGradient(
-                colors = listOf(
-                    paletteColors[6].copy(alpha = if (isDark) 0.84f else 0.72f),
-                    paletteColors[5].copy(alpha = if (isDark) 0.90f else 0.78f),
-                    paletteColors[4].copy(alpha = if (isDark) 0.92f else 0.76f),
-                    paletteColors[3].copy(alpha = if (isDark) 0.72f else 0.64f),
-                ),
+                0f to Color.Transparent,
+                0.25f to paletteColors[5].copy(alpha = 0.48f),
+                0.52f to paletteColors[4].copy(alpha = 0.85f),
+                0.76f to paletteColors[5].copy(alpha = 0.40f),
+                1f to Color.Transparent,
                 startX = center.x - baseRadius,
                 endX = center.x + baseRadius,
             )
-
-            val specularBrush = Brush.radialGradient(
-                0.0f to Color.White.copy(alpha = if (isDark) 0.24f else 0.78f),
-                0.55f to Color.White.copy(alpha = if (isDark) 0.05f else 0.16f),
-                1.0f to Color.Transparent,
-                center = Offset(center.x - baseRadius * 0.36f, center.y - baseRadius * 0.42f),
-                radius = baseRadius * 0.78f,
+            val coreBrush = Brush.horizontalGradient(
+                0f to Color.Transparent,
+                0.48f to paletteColors[3],
+                1f to Color.Transparent,
+                startX = center.x - baseRadius,
+                endX = center.x + baseRadius,
             )
-
-            val rimStroke = Stroke(width = max(1.5.dp.toPx(), side * 0.011f))
-            val rimColor = if (isDark) {
-                Color(0xFFC8DCFF).copy(alpha = 0.26f)
-            } else {
-                Color.Black.copy(alpha = 0.10f)
-            }
-            val coreStrokeWidth = max(2.dp.toPx(), side * 0.022f)
+            val coreStrokeWidth = max(1.dp.toPx(), side * 0.012f)
             val coreStroke = Stroke(width = coreStrokeWidth, cap = StrokeCap.Round)
 
             onDrawBehind {
@@ -983,7 +890,6 @@ private fun StrandsOrbCanvasFallback(
                     widthPx = size.width,
                     heightPx = size.height,
                     config = activeConfig,
-                    isLight = !isDark,
                     output = uniformScratch,
                 )
                 val appear = uniformScratch[2].coerceIn(0f, 1f)
@@ -1001,126 +907,82 @@ private fun StrandsOrbCanvasFallback(
                 val phaseShift = uniformScratch[6]
                 val bumpCenterX = uniformScratch[7]
                 val waviness = uniformScratch[23]
-                val orbScale = (0.94f + 0.06f * simulation.introProgress) * (1f + 0.03f * simulation.pulseAmount)
-                val orbRadius = baseRadius
+                val orbScale = side * uniformScratch[0] / baseRadius
+                if (orbScale <= 0f) return@onDrawBehind
+                val brightness = (uniformScratch[18] / 2.4f).coerceIn(0f, 1f)
 
                 withTransform({
                     scale(scaleX = orbScale, scaleY = orbScale, pivot = center)
                 }) {
-                    if (shadowBrush != null) {
-                        drawCircle(
-                            brush = shadowBrush,
-                            radius = orbRadius * 0.92f,
-                            center = Offset(center.x, center.y + orbRadius * 0.18f),
-                            alpha = opacity,
-                        )
-                    }
-
                     drawCircle(
                         brush = bodyBrush,
-                        radius = orbRadius,
+                        radius = baseRadius,
                         center = center,
-                        alpha = opacity,
                     )
 
-                    val sampleCount = 28
+                    val sampleCount = 48
+                    val extent = uniformScratch[20].coerceIn(0f, 1f)
                     pathCache.warmRibbonPath.rewind()
                     pathCache.coolRibbonPath.rewind()
                     pathCache.coreRibbonPath.rewind()
 
                     for (step in 0..sampleCount) {
-                        val fraction = step.toFloat() / sampleCount.toFloat()
-                        val normX = -0.92f + fraction * 1.84f
+                        val normX = (2f * step / sampleCount - 1f) * extent
                         val axisY = ((axisC3 * normX + axisC2) * normX + axisC1) * normX + axisC0
                         val bumpDist = (normX - bumpCenterX) * 1.4537f
-                        val bump = exp((-bumpDist * bumpDist).toDouble()).toFloat()
-                        val warmSpan = (0.04f + max(0f, warmGain * bump * 0.72f)).coerceAtLeast(0.03f)
-                        val endFade = sin((fraction * PI)).toFloat().coerceIn(0f, 1f)
-
-                        val screenX = center.x + normX * orbRadius
-                        val topY = center.y - (axisY + warmSpan * endFade) * orbRadius
-                        if (step == 0) {
-                            pathCache.warmRibbonPath.moveTo(screenX, topY)
-                            pathCache.coreRibbonPath.moveTo(screenX, center.y - axisY * orbRadius)
-                        } else {
-                            pathCache.warmRibbonPath.lineTo(screenX, topY)
-                            pathCache.coreRibbonPath.lineTo(screenX, center.y - axisY * orbRadius)
-                        }
-                    }
-                    for (step in sampleCount downTo 0) {
-                        val fraction = step.toFloat() / sampleCount.toFloat()
-                        val normX = -0.92f + fraction * 1.84f
-                        val axisY = ((axisC3 * normX + axisC2) * normX + axisC1) * normX + axisC0
-                        val screenX = center.x + normX * orbRadius
-                        val bottomY = center.y - (axisY - 0.03f) * orbRadius
-                        pathCache.warmRibbonPath.lineTo(screenX, bottomY)
-                    }
-                    pathCache.warmRibbonPath.close()
-
-                    for (step in 0..sampleCount) {
-                        val fraction = step.toFloat() / sampleCount.toFloat()
-                        val normX = -0.92f + fraction * 1.84f
-                        val axisY = ((axisC3 * normX + axisC2) * normX + axisC1) * normX + axisC0
-                        val coolPhaseCos = cos((1.5707963 + waviness * (normX + 0.0664) - phaseShift)).toFloat()
+                        val warmSpan = 0.02f + max(0f, warmGain * exp(-bumpDist * bumpDist) - 0.14f)
+                        val coolPhaseCos = cos(1.5707963f + waviness * (normX + 0.0664f) - phaseShift)
                         val envDist = (normX - 0.0634f) * 1.45497f
-                        val envCool = (0.0886f + 0.3f * exp((-envDist * envDist).toDouble()).toFloat()) * coolSpread
-                        val coolSpan = -envCool * tanh((coolPhaseCos * 1.666667f).toDouble()).toFloat()
-                        val endFade = sin((fraction * PI)).toFloat().coerceIn(0f, 1f)
-
-                        val screenX = center.x + normX * orbRadius
-                        val coolY = center.y - (axisY + coolSpan * endFade) * orbRadius
+                        val envCool = (0.0886f + 0.3f * exp(-envDist * envDist)) * coolSpread
+                        val coolSpan = -envCool * tanh(coolPhaseCos * 1.666667f)
+                        val endFade = 1f - smoothstepCpu(0.45f, 1f, abs(normX))
+                        val screenX = center.x + normX * baseRadius
+                        val axisScreenY = center.y - axisY * baseRadius
+                        val warmY = axisScreenY - warmSpan * endFade * baseRadius
+                        val coolY = axisScreenY - coolSpan * endFade * baseRadius
                         if (step == 0) {
+                            pathCache.warmRibbonPath.moveTo(screenX, warmY)
                             pathCache.coolRibbonPath.moveTo(screenX, coolY)
+                            pathCache.coreRibbonPath.moveTo(screenX, axisScreenY)
                         } else {
+                            pathCache.warmRibbonPath.lineTo(screenX, warmY)
                             pathCache.coolRibbonPath.lineTo(screenX, coolY)
+                            pathCache.coreRibbonPath.lineTo(screenX, axisScreenY)
                         }
                     }
                     for (step in sampleCount downTo 0) {
-                        val fraction = step.toFloat() / sampleCount.toFloat()
-                        val normX = -0.92f + fraction * 1.84f
+                        val normX = (2f * step / sampleCount - 1f) * extent
                         val axisY = ((axisC3 * normX + axisC2) * normX + axisC1) * normX + axisC0
-                        val screenX = center.x + normX * orbRadius
-                        val axisScreenY = center.y - axisY * orbRadius
+                        val screenX = center.x + normX * baseRadius
+                        val axisScreenY = center.y - axisY * baseRadius
+                        pathCache.warmRibbonPath.lineTo(screenX, axisScreenY)
                         pathCache.coolRibbonPath.lineTo(screenX, axisScreenY)
                     }
+                    pathCache.warmRibbonPath.close()
                     pathCache.coolRibbonPath.close()
 
-                    val ribbonBlend = if (isDark) BlendMode.Screen else BlendMode.SrcOver
                     clipPath(path = pathCache.clipCirclePath) {
                         drawPath(
                             path = pathCache.coolRibbonPath,
                             brush = coolBrush,
-                            alpha = opacity * (if (isDark) 0.92f else 0.72f),
-                            blendMode = ribbonBlend,
+                            alpha = brightness,
+                            blendMode = BlendMode.Screen,
                         )
                         drawPath(
                             path = pathCache.warmRibbonPath,
                             brush = warmBrush,
-                            alpha = opacity * (if (isDark) 0.94f else 0.78f),
-                            blendMode = ribbonBlend,
+                            alpha = brightness,
+                            blendMode = BlendMode.Screen,
                         )
                         drawPath(
                             path = pathCache.coreRibbonPath,
-                            color = paletteColors[3].copy(alpha = if (isDark) 0.85f else 0.72f),
-                            alpha = opacity,
+                            brush = coreBrush,
+                            alpha = brightness * 0.85f,
                             style = coreStroke,
-                            blendMode = ribbonBlend,
-                        )
-                        drawCircle(
-                            brush = specularBrush,
-                            radius = orbRadius,
-                            center = center,
-                            alpha = opacity,
+                            blendMode = BlendMode.Screen,
                         )
                     }
-
-                    drawCircle(
-                        color = rimColor,
-                        radius = orbRadius - rimStroke.width * 0.5f,
-                        center = center,
-                        alpha = opacity,
-                        style = rimStroke,
-                    )
+                    drawRect(brush = fadeMask, alpha = opacity, blendMode = BlendMode.DstIn)
                 }
             }
         },

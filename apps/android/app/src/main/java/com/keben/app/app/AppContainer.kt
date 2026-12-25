@@ -7,10 +7,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.keben.app.core.models.StaffPortalHelpers
 import com.keben.app.core.networking.APIClient
 import com.keben.app.core.notifications.MessageNotificationCenter
 import com.keben.app.core.notifications.NotificationSoundPlayer
 import com.keben.app.core.security.AndroidBiometricAuthenticator
+import com.keben.app.core.security.AndroidKeystoreBiometricStrongGate
 import com.keben.app.core.security.AndroidKeystoreKeyValueStore
 import com.keben.app.core.security.BiometricAuthenticator
 import com.keben.app.core.security.BiometricGateDomain
@@ -19,6 +21,7 @@ import com.keben.app.core.security.SecureKeyValueStore
 import com.keben.app.core.security.SessionStore
 import com.keben.app.features.companion.CompanionSessionState
 import com.keben.app.features.friends.QrCodeGenerator
+import com.keben.app.features.staff.StaffRestorativeProgressStore
 import com.keben.app.features.vault.EvidenceVaultStore
 import com.keben.app.features.vault.VaultPdfExporter
 import java.io.File
@@ -62,6 +65,7 @@ class AppContainer(context: Context) {
         apiProvider = { apiClient },
         soundPlayer = soundPlayer,
         scope = applicationScope,
+        secureStore = secureKeyValueStore,
     )
     val appState: AppState = AppState(
         sessionStore = sessionStore,
@@ -70,6 +74,13 @@ class AppContainer(context: Context) {
         friendRealtime = FriendRealtimeHub(externalScope = applicationScope),
         appearanceDataStore = appearanceStore,
         clearDailyReminderAction = { notifications.clearDailyReminder() },
+        clearStaffRestorativeProgressAction = { userId ->
+            StaffRestorativeProgressStore.clear(
+                context = appContext,
+                secureStore = secureKeyValueStore,
+                userId = userId,
+            )
+        },
         externalScope = applicationScope,
         loadInitialSessionAsync = true,
     )
@@ -110,6 +121,20 @@ class AppContainer(context: Context) {
 
     private val _foregroundResumeNonce = MutableStateFlow(0L)
     val foregroundResumeNonce: StateFlow<Long> = _foregroundResumeNonce.asStateFlow()
+
+    private val _isStaffSessionLocked = MutableStateFlow(false)
+    val isStaffSessionLocked: StateFlow<Boolean> = _isStaffSessionLocked.asStateFlow()
+
+    fun lockStaffSession() {
+        val role = appState.currentSession?.role ?: return
+        if (StaffPortalHelpers.isStaffPortalRole(role)) {
+            _isStaffSessionLocked.value = true
+        }
+    }
+
+    fun unlockStaffSession() {
+        _isStaffSessionLocked.value = false
+    }
 
     val privacyAutoLockController: PrivacyAutoLockController = PrivacyAutoLockController(
         coroutineScope = mainScope,
@@ -165,6 +190,7 @@ class AppContainer(context: Context) {
         }
         if (oldVault != null) {
             privacyAutoLockController.resetForSessionChange()
+            _isStaffSessionLocked.value = false
             companionSessionState.reset()
             val shouldPurgeTemps = oldUserId != null || oldVault.isUnlocked.value
             oldVault.close()
@@ -272,6 +298,7 @@ class AppContainer(context: Context) {
     private fun handleAutoLock() {
         _vaultStore.value.lock()
         appState.lockPasscodeSession(manual = false)
+        lockStaffSession()
         companionSessionState.reset()
         PrivateClipboard.clearIfOwnedOrExpired(appContext)
         purgeStaleTemporaryVaultFilesAsync()
@@ -312,6 +339,10 @@ class AppContainer(context: Context) {
             shareDirProvider = { vaultShareDirectory },
             onPinUnlocked = {
                 biometrics.resetEnrollmentInvalidation(BiometricGateDomain.VAULT)
+            },
+            biometricGate = AndroidKeystoreBiometricStrongGate,
+            isBiometricEnrollmentValid = {
+                biometrics.isEnrollmentValid(BiometricGateDomain.VAULT)
             },
         )
     }

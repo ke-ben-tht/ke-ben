@@ -69,7 +69,7 @@ class MessageRefreshWorker(
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             Result.retry()
         }
     }

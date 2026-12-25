@@ -242,6 +242,26 @@ object PrivateClipboard {
             }
         }
 
+        val clipLabel = access.readPrimaryClipLabel()
+        if (clipLabel != null && clipLabel != CLIP_LABEL) {
+            clearPendingEntryIfSame(entry)
+            return false
+        }
+        if (clipLabel == null) {
+            if (!access.hasPrimaryClip()) {
+                if (access.hasGuaranteedClipboardAccess()) {
+                    clearPendingEntryIfSame(entry)
+                    return true
+                }
+                return false
+            }
+            if (access.hasGuaranteedClipboardAccess()) {
+                clearPendingEntryIfSame(entry)
+                return false
+            }
+            return false
+        }
+
         val currentText = access.readPrimaryClipText()
         if (currentText != null) {
             val matches = currentText.length == entry.expectedLength &&
@@ -265,13 +285,10 @@ object PrivateClipboard {
             return false
         }
 
-        val clipLabel = access.readPrimaryClipLabel()
-        if (clipLabel == CLIP_LABEL) {
-            val attempted = access.clearPrimaryClip()
-            if (attempted && !access.hasPrimaryClip()) {
-                clearPendingEntryIfSame(entry)
-                return true
-            }
+        val attempted = access.clearPrimaryClip()
+        if (attempted && !access.hasPrimaryClip()) {
+            clearPendingEntryIfSame(entry)
+            return true
         }
         return false
     }

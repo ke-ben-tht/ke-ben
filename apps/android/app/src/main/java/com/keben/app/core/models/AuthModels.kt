@@ -26,6 +26,8 @@ data class UserPreferences(
     val notificationSoundOff: Boolean? = null,
     @SerialName("discreet_notifications")
     val discreetNotifications: Boolean? = null,
+    @SerialName("avatar_id")
+    val avatarId: String? = null,
 ) {
     val effectiveQuickReportLabel: String
         get() = quickReportLabel?.trim()

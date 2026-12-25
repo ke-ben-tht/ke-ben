@@ -44,10 +44,13 @@ data class SanitizedUploadImage(
 object MediaBitmapSupport {
     const val HEADER_SNIFF_BYTES: Int = 64
     const val DEFAULT_MAX_TRANSCODE_DIMENSION: Int = 2048
+    const val MAX_DECODE_DIMENSION: Int = 16_384
+    const val MAX_DECODE_PIXELS: Long = 64_000_000L
 
     private const val TRANSCODE_BUFFER_INITIAL_BYTES: Int = 256 * 1024
     private const val MAX_EXIF_SCAN_BYTES: Long = 8L * 1024L * 1024L
     private const val MAX_EXIF_SEGMENT_BYTES: Int = 256 * 1024
+    private const val MAX_HEADER_PROBE_BYTES: Int = 256 * 1024
 
     val DEFAULT_TRANSCODE_DIMENSIONS: IntArray = intArrayOf(2048, 1600, 1280)
     val DEFAULT_TRANSCODE_QUALITIES: IntArray = intArrayOf(80, 70, 58)
@@ -164,7 +167,217 @@ object MediaBitmapSupport {
         return null
     }
 
+    fun isWithinSafeDecodeBounds(width: Int, height: Int): Boolean {
+        return isWithinSafeDecodeBounds(width.toLong(), height.toLong())
+    }
+
+    fun isWithinSafeDecodeBounds(width: Long, height: Long): Boolean {
+        if (width <= 0L || height <= 0L) {
+            return false
+        }
+        if (width > MAX_DECODE_DIMENSION.toLong() || height > MAX_DECODE_DIMENSION.toLong()) {
+            return false
+        }
+        val pixelCount = width * height
+        return pixelCount in 1L..MAX_DECODE_PIXELS
+    }
+
+    fun probeHeaderDimensions(bytes: ByteArray, length: Int = bytes.size): Pair<Long, Long>? {
+        val limit = minOf(length, bytes.size)
+        if (limit < 10) {
+            return null
+        }
+        if (
+            limit >= 24 &&
+            bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() &&
+            bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() &&
+            bytes[7] == 0x0A.toByte() &&
+            bytes[12] == 'I'.code.toByte() &&
+            bytes[13] == 'H'.code.toByte() &&
+            bytes[14] == 'D'.code.toByte() &&
+            bytes[15] == 'R'.code.toByte()
+        ) {
+            val width = readBigEndianUnsignedInt(bytes, 16)
+            val height = readBigEndianUnsignedInt(bytes, 20)
+            return width to height
+        }
+        if (
+            bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == '8'.code.toByte() &&
+            (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+            bytes[5] == 'a'.code.toByte()
+        ) {
+            val width = readLittleEndianUnsignedShort(bytes, 6).toLong()
+            val height = readLittleEndianUnsignedShort(bytes, 8).toLong()
+            return width to height
+        }
+        if (
+            limit >= 30 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() &&
+            bytes[11] == 'P'.code.toByte()
+        ) {
+            if (
+                bytes[12] == 'V'.code.toByte() &&
+                bytes[13] == 'P'.code.toByte() &&
+                bytes[14] == '8'.code.toByte() &&
+                bytes[15] == 'X'.code.toByte()
+            ) {
+                val widthMinusOne = readLittleEndianUnsigned24(bytes, 24)
+                val heightMinusOne = readLittleEndianUnsigned24(bytes, 27)
+                return (widthMinusOne + 1L) to (heightMinusOne + 1L)
+            }
+            if (
+                bytes[12] == 'V'.code.toByte() &&
+                bytes[13] == 'P'.code.toByte() &&
+                bytes[14] == '8'.code.toByte() &&
+                bytes[15] == ' '.code.toByte() &&
+                bytes[23] == 0x9D.toByte() &&
+                bytes[24] == 0x01.toByte() &&
+                bytes[25] == 0x2A.toByte()
+            ) {
+                val width = (readLittleEndianUnsignedShort(bytes, 26) and 0x3FFF).toLong()
+                val height = (readLittleEndianUnsignedShort(bytes, 28) and 0x3FFF).toLong()
+                return width to height
+            }
+            if (
+                bytes[12] == 'V'.code.toByte() &&
+                bytes[13] == 'P'.code.toByte() &&
+                bytes[14] == '8'.code.toByte() &&
+                bytes[15] == 'L'.code.toByte() &&
+                bytes[20] == 0x2F.toByte()
+            ) {
+                val bits = readLittleEndianUnsignedInt(bytes, 21)
+                val width = (bits and 0x3FFFL) + 1L
+                val height = ((bits ushr 14) and 0x3FFFL) + 1L
+                return width to height
+            }
+        }
+        if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
+            return probeJpegHeaderDimensions(bytes, minOf(limit, MAX_HEADER_PROBE_BYTES))
+        }
+        return null
+    }
+
+    fun hasRejectedOversizedHeaderDimensions(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        val dimensions = probeHeaderDimensions(bytes, length) ?: return false
+        return !isWithinSafeDecodeBounds(dimensions.first, dimensions.second)
+    }
+
+    fun hasRejectedOversizedHeaderDimensions(file: File): Boolean {
+        if (!file.isFile) {
+            return false
+        }
+        val toRead = minOf(file.length(), MAX_HEADER_PROBE_BYTES.toLong()).toInt()
+        if (toRead < 10) {
+            return false
+        }
+        val header = ByteArray(toRead)
+        return try {
+            val read = FileInputStream(file).use { stream ->
+                var total = 0
+                while (total < toRead) {
+                    val chunk = stream.read(header, total, toRead - total)
+                    if (chunk < 0) {
+                        break
+                    }
+                    total += chunk
+                }
+                total
+            }
+            hasRejectedOversizedHeaderDimensions(header, read)
+        } catch (_: Exception) {
+            false
+        } finally {
+            Arrays.fill(header, 0.toByte())
+        }
+    }
+
+    private fun probeJpegHeaderDimensions(bytes: ByteArray, limit: Int): Pair<Long, Long>? {
+        var offset = 2
+        while (offset + 1 < limit) {
+            while (offset < limit && bytes[offset] != 0xFF.toByte()) {
+                offset += 1
+            }
+            while (offset < limit && bytes[offset] == 0xFF.toByte()) {
+                offset += 1
+            }
+            if (offset >= limit) {
+                return null
+            }
+            val marker = bytes[offset].toInt() and 0xFF
+            offset += 1
+            if (marker == 0xD9 || marker == 0xDA) {
+                return null
+            }
+            if (marker == 0x01 || (marker in 0xD0..0xD7)) {
+                continue
+            }
+            if (offset + 2 > limit) {
+                return null
+            }
+            val segmentLength = ((bytes[offset].toInt() and 0xFF) shl 8) or
+                (bytes[offset + 1].toInt() and 0xFF)
+            if (segmentLength < 2 || offset + segmentLength > limit) {
+                return null
+            }
+            val isStartOfFrame = marker in 0xC0..0xC3 ||
+                marker in 0xC5..0xC7 ||
+                marker in 0xC9..0xCB ||
+                marker in 0xCD..0xCF
+            if (isStartOfFrame && segmentLength >= 7) {
+                val height = (((bytes[offset + 3].toInt() and 0xFF) shl 8) or
+                    (bytes[offset + 4].toInt() and 0xFF)).toLong()
+                val width = (((bytes[offset + 5].toInt() and 0xFF) shl 8) or
+                    (bytes[offset + 6].toInt() and 0xFF)).toLong()
+                return width to height
+            }
+            offset += segmentLength
+        }
+        return null
+    }
+
+    private fun readBigEndianUnsignedInt(bytes: ByteArray, offset: Int): Long {
+        return ((bytes[offset].toLong() and 0xFFL) shl 24) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 8) or
+            (bytes[offset + 3].toLong() and 0xFFL)
+    }
+
+    private fun readLittleEndianUnsignedShort(bytes: ByteArray, offset: Int): Int {
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    private fun readLittleEndianUnsigned24(bytes: ByteArray, offset: Int): Long {
+        return (bytes[offset].toLong() and 0xFFL) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 16)
+    }
+
+    private fun readLittleEndianUnsignedInt(bytes: ByteArray, offset: Int): Long {
+        return (bytes[offset].toLong() and 0xFFL) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
+    }
+
     fun isLikelyEncodedImage(bytes: ByteArray): Boolean {
+        if (hasRejectedOversizedHeaderDimensions(bytes)) {
+            return false
+        }
         val detected = detectMimeFromMagicBytes(bytes)
         if (detected != null && detected.startsWith("image/")) {
             return true
@@ -304,6 +517,35 @@ object MediaBitmapSupport {
         return decodeUriWithBitmapFactory(context, uri, maxDimension, preferredConfig)
     }
 
+    fun decodeBoundedBitmap(
+        imageData: ByteArray,
+        preferredConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT == 0 || imageData.isEmpty()) {
+            return null
+        }
+        if (hasRejectedOversizedHeaderDimensions(imageData)) {
+            return null
+        }
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeByteArray(imageData, 0, imageData.size, bounds)
+        if (!isWithinSafeDecodeBounds(bounds.outWidth, bounds.outHeight)) {
+            return null
+        }
+        val decodeOptions = BitmapFactory.Options().apply {
+            inPreferredConfig = preferredConfig
+        }
+        return try {
+            BitmapFactory.decodeByteArray(imageData, 0, imageData.size, decodeOptions)
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun decodeBitmapForPdf(
         imageBytes: ByteArray,
         targetWidthPx: Int,
@@ -313,13 +555,16 @@ object MediaBitmapSupport {
         if (Build.VERSION.SDK_INT == 0 || imageBytes.isEmpty() || targetWidthPx <= 0 || targetHeightPx <= 0) {
             return null
         }
+        if (hasRejectedOversizedHeaderDimensions(imageBytes)) {
+            return null
+        }
         val boundsOptions = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
         BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, boundsOptions)
         val sourceWidth = boundsOptions.outWidth
         val sourceHeight = boundsOptions.outHeight
-        if (sourceWidth <= 0 || sourceHeight <= 0) {
+        if (!isWithinSafeDecodeBounds(sourceWidth, sourceHeight)) {
             return null
         }
         val sampleSize = computeBitmapSampleSize(
@@ -898,6 +1143,9 @@ object MediaBitmapSupport {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             return null
         }
+        if (hasRejectedOversizedHeaderDimensions(imageData)) {
+            return null
+        }
         return try {
             var measuredMime: String? = null
             var validBounds = false
@@ -908,15 +1156,16 @@ object MediaBitmapSupport {
                     .takeIf { it.isNotEmpty() }
                 val width = info.size.width
                 val height = info.size.height
-                if (width > 0 && height > 0) {
-                    validBounds = true
-                    val longestSide = max(width, height)
-                    if (longestSide > maxDimension) {
-                        val scale = maxDimension.toFloat() / longestSide.toFloat()
-                        val targetWidth = max(1, (width * scale).roundToInt())
-                        val targetHeight = max(1, (height * scale).roundToInt())
-                        decoder.setTargetSize(targetWidth, targetHeight)
-                    }
+                if (!isWithinSafeDecodeBounds(width, height)) {
+                    throw IllegalArgumentException("Image dimensions exceed safe decode bounds")
+                }
+                validBounds = true
+                val longestSide = max(width, height)
+                if (longestSide > maxDimension) {
+                    val scale = maxDimension.toFloat() / longestSide.toFloat()
+                    val targetWidth = max(1, (width * scale).roundToInt())
+                    val targetHeight = max(1, (height * scale).roundToInt())
+                    decoder.setTargetSize(targetWidth, targetHeight)
                 }
             }
             if (!validBounds || bitmap.width <= 0 || bitmap.height <= 0) {
@@ -939,6 +1188,9 @@ object MediaBitmapSupport {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             return null
         }
+        if (hasRejectedOversizedHeaderDimensions(file)) {
+            return null
+        }
         return try {
             var measuredMime: String? = null
             var validBounds = false
@@ -949,15 +1201,16 @@ object MediaBitmapSupport {
                     .takeIf { it.isNotEmpty() }
                 val width = info.size.width
                 val height = info.size.height
-                if (width > 0 && height > 0) {
-                    validBounds = true
-                    val longestSide = max(width, height)
-                    if (longestSide > maxDimension) {
-                        val scale = maxDimension.toFloat() / longestSide.toFloat()
-                        val targetWidth = max(1, (width * scale).roundToInt())
-                        val targetHeight = max(1, (height * scale).roundToInt())
-                        decoder.setTargetSize(targetWidth, targetHeight)
-                    }
+                if (!isWithinSafeDecodeBounds(width, height)) {
+                    throw IllegalArgumentException("Image dimensions exceed safe decode bounds")
+                }
+                validBounds = true
+                val longestSide = max(width, height)
+                if (longestSide > maxDimension) {
+                    val scale = maxDimension.toFloat() / longestSide.toFloat()
+                    val targetWidth = max(1, (width * scale).roundToInt())
+                    val targetHeight = max(1, (height * scale).roundToInt())
+                    decoder.setTargetSize(targetWidth, targetHeight)
                 }
             }
             if (!validBounds || bitmap.width <= 0 || bitmap.height <= 0) {
@@ -991,15 +1244,16 @@ object MediaBitmapSupport {
                     .takeIf { it.isNotEmpty() }
                 val width = info.size.width
                 val height = info.size.height
-                if (width > 0 && height > 0) {
-                    validBounds = true
-                    val longestSide = max(width, height)
-                    if (longestSide > maxDimension) {
-                        val scale = maxDimension.toFloat() / longestSide.toFloat()
-                        val targetWidth = max(1, (width * scale).roundToInt())
-                        val targetHeight = max(1, (height * scale).roundToInt())
-                        decoder.setTargetSize(targetWidth, targetHeight)
-                    }
+                if (!isWithinSafeDecodeBounds(width, height)) {
+                    throw IllegalArgumentException("Image dimensions exceed safe decode bounds")
+                }
+                validBounds = true
+                val longestSide = max(width, height)
+                if (longestSide > maxDimension) {
+                    val scale = maxDimension.toFloat() / longestSide.toFloat()
+                    val targetWidth = max(1, (width * scale).roundToInt())
+                    val targetHeight = max(1, (height * scale).roundToInt())
+                    decoder.setTargetSize(targetWidth, targetHeight)
                 }
             }
             if (!validBounds || bitmap.width <= 0 || bitmap.height <= 0) {
@@ -1020,13 +1274,16 @@ object MediaBitmapSupport {
         maxDimension: Int,
         preferredConfig: Bitmap.Config,
     ): DecodedBitmapResult? {
+        if (hasRejectedOversizedHeaderDimensions(imageData)) {
+            return null
+        }
         val bounds = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
         BitmapFactory.decodeByteArray(imageData, 0, imageData.size, bounds)
         val rawWidth = bounds.outWidth
         val rawHeight = bounds.outHeight
-        if (rawWidth <= 0 || rawHeight <= 0) {
+        if (!isWithinSafeDecodeBounds(rawWidth, rawHeight)) {
             return null
         }
         val mime = bounds.outMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
@@ -1056,13 +1313,16 @@ object MediaBitmapSupport {
         maxDimension: Int,
         preferredConfig: Bitmap.Config,
     ): DecodedBitmapResult? {
+        if (hasRejectedOversizedHeaderDimensions(file)) {
+            return null
+        }
         val bounds = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val rawWidth = bounds.outWidth
         val rawHeight = bounds.outHeight
-        if (rawWidth <= 0 || rawHeight <= 0) {
+        if (!isWithinSafeDecodeBounds(rawWidth, rawHeight)) {
             return null
         }
         val mime = bounds.outMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
@@ -1110,7 +1370,7 @@ object MediaBitmapSupport {
         }
         val rawWidth = bounds.outWidth
         val rawHeight = bounds.outHeight
-        if (rawWidth <= 0 || rawHeight <= 0) {
+        if (!isWithinSafeDecodeBounds(rawWidth, rawHeight)) {
             return null
         }
         val mime = bounds.outMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
@@ -1647,11 +1907,12 @@ object MediaBitmapSupport {
             fileLength <= preferredMaxBytes.toLong() &&
             (effectiveMime == "image/png" || effectiveMime == "image/webp")
         ) {
-            val withinDimension = if (Build.VERSION.SDK_INT != 0) {
+            val withinDimension = if (hasRejectedOversizedHeaderDimensions(imageFile)) {
+                false
+            } else if (Build.VERSION.SDK_INT != 0) {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
-                bounds.outWidth > 0 &&
-                    bounds.outHeight > 0 &&
+                isWithinSafeDecodeBounds(bounds.outWidth, bounds.outHeight) &&
                     max(bounds.outWidth, bounds.outHeight) <= maxPreferredDimension
             } else {
                 true

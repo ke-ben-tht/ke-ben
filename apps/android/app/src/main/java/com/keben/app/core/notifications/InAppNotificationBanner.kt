@@ -116,8 +116,12 @@ fun InAppNotificationBannerOverlay(
     val latestBanner by rememberUpdatedState(banner)
 
     var displayedBanner by remember { mutableStateOf(banner) }
-    if (banner != null) {
-        displayedBanner = banner
+    val activeDisplayedBanner = banner ?: displayedBanner
+
+    LaunchedEffect(banner) {
+        if (banner != null) {
+            displayedBanner = banner
+        }
     }
 
     LaunchedEffect(banner?.id, accessibilityManager) {
@@ -168,7 +172,7 @@ fun InAppNotificationBannerOverlay(
                     enter = enterTransition,
                     exit = exitTransition,
                 ) {
-                    val activeBanner = displayedBanner ?: return@AnimatedVisibility
+                    val activeBanner = activeDisplayedBanner ?: return@AnimatedVisibility
                     InAppNotificationBannerCard(
                         banner = activeBanner,
                         onActivate = {
